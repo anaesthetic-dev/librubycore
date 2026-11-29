@@ -1,0 +1,1367 @@
+#include "rb_internal.h"
+
+/* Visibility forwarding continues after the selected stable occurrence. */
+rb_method *rb_method_body(rb_method *m, rb_ancestor **origin) {
+    while (m && (m->flags & M_VISIBILITY)) {
+        if (!*origin) return NULL;
+        *origin=rb_ancestor_next(*origin); m=rb_lookup_chain(origin,m->selector);
+    }
+    if (m && m->alias_origin && *origin) {
+        rb_ancestor *a=*origin,*source;
+        for (source=a;source && source!=m->alias_origin;source=source->source) {}
+        if (!source) for (a=a->host->lookup_head;a;a=rb_ancestor_next(a)) {
+            for (source=a;source && source!=m->alias_origin;source=source->source) {}
+            if (source) break;
+        }
+        if (!a) return NULL;
+        *origin=a;
+    }
+    return m;
+}
+static rb_status install_method(rb_state *s, rb_class *owner, rb_value name,
+                                rb_code *code, unsigned builtin, unsigned visibility,
+                                unsigned flags, rb_method *original, rb_ancestor *alias_origin) {
+    rb_handle_scope roots;
+    rb_handle keep;
+    rb_method *m;
+    rb_status status = rb_scope_open(s, &roots);
+    if (status != RB_OK) return status;
+    status = rb_handle_push(&roots, name, &keep);
+    if (status != RB_OK) { rb_scope_close(&roots); return status; }
+    m = (rb_method *)rb_object_new(s, RB_T_METHOD, sizeof(*m), RB_CORE_COUNT);
+    if (!m) { rb_scope_close(&roots); return RB_OOM; }
+    m->selector = RB_NIL;
+    rb_gc_link(s, &m->h, (rb_header *)code); m->code = code;
+    rb_gc_link(s, &m->h, &owner->h); m->owner = owner;
+    rb_gc_store(s, &m->h, &m->selector, original ? original->selector : name);
+    rb_gc_link(s,&m->h,(rb_header *)alias_origin); m->alias_origin=alias_origin;
+    m->builtin_id = builtin; m->visibility = visibility; m->flags = flags;
+    rb_root_store(s, &s->roots[keep.index].value, rb_heap_value(m));
+    if (!owner->methods) {
+        rb_table *t = rb_table_new(s,RB_TABLE_PAIRS);
+        if (!t) status = RB_OOM;
+        else {
+            rb_lookup_changed(s);
+            rb_gc_link(s, &owner->h, &t->h); owner->methods = t;
+        }
+    }
+    if (status == RB_OK) {
+        /* No hook or safepoint can observe a new entry under an old epoch. */
+        rb_lookup_changed(s);
+        status = rb_table_set(s, owner->methods, name, rb_heap_value(m));
+    }
+    rb_scope_close(&roots);
+    return status;
+}
+static int selector_is(rb_state *s, rb_value symbol, const char *text) {
+    uint32_t index;
+    rb_name *name;
+    if (!rb_is_symbol(symbol)) return 0;
+    index = rb_symbol_index(symbol);
+    if (index >= s->symbol_count || !s->symbols[index].name ||
+        s->symbols[index].generation != rb_symbol_generation(symbol)) return 0;
+    name = (rb_name *)s->symbols[index].name;
+    return name->length == strlen(text) && !memcmp(name->bytes, text, name->length);
+}
+rb_status rb_define(rb_state *s, rb_class *owner, rb_value name, rb_code *code, unsigned builtin) {
+    unsigned visibility = selector_is(s, name, "initialize") || builtin == B_BINDING ||
+        builtin == B_RAISE || builtin == B_PUBLIC || builtin == B_PRIVATE || builtin == B_PROTECTED ||
+        builtin == B_METHOD_ADDED || builtin==B_LAMBDA || builtin==B_PROC_FROM_BLOCK || builtin==B_METHOD_MISSING || builtin==B_RESPOND_MISSING ||
+        (builtin>=B_APPEND_FEATURES && builtin<=B_PREPENDED) ||
+        (builtin == B_EVAL && owner == (rb_class *)rb_header_of(s->core[RB_CORE_OBJECT]));
+    return install_method(s, owner, name, code, builtin, visibility, 0, NULL, NULL);
+}
+static rb_status named_visibility(rb_state *s, rb_class *owner, rb_value name, unsigned visibility) {
+    rb_ancestor *origin=rb_own_origin(owner);
+    rb_method *m = rb_lookup_chain(&origin,name);
+    if (!rb_method_body(m,&origin)) return rb_fail(s, RB_CORE_NAME_ERROR, "undefined method for visibility change");
+    if (m->visibility == visibility) return RB_OK;
+    if (m->owner != owner)
+        return install_method(s, owner, name, NULL, 0, visibility, M_VISIBILITY, NULL, NULL);
+    /* Published descriptors, including those retained by active frames, are immutable. */
+    return install_method(s, owner, name, m->code, m->builtin_id, visibility, m->flags, m, m->alias_origin);
+}
+rb_status rb_method_mutate(rb_state *s, rb_class *owner, rb_value name, rb_value old, unsigned id) {
+    rb_ancestor *origin=owner->lookup_head; rb_method *entry,*body; rb_status status;
+    if (id==B_REMOVE_METHOD) {
+        rb_table *t=owner->methods; uint32_t i;
+        if (t) for (i=0;i<t->used;++i) if (t->pairs[i].key==name && t->pairs[i].value!=RB_NIL) {
+            t->pairs[i].key=t->pairs[i].value=RB_UNDEF; --t->live; ++t->mutation;
+            rb_lookup_changed(s); return RB_OK;
+        }
+        return rb_fail(s,RB_CORE_NAME_ERROR,"method not defined in receiver");
+    }
+    entry=rb_lookup_chain(&origin,id==B_ALIAS_METHOD ? old : name);
+    if (!entry && owner->h.type==RB_T_MODULE) {
+        origin=((rb_class *)rb_header_of(s->core[RB_CORE_OBJECT]))->lookup_head;
+        entry=rb_lookup_chain(&origin,id==B_ALIAS_METHOD ? old : name);
+    }
+    body=rb_method_body(entry,&origin);
+    if (!body) return rb_fail(s,RB_CORE_NAME_ERROR,"undefined method for mutation");
+    if (id==B_ALIAS_METHOD)
+        return install_method(s,owner,name,body->code,body->builtin_id,entry->visibility,0,body,origin);
+    if (!owner->methods) {
+        rb_table *t=rb_table_new(s,RB_TABLE_PAIRS); if (!t) return RB_OOM;
+        rb_gc_link(s,&owner->h,&t->h); owner->methods=t;
+    }
+    status=rb_table_set(s,owner->methods,name,RB_NIL);
+    if (status==RB_OK) rb_lookup_changed(s);
+    return status;
+}
+static rb_cref *new_cref(rb_state *s, rb_class *scope, rb_cref *outer, unsigned visibility) {
+    rb_cref *cref = (rb_cref *)rb_object_new(s, RB_T_CREF, sizeof(*cref), RB_CORE_COUNT);
+    if (!cref) return NULL;
+    cref->refinements = RB_NIL; cref->default_visibility = visibility;
+    rb_gc_link(s, &cref->h, &scope->h); cref->scope = scope;
+    rb_gc_link(s, &cref->h, (rb_header *)outer); cref->outer = outer;
+    return cref;
+}
+static rb_cref *visibility_cref(rb_state *s, rb_cref *old, unsigned visibility) {
+    rb_class *scope = old ? old->scope : (rb_class *)rb_header_of(s->core[RB_CORE_OBJECT]);
+    rb_cref *cref = new_cref(s, scope, old ? old->outer : NULL, visibility);
+    if (cref && old) {
+        rb_gc_store(s, &cref->h, &cref->refinements, old->refinements);
+        cref->flags = old->flags;
+    }
+    return cref;
+}
+
+static rb_step transfer(rb_state *s, unsigned kind, rb_target target, rb_value value) {
+    rb_fiber *f = s->current;
+    rb_transfer *t = &f->transfer;
+    t->kind = kind; t->target = target;
+    t->origin_pc = f->frame_count ? f->frames[f->frame_count-1].pc : 0;
+    if (t->origin_pc >= 4) t->origin_pc -= 4;
+    rb_root_store(s, &t->value, value);
+    return RB_STEP_TRANSFER;
+}
+static void clear_transfer(rb_fiber *f) {
+    f->transfer.kind = RB_X_NONE;
+    f->transfer.value = RB_NIL;
+}
+static int live_target(rb_fiber *f, rb_target target) {
+    uint32_t i;
+    if (target.fiber != f->identity || !target.invocation) return 0;
+    for (i = 0; i < f->frame_count; ++i)
+        if (f->frames[i].invocation == target.invocation) return 1;
+    return 0;
+}
+static rb_step raised(rb_state *s) {
+    if (s->pending_error==RB_NIL) rb_fail(s,RB_CORE_RANGE_ERROR,"execution resource limit exceeded");
+    rb_target none = {0, 0}; return transfer(s, RB_X_RAISE, none, s->pending_error);
+}
+static rb_step failed(rb_state *s, rb_status status) {
+    /* An ensure may retain an older pending_error. A fresh resource failure
+     * replaces it; the original transfer remains rooted in its continuation. */
+    if (status == RB_LIMIT) rb_fail(s, RB_CORE_RANGE_ERROR, "execution resource limit exceeded");
+    else if (status == RB_OOM) rb_root_store(s, &s->pending_error, s->core[RB_CORE_OOM]);
+    return raised(s);
+}
+static rb_step vm_error(rb_state *s, unsigned klass, const char *message) {
+    return failed(s,rb_fail(s,klass,message));
+}
+static rb_step returned(rb_state *s, rb_value value) {
+    rb_fiber *f = s->current;
+    rb_target home = {f->identity, f->frames[f->frame_count-1].invocation};
+    return transfer(s, RB_X_RETURN, home, value);
+}
+static void region_restore(rb_state *s, rb_frame *r, const rb_handler *h) {
+    rb_fiber *f = s->current;
+    rb_value previous = f->values[r->base+h->value_slot];
+    rb_gc_store(s, &f->h, &f->handled_exception, previous);
+    rb_root_store(s, &s->pending_error, previous);
+}
+static rb_handler *frame_region(rb_fiber *f, rb_frame *r, uint32_t id) {
+    rb_code *code=r->code; rb_handler *h;
+    if (!code->handlers || id>=code->handler_count || id>=code->unwind_reserve ||
+        r->unwind_base>f->cont_count || id>=f->cont_count-r->unwind_base) return NULL;
+    h=&code->handlers[id];
+    return h->value_slot<r->nslot && (h->next==RB_NO_INDEX || h->next<id) ? h : NULL;
+}
+static rb_handler *exception_region(rb_fiber *f, rb_frame *r, uint32_t id) {
+    rb_handler *h=frame_region(f,r,id);
+    return h && !(h->kind & ~(RB_H_ENSURE|RB_H_RESCUE)) ? h : NULL;
+}
+/* Derive the unique body entry from checked forward default skips. A caller
+ * paused in its header has not entered the body, even at the last skip. */
+static uint32_t redo_body(rb_code *code) {
+    uint32_t pc=0,op,end,n=code->word_count;
+    if (!code->words || !n || (n&3u) || (code->flags & C_WORD_MASK)==C_WORD_MASK ||
+        (code->flags & (C_PROC|C_METHOD|C_CLASS|C_RAW_ARGS))!=C_PROC) return RB_NO_INDEX;
+    if (code->flags & C_DECOMPOSE) {
+        pc=rb_decompose_header(code); if (!pc) return RB_NO_INDEX;
+    } else if (code->flags & C_FOR) {
+        if (n<8 || rb_code_word(code,0)!=OP_SET) return RB_NO_INDEX;
+        pc=4;
+    }
+    while ((op=rb_code_word(code,pc))==OP_DEFAULT || op==OP_KEY_DEFAULT) {
+        end=rb_code_word(code,pc+2);
+        if ((code->flags & (C_FOR|C_DECOMPOSE)) || (end&3u) || end<=pc || end>=n) return RB_NO_INDEX;
+        pc=end;
+    }
+    return op==OP_CONST || op==OP_ENTER ? pc : RB_NO_INDEX;
+}
+static rb_step restart(rb_state *s, rb_frame *r, uint32_t pc) {
+    rb_target home={s->current->identity,r->invocation};
+    (void)transfer(s,RB_X_REDO,home,RB_NIL); s->current->transfer.origin_pc=pc;
+    return RB_STEP_TRANSFER;
+}
+static rb_step outer_redo(rb_state *s, uint32_t operands) {
+    rb_fiber *f=s->current; uint32_t i=f->frame_count-1,pc,id;
+    rb_frame *r=&f->frames[i]; rb_code *code=r->code;
+    if (operands || !(code->h.flags & RB_CODE_REDO_CATCH)) goto invalid;
+    if ((code->flags & (C_PROC|C_CLASS|C_METHOD|C_RAW_ARGS))!=C_CLASS) {
+        pc=redo_body(code); if (pc==RB_NO_INDEX || r->pc>pc) goto invalid;
+    }
+    for (id=r->handler;id!=RB_NO_INDEX;) {
+        rb_handler *h=exception_region(f,r,id); if (!h) goto invalid;
+        id=h->next;
+    }
+    /* No borrowed frame pointer or origin Fiber survives the search. Freeze a
+     * live invocation and logical PC before running any intervening cleanup. */
+    while (i) {
+        r=&f->frames[--i]; code=r->code;
+        if (!code || !(code->h.flags & RB_CODE_REDO_CATCH)) continue;
+        for (id=r->handler;id!=RB_NO_INDEX;) {
+            rb_handler *h=frame_region(f,r,id); if (!h) goto invalid;
+            if (h->kind==RB_H_LOOP) {
+                if ((h->end_pc&3u) || h->end_pc>=code->word_count || r->pc<=h->start_pc || r->pc>h->entry_pc) goto invalid;
+                return restart(s,r,h->end_pc);
+            }
+            id=h->next;
+        }
+        if ((code->flags & (C_PROC|C_RAW_ARGS))!=C_PROC) continue;
+        pc=redo_body(code); if (pc==RB_NO_INDEX) goto invalid;
+        if (pc<r->pc) return restart(s,r,pc);
+    }
+    return vm_error(s,RB_CORE_LOCAL_JUMP_ERROR,"unexpected redo");
+invalid:
+    return vm_error(s,RB_CORE_RUNTIME_ERROR,"invalid outer redo");
+}
+/* Loops own indexed records, not invocations or exception contexts. All routing
+ * uses the already reserved vectors and publishes before the next VM poll. */
+static rb_step loop_step(rb_state *s, unsigned op, uint32_t a, uint32_t b, uint32_t action) {
+    rb_fiber *f=s->current;
+    rb_frame *r=&f->frames[f->frame_count-1]; rb_code *code=r->code;
+    uint32_t id=op==OP_LOOP_CONTROL ? b : a, at;
+    rb_handler *h;
+    rb_target home={f->identity,r->invocation}; rb_value value;
+    if (op==OP_LOOP_CONTROL && action==RB_X_REDO) {
+        if (a || b>=r->pc || b!=redo_body(code)) goto invalid;
+        id=RB_NO_INDEX; value=RB_NIL; goto route;
+    }
+    h=frame_region(f,r,id);
+    if (!h || h->kind!=RB_H_LOOP || h->transfer_mask || h->value_slot<code->local_count) goto invalid;
+    if (op!=OP_LOOP_CONTROL) {
+        if (action || b>(uint32_t)(op==OP_LOOP_ENTER)) goto invalid;
+        if (op==OP_LOOP_ENTER) {
+            uint32_t branch, back, leave;
+            if (r->handler!=h->next || r->pc!=h->start_pc ||
+                ((h->end_pc|h->entry_pc|h->resume_pc)&3u) ||
+                h->start_pc>=h->end_pc || h->end_pc>=h->entry_pc || h->entry_pc>=h->resume_pc ||
+                h->resume_pc-h->entry_pc!=4 || h->resume_pc>=code->word_count) goto invalid;
+            branch=h->end_pc-4; back=h->entry_pc-4; leave=h->entry_pc;
+            if ((rb_code_word(code,branch)!=OP_BRANCH_TRUE && rb_code_word(code,branch)!=OP_BRANCH_FALSE) ||
+                rb_code_word(code,branch+1)>=r->nslot || rb_code_word(code,branch+2)!=leave || rb_code_word(code,branch+3) ||
+                rb_code_word(code,back)!=OP_JUMP || rb_code_word(code,back+1) || rb_code_word(code,back+2)!=h->start_pc || rb_code_word(code,back+3) ||
+                rb_code_word(code,leave)!=OP_LOOP_LEAVE || rb_code_word(code,leave+1)!=id || rb_code_word(code,leave+2) || rb_code_word(code,leave+3)) goto invalid;
+            f->values[r->base+h->value_slot] = RB_NIL;
+            r->handler=id;
+            if (b) r->pc=h->end_pc; /* post-test: first entry uses the validated redo destination */
+        } else {
+            if (r->handler!=id || r->pc!=h->resume_pc) goto invalid;
+            r->handler=h->next;
+        }
+        return RB_STEP_DISPATCH;
+    }
+    if (r->pc<=h->start_pc || r->pc>h->entry_pc || action<RB_X_LOOP_BREAK || action>RB_X_LOOP_REDO ||
+        (action==RB_X_LOOP_REDO ? a!=0 : a>=r->nslot)) goto invalid;
+    value=action==RB_X_LOOP_REDO ? RB_NIL : f->values[r->base+a];
+route:
+    /* Only the lexically nearest active loop may receive this instruction. */
+    for (at=r->handler;at!=id;at=code->handlers[at].next) {
+        if (!exception_region(f,r,at)) goto invalid;
+    }
+    (void)transfer(s,action,home,value); f->transfer.origin_pc=action==RB_X_REDO ? b : id;
+    return RB_STEP_TRANSFER;
+invalid:
+    return vm_error(s,RB_CORE_RUNTIME_ERROR,"invalid loop region or control");
+}
+static int exception_class(rb_state *s, rb_class *klass) {
+    rb_class *exception = (rb_class *)rb_header_of(s->core[RB_CORE_EXCEPTION]);
+    for (; klass; klass = klass->superclass) if (klass == exception) return 1;
+    return 0;
+}
+static rb_step builtin_call(rb_state *s, rb_index frame, rb_value self, const char *method,
+                            uint32_t args, uint32_t argc, uint32_t destination) {
+    rb_fiber *f = s->current;
+    rb_value name = rb_intern(s, method, strlen(method));
+    if (name == RB_UNDEF) return failed(s, RB_OOM);
+    f->continuations[f->frames[frame].continuation].stage = 1;
+    return rb_private_request(s,self,name,args,argc,destination);
+}
+static rb_value env_get(rb_state *s, rb_frame *r, uint32_t depth, uint32_t slot) {
+    rb_env *e = r->env;
+    rb_upvalue *u;
+    if (!depth) return rb_local_get(s, s->current->frame_count-1, slot);
+    if (r->flags & RB_F_LAZY_ENV) --depth;
+    while (depth--) e = e->outer;
+    u = e->cells[slot];
+    assert(u);
+    return u->state == RB_UV_CLOSED ? u->closed : u->owner->values[u->slot];
+}
+static void env_set(rb_state *s, rb_frame *r, uint32_t depth, uint32_t slot, rb_value v) {
+    rb_env *e = r->env;
+    rb_upvalue *u;
+    if (!depth) { rb_local_set(s, s->current->frame_count-1, slot, v); return; }
+    if (r->flags & RB_F_LAZY_ENV) --depth;
+    while (depth--) e = e->outer;
+    u = e->cells[slot]; assert(u);
+    if (u->state == RB_UV_CLOSED) rb_gc_store(s, &u->h, &u->closed, v);
+    else rb_root_store(s, &u->owner->values[u->slot], v);
+}
+static rb_value constant_lookup(rb_state *s, rb_cref *cref, rb_value name) {
+    rb_class *scope = cref ? cref->scope : (rb_class *)rb_header_of(s->core[RB_CORE_OBJECT]);
+    rb_value v; rb_ancestor *a;
+    for (; cref; cref = cref->outer) {
+        v = rb_table_get(cref->scope->constants, name);
+        if (v != RB_UNDEF) return v;
+    }
+    for (a=scope->lookup_head;a;a=rb_ancestor_next(a)) {
+        v = rb_table_get(a->module->constants, name);
+        if (v != RB_UNDEF) return v;
+    }
+    if (scope->h.type==RB_T_MODULE) {
+        rb_class *object=(rb_class *)rb_header_of(s->core[RB_CORE_OBJECT]);
+        for (a=object->lookup_head;a;a=rb_ancestor_next(a)) {
+            v=rb_table_get(a->module->constants,name); if (v!=RB_UNDEF) return v;
+        }
+    }
+    return RB_UNDEF;
+}
+
+#if RB_FAST_FIXNUM
+/* Resolution and visibility have already selected this immutable builtin body.
+ * Only allocation/callback-free results can bypass the ordinary invocation.
+ * Misses leave the evaluated request and every frame/transfer untouched. */
+static int immediate_call(rb_state *s, rb_method *m, const rb_request *q) {
+    rb_fiber *f=s->current; unsigned id=m->builtin_id; int64_t x,y,z; rb_value result;
+    if (m->code || !(id==B_ADD || id==B_SUB || (id>=B_INTEGER_EQUAL && id<=B_GREATER_EQUAL))) return 0;
+    if (!f->frame_count || q->destination>=f->value_count || q->argc!=1 ||
+        q->args_base>=f->value_count || q->block!=RB_NIL || rb_keyword_count(q->keywords) ||
+        !rb_is_fixnum(q->receiver) || !rb_is_fixnum(f->values[q->args_base]) ||
+        s->next_identity==UINT64_MAX) goto fallback;
+    x=rb_fixnum_get(q->receiver); y=rb_fixnum_get(f->values[q->args_base]);
+    if (id==B_ADD || id==B_SUB) {
+        z=id==B_ADD ? x+y : x-y; /* Signed 63-bit operands cannot overflow int64_t. */
+        if (!rb_fix_fits(z)) goto fallback;
+        result=rb_fixnum(z);
+    } else result=(id==B_INTEGER_EQUAL ? x==y : id==B_LESS ? x<y :
+        id==B_LESS_EQUAL ? x<=y : id==B_GREATER ? x>y : x>=y) ? RB_TRUE : RB_FALSE;
+    ++s->next_identity; /* Even an unmaterialized invocation consumes its serial. */
+    f->values[q->destination]=result; rb_request_clear(s); /* Fixnum or boolean. */
+    RB_CACHE_EVENT(s,RB_FAST_HIT); return 1;
+fallback:
+    RB_CACHE_EVENT(s,RB_FAST_MISS); return 0;
+}
+#endif
+
+rb_status rb_start_call(rb_state *s) {
+    rb_fiber *f = s->current;
+    rb_request q = f->request;
+    rb_method *entry, *m;
+    rb_ancestor *origin=NULL;
+    rb_status status;
+    rb_frame *r;
+    uint32_t i, count=q.argc, slots; int missing=0;
+    if (q.call_flags & RB_CALL_HASH_STORE) {
+        if (!rb_type(q.receiver, RB_T_HASH) || q.argc != 2)
+            return rb_fail(s, RB_CORE_RUNTIME_ERROR, "invalid literal Hash insertion");
+        entry = m = (rb_method *)rb_header_of(s->core[RB_CORE_HASH_STORE]);
+    } else if (q.call_flags & RB_CALL_ENUM_RESUME) {
+        if (!rb_type(q.receiver,RB_T_FIBER) || q.argc>1)
+            return rb_fail(s,RB_CORE_RUNTIME_ERROR,"invalid Enumerator resume");
+        entry=m=(rb_method *)rb_header_of(s->core[RB_CORE_ENUM_RESUME]);
+    } else if (q.call_flags & RB_CALL_HASH_PROBE) {
+        if (!rb_type(q.receiver,RB_T_HASH) || q.argc!=1)
+            return rb_fail(s,RB_CORE_RUNTIME_ERROR,"invalid Hash probe");
+        entry=m=(rb_method *)rb_header_of(s->core[RB_CORE_HASH_PROBE]);
+    } else if (q.call_flags & (RB_CALL_TO_A|RB_CALL_TO_HASH|RB_CALL_TO_ARY)) {
+        if (q.argc || q.selector!=RB_NIL) return rb_fail(s,RB_CORE_RUNTIME_ERROR,"invalid splat conversion");
+        entry=m=(rb_method *)rb_header_of(s->core[RB_CORE_CHECK_SPLAT]);
+    } else if (q.call_flags & RB_CALL_HASH_MERGE) {
+        if (!rb_type(q.receiver,RB_T_HASH) || q.argc!=1)
+            return rb_fail(s,RB_CORE_RUNTIME_ERROR,"invalid Hash merge");
+        entry=m=(rb_method *)rb_header_of(s->core[RB_CORE_HASH_MERGE]);
+    } else {
+        rb_class *klass=rb_lookup_class(s,q.receiver);
+        status=rb_class_prepare(s,klass); if (status!=RB_OK) return status;
+        if ((q.call_flags & RB_CALL_SUPER) && !q.lookup_origin)
+            return rb_fail(s,RB_CORE_NO_METHOD_ERROR,"super called outside of method");
+        m=rb_call_lookup(s,klass,&q,&entry,&origin);
+    }
+    if (m && !(q.call_flags & 4u)) {
+        if ((q.call_flags & RB_CALL_PUBLIC) && entry->visibility) missing=1;
+        if (entry->visibility==1 && !(q.call_flags & 1u)) missing=1;
+        if (entry->visibility==2) {
+            rb_class *caller=f->frame_count ? rb_lookup_class(s,f->frames[f->frame_count-1].self) : NULL;
+            if (!rb_class_has(caller,entry->owner)) missing=1;
+        }
+    }
+    if (!m || missing) {
+        if (!m && selector_is(s,q.selector,"method_missing")) return rb_fail(s,RB_CORE_NO_METHOD_ERROR,"undefined method_missing");
+        m=(rb_method *)rb_header_of(s->core[RB_CORE_MISSING_DRIVER]); origin=NULL; missing=1;
+    }
+#if RB_FAST_FIXNUM
+    if (immediate_call(s,m,&q)) return RB_OK;
+#endif
+    if (m->code) {
+        status = rb_push_code_keywords(s,m->code,q.receiver,q.argc,q.args_base,q.destination,q.keywords);
+        if (status != RB_OK) return status;
+        r = &f->frames[f->frame_count-1];
+    } else {
+        unsigned id=m->builtin_id;
+        int transport=id==B_CALL || id==B_NEW || id==B_EXCEPTION_BUILD || id==B_FIBER_RESUME || id==B_TO_ENUM ||
+            id==B_SEND || id==B_PUBLIC_SEND || id==B_MISSING_DRIVER || id==B_PROC_PARAMETERS;
+        if (!transport && rb_keyword_count(q.keywords)) { if (count==UINT32_MAX) return RB_LIMIT; ++count; }
+        slots=count+8;
+        if (slots < q.argc || slots > UINT32_MAX - f->value_count || s->next_identity == UINT64_MAX ||
+            f->frame_count==UINT32_MAX || f->cont_count==UINT32_MAX)
+            return RB_LIMIT;
+        status = rb_stack_reserve(s, f->value_count + slots, f->frame_count + 1, f->cont_count + 1);
+        if (status != RB_OK) return status;
+        r = &f->frames[f->frame_count]; memset(r, 0, sizeof(*r));
+        r->invocation = ++s->next_identity; r->previous = f->frame_count ? f->frame_count-1 : RB_NO_INDEX;
+        r->base = f->value_count; r->nslot = slots; r->flags = RB_F_BUILTIN;
+        r->handler = RB_NO_INDEX; r->destination = q.destination; r->unwind_base = f->cont_count;
+        r->continuation = f->cont_count;
+        r->self = r->block = RB_NIL; r->keywords = RB_UNDEF; r->argc=count;
+        for (i = 0; i < slots; ++i) f->values[f->value_count+i] = RB_NIL;
+        memset(&f->continuations[f->cont_count], 0, sizeof(rb_cont));
+        f->continuations[f->cont_count].pending.value = RB_NIL;
+        ++f->cont_count; ++f->frame_count; f->value_count += slots;
+        for (i=0;i<count;++i) rb_root_store(s,&f->values[r->base+i],i==q.argc ? q.keywords : f->values[q.args_base+i]);
+        if (missing) rb_root_store(s,&f->values[r->base+count+2],q.selector);
+    }
+    r->arg_base = r->base; r->call_flags = q.call_flags;
+    rb_gc_link(s, &f->h, &m->h); r->method = m;
+    rb_gc_link(s,&f->h,(rb_header *)origin); r->lookup_origin=origin;
+    if (!(r->flags & RB_F_LAZY_ENV) && r->env) {
+        rb_gc_link(s,&r->env->h,&m->h); r->env->method=m;
+        rb_gc_link(s,&r->env->h,(rb_header *)origin); r->env->lookup_origin=origin;
+    }
+    rb_gc_store(s, &f->h, &r->self, q.receiver);
+    rb_gc_store(s, &f->h, &r->block, q.block);
+    rb_block_parameter(s,f->frame_count-1,q.block);
+    rb_gc_store(s, &f->h, &r->keywords, q.keywords);
+    if (rb_type(q.block, RB_T_PROC)) {
+        rb_proc *p = (rb_proc *)rb_header_of(q.block);
+        /* Only a newly attached literal gets a home. Forwarding, including
+         * Class#new -> initialize, retains the original call's weak identity. */
+        if ((p->code->flags & C_BLOCK) && !p->break_home.invocation) {
+            p->break_home.fiber = f->identity; p->break_home.invocation = r->invocation;
+        }
+    }
+    rb_request_clear(s);
+    return RB_OK;
+}
+
+static rb_step construct(rb_state *s, rb_index frame, rb_value self) {
+    rb_fiber *f = s->current;
+    rb_frame *r = &f->frames[frame];
+    uint32_t base = r->base, argc = r->argc;
+    rb_header *o;
+    rb_class *at;
+    unsigned i;
+    rb_value initialize;
+    if (!rb_type(self, RB_T_CLASS)) {
+        return vm_error(s,RB_CORE_TYPE_ERROR, "constructor receiver must be a class");
+    }
+    for (at = (rb_class *)rb_header_of(self); at && rb_heap_value(at) != s->core[RB_CORE_HASH]; at = at->superclass) {}
+    if (at) {
+        rb_value hash = rb_hash_new(s);
+        if (hash == RB_UNDEF) return failed(s, RB_OOM);
+        o = rb_header_of(hash);
+    } else if (exception_class(s, (rb_class *)rb_header_of(self))) {
+        rb_exception *e = (rb_exception *)rb_object_new(s, RB_T_EXCEPTION, sizeof(*e), RB_CORE_COUNT);
+        if (!e) return failed(s, RB_OOM);
+        e->message = e->backtrace = e->cause = e->result = RB_NIL; o = &e->h;
+    } else {
+        for (at = (rb_class *)rb_header_of(self); at; at = at->superclass) {
+            for (i=0; i<RB_CORE_TOP_SELF; ++i)
+                if (i!=RB_CORE_OBJECT && i!=RB_CORE_BASIC_OBJECT && rb_heap_value(at)==s->core[i]) {
+                    return vm_error(s,RB_CORE_TYPE_ERROR,"constructor not available in this slice");
+                }
+        }
+        o = rb_object_new(s, RB_T_OBJECT, sizeof(*o), RB_CORE_COUNT);
+        if (!o) return raised(s);
+    }
+    rb_gc_link(s, o, rb_header_of(self)); o->klass = (rb_class *)rb_header_of(self);
+    rb_root_store(s, &f->values[base+argc], rb_heap_value(o));
+    initialize = rb_intern(s, "initialize", 10);
+    if (initialize == RB_UNDEF) return failed(s, RB_OOM);
+    rb_root_store(s, &f->request.receiver, rb_heap_value(o));
+    rb_root_store(s, &f->request.selector, initialize);
+    rb_root_store(s, &f->request.block, r->block);
+    rb_root_store(s, &f->request.keywords, r->keywords);
+    f->request.args_base = base; f->request.argc = argc;
+    f->request.destination = base+argc+1; f->request.call_flags = 4;
+    f->continuations[r->continuation].stage = 1; return RB_STEP_CALL;
+}
+
+rb_step rb_builtin_step(rb_state *s, rb_index frame) {
+    rb_fiber *f = s->current;
+    rb_frame *r = &f->frames[frame];
+    rb_cont *c = &f->continuations[r->continuation];
+    uint32_t base = r->base, argc = r->argc;
+    rb_value self = r->self, result;
+    rb_status status;
+    unsigned id = r->method->builtin_id;
+    if ((id >= B_CORE_FIRST && id < B_CORE_LAST) || id==B_ADD || id==B_SUB) return rb_core_step(s, frame, id);
+    if (id >= B_FIBER_NEW && id <= B_FIBER_ALIVE) return rb_fiber_builtin(s, frame, id);
+    if (id>=B_INCLUDE && id<=B_MODULE_NAME) return rb_object_step(s,frame,id);
+    if (id>=B_LAMBDA && id<=B_PROC_TO_PROC) return rb_proc_step(s,frame,id);
+    if (id>=B_ALIAS_METHOD && id<=B_MISSING_DRIVER) return rb_dispatch_step(s,frame,id);
+    if (id >= B_NATIVE) {
+        rb_handle_scope roots;
+        rb_handle receiver, args[128], output = {0};
+        rb_native_entry native = s->natives[id-B_NATIVE];
+        uint32_t i;
+        if (argc > 128) goto arity;
+        if (s->api_depth >= 32) {
+            return vm_error(s,RB_CORE_RUNTIME_ERROR,"native reentry limit exceeded");
+        }
+        status=rb_scope_open(s,&roots);
+        if (status!=RB_OK) return failed(s, status);
+        status=rb_handle_push(&roots,self,&receiver);
+        for (i=0; status==RB_OK && i<argc; ++i)
+            status=rb_handle_push(&roots,f->values[base+i],&args[i]);
+        if (status==RB_OK) {
+            ++s->api_depth;
+            status=native.function(&roots,receiver,argc,args,&output,native.context);
+            --s->api_depth;
+        }
+        result=RB_NIL;
+        if (status==RB_OK && f->transfer.kind==RB_X_NONE) status=rb_handle_get(&roots,output,&result);
+        /* Foreign reentry may relocate every vector. Only f/base survive. */
+        rb_root_store(s,&f->values[base+argc],result);
+        s->root_count=roots.base; s->scope_token=roots.previous_token; s->scope_depth=roots.depth-1;
+        /* A foreign return code cannot discard a pending nonlocal transfer. */
+        if (f->transfer.kind!=RB_X_NONE) return RB_STEP_TRANSFER;
+        if (status!=RB_OK) {
+            if (status==RB_OOM) rb_root_store(s,&s->pending_error,s->core[RB_CORE_OOM]);
+            else if (status==RB_LIMIT) rb_fail(s,RB_CORE_RANGE_ERROR,"native callback resource limit exceeded");
+            else if (status!=RB_EXCEPTION || s->pending_error==RB_NIL)
+                rb_fail(s,RB_CORE_RUNTIME_ERROR,"native callback failed");
+            return raised(s);
+        }
+        return returned(s,f->values[base+argc]);
+    }
+    if (id == B_NEG) {
+        if (argc) goto arity;
+        result=rb_integer_add(s,rb_fixnum(0),self,1);
+        return result==RB_UNDEF ? raised(s) : returned(s,result);
+    }
+    if (id == B_INITIALIZE) { if (argc) goto arity; return returned(s,RB_NIL); }
+    if (id == B_MODULE_MATCH) {
+        if (argc != 1) goto arity;
+        return returned(s,rb_class_has(rb_lookup_class(s,f->values[base]),(rb_class *)rb_header_of(self)) ? RB_TRUE : RB_FALSE);
+    }
+    if (id >= B_EXCEPTION_INIT && id <= B_EXCEPTION_TEXT) {
+        rb_exception *e = (rb_exception *)rb_header_of(self);
+        if (id == B_EXCEPTION_INIT) {
+            if (argc > 1) goto arity;
+            rb_gc_store(s, &e->h, &e->message, argc ? f->values[base] : RB_NIL);
+            return returned(s, self);
+        }
+        if (id == B_EXCEPTION_COPY) {
+            rb_exception *copy;
+            if (argc > 1) goto arity;
+            if (!argc || f->values[base] == self) return returned(s, self);
+            copy = (rb_exception *)rb_object_new(s, RB_T_EXCEPTION, sizeof(*copy), RB_CORE_COUNT);
+            if (!copy) return failed(s, RB_OOM);
+            rb_gc_link(s, &copy->h, &e->h.klass->h); copy->h.klass = e->h.klass;
+            rb_gc_link(s, &copy->h, (rb_header *)e->h.ivars); copy->h.ivars = e->h.ivars;
+            rb_gc_store(s, &copy->h, &copy->message, f->values[base]);
+            rb_gc_store(s, &copy->h, &copy->cause, e->cause);
+            rb_gc_store(s, &copy->h, &copy->backtrace, e->backtrace);
+            rb_gc_store(s, &copy->h, &copy->result, e->result);
+            return returned(s, rb_heap_value(copy));
+        }
+        if (argc) goto arity;
+        if (id == B_EXCEPTION_CAUSE) return returned(s, e->cause);
+        if (c->stage) return returned(s, f->values[base]);
+        if (id == B_EXCEPTION_MESSAGE) return builtin_call(s, frame, self, "to_s", base, 0, base);
+        if (e->message == RB_NIL) return returned(s, e->h.klass->name);
+        if (rb_type(e->message, RB_T_STRING)) return returned(s, e->message);
+        return builtin_call(s, frame, e->message, "to_s", base, 0, base);
+    }
+    if (id == B_METHOD_ADDED) { if (argc != 1) goto arity; return returned(s,RB_NIL); }
+    if (id == B_PUBLIC || id == B_PRIVATE || id == B_PROTECTED) {
+        unsigned visibility = id == B_PUBLIC ? 0u : (id == B_PRIVATE ? 1u : 2u);
+        rb_class *owner;
+        uint32_t i;
+        if (!rb_type(self, RB_T_CLASS) && !rb_type(self, RB_T_MODULE)) {
+            return vm_error(s,RB_CORE_TYPE_ERROR, "visibility receiver must be a class or module");
+        }
+        owner = (rb_class *)rb_header_of(self);
+        if (!argc) {
+            rb_cref *cref;
+            uint32_t caller = r->previous;
+            while (caller != RB_NO_INDEX && (f->frames[caller].flags & RB_F_BUILTIN))
+                caller = f->frames[caller].previous;
+            if (caller == RB_NO_INDEX) {
+                return vm_error(s,RB_CORE_RUNTIME_ERROR, "visibility declaration requires a Ruby caller");
+            }
+            /* Copy the lexical head: retained methods/Bindings keep their context. */
+            cref = visibility_cref(s, f->frames[caller].cref, visibility);
+            if (!cref) return raised(s);
+            rb_gc_link(s, &f->h, &cref->h); f->frames[caller].cref = cref;
+            return returned(s, RB_NIL);
+        }
+        for (i = 0; i < argc; ++i) {
+            rb_value name = f->values[base+i];
+            if (rb_type(name, RB_T_STRING)) {
+                rb_string *text = (rb_string *)rb_header_of(name);
+                name = rb_intern(s, (const char *)text->bytes, text->length);
+                if (name == RB_UNDEF) return raised(s);
+            } else if (!rb_is_symbol(name)) {
+                return vm_error(s,RB_CORE_TYPE_ERROR, "method name must be Symbol or String");
+            }
+            rb_root_store(s, &f->values[base+argc], name);
+            status = named_visibility(s, owner, name, visibility);
+            if (status != RB_OK) return failed(s, status);
+        }
+        if (argc == 1) return returned(s, f->values[base]);
+        {
+            rb_array *names = (rb_array *)rb_object_new(s, RB_T_ARRAY, sizeof(*names), RB_CORE_ARRAY);
+            if (!names) return raised(s);
+            rb_root_store(s, &f->values[base+argc], rb_heap_value(names));
+            names->items = rb_mem(s, NULL, 0, (size_t)argc * sizeof(*names->items));
+            if (!names->items) return raised(s);
+            names->length = names->capacity = argc;
+            for (i = 0; i < argc; ++i) rb_gc_store(s, &names->h, &names->items[i], f->values[base+i]);
+            return returned(s, f->values[base+argc]);
+        }
+    }
+    if (id == B_BINDING) {
+        if (argc || r->previous == RB_NO_INDEX) goto arity;
+        status = rb_bind_value(s, r->previous, &result);
+        if (status != RB_OK) return failed(s, status);
+        return returned(s, result);
+    }
+    if (id == B_CALL) {
+        rb_value block=r->block;
+        if (!rb_type(self, RB_T_PROC)) {
+            return vm_error(s,RB_CORE_TYPE_ERROR, "Proc required");
+        }
+        if (c->stage) return returned(s, f->values[base+argc]);
+        c->stage = 1;
+        status = rb_push_proc_keywords(s,(rb_proc *)rb_header_of(self),argc,base,base+argc,r->keywords);
+        if (status != RB_OK) return failed(s, status);
+        rb_block_parameter(s,f->frame_count-1,block);
+        return RB_STEP_DISPATCH;
+    }
+    if (id == B_EVAL) {
+        rb_binding *b;
+        rb_code *code;
+        if (argc != 1) goto arity;
+        if (c->stage) return returned(s, f->values[base+2]);
+        if (rb_type(self, RB_T_BINDING)) b = (rb_binding *)rb_header_of(self);
+        else {
+            if (r->previous == RB_NO_INDEX) return failed(s, RB_LIMIT);
+            status = rb_bind_value(s, r->previous, &result);
+            if (status != RB_OK) return failed(s, status);
+            b = (rb_binding *)rb_header_of(result);
+        }
+        rb_root_store(s, &f->values[base+1], rb_heap_value(b));
+        c->stage = 1;
+        status = rb_compile_text(s, f->values[base], b, &code);
+        if (status != RB_OK) return failed(s, status);
+        status = rb_push_code(s, code, b->env, b, b->self, b->return_home, 0, 0, base+2);
+        if (status != RB_OK) return failed(s, status);
+        return RB_STEP_DISPATCH;
+    }
+    if (id == B_EACH) {
+        rb_array *a = (rb_array *)rb_header_of(self);
+        if (argc) goto arity;
+        if (!rb_type(r->block, RB_T_PROC)) {
+            rb_value name=rb_intern(s,"each",4);
+            if (name==RB_UNDEF) return failed(s,RB_OOM);
+            result=rb_enumerator_new(s,self,name,RB_NIL,RB_NIL,RB_ENUM_ARRAY_SIZE);
+            return result==RB_UNDEF ? failed(s,RB_OOM) : returned(s,result);
+        }
+        if (c->stage) { ++c->cursor; c->stage = 0; }
+        if (c->cursor >= a->length) return returned(s, self);
+        rb_root_store(s, &f->values[base], a->items[c->cursor]);
+        c->stage = 1;
+        status = rb_push_proc(s, (rb_proc *)rb_header_of(r->block), 1, base, base+1);
+        if (status != RB_OK) return failed(s, status);
+        return RB_STEP_DISPATCH;
+    }
+    /* Exception.exception is a constructor entry, not a send to replaceable new. */
+    if (id == B_NEW || id == B_EXCEPTION_BUILD) {
+        if (c->stage) return returned(s,f->values[base+argc]);
+        return construct(s, frame, self);
+    }
+    if (id == B_GC) { rb_collect(s); return returned(s, RB_NIL); }
+    if (id == B_RAISE) {
+        rb_exception *e;
+        rb_value value;
+        if (argc > 2) goto arity;
+        if (c->stage) value = f->values[base+argc];
+        else if (!argc && f->handled_exception != RB_NIL) value = f->handled_exception;
+        else if (argc == 1 && rb_type(f->values[base], RB_T_STRING))
+            return construct(s, frame, s->core[RB_CORE_RUNTIME_ERROR]);
+        else if (!argc) {
+            e = (rb_exception *)rb_object_new(s, RB_T_EXCEPTION, sizeof(*e), RB_CORE_RUNTIME_ERROR);
+            if (!e) return raised(s);
+            e->message = e->backtrace = e->cause = e->result = RB_NIL;
+            value = rb_heap_value(e);
+        } else {
+            value = f->values[base];
+            {
+                rb_value selector = rb_intern(s, "exception", 9);
+                if (selector == RB_UNDEF) return failed(s, RB_OOM);
+                if (!rb_lookup(rb_lookup_class(s,value),selector)) {
+                    return vm_error(s,RB_CORE_TYPE_ERROR, "exception class/object expected");
+                }
+            }
+            return builtin_call(s, frame, value, "exception", base+1, argc-1, base+argc);
+        }
+        if (!rb_type(value, RB_T_EXCEPTION)) {
+            return vm_error(s,RB_CORE_TYPE_ERROR, "exception object expected");
+        }
+        e = (rb_exception *)rb_header_of(value);
+        if (e->cause == RB_NIL && f->handled_exception != RB_NIL && value != s->core[RB_CORE_OOM]) {
+            rb_value at = f->handled_exception;
+            while (rb_type(at, RB_T_EXCEPTION) && at != value) at = ((rb_exception *)rb_header_of(at))->cause;
+            if (at != value) rb_gc_store(s, &e->h, &e->cause, f->handled_exception);
+        }
+        rb_root_store(s, &s->pending_error, value); return raised(s);
+    }
+    return vm_error(s,RB_CORE_RUNTIME_ERROR, "unknown builtin");
+arity:
+    return vm_error(s,RB_CORE_ARGUMENT_ERROR, "wrong number of arguments");
+}
+
+static rb_step enter_class(rb_state *s, uint32_t destination, rb_class_site site) {
+    rb_fiber *f = s->current;
+    rb_frame *r = &f->frames[f->frame_count-1];
+    rb_code *code = r->code, *body;
+    rb_class *object = (rb_class *)rb_header_of(s->core[RB_CORE_OBJECT]);
+    rb_class *scope = r->cref ? r->cref->scope : object, *klass, *superclass = object;
+    rb_cref *outer = r->cref, *cref;
+    rb_value name, found;
+    rb_status status;
+    rb_target home = {0, 0};
+    uint32_t slot = r->base + destination;
+    int module=(site.flags & RB_CLASS_MODULE)!=0, singleton=(site.flags & RB_CLASS_SINGLETON)!=0;
+    if (destination >= r->nslot || (!singleton && site.name >= code->constant_count) ||
+        site.body >= code->constant_count || !rb_type(code->constants[site.body], RB_T_CODE) ||
+        (!singleton && !rb_is_symbol(code->constants[site.name])) ||
+        (site.flags & ~(RB_META_CLASS | 7u)) || !(site.flags & RB_META_CLASS) ||
+        (module && (singleton || (site.flags & RB_CLASS_SUPER))) || (singleton && (site.flags & RB_CLASS_SUPER))) {
+        return vm_error(s,RB_CORE_RUNTIME_ERROR, "invalid class metadata");
+    }
+    name = singleton ? RB_NIL : code->constants[site.name]; body = (rb_code *)rb_header_of(code->constants[site.body]);
+    if (singleton) {
+        if (site.superclass>=r->nslot) return vm_error(s,RB_CORE_RUNTIME_ERROR,"invalid singleton receiver");
+        status=rb_singleton_class(s,f->values[r->base+site.superclass],&klass);
+        if (status!=RB_OK) return failed(s,status);
+        rb_root_store(s,&f->values[slot],rb_heap_value(klass)); goto body_scope;
+    }
+    if (site.flags & 1u) {
+        rb_value value;
+        if (site.superclass >= r->nslot) {
+            return vm_error(s,RB_CORE_RUNTIME_ERROR, "invalid superclass register");
+        }
+        /* The compiler has already evaluated this expression exactly once. */
+        value = f->values[r->base+site.superclass];
+        if (!rb_type(value, RB_T_CLASS)) {
+            return vm_error(s,RB_CORE_TYPE_ERROR, "superclass must be a Class");
+        }
+        superclass = (rb_class *)rb_header_of(value);
+        if (value == s->core[RB_CORE_CLASS] || superclass->attached != RB_NIL) {
+            return vm_error(s,RB_CORE_TYPE_ERROR, "invalid superclass");
+        }
+    }
+    found = rb_table_get(scope->constants, name);
+    if (found == RB_UNDEF) {
+        klass = (rb_class *)rb_object_new(s, module ? RB_T_MODULE : RB_T_CLASS, sizeof(*klass), module ? RB_CORE_MODULE : RB_CORE_CLASS);
+        if (!klass) return raised(s);
+        klass->attached = klass->name = RB_NIL;
+        if (!module) { rb_gc_link(s, &klass->h, &superclass->h); klass->superclass = superclass; }
+        rb_root_store(s, &f->values[slot], rb_heap_value(klass));
+        status=rb_class_prepare(s,klass); if (status!=RB_OK) return failed(s,status);
+        {
+            rb_name *part = (rb_name *)s->symbols[rb_symbol_index(name)].name;
+            rb_string *prefix = scope != object && rb_type(scope->name, RB_T_STRING) ?
+                (rb_string *)rb_header_of(scope->name) : NULL;
+            rb_value full = rb_string_new(s, (const char *)part->bytes, part->length);
+            rb_string *text;
+            if (full == RB_UNDEF) return failed(s, RB_OOM);
+            rb_gc_store(s, &klass->h, &klass->name, full); text = (rb_string *)rb_header_of(full);
+            if (prefix) {
+                size_t length = (size_t)prefix->length+2+part->length;
+                unsigned char *bytes;
+                if (length > UINT32_MAX) return failed(s, RB_LIMIT);
+                bytes = rb_mem(s, text->bytes, text->capacity, length);
+                if (!bytes) return failed(s, RB_OOM);
+                text->bytes = bytes; text->length = text->capacity = (uint32_t)length;
+                memcpy(bytes, prefix->bytes, prefix->length); memcpy(bytes+prefix->length, "::", 2);
+                memcpy(bytes+prefix->length+2, part->bytes, part->length);
+            }
+            text->h.flags|=RB_OBJ_FROZEN;
+        }
+        if (!scope->constants) {
+            rb_table *table = rb_table_new(s,RB_TABLE_PAIRS);
+            if (!table) return raised(s);
+            rb_lookup_changed(s);
+            rb_gc_link(s, &scope->h, &table->h); scope->constants = table;
+        }
+        rb_lookup_changed(s);
+        status = rb_table_set(s, scope->constants, name, rb_heap_value(klass));
+        if (status != RB_OK) return failed(s, status);
+    } else if (!rb_type(found, module ? RB_T_MODULE : RB_T_CLASS)) {
+        return vm_error(s,RB_CORE_TYPE_ERROR, module ? "constant is not a module" : "constant is not a class");
+    } else {
+        klass = (rb_class *)rb_header_of(found);
+        if ((site.flags & 1u) && klass->superclass != superclass) {
+            return vm_error(s,RB_CORE_TYPE_ERROR, "superclass mismatch for class");
+        }
+        rb_root_store(s, &f->values[slot], found);
+    }
+body_scope:
+    cref = new_cref(s, klass, outer, 0);
+    if (!cref) return raised(s);
+    rb_root_store(s, &f->values[slot], rb_heap_value(cref));
+    status = rb_push_code(s, body, NULL, NULL, rb_heap_value(klass), home, 0, 0, slot);
+    if (status != RB_OK) return failed(s, status);
+    rb_gc_link(s, &f->h, &cref->h); f->frames[f->frame_count-1].cref = cref;
+    f->values[slot] = RB_NIL;
+    return RB_STEP_DISPATCH;
+}
+
+rb_step rb_vm_step(rb_state *s) {
+    rb_fiber *f = s->current;
+    rb_frame *r = &f->frames[f->frame_count-1];
+    rb_code *code = r->code;
+    uint32_t op, a, b, c, instruction[4], base = r->base;
+    rb_value value = RB_NIL;
+    rb_status status;
+    if (r->flags & RB_F_BUILTIN) return rb_builtin_step(s, f->frame_count-1);
+    if ((r->pc & 3u) || r->pc>code->word_count || code->word_count-r->pc<4 ||
+        !code->words || (code->flags & C_WORD_MASK)==C_WORD_MASK ||
+        (RB_CODE_MIN_WIDTH==2 && (code->flags & C_WORD8))) {
+        return vm_error(s,RB_CORE_RUNTIME_ERROR, "invalid instruction position");
+    }
+    rb_code_fetch(code,r->pc,instruction);
+    op=instruction[0]; a=instruction[1]; b=instruction[2]; c=instruction[3];
+    r->pc += 4;
+    switch (op) {
+    case OP_LOOP_ENTER: case OP_LOOP_LEAVE: case OP_LOOP_CONTROL:
+        return loop_step(s,op,a,b,c);
+    case OP_OUTER_REDO: return outer_redo(s,a|b|c);
+    case OP_JUMP: case OP_BRANCH_FALSE: case OP_BRANCH_TRUE:
+        if (c || b % 4 || b >= code->word_count || (op != OP_JUMP && a >= r->nslot)) {
+            return vm_error(s,RB_CORE_RUNTIME_ERROR, "invalid branch target or condition");
+        }
+        if (op == OP_JUMP || (op == OP_BRANCH_TRUE) == rb_truthy(f->values[base+a])) r->pc = b;
+        return RB_STEP_DISPATCH;
+    case OP_CONST: value = code->constants[b]; break;
+    case OP_MOVE: value = f->values[base+b]; break;
+    case OP_SELF: value = r->self; break;
+    case OP_PRIMITIVE: return rb_primitive_step(s,f->frame_count-1,a,b);
+    case OP_ENUM_DRIVE: return rb_enumerator_drive(s,f->frame_count-1);
+    case OP_ENUM_YIELD:
+        if (!(code->flags & C_RAW_ARGS) || !(f->flags & RB_FIBER_ENUMERATOR) ||
+            !rb_type(r->self,RB_T_ENUMERATOR) || ((rb_enumerator *)rb_header_of(r->self))->producer!=f) {
+            return vm_error(s,RB_CORE_FIBER_ERROR,"invalid Enumerator producer");
+        }
+        return rb_fiber_yield_values(s,base,r->argc,base+r->argc,1);
+    case OP_HASH:
+        if (a >= r->nslot || b || c) {
+            return vm_error(s,RB_CORE_RUNTIME_ERROR, "invalid Hash literal instruction");
+        }
+        value = rb_hash_new(s);
+        if (value == RB_UNDEF) return failed(s, RB_OOM);
+        break;
+    case OP_KEY_INIT:
+        if (a>r->nslot || !b || b>r->nslot-a || c)
+            return vm_error(s,RB_CORE_RUNTIME_ERROR,"invalid keyword initialization");
+        for (c=1;c<b;++c) f->values[base+a+c] = RB_NIL;
+        value=RB_UNDEF; break;
+    case OP_EXCEPTION: value = f->handled_exception; break;
+    case OP_GET: value = env_get(s, r, b, c); break;
+    case OP_SET: env_set(s, r, b, c, f->values[base+a]); return RB_STEP_DISPATCH;
+    case OP_CELL_GET: value = ((rb_upvalue *)rb_header_of(code->constants[b]))->closed; break;
+    case OP_CELL_SET: {
+        rb_upvalue *u = (rb_upvalue *)rb_header_of(code->constants[b]);
+        rb_gc_store(s, &u->h, &u->closed, f->values[base+a]); return RB_STEP_DISPATCH;
+    }
+    case OP_CONSTANT:
+        value = constant_lookup(s, r->cref, code->constants[b]);
+        if (value == RB_UNDEF) { return vm_error(s,RB_CORE_NAME_ERROR, "uninitialized constant"); }
+        break;
+    case OP_CONSTANT_AT: {
+        rb_class *klass; rb_ancestor *at;
+        if (a>=r->nslot || b>=r->nslot || c>=code->constant_count || !rb_is_symbol(code->constants[c]))
+            return vm_error(s,RB_CORE_RUNTIME_ERROR,"invalid qualified constant instruction");
+        if (!rb_type(f->values[base+b],RB_T_CLASS) && !rb_type(f->values[base+b],RB_T_MODULE))
+            return vm_error(s,RB_CORE_TYPE_ERROR,"constant namespace must be a class or module");
+        klass=(rb_class *)rb_header_of(f->values[base+b]); value=rb_table_get(klass->constants,code->constants[c]);
+        for (at=klass->lookup_head; value==RB_UNDEF && at; at=rb_ancestor_next(at))
+            value=rb_table_get(at->module->constants,code->constants[c]);
+        if (value==RB_UNDEF) return vm_error(s,RB_CORE_NAME_ERROR,"uninitialized constant");
+        break;
+    }
+    case OP_SEND: {
+        rb_site site; uint32_t args,count,extra; rb_value block,keywords;
+        if (a>=r->nslot || b>=r->nslot || c>code->metadata_bytes || sizeof(site)>code->metadata_bytes-c)
+            return vm_error(s,RB_CORE_RUNTIME_ERROR,"invalid call metadata");
+        memcpy(&site,code->metadata+c,sizeof(site)); extra=((site.flags & 2u)!=0)+((site.flags & RB_ARGS_KEYWORDS)!=0);
+        if (site.selector>=code->constant_count || site.args>r->nslot || site.argc>r->nslot-site.args || site.argc<extra ||
+            ((site.flags & RB_ARGS_PACKED) && site.argc!=extra+1))
+            return vm_error(s,RB_CORE_RUNTIME_ERROR,"invalid call argument window");
+        args=base+site.args; count=site.argc-extra;
+        block=site.flags & 2u ? f->values[args+site.argc-1] : RB_NIL;
+        keywords=site.flags & RB_ARGS_KEYWORDS ? f->values[args+count] : RB_UNDEF;
+        if (site.flags & RB_ARGS_PACKED) {
+            status=rb_argument_window(s,f->frame_count-1,f->values[args],&args,&count);
+            if (status!=RB_OK) return failed(s,status);
+        }
+        rb_root_store(s, &f->request.receiver, f->values[base+b]);
+        rb_root_store(s, &f->request.selector, code->constants[site.selector]);
+        rb_root_store(s, &f->request.block, block);
+        rb_root_store(s, &f->request.keywords, keywords);
+        f->request.argc = count;
+        f->request.args_base = args; f->request.destination = base+a;
+        f->request.call_flags = site.flags & ~(RB_ARGS_PACKED | RB_ARGS_KEYWORDS);
+        return RB_STEP_CALL;
+    }
+    case OP_YIELD: {
+        rb_site site;
+        uint32_t args,count,extra; rb_value block=r->block,keywords;
+        if (c || a >= r->nslot || b > code->metadata_bytes ||
+            sizeof(site) > code->metadata_bytes-b) {
+            return vm_error(s,RB_CORE_RUNTIME_ERROR, "invalid yield metadata offset");
+        }
+        memcpy(&site, code->metadata+b, sizeof(site));
+        extra=(site.flags & RB_ARGS_KEYWORDS)!=0;
+        if ((site.flags & ~(RB_ARGS_PACKED | RB_ARGS_KEYWORDS)) != RB_META_YIELD || site.args > r->nslot ||
+            site.argc > r->nslot-site.args || site.argc<extra || ((site.flags & RB_ARGS_PACKED) && site.argc!=extra+1)) {
+            return vm_error(s,RB_CORE_RUNTIME_ERROR, "invalid yield argument window");
+        }
+        if (!rb_type(r->block, RB_T_PROC)) {
+            return vm_error(s,RB_CORE_LOCAL_JUMP_ERROR, "no block given");
+        }
+        args=base+site.args; count=site.argc-extra;
+        keywords=extra ? f->values[args+count] : RB_UNDEF;
+        if (site.flags & RB_ARGS_PACKED) {
+            status=rb_argument_window(s,f->frame_count-1,f->values[args],&args,&count);
+            if (status!=RB_OK) return failed(s,status);
+        }
+        status=rb_push_proc_keywords(s,(rb_proc *)rb_header_of(block),count,args,base+a,keywords);
+        if (status != RB_OK) return failed(s, status);
+        return RB_STEP_DISPATCH;
+    }
+    case OP_SUPER: {
+        rb_site site; rb_env *e; uint32_t count,args,extra; rb_value block,keywords;
+        if (c || a>=r->nslot || b>code->metadata_bytes || sizeof(site)>code->metadata_bytes-b)
+            return vm_error(s,RB_CORE_RUNTIME_ERROR,"invalid super metadata");
+        memcpy(&site,code->metadata+b,sizeof(site));
+        extra=((site.flags & 2u)!=0)+((site.flags & RB_ARGS_KEYWORDS)!=0);
+        if (!(site.flags & RB_META_SUPER) || (site.flags & ~(RB_META_SUPER | RB_ARGS_PACKED | RB_ARGS_KEYWORDS | RB_CALL_LITERAL | 2u)) ||
+            site.args>r->nslot || site.argc>r->nslot-site.args || site.argc<extra || ((site.flags & RB_ARGS_PACKED) && site.argc!=extra+1))
+            return vm_error(s,RB_CORE_RUNTIME_ERROR,"invalid super argument window");
+        status=rb_method_environment(s,f->frame_count-1,&e);
+        if (status!=RB_OK) return failed(s,status);
+        r=&f->frames[f->frame_count-1];
+        if (!e || !e->lookup_origin) return vm_error(s,RB_CORE_NO_METHOD_ERROR,"super called outside of method");
+        count=site.argc-extra;
+        block=site.flags & 2u ? f->values[base+site.args+site.argc-1] : r->block; args=base+site.args;
+        keywords=site.flags & RB_ARGS_KEYWORDS ? f->values[args+count] : RB_UNDEF;
+        if (site.flags & RB_ARGS_PACKED) {
+            status=rb_argument_window(s,f->frame_count-1,f->values[args],&args,&count);
+            if (status!=RB_OK) return failed(s,status);
+        }
+        rb_root_store(s,&f->request.receiver,f->frames[f->frame_count-1].self); rb_root_store(s,&f->request.selector,e->method->selector);
+        rb_root_store(s,&f->request.block,block);
+        rb_root_store(s,&f->request.keywords,keywords);
+        rb_gc_link(s,&f->h,&e->lookup_origin->h); f->request.lookup_origin=e->lookup_origin;
+        f->request.args_base=args; f->request.argc=count; f->request.destination=base+a;
+        f->request.call_flags=RB_CALL_SUPER | 4u | (site.flags & RB_CALL_LITERAL); return RB_STEP_CALL;
+    }
+    case OP_DEFAULT: case OP_DECOMPOSE: case OP_ARG_CONVERT: case OP_ARG_CHECK: case OP_ARG_APPEND: case OP_FORWARD:
+    case OP_KEY_DEFAULT: case OP_KEY_MERGE: case OP_KEY_FORWARD:
+        return rb_argument_step(s,f->frame_count-1,op,a,b,c);
+    case OP_ARRAY: {
+        rb_array *v = (rb_array *)rb_object_new(s, RB_T_ARRAY, sizeof(*v), RB_CORE_ARRAY);
+        uint32_t i;
+        if (!v) return raised(s);
+        if (c) {
+            v->items = rb_mem(s, NULL, 0, (size_t)c * 8);
+            if (!v->items) return raised(s);
+        }
+        v->capacity = v->length = c;
+        for (i = 0; i < c; ++i) rb_gc_store(s, &v->h, &v->items[i], f->values[base+b+i]);
+        value = rb_heap_value(v); break;
+    }
+    case OP_PROC: {
+        rb_proc *p;
+        if (a>=r->nslot || b>=code->constant_count || !rb_type(code->constants[b],RB_T_CODE) || (c & ~RB_PROC_LAMBDA))
+            return vm_error(s,RB_CORE_RUNTIME_ERROR,"invalid Proc instruction");
+        status = rb_capture_environment(s, f->frame_count-1);
+        if (status != RB_OK) return failed(s, status);
+        p = (rb_proc *)rb_object_new(s, RB_T_PROC, sizeof(*p), RB_CORE_PROC);
+        if (!p) return raised(s);
+        r = &f->frames[f->frame_count-1];
+        p->self = p->block = RB_NIL; p->flags=c;
+        rb_gc_link(s, &p->h, rb_header_of(code->constants[b])); p->code = (rb_code *)rb_header_of(code->constants[b]);
+        rb_gc_link(s, &p->h, (rb_header *)r->env); p->env = r->env;
+        rb_gc_link(s, &p->h, (rb_header *)r->cref); p->cref = r->cref;
+        rb_gc_store(s, &p->h, &p->self, r->self); p->return_home = r->return_home;
+        rb_gc_store(s, &p->h, &p->block, r->block);
+        value = rb_heap_value(p); break;
+    }
+    case OP_FINISH: return returned(s, f->values[base+a]);
+    case OP_RETURN: {
+        unsigned kind=RB_X_RETURN;
+        if (code->flags & C_METHOD) {
+            uint32_t id;
+            kind=RB_X_METHOD_RETURN;
+            /* The home can still be this method when the return originates
+             * in a rescue clause or in dynamically invoked cleanup. A
+             * normally entered ensure retains its enclosing origin. */
+            for (id=r->handler;id!=RB_NO_INDEX;id=code->handlers[id].next) {
+                const rb_cont *u=&f->continuations[r->unwind_base+id];
+                unsigned old=u->pending.kind;
+                if (u->stage==RB_REGION_RESCUE || u->stage==RB_REGION_MATCH ||
+                    (u->stage==RB_REGION_ENSURE && (old==RB_X_RAISE || old==RB_X_RETURN ||
+                     old==RB_X_BREAK || old==RB_X_LOOP_RESCUE_NEXT))) { kind=RB_X_RETURN; break; }
+            }
+        }
+        return transfer(s,kind,r->return_home,f->values[base+a]);
+    }
+    case OP_BREAK: return transfer(s, RB_X_BREAK, r->break_home, f->values[base+a]);
+    case OP_NEXT: {
+        uint32_t handler;
+        rb_target home = {f->identity, r->invocation};
+        if (!(code->flags & C_PROC)) {
+            return vm_error(s,RB_CORE_LOCAL_JUMP_ERROR, "unexpected next");
+        }
+        /* next leaves a transfer-driven ensure without replacing its pending
+         * return/break/raise. A nested rescue body establishes its own next
+         * context; normal completion and pending next still use the new value. */
+        for (handler=r->handler;handler!=RB_NO_INDEX;handler=code->handlers[handler].next) {
+            rb_cont *u=&f->continuations[r->unwind_base+handler];
+            if (u->stage==RB_REGION_RESCUE) break;
+            if (u->stage==RB_REGION_ENSURE && u->pending.kind!=RB_X_NONE && u->pending.kind!=RB_X_NEXT) {
+                f->transfer=u->pending; rb_root_store(s,&f->transfer.value,u->pending.value);
+                if (u->pending.kind==RB_X_RAISE) rb_root_store(s,&s->pending_error,u->pending.value);
+                return RB_STEP_TRANSFER;
+            }
+        }
+        return transfer(s, RB_X_NEXT, home, f->values[base+a]);
+    }
+    case OP_ENTER: {
+        rb_cont *u; rb_handler *h=exception_region(f,r,a);
+        if (!h || r->handler!=h->next || b || c) goto bad_region;
+        u = &f->continuations[r->unwind_base+a];
+        rb_root_store(s, &f->values[base+h->value_slot], f->handled_exception);
+        u->stage = RB_REGION_BODY; u->pending.kind = RB_X_NONE;
+        u->pending.value = RB_NIL;
+        r->handler = a; return RB_STEP_DISPATCH;
+    }
+    case OP_RESCUE_ELSE: case OP_RESCUE_BODY: case OP_RERAISE:
+        if (a!=r->handler || !exception_region(f,r,a) || !(code->handlers[a].kind & RB_H_RESCUE) || b || c) goto bad_region;
+        if (op==OP_RERAISE) {
+            rb_root_store(s,&s->pending_error,f->continuations[r->unwind_base+a].pending.value); return raised(s);
+        }
+        f->continuations[r->unwind_base+a].stage=op==OP_RESCUE_ELSE ? RB_REGION_ELSE : RB_REGION_RESCUE;
+        return RB_STEP_DISPATCH;
+    case OP_CAUGHT:
+        if (b!=r->handler || !exception_region(f,r,b) || !(code->handlers[b].kind & RB_H_RESCUE) || a>=r->nslot || c) goto bad_region;
+        value = f->continuations[r->unwind_base+b].pending.value; break;
+    case OP_RESCUE_MATCH: {
+        rb_value klass = f->values[base+b], selector;
+        if (!rb_type(klass, RB_T_CLASS) && !rb_type(klass, RB_T_MODULE)) {
+            return vm_error(s,RB_CORE_TYPE_ERROR, "class or module required for rescue clause");
+        }
+        selector = rb_intern(s, "===", 3);
+        if (selector == RB_UNDEF) return failed(s, RB_OOM);
+        return rb_private_request(s,klass,selector,base+c,1,base+a);
+    }
+    case OP_RETRY: {
+        rb_target home = {f->identity, r->invocation};
+        if (!exception_region(f,r,a) || !(code->handlers[a].kind & RB_H_RESCUE) || b || c) goto bad_region;
+        rb_step step = transfer(s, RB_X_RETRY, home, RB_NIL);
+        f->transfer.origin_pc = a; return step;
+    }
+    case OP_LEAVE: {
+        rb_cont *u; rb_handler *h=exception_region(f,r,a);
+        if (!h || r->handler!=a || b>=r->nslot || c>=r->nslot) goto bad_region;
+        u=&f->continuations[r->unwind_base+a];
+        region_restore(s, r, h);
+        if (!(h->kind & RB_H_ENSURE)) {
+            rb_root_store(s, &f->values[base+c], f->values[base+b]);
+            u->pending.kind = RB_X_NONE; u->pending.value = RB_NIL;
+            r->handler = h->next; r->pc = h->resume_pc; return RB_STEP_DISPATCH;
+        }
+        u->kind = RB_C_ENSURE; u->stage = RB_REGION_ENSURE;
+        u->pending.kind = RB_X_NONE; u->root_base = base+c;
+        rb_root_store(s, &u->pending.value, f->values[base+b]);
+        r->pc = h->end_pc;
+        return RB_STEP_DISPATCH;
+    }
+    case OP_END_ENSURE: {
+        rb_cont *u;
+        if (a!=r->handler || !exception_region(f,r,a) || !(code->handlers[a].kind & RB_H_ENSURE) || b || c) goto bad_region;
+        u=&f->continuations[r->unwind_base+a];
+        if (u->stage!=RB_REGION_ENSURE) goto bad_region;
+        region_restore(s, r, &code->handlers[a]); r->handler = code->handlers[a].next;
+        if (u->pending.kind != RB_X_NONE) {
+            f->transfer = u->pending;
+            rb_root_store(s, &f->transfer.value, u->pending.value);
+            if (u->pending.kind == RB_X_RAISE) rb_root_store(s, &s->pending_error, u->pending.value);
+            u->pending.kind = RB_X_NONE; u->pending.value = RB_NIL;
+            return RB_STEP_TRANSFER;
+        }
+        rb_root_store(s, &f->values[u->root_base], u->pending.value);
+        u->pending.value = RB_NIL;
+        r->pc = code->handlers[a].resume_pc; return RB_STEP_DISPATCH;
+    }
+    case OP_ALIAS: case OP_UNDEF: {
+        rb_class *owner=r->cref ? r->cref->scope : (rb_class *)rb_header_of(s->core[RB_CORE_OBJECT]);
+        unsigned mutation=op==OP_ALIAS ? B_ALIAS_METHOD : B_UNDEF_METHOD; rb_value hook;
+        status=rb_method_mutate(s,owner,code->constants[b],op==OP_ALIAS ? code->constants[c] : RB_NIL,mutation);
+        if (status!=RB_OK) return failed(s,status);
+        hook=rb_method_hook_name(s,owner,mutation); if (hook==RB_UNDEF) return failed(s,RB_OOM);
+        rb_root_store(s,&f->values[base+a],code->constants[b]);
+        return rb_method_hook_call(s,owner,hook,base+a,RB_NO_INDEX);
+    }
+    case OP_DEF: case OP_DEF_EXT: {
+        rb_class *owner = r->cref ? r->cref->scope : (rb_class *)rb_header_of(s->core[RB_CORE_OBJECT]);
+        rb_code *body;
+        unsigned visibility = r->cref ? r->cref->default_visibility : 1u;
+        rb_value hook;
+        if (op==OP_DEF_EXT) {
+            rb_site site;
+            if (c || b>code->metadata_bytes || sizeof(site)>code->metadata_bytes-b)
+                return vm_error(s,RB_CORE_RUNTIME_ERROR,"invalid singleton definition metadata");
+            memcpy(&site,code->metadata+b,sizeof(site));
+            if (site.flags!=RB_META_SINGLE_DEF || site.args>=r->nslot || site.selector>=code->constant_count || site.argc>=code->constant_count ||
+                !rb_is_symbol(code->constants[site.selector]) || !rb_type(code->constants[site.argc],RB_T_CODE))
+                return vm_error(s,RB_CORE_RUNTIME_ERROR,"invalid singleton definition");
+            status=rb_singleton_class(s,f->values[base+site.args],&owner);
+            if (status!=RB_OK) return failed(s,status);
+            b=site.selector; c=site.argc; visibility=0;
+        }
+        body=(rb_code *)rb_header_of(code->constants[c]);
+        if (!body->cref) {
+            rb_cref *cref = r->cref;
+            if (!cref || cref->default_visibility) cref = visibility_cref(s, cref, 0);
+            if (!cref) return raised(s);
+            rb_gc_link(s, &body->h, &cref->h); body->cref = cref;
+        }
+        if (owner->attached==RB_NIL && selector_is(s, code->constants[b], "initialize")) visibility = 1;
+        status = install_method(s, owner, code->constants[b], body, 0, visibility, 0, NULL, NULL);
+        if (status != RB_OK) return failed(s, status);
+        /* The method and epoch are committed before ordinary hook dispatch.
+         * Keep def's Symbol result rooted; the hook's return value is ignored.
+         * Recursive definition/raise/suspension uses normal indexed VM frames. */
+        rb_root_store(s, &f->values[base+a], code->constants[b]);
+        hook=rb_method_hook_name(s,owner,B_METHOD_ADDED);
+        if (hook == RB_UNDEF) return raised(s);
+        return rb_method_hook_call(s,owner,hook,base+a,RB_NO_INDEX);
+    }
+    case OP_CLASS: {
+        rb_class_site site = {b, c, 0, RB_META_CLASS};
+        return enter_class(s, a, site);
+    }
+    case OP_CLASS_EXT: {
+        rb_class_site site;
+        if (c || b > code->metadata_bytes || sizeof(site) > code->metadata_bytes-b) {
+            return vm_error(s,RB_CORE_RUNTIME_ERROR, "invalid class metadata offset");
+        }
+        memcpy(&site, code->metadata+b, sizeof(site));
+        return enter_class(s, a, site);
+    }
+    default: return vm_error(s,RB_CORE_RUNTIME_ERROR, "unknown opcode");
+    }
+    rb_root_store(s, &f->values[base+a], value);
+    return RB_STEP_DISPATCH;
+bad_region:
+    return vm_error(s,RB_CORE_RUNTIME_ERROR,"invalid exception region");
+}
+
+rb_status rb_run(rb_state *s, uint32_t boundary, rb_value *out) {
+    rb_fiber *entry_fiber = s->current;
+    rb_step step = RB_STEP_DISPATCH;
+    for (;;) {
+        rb_fiber *f = s->current;
+        uint32_t limit = f == entry_fiber ? boundary : 0;
+        if (f->frame_count <= limit) {
+            rb_transfer t = f->transfer;
+            rb_status status;
+            if (t.kind == RB_X_RETURN || t.kind == RB_X_BREAK || t.kind == RB_X_NEXT || t.kind==RB_X_REDO) {
+                if (f == entry_fiber && live_target(f, t.target)) return RB_TRANSFER;
+                rb_fail(s, RB_CORE_LOCAL_JUMP_ERROR, "unexpected transfer from expired invocation");
+                step = raised(s); continue;
+            }
+            status = t.kind == RB_X_NONE ? RB_OK :
+                (t.value == s->core[RB_CORE_OOM] ? RB_OOM : RB_EXCEPTION);
+            if (f != entry_fiber) {
+                step = rb_fiber_complete(s, t.kind == RB_X_NONE ? RB_NIL : t.value, status);
+                continue;
+            }
+            if (status != RB_OK) rb_root_store(s, &s->pending_error, t.value);
+            clear_transfer(f);
+            return status;
+        }
+        if (step == RB_STEP_CALL) {
+            rb_status status = rb_start_call(s);
+            step = status == RB_OK ? RB_STEP_DISPATCH : failed(s, status);
+        }
+        if (step == RB_STEP_TRANSFER) {
+            rb_transfer t = f->transfer;
+            rb_frame r = f->frames[f->frame_count-1];
+            int targeted = t.kind == RB_X_RETURN || t.kind == RB_X_METHOD_RETURN || t.kind == RB_X_BREAK || t.kind == RB_X_NEXT || t.kind==RB_X_REDO;
+            int restarting=t.kind==RB_X_REDO && r.invocation==t.target.invocation;
+            int looped=t.kind>=RB_X_LOOP_BREAK && t.kind<=RB_X_LOOP_RESCUE_NEXT;
+            if (looped && (t.target.fiber!=f->identity || t.target.invocation!=r.invocation || r.handler==RB_NO_INDEX)) {
+                step=failed(s,rb_fail(s,RB_CORE_RUNTIME_ERROR,"inactive loop target")); continue;
+            }
+            if (targeted && !live_target(f, t.target)) {
+                rb_fail(s, RB_CORE_LOCAL_JUMP_ERROR, t.kind == RB_X_BREAK ?
+                        "break from expired or foreign invocation" : "unexpected return from expired invocation");
+                step = raised(s); continue;
+            }
+            if (r.handler != RB_NO_INDEX) {
+                rb_cont *u = &f->continuations[r.unwind_base+r.handler];
+                rb_handler h = r.code->handlers[r.handler];
+                if (h.kind==RB_H_LOOP) {
+                    if (restarting && t.origin_pc==h.end_pc) {
+                        f->frames[f->frame_count-1].pc=h.end_pc; clear_transfer(f); step=RB_STEP_DISPATCH;
+                    } else if (looped && t.origin_pc==r.handler) {
+                        if (t.kind==RB_X_LOOP_BREAK) {
+                            rb_root_store(s,&f->values[r.base+h.value_slot],t.value);
+                            f->frames[f->frame_count-1].handler=h.next;
+                        }
+                        f->frames[f->frame_count-1].pc=t.kind==RB_X_LOOP_BREAK ? h.resume_pc :
+                            t.kind==RB_X_LOOP_REDO ? h.end_pc : h.start_pc;
+                        clear_transfer(f); step=RB_STEP_DISPATCH;
+                    } else f->frames[f->frame_count-1].handler=h.next;
+                    continue;
+                }
+                if (u->stage == RB_REGION_BODY && t.kind == RB_X_RAISE && (h.kind & RB_H_RESCUE)) {
+                    u->stage = RB_REGION_MATCH; u->pending = t;
+                    rb_root_store(s, &u->pending.value, t.value);
+                    rb_gc_store(s, &f->h, &f->handled_exception, t.value);
+                    rb_root_store(s, &s->pending_error, t.value);
+                    f->frames[f->frame_count-1].pc = h.entry_pc;
+                    clear_transfer(f); step = RB_STEP_DISPATCH; continue;
+                }
+                if (t.kind == RB_X_RETRY && t.target.fiber == f->identity &&
+                    t.target.invocation == r.invocation && t.origin_pc == r.handler &&
+                    u->stage == RB_REGION_RESCUE) {
+                    region_restore(s, &r, &h);
+                    u->pending.kind = RB_X_NONE; u->pending.value = RB_NIL;
+                    f->frames[f->frame_count-1].handler = h.next;
+                    f->frames[f->frame_count-1].pc = h.start_pc;
+                    clear_transfer(f); step = RB_STEP_DISPATCH; continue;
+                }
+                /* Resolve at the crossed region, in unwind order. In particular
+                 * a preserved exception must not be raised inside an intervening
+                 * protected body. An inner loop consumes its exit before here. */
+                if (u->stage==RB_REGION_RESCUE && t.kind==RB_X_LOOP_NEXT)
+                    f->transfer.kind=t.kind=RB_X_LOOP_RESCUE_NEXT;
+                if (u->stage==RB_REGION_ENSURE) {
+                    unsigned old=u->pending.kind;
+                    if ((t.kind==RB_X_LOOP_NEXT && (old==RB_X_RAISE || old==RB_X_BREAK || old==RB_X_RETURN)) ||
+                        (t.kind==RB_X_LOOP_BREAK && (old==RB_X_LOOP_NEXT || old==RB_X_METHOD_RETURN))) {
+                        rb_value value=old==RB_X_METHOD_RETURN ? t.value : u->pending.value;
+                        t=f->transfer=u->pending; t.value=value; rb_root_store(s,&f->transfer.value,value);
+                    }
+                }
+                if (!(h.kind & RB_H_ENSURE) || u->stage == RB_REGION_ENSURE) {
+                    region_restore(s, &r, &h);
+                    if (t.kind == RB_X_RAISE) rb_root_store(s, &s->pending_error, t.value);
+                    u->pending.kind = RB_X_NONE; u->pending.value = RB_NIL;
+                    f->frames[f->frame_count-1].handler = h.next;
+                    continue;
+                }
+                if (t.kind!=RB_X_RAISE && u->stage==RB_REGION_RESCUE) region_restore(s,&r,&h);
+                u->kind = RB_C_ENSURE;
+                u->stage = RB_REGION_ENSURE;
+                u->pending = t; rb_root_store(s, &u->pending.value, t.value);
+                if (t.kind == RB_X_RAISE) {
+                    rb_gc_store(s, &f->h, &f->handled_exception, t.value);
+                    rb_root_store(s, &s->pending_error, t.value);
+                }
+                f->frames[f->frame_count-1].pc = h.end_pc;
+                clear_transfer(f);
+                step = RB_STEP_DISPATCH; continue;
+            }
+            if (restarting) {
+                /* Keep this activation's cells, arguments and invocation serial.
+                 * Its checked body PC survives suspended or reentrant cleanup. */
+                f->frames[f->frame_count-1].pc=t.origin_pc; clear_transfer(f); step=RB_STEP_DISPATCH; continue;
+            }
+            if (t.kind == RB_X_RETRY && t.target.invocation == r.invocation) {
+                rb_fail(s, RB_CORE_LOCAL_JUMP_ERROR, "retry target is no longer active");
+                step = raised(s); continue;
+            }
+            /* Only an unclaimed, speculative method_missing call can translate
+             * NoMethodError to absence. Real methods and claimed sends unwind. */
+            if (t.kind==RB_X_RAISE && (r.flags & RB_F_BUILTIN) &&
+                (r.method->builtin_id==B_ARRAY_STORE || r.method->builtin_id==B_ARRAY_AT || r.method->builtin_id==B_CHECK_SPLAT) &&
+                f->continuations[r.continuation].stage==RB_INDEX_SPECULATIVE &&
+                rb_class_has(rb_class_of(s,t.value),(rb_class *)rb_header_of(s->core[RB_CORE_NO_METHOD_ERROR]))) {
+                rb_root_store(s,&s->pending_error,f->values[r.base+r.argc+3]);
+                f->values[r.base+r.argc] = RB_UNDEF; clear_transfer(f);
+                f->continuations[r.continuation].stage=RB_INDEX_RESULT; step=RB_STEP_DISPATCH; continue;
+            }
+            rb_close_upvalues(s, f->frame_count-1);
+            /* A return crossing a code invocation is arriving control in every
+             * caller, even if its destination is that caller's own serial. */
+            if (t.kind==RB_X_METHOD_RETURN) f->transfer.kind=RB_X_RETURN;
+            if (r.flags & RB_F_HASH_ITERATION) {
+                rb_hash *h=(rb_hash *)rb_header_of(r.self);
+                assert(h->iterators); --h->iterators;
+            }
+            f->value_count = r.base; f->cont_count = r.unwind_base; --f->frame_count;
+            if (targeted && r.invocation == t.target.invocation) {
+                if (r.destination != RB_NO_INDEX) rb_root_store(s, &f->values[r.destination], t.value);
+                if (f->frame_count == limit) {
+                    /* Keep the value in the transfer root until the child
+                     * completion helper has published it in the resumer. */
+                    if (f != entry_fiber) {
+                        step = rb_fiber_complete(s, t.value, RB_OK); continue;
+                    }
+                    *out = t.value; clear_transfer(f); return RB_OK;
+                }
+                clear_transfer(f);
+                step = RB_STEP_DISPATCH;
+            } else if (f->frame_count == limit) {
+                rb_status status;
+                if (targeted) return RB_TRANSFER;
+                status = t.value == s->core[RB_CORE_OOM] ? RB_OOM : RB_EXCEPTION;
+                if (f != entry_fiber) {
+                    step = rb_fiber_complete(s, t.value, status); continue;
+                }
+                rb_root_store(s, &s->pending_error, t.value);
+                clear_transfer(f);
+                return status;
+            }
+            continue;
+        }
+        rb_gc_poll(s); ++s->instructions;
+        step = rb_vm_step(s);
+        if (step == RB_STEP_SWITCH) {
+            f = s->current;
+            step = f->transfer.kind == RB_X_NONE ? RB_STEP_DISPATCH : RB_STEP_TRANSFER;
+        }
+    }
+}

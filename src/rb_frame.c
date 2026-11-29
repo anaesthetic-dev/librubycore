@@ -1,0 +1,341 @@
+#include "rb_internal.h"
+
+static rb_status reserve(rb_state *s, void **buffer, uint32_t *capacity, uint32_t need, size_t stride) {
+    uint32_t cap = *capacity ? *capacity : 8;
+    void *p;
+    if (need <= *capacity) return RB_OK;
+    while (cap < need) {
+        if (cap > UINT32_MAX / 2) return RB_LIMIT;
+        cap *= 2;
+    }
+    if ((size_t)cap > SIZE_MAX / stride) return RB_LIMIT;
+    p = rb_mem(s, *buffer, (size_t)*capacity * stride, (size_t)cap * stride);
+    if (!p) return RB_OOM;
+    *buffer = p; *capacity = cap; ++s->stack_growths;
+    return RB_OK;
+}
+rb_status rb_stack_reserve(rb_state *s, uint32_t values, uint32_t frames, uint32_t conts) {
+    rb_fiber *f = s->current;
+    rb_status status;
+    void *p = f->values;
+    status = reserve(s, &p, &f->value_capacity, values, sizeof(rb_value)); f->values = p;
+    if (status != RB_OK) return status;
+    p = f->frames;
+    status = reserve(s, &p, &f->frame_capacity, frames, sizeof(rb_frame)); f->frames = p;
+    if (status != RB_OK) return status;
+    p = f->continuations;
+    status = reserve(s, &p, &f->cont_capacity, conts, sizeof(rb_cont)); f->continuations = p;
+    return status;
+}
+void rb_stack_trim(rb_state *s, rb_fiber *f) {
+    if (f->frame_count || f->value_count || f->cont_count || f->open_upvalues) return;
+    /* Dead producers never resume. Idle main stacks retain small working
+     * buffers, but deep one-off calls do not determine lifetime retention. */
+    if (f->value_capacity && (f->status==RB_FIBER_DEAD || f->value_capacity>256)) {
+        rb_mem(s,f->values,(size_t)f->value_capacity*sizeof(*f->values),0); f->values=NULL; f->value_capacity=0;
+    }
+    if (f->frame_capacity && (f->status==RB_FIBER_DEAD || f->frame_capacity>16)) {
+        rb_mem(s,f->frames,(size_t)f->frame_capacity*sizeof(*f->frames),0); f->frames=NULL; f->frame_capacity=0;
+    }
+    if (f->cont_capacity && (f->status==RB_FIBER_DEAD || f->cont_capacity>16)) {
+        rb_mem(s,f->continuations,(size_t)f->cont_capacity*sizeof(*f->continuations),0); f->continuations=NULL; f->cont_capacity=0;
+    }
+}
+rb_value rb_local_get(rb_state *s, rb_index frame, rb_index local) {
+    rb_frame *f = &s->current->frames[frame];
+    rb_upvalue *u = !(f->flags & RB_F_LAZY_ENV) && f->env && f->env->cells ? f->env->cells[local] : NULL;
+    return u && u->state == RB_UV_CLOSED ? u->closed : s->current->values[f->base + local];
+}
+void rb_local_set(rb_state *s, rb_index frame, rb_index local, rb_value v) {
+    rb_frame *f = &s->current->frames[frame];
+    rb_upvalue *u = !(f->flags & RB_F_LAZY_ENV) && f->env && f->env->cells ? f->env->cells[local] : NULL;
+    if (u && u->state == RB_UV_CLOSED) rb_gc_store(s, &u->h, &u->closed, v);
+    else rb_root_store(s, &s->current->values[f->base + local], v);
+}
+
+rb_status rb_frame_environment(rb_state *s, uint32_t frame) {
+    rb_fiber *f = s->current;
+    rb_frame *r = &f->frames[frame];
+    rb_env *e;
+    if (!(r->flags & RB_F_LAZY_ENV)) return RB_OK;
+    e = (rb_env *)rb_object_new(s, RB_T_ENV, sizeof(*e), RB_CORE_COUNT);
+    if (!e) return RB_OOM;
+    r = &f->frames[frame];
+    rb_gc_link(s, &e->h, (rb_header *)r->env); e->outer = r->env;
+    rb_gc_link(s, &e->h, &r->code->h); e->code = r->code;
+    e->nlocal = r->code->local_count; e->flags = r->flags & RB_F_LAMBDA;
+    rb_gc_link(s, &e->h, (rb_header *)r->method); e->method = r->method;
+    rb_gc_link(s, &e->h, (rb_header *)r->lookup_origin); e->lookup_origin = r->lookup_origin;
+    /* Publication and mode change cannot allocate, collect or invoke callbacks. */
+    rb_gc_link(s, &f->h, &e->h); r->env = e; r->flags &= ~RB_F_LAZY_ENV;
+    return RB_OK;
+}
+rb_status rb_method_environment(rb_state *s, uint32_t frame, rb_env **out) {
+    rb_env *e;
+    rb_status status = rb_frame_environment(s, frame);
+    if (status != RB_OK) return status;
+    e = s->current->frames[frame].env;
+    while (e && !e->method) e = e->outer;
+    *out = e; return RB_OK;
+}
+
+static rb_status cells_reserve(rb_state *s, rb_env *e) {
+    rb_upvalue **cells;
+    size_t bytes;
+    if (e->cells || !e->nlocal) return RB_OK;
+    if (sizeof(*cells) > SIZE_MAX / e->nlocal) return RB_LIMIT;
+    bytes = (size_t)e->nlocal * sizeof(*cells);
+    cells = rb_mem(s, NULL, 0, bytes);
+    if (!cells) return RB_OOM;
+    memset(cells, 0, bytes); e->cells = cells;
+    return RB_OK;
+}
+static rb_status capture(rb_state *s, uint32_t frame, uint32_t local, rb_upvalue **out) {
+    rb_fiber *f = s->current;
+    rb_frame r;
+    rb_env *e;
+    rb_upvalue *u;
+    rb_status status = rb_frame_environment(s, frame);
+    if (status != RB_OK) return status;
+    r = f->frames[frame]; e = r.env;
+    status = cells_reserve(s, e);
+    if (status != RB_OK) return status;
+    if (e->cells[local]) { *out = e->cells[local]; return RB_OK; }
+    u = (rb_upvalue *)rb_object_new(s, RB_T_UPVALUE, sizeof(*u), RB_CORE_COUNT);
+    if (!u) return RB_OOM;
+    u->closed = RB_NIL; u->invocation = r.invocation; u->slot = r.base + local;
+    rb_gc_link(s, &u->h, &f->h); u->owner = f;
+    rb_gc_link(s, &u->h, (rb_header *)f->open_upvalues); u->open_next = f->open_upvalues;
+    rb_gc_link(s, &f->h, &u->h); f->open_upvalues = u;
+    rb_gc_link(s, &e->h, &u->h); e->cells[local] = u;
+    *out = u; return RB_OK;
+}
+rb_status rb_capture_local(rb_state *s, rb_index frame, rb_index local, rb_handle *out) {
+    rb_handle_scope scope = {s, s->scope_token, 0, 0, s->scope_depth};
+    rb_upvalue *u;
+    rb_status status = capture(s, frame, local, &u);
+    return status == RB_OK ? rb_handle_push(&scope, rb_heap_value(u), out) : status;
+}
+rb_status rb_capture_environment(rb_state *s, uint32_t frame) {
+    rb_env *e;
+    rb_status status = rb_frame_environment(s, frame);
+    if (status != RB_OK) return status;
+    for (e = s->current->frames[frame].env; e; e = e->outer) {
+        uint32_t i, owner = RB_NO_INDEX;
+        for (i = 0; i < s->current->frame_count; ++i)
+            if (!(s->current->frames[i].flags & RB_F_LAZY_ENV) && s->current->frames[i].env == e) { owner = i; break; }
+        if (owner == RB_NO_INDEX) continue;
+        for (i = 0; i < e->nlocal; ++i) {
+            rb_upvalue *u;
+            status = capture(s, owner, i, &u);
+            if (status != RB_OK) return status;
+        }
+    }
+    return RB_OK;
+}
+static void close_one(rb_state *s, rb_header *owner, rb_upvalue **link) {
+    rb_upvalue *u = *link;
+    rb_gc_store(s, &u->h, &u->closed, u->owner->values[u->slot]);
+    u->owner->values[u->slot] = RB_NIL;
+    rb_gc_link(s, owner, (rb_header *)u->open_next); *link = u->open_next;
+    u->open_next = NULL; u->owner = NULL; u->state = RB_UV_CLOSED;
+}
+static void close_invocation(rb_state *s, rb_fiber *f, uint64_t id) {
+    rb_upvalue **link = &f->open_upvalues;
+    rb_header *owner = &f->h;
+    while (*link) {
+        if ((*link)->invocation == id) close_one(s, owner, link);
+        else { owner = &(*link)->h; link = &(*link)->open_next; }
+    }
+}
+void rb_close_upvalues(rb_state *s, rb_index frame) {
+    close_invocation(s, s->current, s->current->frames[frame].invocation);
+}
+rb_status rb_bind_value(rb_state *s, uint32_t frame, rb_value *out) {
+    rb_binding *b;
+    rb_table *locals;
+    rb_env *e;
+    rb_frame r;
+    rb_status status = rb_capture_environment(s, frame);
+    if (status != RB_OK) return status;
+    r = s->current->frames[frame];
+    for (e = r.env; e; e = e->outer) {
+        uint32_t i;
+        if (e->cells) for (i = 0; i < e->nlocal; ++i) {
+            rb_upvalue *u = e->cells[i];
+            if (u && u->state == RB_UV_OPEN) close_invocation(s, u->owner, u->invocation);
+        }
+    }
+    b = (rb_binding *)rb_object_new(s, RB_T_BINDING, sizeof(*b), RB_CORE_BINDING);
+    if (!b) return RB_OOM;
+    b->self = b->block = RB_NIL;
+    rb_gc_link(s, &b->h, (rb_header *)r.env); b->env = r.env;
+    rb_gc_link(s, &b->h, (rb_header *)r.cref); b->cref = r.cref;
+    rb_gc_store(s, &b->h, &b->self, r.self); rb_gc_store(s, &b->h, &b->block, r.block);
+    b->return_home = r.return_home; b->break_home = r.break_home;
+    locals = rb_table_new(s,RB_TABLE_PAIRS);
+    if (!locals) return RB_OOM;
+    rb_gc_link(s, &b->h, &locals->h); b->dynamic_locals = locals;
+    *out = rb_heap_value(b);
+    return RB_OK;
+}
+rb_status rb_materialize_binding(rb_state *s, rb_index frame, rb_handle *out) {
+    rb_value v;
+    rb_status status = rb_bind_value(s, frame, &v);
+    rb_handle_scope scope = {s, s->scope_token, 0, 0, s->scope_depth};
+    return status == RB_OK ? rb_handle_push(&scope, v, out) : status;
+}
+
+/* Prepare every new cell and all table storage before exposing new Binding names.
+   A failed invocation may leave spare capacity, but no partial name mapping. */
+static rb_status binding_cells(rb_state *s, rb_env *e, rb_binding *binding) {
+    rb_table *t = binding->dynamic_locals;
+    uint32_t i, prefix=0, added = 0, need;
+    rb_status status;
+    /* Compiled snapshots begin in table order. Attach the matching prefix in
+     * linear time; independently supplied code still resolves each name. */
+    while (prefix<e->nlocal && prefix<t->used && t->pairs[prefix].key==e->code->local_names[prefix]) ++prefix;
+    for (i = prefix; i < e->nlocal; ++i)
+        if (rb_table_get(t, e->code->local_names[i]) == RB_UNDEF) ++added;
+    if (added > UINT32_MAX - t->used || added > UINT64_MAX - binding->names_version) return RB_LIMIT;
+    need = t->used + added;
+    status = cells_reserve(s, e);
+    if (status != RB_OK) return status;
+    status=rb_pairs_reserve(s,t,need); if (status!=RB_OK) return status;
+    for (i = 0; i < e->nlocal; ++i) {
+        rb_value v = i<prefix ? t->pairs[i].value : rb_table_get(t, e->code->local_names[i]);
+        rb_upvalue *u;
+        if (v == RB_UNDEF) {
+            u = (rb_upvalue *)rb_object_new(s, RB_T_UPVALUE, sizeof(*u), RB_CORE_COUNT);
+            if (!u) return RB_OOM;
+            u->state = RB_UV_CLOSED; u->closed = RB_NIL;
+        } else u = (rb_upvalue *)rb_header_of(v);
+        rb_gc_link(s, &e->h, &u->h); e->cells[i] = u;
+    }
+    for (i = prefix; i < e->nlocal; ++i) if (rb_table_get(t, e->code->local_names[i]) == RB_UNDEF) {
+        status = rb_table_set(s, t, e->code->local_names[i], rb_heap_value(e->cells[i]));
+        if (status != RB_OK) return status;
+        ++binding->names_version;
+    }
+    return RB_OK;
+}
+
+static rb_status push_code(rb_state *s, rb_code *code, rb_env *outer, rb_binding *binding,
+                       rb_value self, rb_target home, uint32_t argc, uint32_t args,
+                       uint32_t destination, unsigned flags, rb_value keywords) {
+    rb_fiber *f = s->current;
+    rb_frame *r;
+    rb_env *e = outer;
+    rb_cref *cref = binding ? binding->cref : code->cref;
+    rb_status status;
+    rb_parameters params;
+    uint32_t i, effective=argc, slots = code->register_count, conts = code->unwind_reserve;
+    unsigned kind = code->flags & (C_METHOD | C_PROC | C_CLASS);
+    int lazy = !binding && !(code->flags & C_RAW_ARGS) && (kind == C_METHOD || kind == C_PROC);
+    if (keywords!=RB_UNDEF && keywords!=RB_NIL && !rb_type(keywords,RB_T_HASH))
+        return rb_fail(s,RB_CORE_RUNTIME_ERROR,"invalid keyword transport");
+    status=rb_parameters_read(s,code,&params); if (status!=RB_OK) return status;
+    if (!rb_accepts_keywords(&params) && rb_keyword_count(keywords)) {
+        if (effective==UINT32_MAX) return RB_LIMIT;
+        ++effective;
+    }
+    if (code->flags & C_RAW_ARGS) { if (effective==UINT32_MAX) return RB_LIMIT; slots=effective+1; }
+    if (slots > UINT32_MAX - f->value_count || conts > UINT32_MAX - f->cont_count ||
+        f->frame_count == UINT32_MAX || s->next_identity == UINT64_MAX) return RB_LIMIT;
+    if (((code->flags & C_METHOD) || (flags & RB_F_LAMBDA)) && (effective<params.pre+params.post ||
+        (params.rest==RB_NO_INDEX && effective>params.pre+params.optional+params.post)))
+        return rb_fail(s, RB_CORE_ARGUMENT_ERROR, "wrong number of arguments");
+    status = rb_stack_reserve(s, f->value_count + slots, f->frame_count + 1, f->cont_count + conts);
+    if (status != RB_OK) return status;
+    if (!lazy) {
+        e = (rb_env *)rb_object_new(s, RB_T_ENV, sizeof(*e), RB_CORE_COUNT);
+        if (!e) return RB_OOM;
+        rb_gc_link(s, &e->h, (rb_header *)outer); e->outer = outer;
+        rb_gc_link(s, &e->h, &code->h); e->code = code;
+        e->nlocal = code->local_count; e->flags=flags | (binding && binding->env ? binding->env->flags & RB_F_LAMBDA : 0);
+        if (binding && (status = binding_cells(s, e, binding)) != RB_OK) return status;
+    }
+    r = &f->frames[f->frame_count]; memset(r, 0, sizeof(*r));
+    r->invocation = ++s->next_identity; r->previous = f->frame_count ? f->frame_count - 1 : RB_NO_INDEX;
+    r->base = f->value_count; r->nslot = slots; r->destination = destination;
+    r->arg_base = r->base; r->argc = argc;
+    r->unwind_base = f->cont_count; r->continuation = r->handler = RB_NO_INDEX;
+    r->self = r->block = RB_NIL; r->keywords = RB_UNDEF;
+    r->flags = RB_F_BYTECODE | flags | (lazy ? RB_F_LAZY_ENV : 0);
+    rb_gc_link(s, &f->h, &code->h); r->code = code;
+    rb_gc_link(s, &f->h, (rb_header *)e); r->env = e;
+    rb_gc_link(s, &f->h, (rb_header *)cref); r->cref = cref;
+    rb_gc_store(s, &f->h, &r->self, self);
+    rb_gc_store(s, &f->h, &r->keywords, keywords);
+    if (binding) {
+        rb_gc_store(s, &f->h, &r->block, binding->block);
+        r->break_home = binding->break_home;
+    }
+    r->return_home.fiber = f->identity; r->return_home.invocation = r->invocation;
+    if (home.invocation) r->return_home = home;
+    for (i = 0; i < slots; ++i) f->values[f->value_count + i] = RB_NIL;
+    for (i = 0; i < conts; ++i) {
+        rb_cont *c = &f->continuations[f->cont_count + i];
+        memset(c, 0, sizeof(*c)); c->pending.value = RB_NIL; c->owner_frame = f->frame_count;
+    }
+    f->value_count += slots; f->cont_count += conts; ++f->frame_count;
+    if (code->flags & C_RAW_ARGS) {
+        for (i=0;i<effective;++i) rb_root_store(s,&f->values[r->base+i],i==argc ? keywords : f->values[args+i]);
+        r->argc=effective;
+    } else {
+        status=rb_assign_arguments(s,f->frame_count-1,args,argc,&params);
+        if (status!=RB_OK) {
+            /* Argument binding runs without callbacks: no cells can escape a
+             * failed preparation, including direct public rb_call entry. */
+            f->value_count=r->base; f->cont_count=r->unwind_base; --f->frame_count;
+        }
+        return status;
+    }
+    return RB_OK;
+}
+
+rb_status rb_push_code(rb_state *s, rb_code *code, rb_env *outer, rb_binding *binding,
+                       rb_value self, rb_target home, uint32_t argc, uint32_t args,
+                       uint32_t destination) {
+    return push_code(s,code,outer,binding,self,home,argc,args,destination,0,RB_UNDEF);
+}
+rb_status rb_push_code_keywords(rb_state *s, rb_code *code, rb_value self, uint32_t argc,
+                                uint32_t args, uint32_t destination, rb_value keywords) {
+    rb_target home={0,0}; return push_code(s,code,NULL,NULL,self,home,argc,args,destination,0,keywords);
+}
+
+/* Ruby block invocation bypasses Proc#call lookup. All source operands are
+ * rooted in the caller's indexed window; no vector pointer survives the push. */
+static rb_status push_proc(rb_state *s, rb_proc *proc, uint32_t argc, uint32_t args,
+                            uint32_t destination, rb_value keywords, int blockarg) {
+    rb_fiber *f = s->current;
+    rb_frame *r;
+    rb_status status;
+    if (!proc || proc->h.type != RB_T_PROC || !proc->code)
+        return rb_fail(s, RB_CORE_LOCAL_JUMP_ERROR, "no block given");
+    if (args > f->value_count || argc > f->value_count - args ||
+        (destination != RB_NO_INDEX && destination >= f->value_count))
+        return rb_fail(s, RB_CORE_RUNTIME_ERROR, "invalid block argument window");
+    status = push_code(s, proc->code, proc->env, NULL, proc->self, proc->return_home,
+                       argc, args, destination,(proc->flags & RB_PROC_LAMBDA) && !blockarg ? RB_F_LAMBDA : 0,keywords);
+    if (status != RB_OK) return status;
+    r = &f->frames[f->frame_count-1];
+    rb_gc_link(s, &f->h, (rb_header *)proc->cref); r->cref = proc->cref;
+    rb_gc_store(s, &f->h, &r->block, proc->block);
+    r->return_home = proc->return_home; r->break_home = proc->break_home;
+    if ((proc->flags & RB_PROC_LAMBDA) && !blockarg) {
+        r->return_home.fiber=f->identity; r->return_home.invocation=r->invocation;
+        r->break_home=r->return_home;
+    }
+    return RB_OK;
+}
+rb_status rb_push_proc_keywords(rb_state *s, rb_proc *proc, uint32_t argc, uint32_t args,
+                                uint32_t destination, rb_value keywords) {
+    return push_proc(s,proc,argc,args,destination,keywords,0);
+}
+rb_status rb_push_proc_blockarg(rb_state *s, rb_proc *proc, uint32_t args, uint32_t destination) {
+    return push_proc(s,proc,1,args,destination,RB_UNDEF,1);
+}
+rb_status rb_push_proc(rb_state *s, rb_proc *proc, uint32_t argc, uint32_t args, uint32_t destination) {
+    return rb_push_proc_keywords(s,proc,argc,args,destination,RB_UNDEF);
+}

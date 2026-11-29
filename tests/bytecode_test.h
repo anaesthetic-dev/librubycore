@@ -1,0 +1,105 @@
+/* Actual storage/VM boundaries, using an allocator that moves and poisons. */
+#define BC(x) do { if (!(x)) { fprintf(stderr,"bytecode:%d: %s\n",__LINE__,#x); exit(1); } } while (0)
+#include "../tools/test_align.h"
+typedef union bc_header { rb_test_alignment alignment; size_t bytes; } bc_header;
+typedef struct bc_tracker { size_t bytes,calls; int deny,noalloc; } bc_tracker;
+static void *bc_allocate(void *context, void *old, size_t before, size_t after) {
+    bc_tracker *t=context; bc_header *a=old ? (bc_header *)old-1 : NULL,*b;
+    BC(a ? a->bytes==before : before==0);
+    if (!after) { if (a) { t->bytes-=before; memset(old,0xa5,before); free(a); } return NULL; }
+    BC(!t->noalloc); ++t->calls;
+    if (t->deny) { t->deny=0; return NULL; }
+    b=malloc(sizeof(*b)+after); BC(b); b->bytes=after;
+    if (a) { memcpy(b+1,old,before<after ? before : after); memset(old,0xa5,before); free(a); }
+    t->bytes=t->bytes-before+after; return b+1;
+}
+static rb_state *bc_open(bc_tracker *t, rb_handle_scope *scope) {
+    rb_config config={bc_allocate,t,8u*1024u*1024u}; rb_state *s;
+    BC(rb_open(&config,&s)==RB_OK && rb_scope_open(s,scope)==RB_OK); return s;
+}
+static void bc_collect(rb_state *s, bc_tracker *t) {
+    t->noalloc=1; rb_collect(s); rb_collect(s); t->noalloc=0;
+}
+static void bc_close(rb_state *s, bc_tracker *t, rb_handle_scope *scope) {
+    BC(rb_scope_close(scope)==RB_OK); bc_collect(s,t); rb_close(s); BC(!t->bytes);
+}
+static rb_code *bc_code(rb_state *s, rb_handle_scope *scope, uint32_t words, uint32_t slots, uint32_t constants) {
+    rb_handle keep; uint32_t i; rb_code *c=(rb_code *)rb_object_new(s,RB_T_CODE,sizeof(*c),RB_CORE_COUNT);
+    BC(c && rb_handle_push(scope,rb_heap_value(c),&keep)==RB_OK);
+    c->words=rb_mem(s,NULL,0,(size_t)words*4); BC(c->words);
+    c->word_count=words; c->register_count=slots; memset(c->words,0,(size_t)words*4);
+    if (constants) {
+        c->constants=rb_mem(s,NULL,0,(size_t)constants*8); BC(c->constants);
+        for (i=0;i<constants;++i) c->constants[i]=RB_NIL;
+        c->constant_count=constants;
+        rb_gc_store(s,&c->h,&c->constants[constants-1],rb_fixnum(42));
+    }
+    return c;
+}
+static unsigned bc_width(uint32_t maximum) {
+    return maximum<=UINT8_MAX && RB_CODE_MIN_WIDTH==1 ? 1u : maximum<=UINT16_MAX ? 2u : 4u;
+}
+static void bc_storage(void) {
+    static const uint32_t limits[]={0,1,255,256,65535,65536,UINT32_MAX}; size_t n;
+    for (n=0;n<sizeof(limits)/sizeof(*limits);++n) {
+        bc_tracker t={0}; rb_handle_scope scope; rb_state *s=bc_open(&t,&scope);
+        rb_code *c=bc_code(s,&scope,8,1,0); uint32_t original[8],i,decoded[4]; size_t calls;
+        unsigned width=bc_width(limits[n]); uint32_t *before=c->words;
+        for (i=0;i<8;++i) c->words[i]=original[i]=limits[n]>>i;
+        if (width<4) {
+            t.deny=1; BC(rb_code_pack(s,c)==RB_OOM);
+            BC(c->words==before && !(c->flags & C_WORD_MASK) && !memcmp(c->words,original,sizeof(original)));
+            rb_root_store(s,&s->pending_error,RB_NIL); bc_collect(s,&t);
+        }
+        BC(rb_code_pack(s,c)==RB_OK && rb_code_width(c)==width && rb_code_bytes(c)==8u*width);
+        calls=t.calls; BC(rb_code_pack(s,c)==RB_OK && t.calls==calls); bc_collect(s,&t);
+        for (i=0;i<8;++i) BC(rb_code_word(c,i)==original[i]);
+        for (i=0;i<8;i+=4) { rb_code_fetch(c,i,decoded); BC(!memcmp(decoded,original+i,sizeof(decoded))); }
+        bc_close(s,&t,&scope);
+    }
+}
+static void bc_result(rb_state *s) {
+    rb_value value; BC(rb_run(s,0,&value)==RB_OK && value==rb_fixnum(42)); rb_request_clear(s);
+}
+static void bc_execute(void) {
+    static const uint32_t slots[]={255,256,65535,65536}; size_t n;
+    for (n=0;n<sizeof(slots)/sizeof(*slots);++n) {
+        bc_tracker t={0}; rb_handle_scope scope; rb_state *s=bc_open(&t,&scope); rb_target home={0,0};
+        uint32_t slot=slots[n]; rb_code *c=bc_code(s,&scope,8,slot+1,slot+1);
+        c->words[0]=OP_CONST; c->words[1]=c->words[2]=slot; c->words[4]=OP_FINISH; c->words[5]=slot;
+        BC(rb_code_pack(s,c)==RB_OK && rb_code_width(c)==bc_width(slot)); bc_collect(s,&t);
+        BC(rb_push_code(s,c,NULL,NULL,s->core[RB_CORE_TOP_SELF],home,0,0,RB_NO_INDEX)==RB_OK);
+        bc_result(s); bc_close(s,&t,&scope);
+    }
+}
+static void bc_branches(void) {
+    static const uint32_t targets[]={252,256,65532,65536}; size_t n;
+    for (n=0;n<sizeof(targets)/sizeof(*targets);++n) {
+        bc_tracker t={0}; rb_handle_scope scope; rb_state *s=bc_open(&t,&scope); rb_target home={0,0};
+        uint32_t target=targets[n]; rb_code *c=bc_code(s,&scope,target+4,1,1); rb_frame *r;
+        c->words[0]=OP_JUMP; c->words[2]=target;
+        c->words[4]=OP_CONST; c->words[8]=OP_FINISH;
+        c->words[target]=OP_JUMP; c->words[target+2]=4;
+        BC(rb_code_pack(s,c)==RB_OK && rb_code_width(c)==bc_width(target));
+        BC(rb_push_code(s,c,NULL,NULL,s->core[RB_CORE_TOP_SELF],home,0,0,RB_NO_INDEX)==RB_OK);
+        BC(rb_vm_step(s)==RB_STEP_DISPATCH); r=&s->current->frames[0]; BC(r->pc==target);
+        bc_collect(s,&t); BC(rb_vm_step(s)==RB_STEP_DISPATCH && s->current->frames[0].pc==4);
+        bc_result(s);
+        /* Reject misaligned, end-of-stream and wrapping logical PCs. */
+        {
+            static const uint32_t bad[]={1,UINT32_MAX,UINT32_MAX-3}; unsigned i;
+            for (i=0;i<4;++i) {
+                BC(rb_push_code(s,c,NULL,NULL,s->core[RB_CORE_TOP_SELF],home,0,0,RB_NO_INDEX)==RB_OK);
+                s->current->frames[0].pc=i==3 ? c->word_count : bad[i];
+                { rb_value out; BC(rb_run(s,0,&out)==RB_EXCEPTION); }
+                rb_request_clear(s); rb_root_store(s,&s->pending_error,RB_NIL); bc_collect(s,&t);
+            }
+        }
+        bc_close(s,&t,&scope);
+    }
+}
+static void rb_test_bytecode(void) {
+    bc_storage(); bc_execute(); bc_branches();
+    puts("Bytecode: 7 lossless width boundaries, pack denial/recovery, wide registers/constants, forward/backward PCs, GC and 16 invalid-PC recoveries passed");
+}
+#undef BC

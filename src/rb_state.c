@@ -1,0 +1,375 @@
+#include "rb_internal.h"
+
+static void *default_allocator(void *context, void *old, size_t before, size_t after) {
+    (void)context; (void)before;
+    if (!after) { free(old); return NULL; }
+    return realloc(old, after);
+}
+
+rb_status rb_scope_open(rb_state *s, rb_handle_scope *scope) {
+    if (s && (s->flags & RB_IN_ALLOCATOR)) return RB_BUSY;
+    if (!s || !scope) return RB_BAD_HANDLE;
+    if (s->next_scope_token == UINT64_MAX || s->scope_depth == UINT32_MAX) return RB_LIMIT;
+    scope->state = s; scope->base = s->root_count; scope->previous_token = s->scope_token;
+    scope->token = ++s->next_scope_token; scope->depth = ++s->scope_depth;
+    s->scope_token = scope->token;
+    return RB_OK;
+}
+rb_status rb_scope_close(rb_handle_scope *scope) {
+    rb_state *s = scope ? scope->state : NULL;
+    if (s && (s->flags & RB_IN_ALLOCATOR)) return RB_BUSY;
+    if (!s || !scope->token || !scope->depth || scope->token != s->scope_token ||
+        scope->depth != s->scope_depth || scope->base > s->root_count) return RB_BAD_HANDLE;
+    s->root_count = scope->base; s->scope_token = scope->previous_token;
+    --s->scope_depth; scope->state = NULL;
+    return RB_OK;
+}
+rb_status rb_handle_push(rb_handle_scope *scope, rb_value v, rb_handle *out) {
+    rb_state *s = scope ? scope->state : NULL;
+    uint32_t index;
+    if (s && (s->flags & RB_IN_ALLOCATOR)) return RB_BUSY;
+    if (!s || !out || scope->token != s->scope_token) return RB_BAD_HANDLE;
+    if (s->next_handle_serial == UINT64_MAX) return RB_LIMIT;
+    rb_root_store(s, &s->handoff, v);
+    if (s->root_count == s->root_capacity) {
+        uint32_t cap = s->root_capacity ? s->root_capacity * 2 : 32;
+        rb_root_slot *p;
+        if (cap < s->root_capacity) { s->handoff = RB_NIL; return RB_LIMIT; }
+        p = rb_mem(s, s->roots, (size_t)s->root_capacity * sizeof(*p), (size_t)cap * sizeof(*p));
+        if (!p) { s->handoff = RB_NIL; return RB_OOM; }
+        s->roots = p; s->root_capacity = cap;
+    }
+    index = s->root_count++;
+    rb_root_store(s, &s->roots[index].value, v);
+    s->roots[index].serial = ++s->next_handle_serial;
+    out->state = s; out->index = index; out->serial = s->roots[index].serial; out->reserved = 0;
+    s->handoff = RB_NIL;
+    return RB_OK;
+}
+rb_status rb_handle_get(rb_handle_scope *scope, rb_handle h, rb_value *out) {
+    rb_state *s = scope ? scope->state : NULL;
+    if (s && (s->flags & RB_IN_ALLOCATOR)) return RB_BUSY;
+    if (!s || !out || h.state != s || h.index >= s->root_count || s->roots[h.index].serial != h.serial)
+        return RB_BAD_HANDLE;
+    *out = s->roots[h.index].value;
+    return RB_OK;
+}
+
+rb_value rb_string_new(rb_state *s, const char *bytes, size_t size) {
+    rb_string *v;
+    if (size > UINT32_MAX) return RB_UNDEF;
+    v = (rb_string *)rb_object_new(s, RB_T_STRING, sizeof(*v), RB_CORE_STRING);
+    if (!v) return RB_UNDEF;
+    if (size) {
+        v->bytes = rb_mem(s, NULL, 0, size);
+        if (!v->bytes) return RB_UNDEF;
+        memcpy(v->bytes, bytes, size);
+    }
+    v->length = v->capacity = (uint32_t)size; v->encoding = RB_ENC_UTF8;
+    return rb_heap_value(v);
+}
+rb_status rb_fail(rb_state *s, unsigned error, const char *message) {
+    rb_exception *e = (rb_exception *)rb_object_new(s, RB_T_EXCEPTION, sizeof(*e), error);
+    rb_value text;
+    if (!e) return RB_OOM;
+    e->message = e->backtrace = e->cause = e->result = RB_NIL;
+    if (s->current) rb_gc_store(s, &e->h, &e->cause, s->current->handled_exception);
+    text = rb_string_new(s, message, strlen(message));
+    if (text == RB_UNDEF) return RB_OOM;
+    rb_gc_store(s, &e->h, &e->message, text);
+    rb_root_store(s, &s->pending_error, rb_heap_value(e));
+    return RB_EXCEPTION;
+}
+rb_value rb_intern(rb_state *s, const char *bytes, size_t size) {
+    uint32_t i;
+    rb_name *name;
+    if (size > UINT32_MAX - sizeof(*name)) return RB_UNDEF;
+    for (i = 0; i < s->symbol_count; ++i) if (s->symbols[i].name) {
+        name = (rb_name *)s->symbols[i].name;
+        if (name->length == size && (!size || !memcmp(name->bytes, bytes, size))) {
+            /* A weak hit can revive an unswept NAME. It is an immutable
+             * internal leaf, so retaining it needs no tracing or allocation. */
+            if (s->gc.phase == RB_GC_SWEEP) {
+                name->h.epoch = s->gc.epoch; name->h.color = RB_BLACK;
+            } else rb_publish(s, &name->h);
+            return rb_symbol(i, s->symbols[i].generation);
+        }
+    }
+    if (s->free_symbol != RB_NO_INDEX) i = s->free_symbol;
+    else {
+        if (s->symbol_count == s->symbol_capacity) {
+            uint32_t cap = s->symbol_capacity ? s->symbol_capacity * 2 : 64;
+            rb_symbol_entry *p;
+            if (cap < s->symbol_capacity) return RB_UNDEF;
+            p = rb_mem(s, s->symbols, (size_t)s->symbol_capacity * sizeof(*p), (size_t)cap * sizeof(*p));
+            if (!p) return RB_UNDEF;
+            s->symbols = p; s->symbol_capacity = cap;
+        }
+        i = s->symbol_count;
+    }
+    name = (rb_name *)rb_object_new(s, RB_T_NAME, sizeof(*name) + size, RB_CORE_COUNT);
+    if (!name) return RB_UNDEF;
+    name->length = (uint32_t)size; name->hash = i;
+    if (size) memcpy(name->bytes, bytes, size);
+    if (i == s->symbol_count) {
+        ++s->symbol_count; s->symbols[i].generation = 1;
+    } else s->free_symbol = s->symbols[i].next_free;
+    s->symbols[i].name = &name->h;
+    return rb_symbol(i, s->symbols[i].generation);
+}
+
+rb_table *rb_table_new(rb_state *s, unsigned storage) {
+    rb_table *t=(rb_table *)rb_object_new(s,RB_T_TABLE,sizeof(*t),RB_CORE_COUNT);
+    if (t && storage==RB_TABLE_PAIRS) { t->h.flags|=RB_TABLE_PAIRS; t->pairs=NULL; }
+    return t;
+}
+rb_status rb_pairs_reserve(rb_state *s, rb_table *t, uint32_t need) {
+    rb_name_pair *pairs; uint32_t cap=t->capacity ? t->capacity : 4;
+    assert(t->h.flags & RB_TABLE_PAIRS);
+    if (need<=t->capacity) return RB_OK;
+    while (cap<need) { if (cap>UINT32_MAX/2) return RB_LIMIT; cap*=2; }
+    if (sizeof(*pairs)>SIZE_MAX/cap) return RB_LIMIT;
+    pairs=rb_mem(s,t->pairs,(size_t)t->capacity*sizeof(*pairs),(size_t)cap*sizeof(*pairs));
+    if (!pairs) return RB_OOM;
+    t->pairs=pairs; t->capacity=cap; return RB_OK;
+}
+rb_value rb_table_get(rb_table *t, rb_value key) {
+    uint32_t i;
+    if (!t) return RB_UNDEF;
+    if (t->h.flags & RB_TABLE_PAIRS) {
+        for (i=0;i<t->used;++i) if (t->pairs[i].key==key) return t->pairs[i].value;
+    } else for (i = 0; i < t->used; ++i)
+        if (t->entries[i].state && t->entries[i].key == key) return t->entries[i].value;
+    return RB_UNDEF;
+}
+rb_status rb_table_set(rb_state *s, rb_table *t, rb_value key, rb_value value) {
+    uint32_t i, vacant=t->used;
+    assert((t->h.flags & RB_TABLE_PAIRS) && key!=RB_UNDEF);
+    for (i=0;i<t->used;++i) {
+        if (t->pairs[i].key==key) break;
+        if (vacant==t->used && t->pairs[i].key==RB_UNDEF) vacant=i;
+    }
+    if (i==t->used) {
+        i=vacant;
+        if (i==t->used) {
+            rb_status status;
+            if (i==UINT32_MAX) return RB_LIMIT;
+            status=rb_pairs_reserve(s,t,i+1); if (status!=RB_OK) return status;
+            ++t->used;
+        }
+        ++t->live;
+    }
+    rb_gc_store(s, &t->h, &t->pairs[i].key, key);
+    rb_gc_store(s, &t->h, &t->pairs[i].value, value);
+    ++t->mutation;
+    return RB_OK;
+}
+rb_class *rb_class_of(rb_state *s, rb_value v) {
+    unsigned id;
+    if (rb_is_heap(v)) return rb_header_of(v)->klass;
+    if (rb_is_fixnum(v)) id = RB_CORE_INTEGER;
+    else if (rb_is_flonum(v)) id = RB_CORE_FLOAT;
+    else if (rb_is_symbol(v)) id = RB_CORE_SYMBOL;
+    else id = v == RB_NIL ? RB_CORE_NIL_CLASS : (v == RB_TRUE ? RB_CORE_TRUE_CLASS : RB_CORE_FALSE_CLASS);
+    return (rb_class *)rb_header_of(s->core[id]);
+}
+rb_method *rb_lookup(rb_class *c, rb_value selector) {
+    /* Return the selected entry, including a visibility-only override. The
+     * executor uses its caller guard and resolves the current superclass body. */
+    for (; c; c = c->superclass) {
+        if (c->lookup_head) { rb_ancestor *a=c->lookup_head; return rb_lookup_chain(&a,selector); }
+        rb_value m = rb_table_get(c->methods, selector);
+        if (m != RB_UNDEF) return m==RB_NIL ? NULL : (rb_method *)rb_header_of(m);
+    }
+    return NULL;
+}
+/* An unmaterialized singleton has no definitions, undef entries or mixins.
+ * Sends and probes start at the first real lookup host. Defining or exposing
+ * a singleton first publishes it and invalidates the shared lookup epoch. */
+rb_class *rb_lookup_class(rb_state *s, rb_value receiver) {
+    rb_class *klass=rb_class_of(s,receiver);
+    if (rb_type(receiver,RB_T_CLASS)) {
+        rb_class *c=(rb_class *)rb_header_of(receiver);
+        while (c->superclass && klass->attached!=rb_heap_value(c)) {
+            c=c->superclass; klass=c->h.klass;
+        }
+    }
+    return klass;
+}
+/* Two pointers per group; no native pointer or padding per method. Group
+ * boundaries keep special object/descriptor installation in its original order. */
+typedef struct { uint8_t owner,builtin,length; } rb_boot_method;
+_Static_assert(sizeof(rb_boot_method)==3 && RB_CORE_COUNT<=UINT8_MAX && B_CORE_LAST<=UINT8_MAX+1u,"bootstrap row width");
+#define M(owner,id,text) _Static_assert(sizeof(text)>1 && sizeof(text)-1<=UINT8_MAX,"bootstrap selector length");
+#define GROUP(group,rows) rows
+#include "rb_boot_methods.def"
+#undef M
+#undef GROUP
+#define M(owner,id,text) text
+#define GROUP(group,rows) static const char boot_names_##group[]=rows;
+#include "rb_boot_methods.def"
+#undef M
+#undef GROUP
+#define M(owner,id,text) {RB_CORE_##owner,B_##id,sizeof(text)-1},
+#define GROUP(group,rows) [RB_BOOT_##group]={boot_names_##group,(const rb_boot_method[]){rows {0,0,0}}},
+static const struct { const char *names; const rb_boot_method *rows; } boot_methods[]={
+#include "rb_boot_methods.def"
+};
+#undef M
+#undef GROUP
+rb_status rb_install_methods(rb_state *s, enum rb_boot_group group) {
+    const rb_boot_method *row=boot_methods[group].rows; const char *text=boot_methods[group].names;
+    for (; row->length; ++row) {
+        rb_value name=rb_intern(s,text,row->length); rb_status status;
+        if (name==RB_UNDEF) return RB_OOM;
+        status=rb_define(s,(rb_class *)rb_header_of(s->core[row->owner]),name,NULL,row->builtin);
+        if (status!=RB_OK) return status;
+        text+=row->length;
+    }
+    return RB_OK;
+}
+
+rb_status rb_boot_constant(rb_state *s, unsigned id, const char *text, size_t length) {
+    rb_class *klass=(rb_class *)rb_header_of(s->core[id]);
+    rb_class *object=(rb_class *)rb_header_of(s->core[RB_CORE_OBJECT]);
+    rb_string *str=(rb_string *)rb_object_new(s,RB_T_STRING,sizeof(*str),RB_CORE_STRING);
+    rb_value name;
+    if (!str) return RB_OOM;
+    str->flags=RB_STR_STATIC_BYTES; str->h.flags|=RB_OBJ_FROZEN; str->encoding=RB_ENC_UTF8;
+    str->bytes=(unsigned char *)text; str->length=str->capacity=(uint32_t)length;
+    rb_gc_store(s,&klass->h,&klass->name,rb_heap_value(str));
+    name=rb_intern(s,text,length);
+    return name==RB_UNDEF ? RB_OOM : rb_table_set(s,object->constants,name,s->core[id]);
+}
+rb_status rb_constants_init(rb_state *s) {
+#define BOOT_NAMES(X) \
+    X(BASIC_OBJECT,BasicObject) X(MODULE,Module) X(CLASS,Class) X(OBJECT,Object) \
+    X(INTEGER,Integer) X(ARRAY,Array) X(STRING,String) X(PROC,Proc) X(BINDING,Binding) \
+    X(HASH,Hash) X(FLOAT,Float) X(ENUMERATOR,Enumerator) X(SYMBOL,Symbol) X(ENUMERABLE,Enumerable) \
+    X(EXCEPTION,Exception) X(STANDARD_ERROR,StandardError) X(NO_MEMORY_ERROR,NoMemoryError) \
+    X(LOCAL_JUMP_ERROR,LocalJumpError) X(FIBER_ERROR,FiberError) X(TYPE_ERROR,TypeError) \
+    X(ARGUMENT_ERROR,ArgumentError) X(NAME_ERROR,NameError) X(NO_METHOD_ERROR,NoMethodError) \
+    X(RANGE_ERROR,RangeError) X(SYNTAX_ERROR,SyntaxError) X(STOP_ITERATION,StopIteration) \
+    X(RUNTIME_ERROR,RuntimeError) X(ENCODING_ERROR,EncodingError) X(INDEX_ERROR,IndexError) \
+    X(FLOAT_DOMAIN_ERROR,FloatDomainError) X(ZERO_DIVISION_ERROR,ZeroDivisionError) \
+    X(KEY_ERROR,KeyError) X(FROZEN_ERROR,FrozenError) X(SCRIPT_ERROR,ScriptError) \
+    X(NIL_CLASS,NilClass) X(TRUE_CLASS,TrueClass) X(FALSE_CLASS,FalseClass)
+#define X(id,name) RB_CORE_##id,
+    static const uint8_t ids[]={BOOT_NAMES(X)};
+#undef X
+#define X(id,name) #name "\0"
+    static const char names[]=BOOT_NAMES(X);
+#undef X
+#undef BOOT_NAMES
+    rb_class *object = (rb_class *)rb_header_of(s->core[RB_CORE_OBJECT]);
+    rb_class *meta; const char *text=names; size_t i;
+    rb_table *constants = rb_table_new(s,RB_TABLE_PAIRS);
+    if (!constants) return RB_OOM;
+    rb_gc_link(s, &object->h, &constants->h); object->constants = constants;
+    for (i=0;i<sizeof(ids);++i) {
+        size_t n=strlen(text); rb_status status=rb_boot_constant(s,ids[i],text,n);
+        if (status!=RB_OK) return status;
+        text+=n+1;
+    }
+    if (rb_install_methods(s,RB_BOOT_EARLY)!=RB_OK) return RB_OOM;
+    if (rb_singleton_class(s,s->core[RB_CORE_EXCEPTION],&meta)!=RB_OK) return RB_OOM;
+    {
+        rb_value name = rb_intern(s, "exception", 9);
+        if (name==RB_UNDEF || rb_define(s,meta,name,NULL,B_EXCEPTION_BUILD)!=RB_OK) return RB_OOM;
+    }
+    {
+        rb_status status = rb_objects_init(s);
+        if (status == RB_OK) status = rb_dispatch_init(s);
+        if (status == RB_OK) status = rb_fibers_init(s);
+        if (status == RB_OK) status = rb_install_methods(s,RB_BOOT_CORE);
+        if (status == RB_OK) status = rb_install_methods(s,RB_BOOT_KEYS);
+        if (status == RB_OK) status = rb_hash_init(s);
+        return status == RB_OK ? rb_enumerators_init(s) : status;
+    }
+}
+rb_status rb_open(const rb_config *config, rb_state **out) {
+    rb_allocator allocator = config && config->allocator ? config->allocator : default_allocator;
+    void *context = config ? config->context : NULL;
+    rb_state *s;
+    rb_fiber *f;
+    unsigned i;
+    rb_status status=RB_OOM;
+    if (!out) return RB_BAD_HANDLE;
+    *out = NULL;
+    s = allocator(context, NULL, 0, sizeof(*s));
+    if (!s) return RB_OOM;
+    memset(s, 0, sizeof(*s));
+    s->allocator = allocator; s->allocator_context = context;
+    s->heap_limit = config && config->heap_limit ? config->heap_limit : SIZE_MAX;
+    s->gc.allocated_bytes = sizeof(*s); s->flags = RB_BOOT;
+    s->free_symbol = RB_NO_INDEX;
+    for (i = 0; i < 48; ++i) s->core[i] = RB_NIL;
+    s->pending_error = s->handoff = RB_NIL;
+    for (i = 0; i < RB_CORE_TOP_SELF; ++i) {
+        rb_class *c = (rb_class *)rb_object_new(s, i == RB_CORE_ENUMERABLE ? RB_T_MODULE : RB_T_CLASS,
+                                              sizeof(*c), RB_CORE_COUNT);
+        if (!c) goto fail;
+        c->attached = c->name = RB_NIL; s->core[i] = rb_heap_value(c);
+    }
+    for (i = 0; i < RB_CORE_TOP_SELF; ++i) {
+        rb_class *c = (rb_class *)rb_header_of(s->core[i]);
+        c->h.klass = (rb_class *)rb_header_of(s->core[i == RB_CORE_ENUMERABLE ? RB_CORE_MODULE : RB_CORE_CLASS]);
+        if (i != RB_CORE_BASIC_OBJECT && i != RB_CORE_ENUMERABLE)
+            c->superclass = (rb_class *)rb_header_of(s->core[RB_CORE_OBJECT]);
+    }
+    ((rb_class *)rb_header_of(s->core[RB_CORE_OBJECT]))->superclass =
+        (rb_class *)rb_header_of(s->core[RB_CORE_BASIC_OBJECT]);
+    ((rb_class *)rb_header_of(s->core[RB_CORE_CLASS]))->superclass =
+        (rb_class *)rb_header_of(s->core[RB_CORE_MODULE]);
+    for (i = RB_CORE_STANDARD_ERROR; i <= RB_CORE_SCRIPT_ERROR; ++i) {
+        unsigned parent = RB_CORE_STANDARD_ERROR;
+        if (i == RB_CORE_STANDARD_ERROR || i == RB_CORE_NO_MEMORY_ERROR || i == RB_CORE_SCRIPT_ERROR)
+            parent = RB_CORE_EXCEPTION;
+        else if (i == RB_CORE_SYNTAX_ERROR) parent = RB_CORE_SCRIPT_ERROR;
+        else if (i == RB_CORE_NO_METHOD_ERROR) parent = RB_CORE_NAME_ERROR;
+        else if (i == RB_CORE_STOP_ITERATION || i == RB_CORE_KEY_ERROR) parent = RB_CORE_INDEX_ERROR;
+        else if (i == RB_CORE_FLOAT_DOMAIN_ERROR) parent = RB_CORE_RANGE_ERROR;
+        else if (i == RB_CORE_FROZEN_ERROR) parent = RB_CORE_RUNTIME_ERROR;
+        ((rb_class *)rb_header_of(s->core[i]))->superclass = (rb_class *)rb_header_of(s->core[parent]);
+    }
+    {
+        rb_header *top = rb_object_new(s, RB_T_OBJECT, sizeof(*top), RB_CORE_OBJECT);
+        if (!top) goto fail;
+        s->core[RB_CORE_TOP_SELF] = rb_heap_value(top);
+    }
+    f = (rb_fiber *)rb_object_new(s, RB_T_FIBER, sizeof(*f), RB_CORE_FIBER);
+    if (!f) goto fail;
+    f->identity = ++s->next_identity; f->status = RB_FIBER_RUNNING;
+    f->exception = f->entry_proc = f->storage = f->transfer.value = f->handled_exception = RB_NIL;
+    f->request.receiver = f->request.selector = f->request.block = f->request.keywords = RB_NIL;
+    s->current = s->main_fiber = f;
+    if (rb_fail(s, RB_CORE_NO_MEMORY_ERROR, "out of memory") != RB_EXCEPTION) goto fail;
+    s->core[RB_CORE_OOM] = s->pending_error; s->pending_error = RB_NIL;
+    status=rb_constants_init(s); if (status!=RB_OK) goto fail;
+    s->flags = 0;
+#ifndef RB_NO_PRELUDE
+    status=rb_prelude_init(s); if (status!=RB_OK) goto fail;
+#endif
+    s->gc.debt = 0; *out = s;
+    return RB_OK;
+fail:
+    rb_close(s); return status;
+}
+void rb_close(rb_state *s) {
+    rb_header *h, *next;
+    if (!s) return;
+    if (s->flags & RB_IN_ALLOCATOR) return;
+    s->flags |= RB_BOOT;
+    rb_call_cache_clear(s);
+    for (h = s->gc.objects; h; h = next) { next = h->alloc_next; rb_object_free(s, h); }
+    for (h = s->gc.unswept; h; h = next) { next = h->alloc_next; rb_object_free(s, h); }
+    if (s->roots) rb_mem(s, s->roots, (size_t)s->root_capacity * sizeof(*s->roots), 0);
+    if (s->symbols) rb_mem(s, s->symbols, (size_t)s->symbol_capacity * sizeof(*s->symbols), 0);
+    if (s->natives) rb_mem(s, s->natives, (size_t)s->native_capacity * sizeof(*s->natives), 0);
+    s->allocator(s->allocator_context, s, sizeof(*s), 0);
+}
+void rb_get_stats(const rb_state *s, rb_stats *out) {
+    out->heap_bytes = (size_t)s->gc.allocated_bytes; out->peak_bytes = s->peak_bytes;
+    out->collections = s->collections; out->instructions = s->instructions;
+    out->stack_growths = s->stack_growths;
+}

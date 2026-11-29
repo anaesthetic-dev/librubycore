@@ -1,0 +1,3 @@
+* text=auto eol=lf
+prelude/*.rb text eol=lf
+src/rb_prelude_data.c text eol=lf

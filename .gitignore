@@ -1,0 +1,13 @@
+/build/
+/out/
+/obsolete/
+/CMakeUserPresets.json
+*.exe
+*.o
+*.obj
+*.pdb
+*.ilk
+*.lib
+*.a
+*.dSYM/
+/ruby-core

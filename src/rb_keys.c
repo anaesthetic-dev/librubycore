@@ -1,0 +1,222 @@
+#include "rb_internal.h"
+
+static rb_step key_fail(rb_state *s, rb_status status) {
+    if (status==RB_LIMIT) return rb_builtin_error(s,RB_CORE_RANGE_ERROR,"key operation resource limit exceeded");
+    return rb_builtin_fail(s,status);
+}
+static uint64_t mix(uint64_t hash, uint64_t part) {
+    hash ^= part + UINT64_C(0x9e3779b97f4a7c15);
+    hash = (hash << 13) | (hash >> 51);
+    return hash * UINT64_C(0x100000001b3);
+}
+static rb_step hash_result(rb_state *s, uint64_t hash) {
+    return rb_builtin_return(s,rb_fixnum((int64_t)((hash ^ (hash >> 32)) & (uint64_t)RB_FIX_MAX)));
+}
+uint64_t rb_hash_symbol_code(rb_value value) {
+    uint64_t hash=mix(7,value); return (hash ^ (hash>>32)) & (uint64_t)RB_FIX_MAX;
+}
+uint64_t rb_hash_integer_code(rb_value value) {
+    rb_bigint *b; uint64_t n;
+    if (rb_is_fixnum(value)) return (uint64_t)rb_fixnum_get(value);
+    b=(rb_bigint *)rb_header_of(value); n=b->length ? b->limbs[0] : 0;
+    if (b->length>1) n|=(uint64_t)b->limbs[1]<<32;
+    return b->sign<0 ? UINT64_C(0)-n : n;
+}
+static int integer(rb_value v) { return rb_is_fixnum(v) || rb_type(v,RB_T_BIGINT); }
+static uint32_t magnitude(rb_value value, uint32_t small[2], const uint32_t **limbs, int *sign) {
+    if (rb_is_fixnum(value)) {
+        int64_t n=rb_fixnum_get(value); uint64_t u=n<0 ? (uint64_t)(-(n+1))+1 : (uint64_t)n;
+        small[0]=(uint32_t)u; small[1]=(uint32_t)(u>>32); *limbs=small;
+        *sign=n<0 ? -1 : n!=0; return small[1] ? 2u : u!=0;
+    } else {
+        rb_bigint *b=(rb_bigint *)rb_header_of(value); *limbs=b->limbs; *sign=b->sign; return b->length;
+    }
+}
+/* -1 continues the bounded scan, 0 completes it, 1 closes recursion.
+ * A cycle makes every enclosing Array/Hash hash invocation coarse, including
+ * acyclic prefixes and mixed container graphs. Equality closes active pairs. */
+static int key_recursive(rb_state *s, rb_index frame, unsigned id, int hashing) {
+    rb_fiber *f=s->current; rb_frame *r=&f->frames[frame]; rb_cont *c=&f->continuations[r->continuation];
+    uint32_t i,end=frame-(uint32_t)c->limit>64 ? (uint32_t)c->limit+64 : frame;
+    for (i=(uint32_t)c->limit;i<end;++i) {
+        rb_frame *p=&f->frames[i]; unsigned prior;
+        if (!(p->flags & RB_F_BUILTIN)) continue;
+        prior=p->method->builtin_id;
+        if (hashing ? (prior!=B_HASH_ARRAY && prior!=B_HASH_CONTENT) : prior!=id) continue;
+        if (c->stage==6) f->continuations[p->continuation].flags|=1u;
+        else if (p->self==r->self && (hashing || f->values[p->base]==f->values[r->base])) {
+            if (!hashing) return 1;
+            c->stage=6; c->limit=0; return -1;
+        }
+    }
+    c->limit=end;
+    return end<frame ? -1 : c->stage==6;
+}
+static rb_step array_key(rb_state *s, rb_index frame, unsigned id) {
+    rb_fiber *f=s->current; rb_frame *r=&f->frames[frame]; rb_cont *c=&f->continuations[r->continuation];
+    rb_array *a=(rb_array *)rb_header_of(r->self), *b=NULL;
+    uint32_t slot=r->base+r->argc;
+    int hashing=id==B_HASH_ARRAY;
+    rb_value other=hashing ? RB_NIL : f->values[r->base];
+    if (!hashing) {
+        if (r->self==other) return rb_builtin_return(s,RB_TRUE);
+        if (!rb_type(other,RB_T_ARRAY)) return rb_builtin_return(s,RB_FALSE);
+        b=(rb_array *)rb_header_of(other);
+    }
+    if (!c->stage) c->stage=5;
+    if (c->stage==5 || c->stage==6) {
+        int recursive=key_recursive(s,frame,id,hashing);
+        if (recursive<0) return RB_STEP_DISPATCH;
+        if (recursive) return hashing ? hash_result(s,UINT64_C(0x7265637572736976)) : rb_builtin_return(s,RB_TRUE);
+        c->stage=10; c->limit=mix(17,a->length);
+    }
+    if (c->stage==1 || c->stage==2) {
+        rb_value v=f->values[slot];
+        if (!hashing) { if (!rb_truthy(v)) return rb_builtin_return(s,RB_FALSE); }
+        else {
+            if (!integer(v)) {
+                rb_value selector;
+                if (c->stage==2) return rb_builtin_error(s,RB_CORE_TYPE_ERROR,"hash must return Integer");
+                selector=rb_intern(s,"to_int",6);
+                if (selector==RB_UNDEF) return rb_builtin_fail(s,RB_OOM);
+                if (!rb_lookup(rb_lookup_class(s,v),selector)) return rb_builtin_error(s,RB_CORE_TYPE_ERROR,"hash must return Integer");
+                return rb_hash_callback(s,frame,v,"to_int",RB_NIL,0,2);
+            }
+            c->limit=mix(c->limit,rb_hash_integer_code(v));
+        }
+        ++c->cursor; c->stage=10;
+    }
+    if (!hashing && a->length!=b->length) return rb_builtin_return(s,RB_FALSE);
+    if (c->cursor>=a->length) return hashing ?
+        hash_result(s,c->flags & 1u ? UINT64_C(0x7265637572736976) : c->limit) : rb_builtin_return(s,RB_TRUE);
+    if (!hashing && a->items[c->cursor]==b->items[c->cursor]) {
+        ++c->cursor; return RB_STEP_DISPATCH;
+    }
+    return rb_hash_callback(s,frame,a->items[c->cursor],hashing ? "hash" : "eql?",
+                    hashing ? RB_NIL : b->items[c->cursor],hashing ? 0u : 1u,1);
+}
+static rb_step hash_key(rb_state *s, rb_index frame, unsigned id) {
+    rb_fiber *f=s->current; rb_frame *r=&f->frames[frame]; rb_cont *c=&f->continuations[r->continuation];
+    rb_hash *a=(rb_hash *)rb_header_of(r->self); rb_table *t=a->table;
+    uint32_t slot=r->base+r->argc,work=128; int hashing=id==B_HASH_CONTENT;
+    rb_value other=hashing ? RB_NIL : f->values[r->base];
+    if (!c->stage) {
+        if (!hashing) {
+            rb_hash *b;
+            if (r->self==other) return rb_builtin_return(s,RB_TRUE);
+            if (!rb_type(other,RB_T_HASH)) {
+                rb_value name=rb_intern(s,"to_hash",7);
+                if (name==RB_UNDEF) return rb_builtin_fail(s,RB_OOM);
+                if (!rb_lookup(rb_lookup_class(s,other),name)) return rb_builtin_return(s,RB_FALSE);
+                return rb_hash_callback(s,frame,other,id==B_EQUAL_HASH ? "==" : "eql?",r->self,1,22);
+            }
+            b=(rb_hash *)rb_header_of(other);
+            if ((t ? t->live : 0)!=(b->table ? b->table->live : 0)) return rb_builtin_return(s,RB_FALSE);
+            if (!t || !t->live) return rb_builtin_return(s,RB_TRUE);
+            if ((a->flags ^ b->flags) & RB_HASH_IDENTITY) return rb_builtin_return(s,RB_FALSE);
+        } else if (!t || !t->live) return hash_result(s,mix(23,0));
+        c->stage=5;
+    }
+    if (c->stage==22) return rb_builtin_return(s,rb_truthy(f->values[slot]) ? RB_TRUE : RB_FALSE);
+    if (c->stage==5 || c->stage==6) {
+        int recursive=key_recursive(s,frame,id,hashing);
+        if (recursive<0) return RB_STEP_DISPATCH;
+        if (recursive) return hashing ? hash_result(s,UINT64_C(0x7265637572736976)) : rb_builtin_return(s,RB_TRUE);
+        if (a->iterators==UINT32_MAX) return key_fail(s,RB_LIMIT);
+        ++a->iterators; r->flags|=RB_F_HASH_ITERATION;
+        rb_root_store(s,&f->values[slot+3],rb_heap_value(t)); c->stage=10; c->limit=mix(23,t->live);
+    }
+    if (hashing && c->stage>=1 && c->stage<=4) {
+        rb_value code=f->values[slot];
+        if (!integer(code)) {
+            rb_value name;
+            if (!(c->stage & 1u)) return rb_builtin_error(s,RB_CORE_TYPE_ERROR,"hash must return Integer");
+            name=rb_intern(s,"to_int",6);
+            if (name==RB_UNDEF) return rb_builtin_fail(s,RB_OOM);
+            if (!rb_lookup(rb_lookup_class(s,code),name)) return rb_builtin_error(s,RB_CORE_TYPE_ERROR,"hash must return Integer");
+            return rb_hash_callback(s,frame,code,"to_int",RB_NIL,0,c->stage+1u);
+        }
+        if (c->stage<=2) {
+            rb_root_store(s,&f->values[slot+2],code);
+            return rb_hash_callback(s,frame,f->values[slot+5],"hash",RB_NIL,0,3);
+        }
+        c->limit^=mix(rb_hash_integer_code(f->values[slot+2]),rb_hash_integer_code(code)); c->stage=10;
+    }
+    if (c->stage==20) {
+        rb_value value=f->values[slot];
+        if (value==RB_UNDEF) return rb_builtin_return(s,RB_FALSE);
+        if (value!=f->values[slot+5]) return rb_hash_callback(s,frame,f->values[slot+5],id==B_EQUAL_HASH ? "==" : "eql?",value,1,21);
+        c->stage=10;
+    }
+    if (c->stage==21) {
+        if (!rb_truthy(f->values[slot])) return rb_builtin_return(s,RB_FALSE);
+        c->stage=10;
+    }
+    if (t && f->values[slot+3]==rb_heap_value(t)) {
+        while (c->cursor<t->used && work--) {
+            rb_entry *e=&t->entries[c->cursor++]; rb_step step;
+            if (!e->state) continue;
+            rb_root_store(s,&f->values[slot+4],e->key); rb_root_store(s,&f->values[slot+5],e->value);
+            if (hashing) return rb_hash_callback(s,frame,e->key,"hash",RB_NIL,0,1);
+            step=rb_hash_callback(s,frame,other,"[]",e->key,1,20);
+            if (step==RB_STEP_CALL) f->request.call_flags|=RB_CALL_HASH_PROBE;
+            return step;
+        }
+        if (c->cursor<t->used) return RB_STEP_DISPATCH;
+    }
+    return hashing ? hash_result(s,c->flags & 1u ? UINT64_C(0x7265637572736976) : c->limit) : rb_builtin_return(s,RB_TRUE);
+}
+rb_step rb_key_step(rb_state *s, rb_index frame, unsigned id) {
+    rb_fiber *f=s->current; rb_frame *r=&f->frames[frame]; rb_cont *c=&f->continuations[r->continuation];
+    rb_value self=r->self, other=f->values[r->base]; int hashing=id<=B_HASH_CONTENT;
+    uint32_t i,end;
+    if (r->argc!=(hashing ? 0u : 1u)) return rb_builtin_error(s,RB_CORE_ARGUMENT_ERROR,"wrong number of arguments");
+    if (id==B_HASH_IDENTITY) return hash_result(s,mix(7,self));
+    if (id==B_HASH_CONTENT || id==B_EQL_HASH || id==B_EQUAL_HASH) return hash_key(s,frame,id);
+    if (id==B_HASH_ARRAY || id==B_EQL_ARRAY) return array_key(s,frame,id);
+    if (id==B_HASH_INTEGER || id==B_EQL_INTEGER) {
+        uint32_t as[2],bs[2],an,bn=0; const uint32_t *a,*b=NULL; int sa,sb=0;
+        if (!hashing && !integer(other)) return rb_builtin_return(s,RB_FALSE);
+        an=magnitude(self,as,&a,&sa);
+        if (!hashing) {
+            bn=magnitude(other,bs,&b,&sb);
+            if (sa!=sb || an!=bn) return rb_builtin_return(s,RB_FALSE);
+        }
+        if (!c->stage) { c->stage=1; c->limit=mix(mix(11,(uint64_t)sa),an); }
+        end=an-(uint32_t)c->cursor>128 ? (uint32_t)c->cursor+128 : an;
+        for (i=(uint32_t)c->cursor;i<end;++i) {
+            if (hashing) c->limit=mix(c->limit,a[i]);
+            else if (a[i]!=b[i]) return rb_builtin_return(s,RB_FALSE);
+        }
+        c->cursor=end;
+        if (end<an) return RB_STEP_DISPATCH;
+        return hashing ? hash_result(s,c->limit) : rb_builtin_return(s,RB_TRUE);
+    }
+    if (id==B_HASH_STRING || id==B_EQL_STRING) {
+        rb_string *a=(rb_string *)rb_header_of(self), *b=NULL;
+        if (!hashing) {
+            if (!rb_type(other,RB_T_STRING)) return rb_builtin_return(s,RB_FALSE);
+            b=(rb_string *)rb_header_of(other);
+            if (a->length!=b->length) return rb_builtin_return(s,RB_FALSE);
+        }
+        if (!c->stage) { c->stage=1; c->limit=mix(13,a->length); }
+        end=a->length-(uint32_t)c->cursor>256 ? (uint32_t)c->cursor+256 : a->length;
+        for (i=(uint32_t)c->cursor;i<end;++i) {
+            if (a->bytes[i]>=128) c->flags|=1u;
+            if (hashing) c->limit=mix(c->limit,a->bytes[i]);
+            else if (a->bytes[i]!=b->bytes[i]) return rb_builtin_return(s,RB_FALSE);
+        }
+        c->cursor=end;
+        if (end<a->length) return RB_STEP_DISPATCH;
+        if (hashing) return hash_result(s,mix(c->limit,c->flags ? a->encoding : 0));
+        return rb_builtin_return(s,!c->flags || a->encoding==b->encoding ? RB_TRUE : RB_FALSE);
+    }
+    if (id==B_HASH_FLOAT || id==B_EQL_FLOAT) {
+        uint64_t a,b; double x,y;
+        if (!rb_float_bits(self,&a)) return rb_builtin_error(s,RB_CORE_TYPE_ERROR,"Float required");
+        if (hashing) return hash_result(s,mix(19,(a & ~RB_SIGN) ? a : 0));
+        if (!rb_float_bits(other,&b)) return rb_builtin_return(s,RB_FALSE);
+        memcpy(&x,&a,sizeof(x)); memcpy(&y,&b,sizeof(y)); return rb_builtin_return(s,x==y ? RB_TRUE : RB_FALSE);
+    }
+    return rb_builtin_error(s,RB_CORE_RUNTIME_ERROR,"unknown key builtin");
+}

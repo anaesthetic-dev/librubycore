@@ -1,0 +1,268 @@
+#ifndef RB_INTERNAL_H
+#define RB_INTERNAL_H
+#include "rb_machine.h"
+#include <string.h>
+#include <stdlib.h>
+#include <assert.h>
+
+enum { RB_BOOT = 1u, RB_STRESS = 2u, RB_IN_ALLOCATOR = 4u, RB_COMPILE_PRELUDE = 8u };
+/* Frame-only: env borrows the lexical outer until own materialization. */
+#define RB_F_LAZY_ENV 128u
+#define RB_SOURCE_LIMIT (8u * 1024u * 1024u)
+enum { C_PROC = 1u << 16, C_METHOD = 1u << 17, C_CLASS = 1u << 18, C_BLOCK = 1u << 19,
+        C_RAW_ARGS = 1u << 20, C_ARGMAP = 1u << 21, C_FORWARD = 1u << 22 }; /* RAW_ARGS: private Enumerator sink. */
+/* Physical widths do not change logical four-word PCs or semantic flags. */
+#define C_WORD8 (1u << 23)
+#define C_WORD16 (1u << 24)
+#define C_WORD_MASK (C_WORD8 | C_WORD16)
+/* Live counts and spare builder capacity have independent ownership. */
+enum { C_SPARE_WORDS=1u<<25, C_SPARE_CONSTANTS=1u<<26, C_SPARE_LOCALS=1u<<27,
+       C_SPARE_HANDLERS=1u<<28, C_SPARE_METADATA=1u<<29 };
+#define C_SPARE_MASK (C_SPARE_WORDS|C_SPARE_CONSTANTS|C_SPARE_LOCALS|C_SPARE_HANDLERS|C_SPARE_METADATA)
+/* Scalar for uses an ordinary yielded block with one anonymous argument. */
+#define C_FOR (1u<<30)
+/* Checked one-argument decomposition, before the block body or its positional default. */
+#define C_DECOMPOSE UINT32_C(0x80000000)
+#define RB_PARAMETER_LIMIT 128u
+/* RB_T_CODE header bit, derived from the code tree; never an image field. */
+#define RB_CODE_REDO_CATCH 4u
+static inline size_t rb_code_capacity(size_t count) {
+    size_t capacity=8;
+    if (!count) return 0;
+    while (capacity<count) capacity*=2;
+    return capacity;
+}
+static inline size_t rb_code_storage(const rb_code *c, size_t count, size_t stride, unsigned flag) {
+    return (c->flags & flag ? rb_code_capacity(count) : count)*stride;
+}
+#ifndef RB_CODE_MIN_WIDTH
+#define RB_CODE_MIN_WIDTH 1
+#endif
+_Static_assert(RB_CODE_MIN_WIDTH==1 || RB_CODE_MIN_WIDTH==2,"bytecode candidate width");
+static inline unsigned rb_code_width(const rb_code *c) {
+#if RB_CODE_MIN_WIDTH==1
+    if (c->flags & C_WORD8) return 1u;
+#endif
+    return c->flags & C_WORD16 ? 2u : 4u;
+}
+static inline uint32_t rb_code_flags(const rb_code *c) { return c->flags & ~C_WORD_MASK; }
+static inline size_t rb_code_bytes(const rb_code *c) {
+    return rb_code_storage(c,c->word_count,rb_code_width(c),C_SPARE_WORDS);
+}
+static inline uint32_t rb_code_word(const rb_code *c, uint32_t i) {
+    const unsigned char *p=(const unsigned char *)c->words;
+#if RB_CODE_MIN_WIDTH==1
+    if (c->flags & C_WORD8) return p[i];
+#endif
+    if (c->flags & C_WORD16) return (uint32_t)p[(size_t)i*2] | (uint32_t)p[(size_t)i*2+1]<<8;
+    return c->words[i];
+}
+static inline void rb_code_fetch(const rb_code *c, uint32_t pc, uint32_t out[4]) {
+    unsigned i; const unsigned char *p=(const unsigned char *)c->words;
+#if RB_CODE_MIN_WIDTH==1
+    if (c->flags & C_WORD8) { for (i=0;i<4;++i) out[i]=p[pc+i]; return; }
+#endif
+    if (c->flags & C_WORD16) {
+        p+=(size_t)pc*2;
+        for (i=0;i<4;++i) out[i]=(uint32_t)p[i*2] | (uint32_t)p[i*2+1]<<8;
+    } else memcpy(out,c->words+pc,4*sizeof(*out));
+}
+rb_status rb_code_pack(rb_state *s, rb_code *code);
+rb_status rb_frame_environment(rb_state *s, uint32_t frame);
+rb_status rb_method_environment(rb_state *s, uint32_t frame, rb_env **out);
+enum { OP_CONST, OP_MOVE, OP_GET, OP_SET, OP_CELL_GET, OP_CELL_SET,
+       OP_SEND, OP_PROC, OP_BIND, OP_ARRAY, OP_RETURN, OP_FINISH,
+       OP_ENTER, OP_LEAVE, OP_END_ENSURE, OP_DEF, OP_CLASS, OP_SELF, OP_CONSTANT, OP_CLASS_EXT,
+       OP_BREAK, OP_NEXT, OP_YIELD, OP_JUMP, OP_BRANCH_FALSE, OP_BRANCH_TRUE,
+       OP_RESCUE_ELSE, OP_CAUGHT, OP_RESCUE_BODY, OP_RESCUE_MATCH, OP_RERAISE, OP_RETRY, OP_EXCEPTION,
+        OP_HASH, OP_ENUM_DRIVE, OP_ENUM_YIELD, OP_SUPER, OP_DEF_EXT, OP_CONSTANT_AT,
+         OP_DEFAULT, OP_ARG_CONVERT, OP_ARG_CHECK, OP_ARG_APPEND, OP_FORWARD,
+            OP_KEY_DEFAULT, OP_KEY_MERGE, OP_KEY_FORWARD, OP_KEY_INIT, OP_PRIMITIVE, OP_ALIAS, OP_UNDEF,
+              OP_LOOP_ENTER, OP_LOOP_LEAVE, OP_LOOP_CONTROL, OP_OUTER_REDO, OP_DECOMPOSE, OP_COUNT };
+enum { B_ADD = 1, B_SUB, B_CALL, B_BINDING, B_EVAL, B_EACH, B_RAISE, B_GC, B_NEW,
+       B_NEG, B_INITIALIZE, B_PUBLIC, B_PRIVATE, B_PROTECTED,
+       B_FIBER_NEW, B_FIBER_RESUME, B_FIBER_YIELD, B_FIBER_CURRENT, B_FIBER_ALIVE,
+       B_METHOD_ADDED, B_MODULE_MATCH, B_EXCEPTION_INIT, B_EXCEPTION_MESSAGE,
+        B_EXCEPTION_COPY, B_EXCEPTION_CAUSE, B_EXCEPTION_TEXT, B_EXCEPTION_BUILD,
+        B_INCLUDE, B_PREPEND, B_APPEND_FEATURES, B_PREPEND_FEATURES, B_INCLUDED, B_PREPENDED,
+         B_ANCESTORS, B_MODULE_INCLUDE_P, B_CLASS_OF, B_SINGLETON_CLASS, B_SUPERCLASS, B_MODULE_NAME,
+           B_LAMBDA, B_PROC_FROM_BLOCK, B_PROC_LAMBDA_P, B_PROC_ARITY, B_PROC_PARAMETERS, B_PROC_TO_PROC,
+          B_ALIAS_METHOD, B_REMOVE_METHOD, B_UNDEF_METHOD, B_SEND, B_PUBLIC_SEND,
+          B_RESPOND_TO, B_RESPOND_MISSING, B_METHOD_MISSING, B_MISSING_DRIVER,
+       B_NATIVE = 256 };
+#define RB_META_CLASS UINT32_C(0x80000000)
+#define RB_META_YIELD UINT32_C(0x40000000)
+#define RB_META_SUPER UINT32_C(0x20000000)
+#define RB_META_SINGLE_DEF UINT32_C(0x10000000)
+#define RB_META_PARAMETER UINT32_C(0x08000000)
+#define RB_ARGS_PACKED 256u
+#define RB_CALL_LITERAL 512u
+#define RB_ARGS_KEYWORDS 1024u
+#define RB_CALL_HASH_MERGE 2048u
+#define RB_CALL_PUBLIC 4096u
+#define RB_CALL_TO_A 8192u
+#define RB_CALL_TO_HASH 16384u
+#define RB_CALL_TO_ARY 32768u
+/* OP_ARG_APPEND mode 2: append one ordinary Hash only when it has entries. */
+#define RB_APPEND_NONEMPTY_HASH 2u
+enum { RB_PROC_LAMBDA = 1u };
+enum { RB_CLASS_SUPER = 1u, RB_CLASS_MODULE = 2u, RB_CLASS_SINGLETON = 4u };
+enum { RB_ANCESTOR_OWN = 1u, RB_ANCESTOR_SPLIT = 2u, M_VISIBILITY = 1u };
+/* Internal literal insertion selects a rooted builtin descriptor, bypassing
+ * replaceable Hash#[]=. It is never set by ordinary source method calls. */
+#define RB_CALL_HASH_STORE 8u
+#define RB_CALL_ENUM_RESUME 16u
+/* Private lookup returns RB_UNDEF for absence and never executes a default. */
+#define RB_CALL_HASH_PROBE 32u
+#define RB_CALL_SUPER 64u
+#define RB_SUPER_FORWARD 128u
+#define RB_FIBER_ENUMERATOR 1u
+/* BREAK/NEXT: {op,value_register,0,0}. YIELD: {op,destination,site_offset,0};
+ * its rb_site carries args/argc, RB_META_YIELD, and an ignored selector. */
+typedef struct rb_site { uint32_t selector, args, argc, flags; } rb_site;
+/* Four-word metadata record, distinguished from rb_site by flags. */
+typedef struct rb_class_site { uint32_t name, body, superclass, flags; } rb_class_site;
+enum { RB_PARAM_PRE, RB_PARAM_OPTIONAL, RB_PARAM_REST, RB_PARAM_POST,
+       RB_PARAM_KEYREQ, RB_PARAM_KEY, RB_PARAM_KEYREST, RB_PARAM_NOKEY, RB_PARAM_BLOCK };
+typedef struct rb_parameters { uint32_t pre, optional, post, rest, block, keyreq, key, keyrest, nokey; } rb_parameters;
+static inline int rb_accepts_keywords(const rb_parameters *p) {
+    return p->keyreq || p->key || p->keyrest!=RB_NO_INDEX || p->nokey;
+}
+_Static_assert(sizeof(rb_site)==16 && sizeof(rb_class_site)==16,"metadata record width");
+typedef struct rb_native_entry { rb_native_function function; void *context; } rb_native_entry;
+#include "rb_core.h"
+#include "rb_prelude.h"
+_Static_assert((unsigned)B_MISSING_DRIVER < (unsigned)B_CORE_FIRST,"basic builtin ID range");
+_Static_assert((unsigned)B_CORE_LAST <= (unsigned)B_NATIVE, "builtin ID ranges");
+enum { RB_H_ENSURE = 1u, RB_H_RESCUE = 2u, RB_H_LOOP = 4u };
+enum { RB_REGION_BODY, RB_REGION_MATCH, RB_REGION_RESCUE, RB_REGION_ELSE, RB_REGION_ENSURE };
+/* LOOP_CONTROL: {op,value_register,handler,loop_transfer_kind}; redo uses a=0.
+ * Loop transfers and retry carry the region index in origin_pc. Method-body
+ * returns keep their real logical PC; only their private kind distinguishes
+ * them from Proc/lambda/eval returns while in the originating invocation. */
+
+/* Branches carry absolute word PCs: {op,condition_register,word_pc,0}.
+ * OP_JUMP ignores its condition operand. Truth tests never dispatch methods. */
+
+void *rb_mem(rb_state *s, void *old, size_t before, size_t after);
+rb_header *rb_object_new(rb_state *s, uint8_t type, size_t bytes, unsigned klass);
+void rb_object_free(rb_state *s, rb_header *h);
+void rb_gc_poll(rb_state *s);
+void rb_stack_trim(rb_state *s, rb_fiber *fiber);
+rb_status rb_fail(rb_state *s, unsigned error, const char *message);
+/* Zero-origin exits. The VM's instruction transfers retain their logical PC. */
+rb_step rb_builtin_return(rb_state *s, rb_value value);
+rb_step rb_builtin_fail(rb_state *s, rb_status status);
+rb_step rb_builtin_error(rb_state *s, unsigned klass, const char *message);
+rb_value rb_string_new(rb_state *s, const char *bytes, size_t size);
+rb_value rb_intern(rb_state *s, const char *bytes, size_t size);
+rb_table *rb_table_new(rb_state *s, unsigned storage);
+rb_status rb_pairs_reserve(rb_state *s, rb_table *table, uint32_t need);
+rb_value rb_table_get(rb_table *t, rb_value key);
+rb_status rb_table_set(rb_state *s, rb_table *t, rb_value key, rb_value value);
+rb_class *rb_class_of(rb_state *s, rb_value value);
+rb_class *rb_lookup_class(rb_state *s, rb_value receiver);
+rb_method *rb_lookup(rb_class *klass, rb_value selector);
+rb_ancestor *rb_ancestor_next(rb_ancestor *origin);
+rb_ancestor *rb_own_origin(rb_class *klass);
+rb_method *rb_lookup_chain(rb_ancestor **origin, rb_value selector);
+rb_method *rb_method_body(rb_method *method, rb_ancestor **origin);
+rb_method *rb_call_lookup(rb_state *s, rb_class *klass, const rb_request *request,
+                         rb_method **entry, rb_ancestor **origin);
+void rb_call_cache_clear(rb_state *s);
+enum { RB_CACHE_HIT, RB_CACHE_MISS, RB_CACHE_BYPASS, RB_CACHE_COLLISION,
+       RB_CACHE_INVALIDATE, RB_CACHE_CLEAR, RB_CACHE_WRAP, RB_FAST_HIT, RB_FAST_MISS, RB_CACHE_EVENTS };
+#ifndef RB_FAST_FIXNUM
+#define RB_FAST_FIXNUM 1
+#endif
+_Static_assert(RB_FAST_FIXNUM==0 || RB_FAST_FIXNUM==1,"Fixnum invocation candidate switch");
+#ifdef RB_MEASURE_LOOKUP
+void rb_measure_lookup(rb_state *s, unsigned event);
+#define RB_CACHE_EVENT(s,event) rb_measure_lookup(s,event)
+#else
+#define RB_CACHE_EVENT(s,event) ((void)0)
+#endif
+rb_status rb_method_mutate(rb_state *s, rb_class *owner, rb_value name, rb_value old, unsigned id);
+rb_step rb_private_request(rb_state *s, rb_value receiver, rb_value selector, uint32_t args, uint32_t argc, uint32_t destination);
+rb_step rb_hash_callback(rb_state *s, rb_index frame, rb_value receiver, const char *name, rb_value argument, unsigned argc, unsigned stage);
+rb_value rb_method_hook_name(rb_state *s, rb_class *owner, unsigned mutation);
+rb_step rb_method_hook_call(rb_state *s, rb_class *owner, rb_value hook, uint32_t arg, uint32_t destination);
+rb_step rb_dispatch_step(rb_state *s, rb_index frame, unsigned id);
+rb_status rb_dispatch_init(rb_state *s);
+rb_status rb_class_prepare(rb_state *s, rb_class *klass);
+rb_status rb_singleton_class(rb_state *s, rb_value value, rb_class **out);
+int rb_class_has(rb_class *klass, rb_class *module);
+rb_status rb_objects_init(rb_state *s);
+rb_step rb_object_step(rb_state *s, rb_index frame, unsigned id);
+void rb_lookup_changed(rb_state *s);
+rb_status rb_define(rb_state *s, rb_class *klass, rb_value name, rb_code *code, unsigned builtin);
+enum rb_boot_group { RB_BOOT_EARLY, RB_BOOT_OBJECTS, RB_BOOT_DISPATCH, RB_BOOT_CORE, RB_BOOT_KEYS, RB_BOOT_HASH, RB_BOOT_ENUM };
+rb_status rb_install_methods(rb_state *s, enum rb_boot_group group);
+rb_status rb_constants_init(rb_state *s);
+/* Bootstrap only: text must have static storage duration. */
+rb_status rb_boot_constant(rb_state *s, unsigned id, const char *text, size_t length);
+rb_status rb_push_code(rb_state *s, rb_code *code, rb_env *outer, rb_binding *binding,
+                       rb_value self, rb_target home, uint32_t argc, uint32_t args,
+                       uint32_t destination);
+rb_status rb_start_call(rb_state *s);
+rb_status rb_push_proc(rb_state *s, rb_proc *proc, uint32_t argc, uint32_t args, uint32_t destination);
+rb_status rb_push_proc_blockarg(rb_state *s, rb_proc *proc, uint32_t args, uint32_t destination);
+rb_status rb_push_code_keywords(rb_state *s, rb_code *code, rb_value self, uint32_t argc,
+    uint32_t args, uint32_t destination, rb_value keywords);
+rb_status rb_push_proc_keywords(rb_state *s, rb_proc *proc, uint32_t argc, uint32_t args,
+    uint32_t destination, rb_value keywords);
+uint32_t rb_keyword_count(rb_value keywords);
+rb_status rb_keyword_bind(rb_state *s, uint32_t frame, const rb_parameters *params);
+rb_status rb_parameters_read(rb_state *s, rb_code *code, rb_parameters *out);
+uint32_t rb_decompose_header(const rb_code *code); /* checked body PC, or zero */
+static inline uint32_t rb_local_index(const rb_code *c,rb_value name,uint32_t start) {
+    while (start<c->local_count && c->local_names[start]!=name) ++start;
+    return start;
+}
+rb_parameter rb_parameter_at(rb_code *code, uint32_t index);
+void rb_block_parameter(rb_state *s, uint32_t frame, rb_value block);
+/* push_code alone passes its validated summary for this frame's unchanged code.
+ * Scalars survive reserve/allocation; preparation has no Ruby callbacks or poll. */
+rb_status rb_assign_arguments(rb_state *s, uint32_t frame, uint32_t args, uint32_t argc,
+                              const rb_parameters *params);
+rb_status rb_argument_window(rb_state *s, uint32_t frame, rb_value array, uint32_t *base, uint32_t *argc);
+rb_step rb_argument_step(rb_state *s, uint32_t frame, unsigned op, uint32_t a, uint32_t b, uint32_t c);
+rb_status rb_proc_arity(rb_state *s, rb_proc *proc, int64_t *out);
+rb_step rb_proc_step(rb_state *s, uint32_t frame, unsigned id);
+rb_status rb_fibers_init(rb_state *s);
+rb_step rb_fiber_builtin(rb_state *s, rb_index frame, unsigned builtin);
+rb_value rb_fiber_new(rb_state *s, rb_value entry);
+rb_step rb_fiber_yield_values(rb_state *s, uint32_t base, uint32_t argc, uint32_t slot, int array);
+/* Called with the exhausted child current; resumes its resumer and returns
+ * DISPATCH or TRANSFER. Value is rooted by the caller until the handoff. */
+rb_step rb_fiber_complete(rb_state *s, rb_value value, rb_status status);
+rb_status rb_run(rb_state *s, uint32_t boundary, rb_value *out);
+rb_status rb_bind_value(rb_state *s, uint32_t frame, rb_value *out);
+rb_status rb_capture_environment(rb_state *s, uint32_t frame);
+rb_value rb_integer_add(rb_state *s, rb_value left, rb_value right, int subtract);
+rb_value rb_integer_literal(rb_state *s, uint64_t magnitude, int negative);
+enum { N_ADD, N_SUB, N_MUL, N_QUO, N_DIV, N_MOD, N_MODULO, N_DIVMOD, N_REMAINDER };
+/* Numeric scratch results at base+argc+2/+3; partial limbs stay rooted there. */
+rb_status rb_integer_calculate(rb_state *s, rb_index frame, unsigned op, int *done);
+rb_value rb_float_new(rb_state *s, uint64_t bits);
+int rb_float_bits(rb_value value, uint64_t *bits);
+int rb_number_double(rb_value value, double *out);
+rb_value rb_float_integer(rb_state *s, uint64_t bits);
+int rb_decimal_bits(const char *text, size_t length, uint64_t *bits);
+uint64_t rb_float_floor_bits(uint64_t bits);
+uint64_t rb_float_remainder_bits(uint64_t left, uint64_t right);
+rb_status rb_compile_text(rb_state *s, rb_value source, rb_binding *binding, rb_code **out);
+
+static inline rb_header *rb_header_of(rb_value v) { return (rb_header *)rb_heap_get(v); }
+static inline int rb_type(rb_value v, unsigned type) {
+    return rb_is_heap(v) && rb_header_of(v)->type == type;
+}
+static inline void rb_publish(rb_state *s, rb_header *h) {
+    if (rb_gc_marking(s) && h) rb_gc_shade(s, h);
+}
+static inline void rb_request_clear(rb_state *s) {
+    rb_request *q=&s->current->request;
+    q->receiver=q->selector=q->block=RB_NIL; q->keywords=RB_UNDEF;
+    q->argc=0; q->lookup_origin=NULL;
+}
+#endif

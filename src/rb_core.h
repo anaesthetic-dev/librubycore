@@ -1,0 +1,44 @@
+#ifndef RB_CORE_H
+#define RB_CORE_H
+enum { B_CORE_FIRST = 64, B_IDENTITY = B_CORE_FIRST, B_NOT_EQUAL,
+       B_INTEGER_EQUAL, B_LESS, B_LESS_EQUAL, B_GREATER, B_GREATER_EQUAL,
+       B_STRING_ADD, B_STRING_EQUAL, B_BYTESIZE, B_STRING_EMPTY,
+       B_ARRAY_PUSH, B_ARRAY_APPEND, B_ARRAY_POP, B_ARRAY_AT, B_ARRAY_SIZE, B_ARRAY_EMPTY, B_ARRAY_EQUAL,
+       B_CASE_EQUAL, B_FROZEN,
+       B_KEY_FIRST, B_HASH_IDENTITY = B_KEY_FIRST, B_HASH_INTEGER, B_HASH_STRING, B_HASH_FLOAT, B_HASH_ARRAY, B_HASH_CONTENT,
+       B_EQL_INTEGER, B_EQL_STRING, B_EQL_FLOAT, B_EQL_ARRAY, B_EQL_HASH, B_EQUAL_HASH, B_KEY_LAST,
+       B_HASH_FIRST = B_KEY_LAST, B_HASH_INIT = B_HASH_FIRST, B_HASH_GET, B_HASH_SET, B_HASH_DELETE,
+       B_HASH_KEY, B_HASH_SIZE, B_HASH_EMPTY, B_HASH_KEYS, B_HASH_VALUES, B_HASH_CLEAR,
+          B_HASH_DEFAULT, B_HASH_DEFAULT_PROC, B_HASH_EACH, B_HASH_EACH_KEY, B_HASH_EACH_VALUE,
+          B_HASH_REHASH, B_HASH_IDENTITY_MODE, B_HASH_IDENTITY_P, B_HASH_PROBE,
+            B_HASH_DEFAULT_SET, B_HASH_DEFAULT_PROC_SET, B_HASH_FETCH, B_KEY_ERROR_RECEIVER, B_KEY_ERROR_KEY, B_HASH_MERGE, B_HASH_TO_A, B_HASH_LAST,
+        B_NUMBER_FIRST = B_HASH_LAST, B_FLOAT_ADD = B_NUMBER_FIRST, B_FLOAT_SUB, B_FLOAT_MUL, B_FLOAT_DIV,
+        B_COERCE, B_TO_FLOAT, B_TO_INTEGER, B_FLOAT_NEG, B_UNARY_PLUS, B_FLOAT_ABS,
+        B_FLOAT_ZERO, B_FLOAT_NAN, B_FLOAT_FINITE, B_FLOAT_INFINITE, B_FLOAT_POSITIVE, B_FLOAT_NEGATIVE,
+          B_INTEGER_MUL, B_INTEGER_DIVIDE, B_DIV, B_MOD, B_MODULO, B_DIVMOD, B_REMAINDER,
+          B_NUMBER_LAST,
+         B_ENUM_FIRST = B_NUMBER_LAST, B_TO_ENUM = B_ENUM_FIRST, B_ENUM_EACH, B_ENUM_NEXT, B_ENUM_NEXT_VALUES,
+         B_ENUM_PEEK, B_ENUM_PEEK_VALUES, B_ENUM_FEED, B_ENUM_REWIND, B_ENUM_SIZE, B_STOP_RESULT,
+            B_ENUM_LAST, B_ARRAY_STORE = B_ENUM_LAST, B_NIL_TO_A, B_CHECK_SPLAT, B_CORE_LAST };
+enum { RB_INDEX_PROBE, RB_INDEX_RESPONDED, RB_INDEX_CLAIMED, RB_INDEX_RESULT,
+       RB_INDEX_SPECULATIVE, RB_STORE_FILL };
+rb_step rb_core_step(rb_state *s, rb_index frame, unsigned id);
+rb_step rb_key_step(rb_state *s, rb_index frame, unsigned id);
+uint64_t rb_hash_integer_code(rb_value value);
+uint64_t rb_hash_symbol_code(rb_value value);
+rb_status rb_hash_init(rb_state *s);
+rb_value rb_hash_new(rb_state *s);
+rb_value rb_hash_copy(rb_state *s, rb_value value);
+rb_status rb_hash_symbol_set(rb_state *s, rb_hash *hash, rb_value key, rb_value value);
+void rb_hash_symbol_delete(rb_hash *hash, rb_value key);
+rb_step rb_hash_step(rb_state *s, rb_index frame, unsigned id);
+rb_status rb_enumerators_init(rb_state *s);
+rb_step rb_enumerator_step(rb_state *s, rb_index frame, unsigned id);
+rb_value rb_enumerator_new(rb_state *s, rb_value receiver, rb_value method, rb_value arguments, rb_value size_proc, unsigned flags);
+rb_step rb_enumerator_drive(rb_state *s, rb_index frame);
+void rb_enumerator_complete(rb_state *s, rb_fiber *producer, rb_value result, rb_status status);
+void rb_enumerator_resumed(rb_fiber *producer);
+enum { RB_ENUM_ARRAY_SIZE = 1u, RB_ENUM_HAVE = 2u, RB_ENUM_FEED = 4u, RB_ENUM_DONE = 8u,
+       RB_ENUM_HASH_SIZE = 16u, RB_ENUM_KEYWORDS = 32u,
+       RB_ENUM_SIZE_MASK = RB_ENUM_ARRAY_SIZE | RB_ENUM_HASH_SIZE | RB_ENUM_KEYWORDS };
+#endif

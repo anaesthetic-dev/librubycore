@@ -1,0 +1,145 @@
+/* Included after the lookup helpers; also replayed by the instrumented probe. */
+static rb_status guard_counter(rb_handle_scope *scope, rb_handle self, uint32_t argc,
+                               const rb_handle *args, rb_handle *out, void *context) {
+    unsigned *count=context; int64_t increment; (void)self;
+    CHECK(argc==1 && rb_get_integer(scope,args[0],&increment)==RB_OK);
+    if (increment) ++*count;
+    return rb_handle_push(scope,rb_fixnum(*count),out);
+}
+static void guard_semantics(void) {
+    static const char *const cases[]={
+#define GUARD_CASE(source) source,
+#include "guard_cases.inc"
+#undef GUARD_CASE
+    };
+    unsigned stress; size_t i;
+    for (stress=0;stress<2;++stress) for (i=0;i<sizeof(cases)/sizeof(*cases);++i) {
+        lookup_tracker t={0}; rb_handle_scope scope; rb_state *s=lookup_open(&t,&scope); unsigned count=0;
+        if (!stress) s->flags &= ~RB_STRESS;
+        CHECK(rb_define(s,(rb_class *)rb_header_of(s->core[RB_CORE_OBJECT]),rb_intern(s,"gc",2),NULL,B_GC)==RB_OK);
+        CHECK(rb_define_native(s,"guard_counter",guard_counter,&count)==RB_OK);
+        CHECK(lookup_value(&scope,lookup_eval(&scope,cases[i],NULL))==RB_TRUE);
+        lookup_collect(s,&t); lookup_close(&t,&scope);
+    }
+    printf("guard warmed semantic replay: %zu cases, production/stress passed\n",sizeof(cases)/sizeof(*cases));
+}
+static void guard_weak_ownership(void) {
+    lookup_tracker t={0}; rb_handle_scope scope,temporary; rb_handle object;
+    rb_state *s=lookup_open(&t,&scope); rb_request q={0}; rb_class *klass;
+    rb_method *entry,*body; rb_ancestor *origin; rb_value selector; uint32_t index,generation;
+    size_t calls; unsigned i;
+    s->flags &= ~RB_STRESS;
+    CHECK(rb_scope_open(s,&temporary)==RB_OK);
+    object=lookup_eval(&temporary,"o=Object.new; def o.guard_weak_only(); 7; end; o",NULL);
+    q.receiver=lookup_value(&temporary,object); selector=rb_intern(s,"guard_weak_only",15);
+    q.selector=selector; klass=rb_class_of(s,q.receiver);
+    index=rb_symbol_index(selector); generation=rb_symbol_generation(selector);
+    lookup_collect(s,&t);
+    calls=t.calls; t.fail_at=calls+1;
+    for (i=0;i<1024;++i) {
+        body=rb_call_lookup(s,klass,&q,&entry,&origin);
+        CHECK(body && body==entry && origin && body->owner==klass);
+    }
+    CHECK(t.calls==calls);
+    /* Reuse epoch one deliberately: a cache filled at one must be gone before
+     * wrap publishes one again, even if the allocator is denying all growth. */
+    rb_call_cache_clear(s); s->lookup_epoch=1;
+    CHECK(rb_call_lookup(s,klass,&q,&entry,&origin));
+    s->lookup_epoch=UINT64_MAX; rb_lookup_changed(s); CHECK(s->lookup_epoch==1);
+#if RB_CALL_CACHE_SIZE
+    for (i=0;i<RB_CALL_CACHE_SIZE;++i) CHECK(!s->call_cache[i].epoch);
+#endif
+    CHECK(rb_call_lookup(s,klass,&q,&entry,&origin));
+    s->gc.debt=4096;
+    while (s->gc.phase!=RB_GC_SWEEP) rb_gc_step(s,1);
+    do {
+        CHECK(rb_call_lookup(s,klass,&q,&entry,&origin));
+#if RB_CALL_CACHE_SIZE
+        for (i=0;i<RB_CALL_CACHE_SIZE;++i) CHECK(!s->call_cache[i].epoch);
+#endif
+        rb_gc_step(s,1);
+    } while (s->gc.phase!=RB_GC_IDLE);
+    CHECK(rb_call_lookup(s,klass,&q,&entry,&origin));
+    CHECK(rb_scope_close(&temporary)==RB_OK);
+    lookup_collect(s,&t); CHECK(t.calls==calls);
+    CHECK(!s->symbols[index].name || s->symbols[index].generation!=generation);
+    t.fail_at=0; lookup_close(&t,&scope);
+    puts("guard weak ownership, sweep bypass, allocation-free wrap and release: passed");
+}
+static void guard_failures(void) {
+    static const char source[]=
+        "class GuardFault; def v(x,k:); yield(x+k); end; def read(x,k:,&b); v(x,k:k,&b); end; end; "
+        "c=GuardFault.new; [1,2,3].each {c.read(2,k:3){|v|v}}; "
+        "class GuardFault; alias old v; undef v; def method_missing(n,x,k:); yield(x+k+1); end; end; "
+        "c.read(2,k:3){|v|v}";
+    size_t total,i;
+    {
+        lookup_tracker t={0}; rb_handle_scope scope; rb_state *s=lookup_open(&t,&scope);
+        rb_code *code=lookup_compile(&scope,source); rb_value result;
+        s->flags &= ~RB_STRESS; lookup_collect(s,&t); total=t.calls;
+        CHECK(lookup_execute(s,code,&result)==RB_OK && result==rb_fixnum(6));
+        total=t.calls-total; lookup_close(&t,&scope);
+    }
+    for (i=1;i<=total;++i) {
+        lookup_tracker t={0}; rb_handle_scope scope; rb_state *s=lookup_open(&t,&scope);
+        rb_code *code=lookup_compile(&scope,source); rb_value result; uint32_t roots=s->root_count;
+        s->flags &= ~RB_STRESS; lookup_collect(s,&t); t.fail_at=t.calls+i;
+        CHECK(lookup_execute(s,code,&result)==RB_OOM); t.fail_at=0;
+        CHECK(s->root_count==roots && !s->current->frame_count && !s->current->cont_count && !s->current->value_count);
+        lookup_collect(s,&t);
+        lookup_number(&scope,"class GuardFault; def v(x,k:); yield(x+k+2); end; def read(x,k:,&b); v(x,k:k,&b); end; end; GuardFault.new.read(2,k:3){|v|v}",NULL,7);
+        lookup_close(&t,&scope);
+    }
+    printf("guard warmed allocation-failure sweep: %zu points passed\n",total);
+}
+static void guard_lookup_keys(void) {
+    lookup_tracker t={0}; rb_handle_scope scope; rb_state *s=lookup_open(&t,&scope);
+    rb_request q={0}; rb_class *klass; rb_method *entry,*body; rb_ancestor *origin;
+    rb_code *code; rb_target home={0,0}; rb_value result; rb_cref *crefs[2]; rb_handle keep;
+    unsigned context,i,j; static const char *const names[]={"present","barrier","not_defined"};
+    s->flags &= ~RB_STRESS;
+    lookup_eval(&scope,"class GuardBase; def present(); 7; end; def barrier(); 9; end; end; class GuardKey<GuardBase; undef barrier; end",NULL);
+    klass=lookup_class(s,"GuardKey"); code=lookup_compile(&scope,"7");
+    for (i=0;i<2;++i) {
+        crefs[i]=(rb_cref *)rb_object_new(s,RB_T_CREF,sizeof(rb_cref),RB_CORE_COUNT); CHECK(crefs[i]);
+        crefs[i]->refinements=RB_NIL;
+        CHECK(rb_handle_push(&scope,rb_heap_value(crefs[i]),&keep)==RB_OK);
+    }
+    lookup_collect(s,&t);
+    CHECK(rb_push_code(s,code,NULL,NULL,s->core[RB_CORE_TOP_SELF],home,0,0,RB_NO_INDEX)==RB_OK);
+    for (context=0;context<2;++context) {
+        rb_gc_link(s,&s->current->h,&crefs[context]->h); s->current->frames[0].cref=crefs[context];
+        for (j=0;j<3;++j) {
+            q.selector=rb_intern(s,names[j],strlen(names[j])); CHECK(q.selector!=RB_UNDEF);
+            for (i=0;i<8;++i) {
+                q.call_flags=i;
+                body=rb_call_lookup(s,klass,&q,&entry,&origin);
+                CHECK(j ? !body : body && entry==body);
+                CHECK(j==2 ? !origin : origin!=NULL);
+                CHECK(rb_call_lookup(s,klass,&q,&entry,&origin)==body);
+#if RB_CALL_CACHE_SIZE
+                {
+                    unsigned k,found=0;
+                    for (k=0;k<RB_CALL_CACHE_SIZE;++k) {
+                        rb_call_cache *c=&s->call_cache[k];
+                        if (c->epoch==s->lookup_epoch && c->klass==klass && c->selector==q.selector &&
+                            c->call_flags==i && c->cref==crefs[context]) {
+                            CHECK(c->kind==(unsigned)(j==0 ? RB_LOOKUP_FOUND : j==1 ? RB_LOOKUP_UNDEF : RB_LOOKUP_ABSENT)); ++found;
+                        }
+                    }
+                    CHECK(found==1);
+                }
+#endif
+            }
+        }
+    }
+    q.selector=rb_intern(s,"barrier",7); q.call_flags=RB_CALL_SUPER;
+    q.lookup_origin=rb_own_origin(klass);
+    CHECK(rb_call_lookup(s,klass,&q,&entry,&origin));
+    q.lookup_origin=rb_own_origin(klass->superclass);
+    CHECK(!rb_call_lookup(s,klass,&q,&entry,&origin) && !origin);
+    CHECK(rb_run(s,0,&result)==RB_OK && result==rb_fixnum(7));
+    lookup_close(&t,&scope);
+    puts("guard call-form/lexical/super keys and absent/undef distinction: passed");
+}
+static void guard_tests(void) { guard_semantics(); guard_lookup_keys(); guard_weak_ownership(); guard_failures(); }

@@ -1,0 +1,132 @@
+#include "../src/rb_internal.h"
+#include <stdio.h>
+#include <inttypes.h>
+
+#define GB(c) do { if (!(c)) { fprintf(stderr,"%s:%d: %s\n",__FILE__,__LINE__,#c); exit(1); } } while (0)
+#include "../tools/test_align.h"
+typedef union gb_header { rb_test_alignment alignment; size_t bytes; } gb_header;
+typedef struct gb_tracker { size_t bytes, positive, frees, moves; int collecting; } gb_tracker;
+static void *gb_allocate(void *context, void *old, size_t before, size_t after) {
+    gb_tracker *t = context; gb_header *a = old ? (gb_header *)old-1 : NULL, *b;
+    GB(a ? a->bytes == before : !before);
+    if (!after) {
+        if (a) { t->bytes -= before; ++t->frees; memset(old,0xa5,before); free(a); }
+        return NULL;
+    }
+    GB(!t->collecting); ++t->positive; b = malloc(sizeof(*b)+after); GB(b);
+    b->bytes = after; memset(b+1,0xcd,after);
+    if (a) { memcpy(b+1,old,before<after ? before : after); free(a); ++t->moves; }
+    t->bytes = t->bytes-before+after; return b+1;
+}
+static uint64_t gb_sum(const rb_gc_metrics *m) {
+    return m->roots+m->edges+m->sweep+m->recovery+m->transitions;
+}
+static void gb_step(rb_state *s, gb_tracker *t, unsigned budget) {
+    uint64_t units = s->gc.metrics.units; size_t positive = t->positive;
+    t->collecting = 1; rb_gc_step(s,budget); t->collecting = 0;
+    GB(s->gc.metrics.last_step <= budget && s->gc.metrics.units-units == s->gc.metrics.last_step);
+    GB(s->gc.metrics.units == gb_sum(&s->gc.metrics));
+    GB(t->positive == positive && t->bytes == s->gc.allocated_bytes);
+}
+static void gb_finish(rb_state *s, gb_tracker *t) {
+    unsigned i = 0;
+    while (s->gc.phase != RB_GC_IDLE) {
+        GB(++i < 1000000); gb_step(s,t,i%3 == 0 ? 8 : i%3);
+    }
+    GB(!s->gc.active && !s->gc.gray && !s->gc.unswept && !s->gc.recovery);
+}
+static rb_handle gb_root(rb_handle_scope *scope, rb_value value) {
+    rb_handle out; GB(rb_handle_push(scope,value,&out) == RB_OK); return out;
+}
+static rb_header *gb_object(rb_state *s) {
+    rb_header *h = rb_object_new(s,RB_T_OBJECT,sizeof(*h),RB_CORE_OBJECT); GB(h); return h;
+}
+static int gb_alive(rb_state *s, uintptr_t address) {
+    rb_header *h;
+    for (h=s->gc.objects; h; h=h->alloc_next) if ((uintptr_t)h == address) return 1;
+    return 0;
+}
+static void gb_production(void) {
+    gb_tracker t={0}; rb_config config={gb_allocate,&t,8u*1024u*1024u}; rb_state *s;
+    rb_handle_scope scope; rb_array *ring; rb_handle keep; uint64_t cycles; unsigned i,j;
+    size_t baseline,peak=0; uint64_t longest=0,since=0; char bytes[4096];
+    memset(bytes,'g',sizeof(bytes)); GB(rb_open(&config,&s)==RB_OK); GB(rb_scope_open(s,&scope)==RB_OK);
+    ring=(rb_array *)rb_object_new(s,RB_T_ARRAY,sizeof(*ring),RB_CORE_ARRAY); GB(ring);
+    keep=gb_root(&scope,rb_heap_value(ring)); (void)keep;
+    ring->items=rb_mem(s,NULL,0,512*sizeof(*ring->items)); GB(ring->items);
+    ring->capacity=ring->length=512; for (j=0;j<512;++j) ring->items[j]=RB_NIL;
+    rb_collect(s); baseline=t.bytes; cycles=s->collections; memset(&s->gc.metrics,0,sizeof(s->gc.metrics));
+    for (i=0;i<65536;++i) {
+        rb_value v=rb_string_new(s,bytes,i%32 ? 32 : sizeof(bytes)); GB(v!=RB_UNDEF);
+        rb_gc_store(s,&ring->h,&ring->items[i%512],v);
+        t.collecting=1; rb_gc_poll(s); t.collecting=0;
+        GB(s->gc.metrics.last_step<=256 && t.bytes==s->gc.allocated_bytes);
+        if (t.bytes>peak) peak=t.bytes;
+        ++since;
+        if (s->collections!=cycles) { if (since>longest) longest=since; since=0; cycles=s->collections; }
+        GB(since<4096 && t.bytes<baseline+2u*1024u*1024u);
+        if (i%4096==4095) for (j=0;j<512;++j) {
+            rb_string *text=(rb_string *)rb_header_of(ring->items[j]);
+            GB(text->h.type==RB_T_STRING && text->length && text->bytes[0]=='g');
+        }
+    }
+    GB(s->collections>16 && s->gc.metrics.max_step<=256);
+    printf("Production GC: 65536 sustained replacements, peak=%zu baseline=%zu cycles=%" PRIu64
+        " longest_poll_gap=%" PRIu64 " max_step=%u: passed\n",peak,baseline,s->collections,longest,s->gc.metrics.max_step);
+    for (j=0;j<512;++j) rb_gc_store(s,&ring->h,&ring->items[j],RB_NIL);
+    rb_collect(s); rb_collect(s); GB(t.bytes==baseline);
+    GB(rb_scope_close(&scope)==RB_OK); rb_close(s); GB(!t.bytes);
+}
+void rb_test_gc_budget(void) {
+    gb_tracker t = {0}; rb_config config = {gb_allocate,&t,32u*1024u*1024u};
+    rb_state *s; rb_handle_scope scope, inner;
+    rb_array *a; rb_handle keep; rb_header *children[4]; uintptr_t dead;
+    rb_value symbol; uint32_t symbol_index; unsigned i; size_t freed;
+    GB(rb_open(&config,&s) == RB_OK); GB(rb_scope_open(s,&scope) == RB_OK);
+    /* This fixture bounds its explicit 0/1/2/8-unit steps, after prelude boot. */
+    memset(&s->gc.metrics,0,sizeof(s->gc.metrics));
+    a = (rb_array *)rb_object_new(s,RB_T_ARRAY,sizeof(*a),RB_CORE_ARRAY); GB(a);
+    keep = gb_root(&scope,rb_heap_value(a)); (void)keep;
+    a->items = rb_mem(s,NULL,0,2048*sizeof(rb_value)); GB(a->items);
+    for (i=0;i<2048;++i) a->items[i] = RB_NIL;
+    a->length = 1024; a->capacity = 2048;
+    for (i=0;i<1024;++i) rb_gc_store(s,&a->h,&a->items[i],rb_heap_value(gb_object(s)));
+    for (i=0;i<4;++i) children[i] = gb_object(s);
+    dead = (uintptr_t)gb_object(s);
+    symbol = rb_intern(s,"gc_budget_unrooted",18); GB(symbol != RB_UNDEF);
+    symbol_index = rb_symbol_index(symbol);
+    s->gc.debt = 4096;
+    { uint8_t epoch = s->gc.epoch; gb_step(s,&t,0); GB(s->gc.phase == RB_GC_IDLE && s->gc.epoch == epoch); }
+    gb_step(s,&t,1); i=0;
+    while (s->gc.active != &a->h || s->gc.scan_cursor < 256) {
+        GB(++i<100000 && rb_gc_marking(s)); gb_step(s,&t,1);
+    }
+    /* Move a white child behind the cursor and require explicit recovery. */
+    a->items[0] = rb_heap_value(children[0]); rb_gc_rescan(s,&a->h); GB(s->gc.overflow);
+    rb_gc_store(s,&a->h,&a->items[1],rb_heap_value(children[1]));
+    GB(rb_scope_open(s,&inner) == RB_OK);
+    for (i=0;i<200;++i) (void)gb_root(&inner,rb_heap_value(children[2]));
+    gb_step(s,&t,2); GB(s->gc.recovery);
+    GB(rb_scope_close(&inner) == RB_OK);
+    rb_gc_store(s,&a->h,&a->items[2],rb_heap_value(children[2]));
+    /* Live storage growth and a fresh black object while marking is active. */
+    rb_gc_store(s,&a->h,&a->items[1024],rb_heap_value(children[3]));
+    rb_gc_store(s,&a->h,&a->items[1025],rb_heap_value(gb_object(s))); a->length = 1026;
+    gb_finish(s,&t);
+    for (i=0;i<4;++i) GB(gb_alive(s,(uintptr_t)children[i]));
+    GB(!gb_alive(s,dead)); GB(!s->symbols[symbol_index].name);
+    GB(s->gc.metrics.recovery && s->gc.metrics.roots && s->gc.metrics.edges && s->gc.metrics.sweep);
+    GB(s->gc.metrics.max_step <= 8 && t.moves > 0);
+    freed = t.frees; GB(rb_scope_close(&scope) == RB_OK);
+    s->gc.debt = 4096; gb_step(s,&t,2); gb_finish(s,&t); GB(t.frees > freed+1000);
+    printf("GC budget: 0/1/2/8-unit steps, recovery/root mutation, zero-allocation progress; units=%" PRIu64
+           " roots=%" PRIu64 " edges=%" PRIu64 " sweep=%" PRIu64 " recovery=%" PRIu64 " max=%u: passed\n",
+           s->gc.metrics.units,s->gc.metrics.roots,s->gc.metrics.edges,s->gc.metrics.sweep,
+           s->gc.metrics.recovery,s->gc.metrics.max_step);
+    /* Diagnostic counters saturate; they never govern collector progress. */
+    s->gc.metrics.steps = s->gc.metrics.units = s->gc.metrics.roots = UINT64_MAX;
+    s->gc.debt = 4096; t.collecting=1; rb_gc_step(s,1); t.collecting=0;
+    GB(s->gc.metrics.steps == UINT64_MAX && s->gc.metrics.units == UINT64_MAX && s->gc.metrics.roots == UINT64_MAX);
+    rb_close(s); GB(!t.bytes);
+    gb_production();
+}

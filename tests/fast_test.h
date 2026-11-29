@@ -1,0 +1,92 @@
+static rb_status fast_replace(rb_handle_scope *scope, rb_handle self, uint32_t argc,
+                              const rb_handle *args, rb_handle *out, void *context) {
+    unsigned *calls=context; rb_state *s=scope->state; const char *source="class Integer; def +(x); 31; end; end; 2";
+    (void)self; (void)args; CHECK(argc==0); ++*calls;
+    CHECK(rb_stack_reserve(s,s->current->value_capacity+1,s->current->frame_capacity+1,s->current->cont_capacity+1)==RB_OK);
+    rb_collect(s); return rb_eval(scope,source,strlen(source),NULL,out);
+}
+static void fast_semantics(void) {
+    static const char *const cases[]={
+#define FAST_CASE(source) source,
+#include "fast_cases.inc"
+#undef FAST_CASE
+    };
+    size_t i; unsigned stress;
+    for (stress=0;stress<2;++stress) for (i=0;i<sizeof(cases)/sizeof(*cases);++i) {
+        lookup_tracker t={0}; rb_handle_scope scope; rb_state *s=lookup_open(&t,&scope); unsigned count=0,reentries=0;
+        if (!stress) s->flags &= ~RB_STRESS;
+        CHECK(rb_define(s,(rb_class *)rb_header_of(s->core[RB_CORE_OBJECT]),rb_intern(s,"gc",2),NULL,B_GC)==RB_OK);
+        CHECK(rb_define_native(s,"guard_counter",guard_counter,&count)==RB_OK);
+        CHECK(rb_define_native(s,"fast_replace",fast_replace,&reentries)==RB_OK);
+        CHECK(lookup_value(&scope,lookup_eval(&scope,cases[i],NULL))==RB_TRUE);
+        CHECK(reentries==(unsigned)(i+1==sizeof(cases)/sizeof(*cases)));
+        lookup_collect(s,&t); lookup_close(&t,&scope);
+    }
+    puts("fast Fixnum: 20 mutation/coercion/keyword/block/native/suspended cases, production/stress passed");
+}
+static void fast_boundaries(void) {
+    static const int64_t values[]={RB_FIX_MIN,RB_FIX_MIN+1,-2147483648LL,-1,0,1,2147483647, RB_FIX_MAX-1,RB_FIX_MAX};
+    static const char *const operators[]={"+","-","==","<","<=",">",">="};
+    lookup_tracker t={0}; rb_handle_scope scope; rb_state *s=lookup_open(&t,&scope);
+    rb_code *code=lookup_compile(&scope,"7"); rb_target home={0,0}; rb_value result; rb_value selectors[7];
+    size_t a,b,op,hits=0,overflow=0; uint64_t serial; uint32_t destination; rb_handle keep;
+    s->flags &= ~RB_STRESS;
+    for (op=0;op<7;++op) { selectors[op]=rb_intern(s,operators[op],strlen(operators[op])); CHECK(selectors[op]!=RB_UNDEF); }
+    CHECK(rb_push_code(s,code,NULL,NULL,s->core[RB_CORE_TOP_SELF],home,0,0,RB_NO_INDEX)==RB_OK);
+    CHECK(rb_stack_reserve(s,32,8,8)==RB_OK); destination=s->current->frames[0].base;
+    for (op=0;op<7;++op) for (a=0;a<9;++a) for (b=0;b<9;++b) {
+        rb_request *q=&s->current->request; int64_t x=values[a],y=values[b],z=0,n; size_t calls=t.calls;
+        int fits;
+        if (op<2) z=op==0 ? x+y : x-y;
+        fits=op>=2 || rb_fix_fits(z);
+        rb_root_store(s,&s->current->values[destination],rb_fixnum(y));
+        rb_root_store(s,&q->receiver,rb_fixnum(x)); rb_root_store(s,&q->selector,selectors[op]);
+        rb_root_store(s,&q->block,RB_NIL); rb_root_store(s,&q->keywords,RB_UNDEF);
+        q->args_base=destination; q->argc=1; q->destination=destination; q->call_flags=0; q->lookup_origin=NULL;
+        serial=s->next_identity; if (fits) t.fail_at=calls+1;
+        CHECK(rb_start_call(s)==RB_OK); CHECK(s->next_identity==serial+1);
+        CHECK(s->current->frame_count==(RB_FAST_FIXNUM && fits ? 1u : 2u));
+        if (s->current->frame_count==2) CHECK(rb_run(s,1,&result)==RB_OK);
+        result=s->current->values[destination]; t.fail_at=0;
+        if (op<2) {
+            CHECK(rb_handle_push(&scope,result,&keep)==RB_OK);
+            CHECK(rb_get_integer(&scope,keep,&n)==RB_OK && n==z);
+        } else CHECK(result==((op==2 ? x==y : op==3 ? x<y : op==4 ? x<=y : op==5 ? x>y : x>=y) ? RB_TRUE : RB_FALSE));
+        if (fits) ++hits; else { CHECK(rb_type(result,RB_T_BIGINT)); ++overflow; }
+    }
+    /* Serial exhaustion must reach the existing resource-error path, without
+     * consuming or modifying the request's already evaluated operands. */
+    {
+        rb_request *q=&s->current->request;
+        rb_root_store(s,&s->current->values[destination],rb_fixnum(2));
+        rb_root_store(s,&q->receiver,rb_fixnum(1)); rb_root_store(s,&q->selector,selectors[0]);
+        rb_root_store(s,&q->block,RB_NIL); rb_root_store(s,&q->keywords,RB_UNDEF);
+        q->args_base=q->destination=destination; q->argc=1; q->call_flags=0;
+        serial=s->next_identity; s->next_identity=UINT64_MAX;
+        CHECK(rb_start_call(s)==RB_LIMIT && s->current->frame_count==1 && s->current->values[destination]==rb_fixnum(2));
+        s->next_identity=serial; rb_request_clear(s);
+    }
+    CHECK(rb_run(s,0,&result)==RB_OK && result==rb_fixnum(7)); lookup_close(&t,&scope);
+    printf("fast Fixnum boundaries: %zu nonallocating results, %zu overflow fallbacks, serial exhaustion passed\n",hits,overflow);
+}
+static void fast_failures(void) {
+    static const char text[]="p=proc {|x|x+1}; p.call(1); begin; p.call(4611686018427387903); ensure; 1+2; end";
+    size_t total,i;
+    {
+        lookup_tracker t={0}; rb_handle_scope scope; rb_state *s=lookup_open(&t,&scope);
+        rb_code *code=lookup_compile(&scope,text); rb_value result;
+        lookup_collect(s,&t); total=t.calls;
+        CHECK(lookup_execute(s,code,&result)==RB_OK && rb_type(result,RB_T_BIGINT));
+        total=t.calls-total; lookup_close(&t,&scope);
+    }
+    for (i=1;i<=total;++i) {
+        lookup_tracker t={0}; rb_handle_scope scope; rb_state *s=lookup_open(&t,&scope);
+        rb_code *code=lookup_compile(&scope,text); rb_value result; uint32_t roots=s->root_count;
+        lookup_collect(s,&t); t.fail_at=t.calls+i;
+        CHECK(lookup_execute(s,code,&result)==RB_OOM); t.fail_at=0;
+        CHECK(s->root_count==roots && !s->current->frame_count && !s->current->cont_count && !s->current->value_count);
+        lookup_collect(s,&t); lookup_number(&scope,"1+2",NULL,3); lookup_close(&t,&scope);
+    }
+    printf("fast overflow/ensure allocation-failure sweep: %zu points passed\n",total);
+}
+static void fast_tests(void) { fast_semantics(); fast_boundaries(); fast_failures(); }

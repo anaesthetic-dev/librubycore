@@ -1,0 +1,170 @@
+# Ruby Core
+
+A small, embeddable Ruby interpreter written from scratch in C11, targeting
+Ruby 3.4 semantics on little-endian x86-64 and AArch64. The runtime includes
+its own lexer, compiler, bytecode interpreter, incremental collector, and a
+small core-library [prelude](prelude/enumerable.rb) written in Ruby.
+
+It runs real Ruby programs today, but implements a subset of Ruby 3.4.
+`eval`, `Binding`, open classes, method replacement, shared closure cells,
+Fiber switches, external Enumerators, and exception unwinding are part of
+the machine contract. There is no JIT or Assembly executor in this release.
+See the [compatibility matrix](docs/COMPATIBILITY.md) before choosing a workload.
+
+## Build and run
+
+Use a 64-bit C toolchain, CMake 3.22 or newer, and Ninja for the presets.
+No installed Ruby, Python, downloaded parser, or interpreter-generated tables
+are needed to build, regenerate the prelude, or run the ordinary tests.
+
+```sh
+cmake --preset release
+cmake --build --preset release
+build/release/ruby-core examples/binding.rb
+# 41
+build/release/ruby-core -e 'n=40; proc { n+2 }.call'
+# 42
+build/release/ruby-core --stats
+```
+
+In PowerShell use `./build/release/ruby-core.exe`. The CLI evaluates one file
+or `-e` expression and prints its final value: Integers as decimal, Floats
+with `%.17g`, Strings by explicit byte length, and other objects as `(object)`.
+It reports evaluation errors on stderr and exits nonzero. Source input is
+limited to 8 MiB. The [41 examples](examples/) have exact output checks.
+
+### Direct bootstrap with `cc`
+
+From the repository root, in a shell/compiler combination supporting wildcards:
+
+```sh
+cc -std=c11 -O2 src/*.c tools/ruby_core.c -o ruby-core
+./ruby-core examples/optional_only.rb
+# 42
+```
+
+On Windows, MinGW GCC also accepts `-o ruby-core.exe`. With GNU-driver Clang
+targeting the Microsoft CRT, add `-D_CRT_SECURE_NO_WARNINGS`. The command
+uses the checked-in prelude snapshot and does not run any generator.
+It intentionally uses a single optimization level for simplicity; use the
+release preset for comparable size and performance measurements.
+
+### Development presets
+
+| Preset | Purpose |
+|---|---|
+| `release` / `default` | Optimized CLI and static `rubycore` library |
+| `test` | Mixed optimization with debug information, tests and measurement tools |
+| `test-general` | Same suite with both the weak call cache and guarded Fixnums disabled |
+| `test-width2` | Same suite with two-byte minimum physical bytecode words |
+| `asan` | Clang AddressSanitizer, including core, generator, probes, and executable links |
+| `tools` | Optimized CLI plus standalone probes, without the test executable |
+
+```sh
+cmake --preset test
+cmake --build --preset test
+ctest --preset test
+cmake --build build/test --target check-layouts
+```
+
+Replace `test` in the first three commands with `test-general`, `test-width2`,
+or `asan` to run that profile. `check-layouts` requires Clang; it compiles the
+machine assertions for four targets without an SDK or a target emulator.
+These checks complement the native CI jobs; they do not execute target code.
+
+On Windows, configure the ordinary presets with `-DCMAKE_C_COMPILER=gcc` for
+MinGW, or `-DCMAKE_C_COMPILER=cl` in an x64 developer shell for Microsoft C11.
+The `asan` preset uses LLVM Clang with the Microsoft SDK/CRT on Windows.
+Use separate build directories when switching compilers. All four platforms
+use native [GitHub Actions jobs](.github/workflows/ci.yml).
+
+### Configuration
+
+| CMake setting | Default | Meaning |
+|---|---:|---|
+| `RB_CALL_CACHE_SIZE` | `32` | Weak, direct-mapped entries; zero or a power of two |
+| `RB_FAST_FIXNUM` | `1` | Enable guarded small-integer operations; `0` uses general dispatch |
+| `RB_CODE_MIN_WIDTH` | `1` | Physical word floor: `1` or `2` bytes |
+| `RB_BUILD_TESTS` | top-level only | Register native CTest coverage |
+| `RB_BUILD_TOOLS` | `OFF` | Build measurement and diagnostic executables |
+| `RB_ENABLE_ASAN` | `OFF` | Instrument the selected toolchain |
+| `HOST_CC` | native compiler | Explicit distinct host compiler; also accepted from the environment |
+| `RB_PRELUDE_TOOL` | unset | Use this existing host generator (takes precedence over `HOST_CC`) |
+
+The target compiler is `CMAKE_C_COMPILER`, initialized from `CC` if supplied.
+The legacy mixed target profile is `-O2` hot and `-Os` for the frontend and
+image loader (`/O2` and `/O1` on MSVC). The host generator is independently
+compiled at `-O2`/`/O2`, without a prelude and with private compiler intrinsics.
+
+### Prelude and cross compilation
+
+Native CMake builds compile `prelude/enumerable.rb` to a logical image in
+the **binary tree**. Neither ordinary builds nor CTest update tracked files.
+`prelude-check` compares the generator output with `src/rb_prelude_data.c`;
+`prelude-test` also runs compiler/image allocation-failure recovery sweeps.
+To deliberately update the snapshot after editing the prelude or generator:
+
+```sh
+cmake --build build/test --target update-prelude
+ctest --test-dir build/test -R prelude --output-on-failure
+git diff -- src/rb_prelude_data.c
+```
+
+Use a CMake target toolchain file for cross compilation. Without an explicit
+host tool or host compiler, a cross-build links the snapshot without executing
+target binaries. To regenerate, supply `-DRB_PRELUDE_TOOL=<host-executable>`
+or `-DHOST_CC=<native-compiler>` (the separate host configuration uses Ninja).
+Native layout is never inferred by executing a host `sizeof` generator.
+
+## Embed the interpreter
+
+Link the CMake `rubycore` target from `add_subdirectory` or `FetchContent`.
+Only the public `include/` directory is exported. The [standalone embedding
+fixture](cmake/embedding/) builds in a parent CMake project and executes an
+expression that uses both runtime compilation and the prelude.
+
+```c
+#include <ruby_core.h>
+
+int answer(void) {
+    rb_state *s;
+    rb_handle_scope scope;
+    rb_handle result;
+    int64_t value;
+    int ok = 0;
+    if (rb_open(NULL, &s) != RB_OK) return 0;
+    if (rb_scope_open(s, &scope) == RB_OK) {
+        ok = rb_eval(&scope, "40+2", 4, NULL, &result) == RB_OK &&
+             rb_get_integer(&scope, result, &value) == RB_OK && value == 42;
+        rb_scope_close(&scope);
+    }
+    rb_close(s);
+    return ok;
+}
+```
+
+Values are accessed through handles in LIFO scopes, not raw Ruby object
+pointers. A native callback may synchronously reenter Ruby; propagate an
+`RB_TRANSFER` outcome unchanged. An allocator callback must not reenter the
+state. See [the public C11 API](include/ruby_core.h) for return and ownership
+rules, and [architecture](docs/ARCHITECTURE.md) for their implementation.
+
+## Qualification and roadmap
+
+The default suite includes retained Binding/Fiber graphs, relocating allocators,
+transient and persistent OOM, weak cache invalidation, image verification,
+numeric oracles, tools, and exact example output. External MRI **3.4.1** is
+only an optional behavioral oracle. LuaJIT is only an optional benchmark peer.
+Use `RUBY_BIN` and `cmake -DPARSER=prism -P cmake/run_reference.cmake` for
+the surviving reference scripts; repeat with `"-DPARSER=parse.y"`.
+
+- [Architecture](docs/ARCHITECTURE.md): current ownership, GC, bytecode and native boundaries.
+- [Compatibility](docs/COMPATIBILITY.md): implemented behavior, known differences and staged features.
+- [Benchmarks](docs/BENCHMARKS.md): measurement boundaries, boot baseline and historical LuaJIT ratios.
+- [Plan](docs/PLAN.md): acceptance budgets and Phases 0–5, including optional future Assembly/JIT.
+
+Track changes as focused commits and PRs. Release tags identify qualified
+revisions; attach measurements and logs to releases when they need long-term
+retention. Build outputs belong under `build/` or `out/`.
+
+Released under the [MIT License](LICENSE).

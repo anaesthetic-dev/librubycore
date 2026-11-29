@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.22)
+project(RubyCoreHost LANGUAGES C)
+include(../runtime.cmake)
+add_executable(rb_prelude_gen ${rb_sources} "${rb_root}/tools/prelude.c")
+target_compile_definitions(rb_prelude_gen PRIVATE RB_NO_PRELUDE RB_PRELUDE_COMPILER)
+rb_flags(rb_prelude_gen)

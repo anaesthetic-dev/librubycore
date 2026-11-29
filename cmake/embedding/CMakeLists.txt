@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.22)
+project(HostApplication LANGUAGES C)
+enable_testing()
+add_subdirectory(../.. rubycore-build)
+add_executable(embedder embedder.c)
+target_link_libraries(embedder PRIVATE rubycore)
+add_test(NAME embedded-eval COMMAND embedder)

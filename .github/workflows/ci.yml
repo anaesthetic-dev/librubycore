@@ -1,0 +1,121 @@
+name: Native CI
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      reference:
+        description: Replay optional MRI 3.4.1 reference scripts
+        type: boolean
+        default: false
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: ${{ matrix.runner }} / ${{ matrix.cc }} / ${{ matrix.preset }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-latest, cc: gcc, preset: test, arch: X64 }
+          - { runner: ubuntu-latest, cc: clang, preset: asan, arch: X64 }
+          - { runner: ubuntu-latest, cc: gcc, preset: test-general, arch: X64 }
+          - { runner: ubuntu-latest, cc: gcc, preset: test-width2, arch: X64 }
+          - { runner: ubuntu-24.04-arm, cc: gcc, preset: test, arch: ARM64 }
+    runs-on: ${{ matrix.runner }}
+    env:
+      CC: ${{ matrix.cc }}
+      PRESET: ${{ matrix.preset }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          test "$RUNNER_ARCH" = '${{ matrix.arch }}'
+          "$CC" --version
+          cmake --preset "$PRESET"
+          cmake --build --preset "$PRESET" --parallel 4
+          ctest --preset "$PRESET"
+      - if: matrix.runner == 'ubuntu-latest' && matrix.preset == 'test'
+        name: Layouts, direct bootstrap, embedding, host generator, cross snapshot and no-op build
+        run: |
+          cmake --build build/test --target check-layouts
+          cc -std=c11 -O2 src/*.c tools/ruby_core.c -o build/direct-cli
+          cmake -DRUBY_CORE="$PWD/build/direct-cli" -DSOURCE_DIR="$PWD" -P cmake/run_examples.cmake
+          cmake -S cmake/embedding -B build/embed -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build/embed --target embedder --parallel 4
+          ctest --test-dir build/embed --output-on-failure
+          cmake --preset release -DHOST_CC=clang
+          cmake --build --preset release --parallel 4
+          cmake -DBINARY_DIR=build/release -P cmake/check_noop.cmake
+          if ! command -v x86_64-w64-mingw32-gcc >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64
+          fi
+          cmake -S . -B build/cross -G Ninja -DCMAKE_SYSTEM_NAME=Windows -DCMAKE_C_COMPILER=x86_64-w64-mingw32-gcc -DRB_BUILD_TESTS=OFF
+          cmake --build build/cross --target ruby-core --parallel 4
+          file build/cross/ruby-core.exe | grep 'PE32+'
+          test ! -e build/cross/generated/rb_prelude_data.c
+          test -z "$(git status --porcelain --untracked-files=all)"
+
+  windows:
+    name: Windows x64 / ${{ matrix.cc }} / ${{ matrix.preset }}
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { cc: gcc, preset: test }
+          - { cc: cl, preset: test }
+          - { cc: clang, preset: asan }
+    steps:
+      - uses: actions/checkout@v4
+      - if: matrix.cc == 'gcc'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          install: mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-ninja
+      - if: matrix.cc == 'gcc'
+        shell: msys2 {0}
+        run: |
+          set -eu
+          test "$RUNNER_ARCH" = X64
+          gcc --version
+          cmake --preset test -DCMAKE_C_COMPILER=gcc
+          cmake --build --preset test --parallel 4
+          ctest --preset test
+      - if: matrix.cc != 'gcc'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - if: matrix.cc != 'gcc'
+        shell: cmd
+        run: |
+          if not "%RUNNER_ARCH%"=="X64" exit /b 1
+          cmake --preset ${{ matrix.preset }} -DCMAKE_C_COMPILER=${{ matrix.cc }} || exit /b 1
+          cmake --build --preset ${{ matrix.preset }} --parallel 4 || exit /b 1
+          ctest --preset ${{ matrix.preset }} || exit /b 1
+
+  macos:
+    name: macOS ARM64 / AppleClang
+    if: github.event_name != 'push' || startsWith(github.ref, 'refs/tags/') || github.event.created || github.event.forced
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          test "$RUNNER_ARCH" = ARM64
+          test "$(uname -m)" = arm64
+          clang --version
+          cmake --preset test -DCMAKE_C_COMPILER=clang
+          cmake --build --preset test --parallel 3
+          ctest --preset test
+
+  reference:
+    if: github.event_name == 'workflow_dispatch' && inputs.reference
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.4.1'
+      - run: cmake -DPARSER=prism -P cmake/run_reference.cmake
+      - run: cmake -DPARSER=parse.y -P cmake/run_reference.cmake
