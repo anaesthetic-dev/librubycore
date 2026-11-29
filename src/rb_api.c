@@ -32,8 +32,8 @@ static rb_status api_result(rb_handle_scope *saved, rb_handle slot, rb_status st
     return status;
 }
 
-rb_status rb_eval(rb_handle_scope *scope, const char *source, size_t length,
-                  const rb_handle *binding, rb_handle *result) {
+rb_status rb_eval_named(rb_handle_scope *scope,const char *source,size_t length,const char *filename,int64_t first_line,
+                        const rb_handle *binding,rb_handle *result) {
     rb_state *s;
     rb_handle_scope roots, saved;
     rb_handle slot;
@@ -67,7 +67,8 @@ rb_status rb_eval(rb_handle_scope *scope, const char *source, size_t length,
         if (text == RB_UNDEF) status = RB_OOM;
         else rb_root_store(s, &s->roots[slot.index].value, text);
     } else text = RB_NIL;
-    if (status == RB_OK) status = rb_compile_text(s, text, b, &code);
+    if (status==RB_OK) {rb_value file=filename ? rb_string_new(s,filename,strlen(filename)) : RB_NIL;
+        status=file==RB_UNDEF ? RB_OOM : rb_compile_named(s,text,b,file,first_line,&code);}
     if (status == RB_OK) {
         rb_root_store(s, &s->roots[slot.index].value, rb_heap_value(code));
         status = rb_push_code(s, code, b ? b->env : NULL, b,
@@ -80,6 +81,9 @@ rb_status rb_eval(rb_handle_scope *scope, const char *source, size_t length,
     s->current->value_count = base;
     rb_request_clear(s);
     return api_result(&saved, slot, status, v, result);
+}
+rb_status rb_eval(rb_handle_scope *scope,const char *source,size_t length,const rb_handle *binding,rb_handle *result) {
+    return rb_eval_named(scope,source,length,NULL,1,binding,result);
 }
 rb_status rb_call(rb_handle_scope *scope, rb_handle receiver, const char *method,
                   uint32_t argc, const rb_handle *arguments, rb_handle *result) {
@@ -256,31 +260,6 @@ rb_status rb_compile_source(rb_handle_scope *scope, rb_handle source, rb_handle 
     status = rb_scope_open(s, &roots);
     if (status == RB_OK && !rb_type(b, RB_T_BINDING)) status = rb_fail(s, RB_CORE_TYPE_ERROR, "Binding required");
     if (status == RB_OK && !rb_type(file, RB_T_STRING)) status = rb_fail(s, RB_CORE_TYPE_ERROR, "filename must be String");
-    if (status == RB_OK) status = rb_compile_text(s, v, (rb_binding *)rb_header_of(b), &compiled);
-    if (status==RB_OK) {
-        struct source_map { uint32_t filename, reserved; int64_t first_line; } map;
-        rb_value *constants;
-        unsigned char *metadata;
-        rb_root_store(s, &s->roots[slot.index].value, rb_heap_value(compiled));
-        if (compiled->constant_count == UINT32_MAX ||
-            (uint64_t)compiled->constant_count+1 > SIZE_MAX/sizeof(*constants) ||
-            compiled->metadata_bytes > UINT32_MAX-sizeof(map)) {
-            status = RB_LIMIT;
-            goto done;
-        }
-        map.filename=compiled->constant_count; map.reserved=0; map.first_line=first_line;
-        constants=rb_mem(s,compiled->constants,(size_t)compiled->constant_count*sizeof(*constants),
-                          ((size_t)compiled->constant_count+1)*sizeof(*constants));
-        if (!constants) { status = RB_OOM; goto done; }
-        compiled->constants=constants;
-        rb_gc_store(s,&compiled->h,&constants[compiled->constant_count++],file);
-        metadata=rb_mem(s,compiled->metadata,compiled->metadata_bytes,
-                        compiled->metadata_bytes+sizeof(map));
-        if (!metadata) { status = RB_OOM; goto done; }
-        compiled->metadata=metadata; compiled->linemap_offset=compiled->metadata_bytes;
-        memcpy(metadata+compiled->metadata_bytes,&map,sizeof(map));
-        compiled->metadata_bytes+=(uint32_t)sizeof(map);
-    }
-done:
+    if (status==RB_OK) status=rb_compile_named(s,v,(rb_binding *)rb_header_of(b),file,first_line,&compiled);
     return api_result(&saved, slot, status, status == RB_OK ? rb_heap_value(compiled) : RB_NIL, code);
 }

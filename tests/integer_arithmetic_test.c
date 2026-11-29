@@ -232,7 +232,7 @@ void rb_test_integer_product_cells(void) {
         rb_root_store(s,&f->request.block,RB_NIL); rb_root_store(s,&f->request.keywords,RB_UNDEF);
         f->request.args_base=0; f->request.argc=1; f->request.destination=RB_NO_INDEX; f->request.call_flags=4;
         IT(rb_start_call(s)==RB_OK);
-        while (!done) { IT(rb_integer_calculate(s,0,N_MUL,&done)==RB_OK); ++calls; if (!done) it_collect(s,&t); }
+        while (!done) { IT(rb_integer_calculate(s,0,N_MUL,it_value(&scope,a),it_value(&scope,b),&done)==RB_OK); ++calls; if (!done) it_collect(s,&t); }
         IT(calls==(m+n+(uint64_t)m*n+2+127)/128);
         IT(rb_run(s,0,&result)==RB_OK); f->value_count=0; x=(rb_bigint *)rb_header_of(result);
         IT(x->length==m+n && x->sign==((j&1)!=0 ? -1 : 1)*((j&2)!=0 ? -1 : 1));

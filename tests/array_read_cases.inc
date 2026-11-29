@@ -3,7 +3,7 @@
 static size_t read_fault(size_t point,int once) {
     g2_tracker t={0}; rb_handle_scope scope; rb_state *s=g2_open(&t,&scope);
     rb_handle array=g2_eval(&scope,"['kept']",NULL),out,key=g2_eval(&scope,
-        "class ReadFault; def respond_to_missing?(n,p); n==:to_int; end; def method_missing(n); -1; end; end; ReadFault.new",NULL);
+        "class ReadFault; def respond_to_missing?(n,p); n==:to_int; end; def method_missing(n); [-1][0]; end; end; ReadFault.new",NULL);
     rb_array *a=(rb_array *)rb_header_of(g2_value(&scope,array)); rb_value *items=a->items,first=items[0];
     uint32_t cap=a->capacity; uint64_t serial=a->mutation; size_t start,count; rb_status status;
     rb_collect(s); start=t.calls; if (point) { t.deny=start+point; t.once=once; }

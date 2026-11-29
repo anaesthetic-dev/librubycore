@@ -40,6 +40,9 @@ rb_status rb_scope_close(rb_handle_scope *scope);
  * native-callback reentry, a fiber switch raises FiberError. */
 rb_status rb_eval(rb_handle_scope *scope, const char *source, size_t length,
                   const rb_handle *binding, rb_handle *result);
+/* As rb_eval, with a filename and starting line for exception backtraces. */
+rb_status rb_eval_named(rb_handle_scope *scope,const char *source,size_t length,const char *filename,
+                        int64_t first_line,const rb_handle *binding,rb_handle *result);
 rb_status rb_call(rb_handle_scope *scope, rb_handle receiver, const char *method,
                   uint32_t argc, const rb_handle *arguments, rb_handle *result);
 rb_status rb_get_integer(rb_handle_scope *scope, rb_handle value, int64_t *out);

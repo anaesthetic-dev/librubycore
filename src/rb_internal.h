@@ -78,12 +78,15 @@ enum { OP_CONST, OP_MOVE, OP_GET, OP_SET, OP_CELL_GET, OP_CELL_SET,
         OP_HASH, OP_ENUM_DRIVE, OP_ENUM_YIELD, OP_SUPER, OP_DEF_EXT, OP_CONSTANT_AT,
          OP_DEFAULT, OP_ARG_CONVERT, OP_ARG_CHECK, OP_ARG_APPEND, OP_FORWARD,
             OP_KEY_DEFAULT, OP_KEY_MERGE, OP_KEY_FORWARD, OP_KEY_INIT, OP_PRIMITIVE, OP_ALIAS, OP_UNDEF,
-              OP_LOOP_ENTER, OP_LOOP_LEAVE, OP_LOOP_CONTROL, OP_OUTER_REDO, OP_DECOMPOSE, OP_COUNT };
+               OP_LOOP_ENTER, OP_LOOP_LEAVE, OP_LOOP_CONTROL, OP_OUTER_REDO, OP_DECOMPOSE,
+               OP_STRINGIFY, OP_TEXT_JOIN, OP_INTERN_TEXT, OP_RANGE, OP_UNIT,
+               OP_AUTOSPLIT, OP_PATTERN, OP_PART, OP_PROBE, OP_RANGE_COMPARE, OP_CASE_NEXT, OP_COUNT };
+enum { RB_PROBE_CALL, RB_PROBE_IMPLICIT, RB_PROBE_CONST, RB_PROBE_AT, RB_PROBE_YIELD, RB_PROBE_SUPER };
 enum { B_ADD = 1, B_SUB, B_CALL, B_BINDING, B_EVAL, B_EACH, B_RAISE, B_GC, B_NEW,
        B_NEG, B_INITIALIZE, B_PUBLIC, B_PRIVATE, B_PROTECTED,
        B_FIBER_NEW, B_FIBER_RESUME, B_FIBER_YIELD, B_FIBER_CURRENT, B_FIBER_ALIVE,
        B_METHOD_ADDED, B_MODULE_MATCH, B_EXCEPTION_INIT, B_EXCEPTION_MESSAGE,
-        B_EXCEPTION_COPY, B_EXCEPTION_CAUSE, B_EXCEPTION_TEXT, B_EXCEPTION_BUILD,
+         B_EXCEPTION_COPY, B_EXCEPTION_CAUSE, B_EXCEPTION_TRACE, B_EXCEPTION_TEXT, B_EXCEPTION_BUILD,
         B_INCLUDE, B_PREPEND, B_APPEND_FEATURES, B_PREPEND_FEATURES, B_INCLUDED, B_PREPENDED,
          B_ANCESTORS, B_MODULE_INCLUDE_P, B_CLASS_OF, B_SINGLETON_CLASS, B_SUPERCLASS, B_MODULE_NAME,
            B_LAMBDA, B_PROC_FROM_BLOCK, B_PROC_LAMBDA_P, B_PROC_ARITY, B_PROC_PARAMETERS, B_PROC_TO_PROC,
@@ -95,6 +98,9 @@ enum { B_ADD = 1, B_SUB, B_CALL, B_BINDING, B_EVAL, B_EACH, B_RAISE, B_GC, B_NEW
 #define RB_META_SUPER UINT32_C(0x20000000)
 #define RB_META_SINGLE_DEF UINT32_C(0x10000000)
 #define RB_META_PARAMETER UINT32_C(0x08000000)
+/* Source records: logical PC, signed line split low/high, tag | (file constant + 1). */
+#define RB_META_LINE UINT32_C(0x02000000)
+#define RB_LINE_FILE UINT32_C(0x00ffffff)
 #define RB_ARGS_PACKED 256u
 #define RB_CALL_LITERAL 512u
 #define RB_ARGS_KEYWORDS 1024u
@@ -243,7 +249,8 @@ rb_value rb_integer_add(rb_state *s, rb_value left, rb_value right, int subtract
 rb_value rb_integer_literal(rb_state *s, uint64_t magnitude, int negative);
 enum { N_ADD, N_SUB, N_MUL, N_QUO, N_DIV, N_MOD, N_MODULO, N_DIVMOD, N_REMAINDER };
 /* Numeric scratch results at base+argc+2/+3; partial limbs stay rooted there. */
-rb_status rb_integer_calculate(rb_state *s, rb_index frame, unsigned op, int *done);
+rb_status rb_integer_calculate(rb_state *s,rb_index frame,unsigned op,rb_value left,rb_value right,int *done);
+rb_status rb_integer_bits(rb_state *s,uint32_t frame,unsigned id,rb_value *out);
 rb_value rb_float_new(rb_state *s, uint64_t bits);
 int rb_float_bits(rb_value value, uint64_t *bits);
 int rb_number_double(rb_value value, double *out);
@@ -252,6 +259,7 @@ int rb_decimal_bits(const char *text, size_t length, uint64_t *bits);
 uint64_t rb_float_floor_bits(uint64_t bits);
 uint64_t rb_float_remainder_bits(uint64_t left, uint64_t right);
 rb_status rb_compile_text(rb_state *s, rb_value source, rb_binding *binding, rb_code **out);
+rb_status rb_compile_named(rb_state *s,rb_value source,rb_binding *binding,rb_value filename,int64_t first_line,rb_code **out);
 
 static inline rb_header *rb_header_of(rb_value v) { return (rb_header *)rb_heap_get(v); }
 static inline int rb_type(rb_value v, unsigned type) {

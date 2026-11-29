@@ -99,18 +99,18 @@ static rb_status integer_buffer(rb_state *s, uint64_t capacity, uint32_t slot) {
 /* Base-2^32 schoolbook product and binary restoring division. Each dispatch
  * performs at most 128 limb/state operations, including zeroing, normalization
  * and floor correction. Only the two private, rooted results are mutated. */
-rb_status rb_integer_calculate(rb_state *s, rb_index frame, unsigned op, int *done) {
+rb_status rb_integer_calculate(rb_state *s,rb_index frame,unsigned op,rb_value left,rb_value right,int *done) {
     rb_fiber *f=s->current; rb_frame *r=&f->frames[frame]; rb_cont *c=&f->continuations[r->continuation];
     uint32_t slot=r->base+r->argc+2, work=128; magnitude a,b; rb_bigint *q,*rem;
     rb_status status; int product=op==N_MUL, floor=op!=N_REMAINDER;
     *done=0;
-    if (!unpack(r->self,&a) || !unpack(f->values[r->base],&b))
+    if (!unpack(left,&a) || !unpack(right,&b))
         return rb_fail(s,RB_CORE_TYPE_ERROR,"Integer operands required");
     if (!product && !b.n) return rb_fail(s,RB_CORE_ZERO_DIVISION_ERROR,"divided by 0");
     if (!c->stage) {
         if (product && (!a.n || !b.n)) { f->values[slot] = rb_fixnum(0); *done=1; return RB_OK; }
-        if (rb_is_fixnum(r->self) && rb_is_fixnum(f->values[r->base])) {
-            int64_t x=rb_fixnum_get(r->self), y=rb_fixnum_get(f->values[r->base]);
+        if (rb_is_fixnum(left) && rb_is_fixnum(right)) {
+            int64_t x=rb_fixnum_get(left), y=rb_fixnum_get(right);
             if (!product) {
                 int64_t quotient=x/y, rest=x%y; rb_value value;
                 if (floor && rest && ((x<0)!=(y<0))) { --quotient; rest+=y; }
@@ -212,4 +212,38 @@ rb_status rb_integer_calculate(rb_state *s, rb_index frame, unsigned op, int *do
         }
     }
     return RB_OK;
+}
+static uint32_t twos_word(const magnitude *m,uint32_t i,uint32_t *carry) {
+    uint32_t x=i<m->n ? m->p[i] : 0;
+    if (m->sign<0) {uint64_t v=(uint64_t)~x+*carry; *carry=(uint32_t)(v>>32); return (uint32_t)v;} return x;
+}
+rb_status rb_integer_bits(rb_state *s,uint32_t frame,unsigned id,rb_value *out) {
+    rb_frame *r=s->current->frames+frame; rb_value other=s->current->values[r->base]; magnitude x,y;
+    uint32_t slot=r->base+r->argc+2,n,i,cx=1,cy=1,cr=1; rb_bigint *z; rb_status st; int neg=0;
+    if (!unpack(r->self,&x) || !unpack(other,&y)) return rb_fail(s,RB_CORE_TYPE_ERROR,"Integer operand required");
+    if (id==B_LSHIFT || id==B_RSHIFT) {
+        int left=(id==B_LSHIFT)!=(y.sign<0); uint64_t k=y.n>2 ? UINT64_MAX : (y.n ? y.p[0] : 0) | (y.n==2 ? (uint64_t)y.p[1]<<32 : 0);
+        uint64_t words=k/32; unsigned bits=(unsigned)(k%32); int lost=0;
+        if (!x.n || !k) {*out=r->self;return RB_OK;}
+        if (!left && words>=x.n) {*out=rb_fixnum(x.sign<0 ? -1 : 0);return RB_OK;}
+        st=integer_buffer(s,left ? (uint64_t)x.n+words+1 : x.n-words+1,slot); if(st!=RB_OK) return st;
+        z=(rb_bigint *)rb_header_of(s->current->values[slot]); n=z->capacity; memset(z->limbs,0,(size_t)n*4); neg=x.sign<0;
+        if (left) for (i=0;i<x.n;++i) {uint64_t v=(uint64_t)x.p[i]<<bits;z->limbs[(uint32_t)words+i]|=(uint32_t)v;z->limbs[(uint32_t)words+i+1]=(uint32_t)(v>>32);}
+        else {
+            for (i=0;i<(uint32_t)words;++i) lost|=x.p[i]!=0;
+            if (bits && (x.p[i]&((UINT32_C(1)<<bits)-1))) lost=1;
+            for (;i<x.n;++i) z->limbs[i-(uint32_t)words]=(x.p[i]>>bits)|(bits && i+1<x.n ? x.p[i+1]<<(32-bits) : 0);
+            if (neg && lost) for (i=0;i<n && !++z->limbs[i];++i) {}
+        }
+    } else {
+        n=x.n>y.n ? x.n : y.n; st=integer_buffer(s,(uint64_t)n+1,slot);if (st!=RB_OK) return st;
+        z=(rb_bigint *)rb_header_of(s->current->values[slot]); ++n;
+        neg=id==B_BIT_AND ? x.sign<0 && y.sign<0 : id==B_BIT_OR ? x.sign<0 || y.sign<0 : (x.sign<0)!=(y.sign<0);
+        for (i=0;i<n;++i) {
+            uint32_t a=twos_word(&x,i,&cx),b=twos_word(&y,i,&cy),v=id==B_BIT_AND ? a&b : id==B_BIT_OR ? a|b : a^b;
+            if (neg) {uint64_t u=(uint64_t)~v+cr;cr=(uint32_t)(u>>32);v=(uint32_t)u;} z->limbs[i]=v;
+        }
+    }
+    while (n && !z->limbs[n-1]) --n;
+    z->length=n; *out=integer_finish(z,neg ? -1 : 1);return RB_OK;
 }

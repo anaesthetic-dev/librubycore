@@ -245,7 +245,7 @@ rb_status rb_constants_init(rb_state *s) {
 #define BOOT_NAMES(X) \
     X(BASIC_OBJECT,BasicObject) X(MODULE,Module) X(CLASS,Class) X(OBJECT,Object) \
     X(INTEGER,Integer) X(ARRAY,Array) X(STRING,String) X(PROC,Proc) X(BINDING,Binding) \
-    X(HASH,Hash) X(FLOAT,Float) X(ENUMERATOR,Enumerator) X(SYMBOL,Symbol) X(ENUMERABLE,Enumerable) \
+    X(HASH,Hash) X(FLOAT,Float) X(ENUMERATOR,Enumerator) X(SYMBOL,Symbol) X(ENUMERABLE,Enumerable) X(RANGE,Range) \
     X(EXCEPTION,Exception) X(STANDARD_ERROR,StandardError) X(NO_MEMORY_ERROR,NoMemoryError) \
     X(LOCAL_JUMP_ERROR,LocalJumpError) X(FIBER_ERROR,FiberError) X(TYPE_ERROR,TypeError) \
     X(ARGUMENT_ERROR,ArgumentError) X(NAME_ERROR,NameError) X(NO_METHOD_ERROR,NoMethodError) \
@@ -303,7 +303,7 @@ rb_status rb_open(const rb_config *config, rb_state **out) {
     s->heap_limit = config && config->heap_limit ? config->heap_limit : SIZE_MAX;
     s->gc.allocated_bytes = sizeof(*s); s->flags = RB_BOOT;
     s->free_symbol = RB_NO_INDEX;
-    for (i = 0; i < 48; ++i) s->core[i] = RB_NIL;
+    for (i = 0; i < RB_CORE_COUNT; ++i) s->core[i] = RB_NIL;
     s->pending_error = s->handoff = RB_NIL;
     for (i = 0; i < RB_CORE_TOP_SELF; ++i) {
         rb_class *c = (rb_class *)rb_object_new(s, i == RB_CORE_ENUMERABLE ? RB_T_MODULE : RB_T_CLASS,

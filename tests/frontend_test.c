@@ -385,7 +385,9 @@ static void front_failures(void) {
     const char *source =
         "outer=:front_held; class FrontOOMBase; def value(); :front_symbol; end; end; "
         "class FrontOOMChild < parent(outer,proc { :front_nested }); "
-        "protected(:value); def value(); proc { :front_body }; end; end; after=:front_after; after";
+        "protected(:value); def value(); proc { :front_body }; end; end; after=:front_after; after;\n"
+        "def pattern((a,*tail),(b,c),k: 2); x=defined?(a.to_s); s=\"#{tail[0]}:#{k}\"; "
+        "case b; when 1..c then a+=k; end rescue 42; end";
     size_t calls, point;
     {
         front_tracker t = {0}; rb_handle_scope scope; rb_state *s = front_open(&t, &scope);
@@ -417,6 +419,20 @@ static void front_failures(void) {
 }
 
 void rb_test_frontend(void) {
+    {
+        static const char *const programs[]={
+#define GRAMMAR(s) s,
+#include "grammar_cases.inc"
+#undef GRAMMAR
+        };
+        size_t i;
+        for (i=0;i<sizeof(programs)/sizeof(*programs);++i) {
+            front_tracker t={0}; rb_handle_scope scope; front_open(&t,&scope);
+            rb_handle out=front_eval(&scope,programs[i],NULL); int64_t n;
+            if (rb_get_integer(&scope,out,&n)!=RB_OK || n!=42) {fprintf(stderr,"grammar oracle %zu: %s\n",i+1,programs[i]);FRONT_CHECK(0);}
+            front_close(&t,&scope);
+        }
+    }
     front_metadata();
     front_compile_gc();
     front_symbols();

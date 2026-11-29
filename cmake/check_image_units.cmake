@@ -1,0 +1,5 @@
+set(a "${SOURCE_DIR}/tests/image/01_defs.rb")
+set(b "${SOURCE_DIR}/tests/image/02_run.rb")
+set(out "${BINARY_DIR}/generated/test-units.c")
+execute_process(COMMAND "${GEN}" "${b}" "${out}" "${a}" --run-test COMMAND_ERROR_IS_FATAL ANY)
+execute_process(COMMAND "${GEN}" "${a}" "${out}" "${b}" --test COMMAND_ERROR_IS_FATAL ANY)

@@ -1,4 +1,6 @@
 #include "rb_internal.h"
+#include <stdio.h>
+#include <inttypes.h>
 
 /* All callbacks return to the indexed trampoline. Slots following the argument
  * window retain callback results, arguments, converted values and partial data. */
@@ -89,7 +91,8 @@ static rb_step number_compare(rb_state *s, rb_index frame, unsigned id) {
     }
     if (rb_float_bits(r->self,&abits)) {
         if (rb_float_bits(other,&bbits)) {
-            double x,y; memcpy(&x,&abits,8); memcpy(&y,&bbits,8);
+              double x,y; memcpy(&x,&abits,8); memcpy(&y,&bbits,8);
+              if (id==B_CMP) return rb_builtin_return(s,x==y ? rb_fixnum(0) : x<y ? rb_fixnum(-1) : x>y ? rb_fixnum(1) : RB_NIL);
             return rb_builtin_return(s,boolean(id==B_INTEGER_EQUAL ? x==y : id==B_LESS ? x<y :
                 id==B_LESS_EQUAL ? x<=y : id==B_GREATER ? x>y : x>=y));
         }
@@ -97,10 +100,11 @@ static rb_step number_compare(rb_state *s, rb_index frame, unsigned id) {
     } else if (!integer_magnitude(r->self,&a))
         return rb_builtin_error(s,RB_CORE_TYPE_ERROR,"numeric receiver required");
     if (!number_magnitude(other, &b)) {
+        if (id==B_CMP) return rb_builtin_return(s,RB_NIL);
         if (id == B_INTEGER_EQUAL) return core_send(s, frame, other, "==", r->self, 1, 1, 0);
         return core_send(s, frame, other, "coerce", r->self, 1, 2, RB_CORE_ARGUMENT_ERROR);
     }
-    if (b.special == 2) return rb_builtin_return(s, RB_FALSE);
+    if (b.special == 2) return rb_builtin_return(s,id==B_CMP ? RB_NIL : RB_FALSE);
     if (b.special == 1) cmp = -b.sign;
     else if (a.sign != b.sign) cmp = a.sign > b.sign ? 1 : -1;
     else if (a.length != b.length) cmp = (a.length > b.length ? 1 : -1) * a.sign;
@@ -114,6 +118,7 @@ static rb_step number_compare(rb_state *s, rb_index frame, unsigned id) {
         if (!cmp && b.fraction) cmp = -b.sign;
     }
     if (reverse) cmp=-cmp;
+    if (id==B_CMP) return rb_builtin_return(s,rb_fixnum(cmp));
     return rb_builtin_return(s, boolean(id == B_INTEGER_EQUAL ? cmp == 0 : id == B_LESS ? cmp < 0 :
         id == B_LESS_EQUAL ? cmp <= 0 : id == B_GREATER ? cmp > 0 : cmp >= 0));
 }
@@ -152,7 +157,7 @@ static rb_step numeric_operation(rb_state *s, rb_index frame, unsigned id) {
         }
         if (op>=N_MUL && (rb_is_fixnum(r->self) || rb_type(r->self,RB_T_BIGINT)) &&
             (rb_is_fixnum(other) || rb_type(other,RB_T_BIGINT))) {
-            int done; rb_status status=rb_integer_calculate(s,frame,op,&done);
+            int done; rb_status status=rb_integer_calculate(s,frame,op,r->self,other,&done);
             if (status!=RB_OK) return core_fail(s,status);
             if (!done) return RB_STEP_DISPATCH;
             if (op==N_DIVMOD) return numeric_pair(s,slot);
@@ -469,11 +474,119 @@ range: return rb_builtin_error(s,RB_CORE_RANGE_ERROR,"index exceeds native range
 frozen: return rb_builtin_error(s,RB_CORE_FROZEN_ERROR,"can't modify frozen Array");
 }
 
+rb_value rb_object_text(rb_state *s,rb_value object) {
+    rb_class *klass=rb_class_of(s,object); rb_string *name=NULL; char tail[32]; int n;
+    rb_value v; rb_string *str; size_t len;
+    while (klass && !rb_type(klass->name,RB_T_STRING)) klass=klass->superclass;
+    if (klass) name=(rb_string *)rb_header_of(klass->name);
+    n=snprintf(tail,sizeof(tail),":0x%" PRIx64 ">",object); if (n<0 || (size_t)n>=sizeof(tail)) return RB_UNDEF;
+    len=2+(name ? name->length : 6u)+(size_t)n;
+    if (len>UINT32_MAX) return RB_UNDEF;
+    v=rb_string_new(s,"",0); if (v==RB_UNDEF) return v;
+    str=(rb_string *)rb_header_of(v); str->bytes=rb_mem(s,NULL,0,len); if (!str->bytes) return RB_UNDEF;
+    str->length=str->capacity=(uint32_t)len; memcpy(str->bytes,"#<",2);
+    if (name) memcpy(str->bytes+2,name->bytes,name->length); else memcpy(str->bytes+2,"Object",6);
+    memcpy(str->bytes+len-(size_t)n,tail,(size_t)n); return v;
+}
+static rb_value basic_text(rb_state *s,rb_value v) {
+    char buf[64]; int n; uint64_t bits;
+    if (rb_type(v,RB_T_STRING)) return v;
+    if (v==RB_NIL) return rb_string_new(s,"",0);
+    if (v==RB_TRUE) return rb_string_new(s,"true",4);
+    if (v==RB_FALSE) return rb_string_new(s,"false",5);
+    if (rb_is_symbol(v)) { rb_name *sym=(rb_name *)s->symbols[rb_symbol_index(v)].name; return rb_string_new(s,(const char *)sym->bytes,sym->length); }
+    if (rb_is_fixnum(v)) n=snprintf(buf,sizeof(buf),"%" PRId64,rb_fixnum_get(v));
+    else if (rb_type(v,RB_T_BIGINT)) {
+        rb_bigint *b=(rb_bigint *)rb_header_of(v); uint32_t k=b->length,i,*limbs; size_t size=(size_t)k*14+2;
+        unsigned char *scratch=rb_mem(s,NULL,0,size); size_t at=size; rb_value text;
+        if (!scratch) return RB_UNDEF;
+        limbs=(uint32_t *)(void *)scratch; memcpy(limbs,b->limbs,(size_t)k*4);
+        do { uint64_t rem=0; for (i=k;i;--i) {rem=(rem<<32)|limbs[i-1]; limbs[i-1]=(uint32_t)(rem/10); rem%=10;}
+            scratch[--at]=(unsigned char)('0'+rem); while (k && !limbs[k-1]) --k;
+        } while (k);
+        if (b->sign<0) scratch[--at]='-';
+        text=rb_string_new(s,(const char *)scratch+at,size-at); rb_mem(s,scratch,size,0); return text;
+    } else if (rb_float_bits(v,&bits)) {
+        double x; memcpy(&x,&bits,8);
+        if (((bits>>52)&2047u)==2047u) {
+            const char *special=bits&RB_FRACTION ? "NaN" : bits&RB_SIGN ? "-Infinity" : "Infinity";
+            return rb_string_new(s,special,strlen(special));
+        }
+        /* Normalize the CRT's separator and exponent width. Pick the shortest
+         * precision that round-trips and apply Ruby's fixed/scientific cutoffs. */
+        char digits[18],raw[64]; int k=0,exponent=0;
+        if (bits&RB_SIGN) x=-x;
+        for (int precision=1;precision<=17;++precision) {
+            uint64_t round; char *exp; n=snprintf(raw,sizeof(raw),"%.*e",precision-1,x);
+            if (n<0 || (size_t)n>=sizeof(raw) || !(exp=strchr(raw,'e'))) return RB_UNDEF;
+            exponent=atoi(exp+1); k=0;
+            for (const char *ch=raw;ch<exp;++ch) if (*ch>='0' && *ch<='9') digits[k++]=*ch;
+            if (k!=precision) return RB_UNDEF;
+            memcpy(buf,digits,(size_t)k);n=snprintf(buf+k,sizeof(buf)-(size_t)k,"e%d",exponent-k+1);
+            if (n>0 && rb_decimal_bits(buf,(size_t)(k+n),&round) && round==(bits&~RB_SIGN)) break;
+        }
+        n=0;if (bits&RB_SIGN) buf[n++]='-';
+        if (exponent>=15 || exponent< -4) {
+            buf[n++]=digits[0];buf[n++]='.';if(k==1) buf[n++]='0';else {memcpy(buf+n,digits+1,(size_t)k-1);n+=k-1;}
+            n+=snprintf(buf+n,sizeof(buf)-(size_t)n,"e%+03d",exponent);
+        } else {
+            int i=0;
+            if (exponent<0) buf[n++]='0'; else for (;i<=exponent;++i) buf[n++]=i<k ? digits[i] : '0';
+            buf[n++]='.'; for (int j=exponent+1;j<0;++j) buf[n++]='0';
+            if (i>=k) buf[n++]='0'; else while(i<k) buf[n++]=digits[i++];
+        }
+    } else return rb_object_text(s,v);
+    return n<0 ? RB_UNDEF : rb_string_new(s,buf,(size_t)n);
+}
 rb_step rb_core_step(rb_state *s, rb_index frame, unsigned id) {
     rb_fiber *f = s->current; rb_frame *r = &f->frames[frame];
     rb_cont *c = &f->continuations[r->continuation];
     uint32_t base = r->base, argc = r->argc;
     rb_value self = r->self, other = f->values[base];
+    if (id==B_CMP) {
+        if (argc!=1) goto arity;
+        if (rb_is_fixnum(self) || rb_type(self,RB_T_BIGINT) || rb_is_flonum(self) || rb_type(self,RB_T_FLOAT)) return number_compare(s,frame,id);
+        if (rb_type(self,RB_T_STRING) && rb_type(other,RB_T_STRING)) {
+            rb_string *a=(rb_string *)rb_header_of(self),*b=(rb_string *)rb_header_of(other); uint32_t n=a->length<b->length ? a->length : b->length;
+            int cmp=n ? memcmp(a->bytes,b->bytes,n) : 0; return rb_builtin_return(s,rb_fixnum(cmp ? (cmp>0)-(cmp<0) : (a->length>b->length)-(a->length<b->length)));
+        }
+        if (self==other) return rb_builtin_return(s,rb_fixnum(0));
+        if (c->stage) return rb_builtin_return(s,rb_truthy(f->values[base+argc]) ? rb_fixnum(0) : RB_NIL);
+        return core_send(s,frame,self,"==",other,1,1,0);
+    }
+    if (id>=B_BIT_AND && id<=B_INT_POWER) {
+        rb_value v; rb_status status; uint32_t slot=base+argc;
+        if (argc!=1) goto arity;
+        if (id!=B_INT_POWER) status=rb_integer_bits(s,frame,id,&v);
+        else {
+            int done,odd; int64_t k;
+            if (!rb_is_fixnum(other) || rb_fixnum_get(other)<0) return rb_builtin_error(s,RB_CORE_RANGE_ERROR,"nonnegative machine exponent required");
+            if (f->values[slot]==RB_NIL) {rb_root_store(s,&f->values[slot],other);f->values[slot+1]=rb_fixnum(1);rb_root_store(s,&f->values[slot+4],self);}
+            k=rb_fixnum_get(f->values[slot]); if (!k) return rb_builtin_return(s,f->values[slot+1]);
+            odd=(int)(k&1); status=rb_integer_calculate(s,frame,N_MUL,f->values[slot+(odd ? 1 : 4)],f->values[slot+4],&done);
+            if (status==RB_OK && done) {rb_root_store(s,&f->values[slot+(odd ? 1 : 4)],f->values[slot+2]); f->values[slot]=rb_fixnum(odd ? k-1 : k/2); c->stage=0;}
+            return status==RB_OK ? RB_STEP_DISPATCH : core_fail(s,status);
+        }
+        return status==RB_OK ? rb_builtin_return(s,v) : core_fail(s,status);
+    }
+    if (id>=B_RANGE_INIT && id<=B_RANGE_EXCLUSIVE) {
+        rb_range *range;
+        if (!rb_type(self,RB_T_RANGE)) return rb_builtin_error(s,RB_CORE_TYPE_ERROR,"Range required");
+        range=(rb_range *)rb_header_of(self);
+        if (id==B_RANGE_INIT) {
+            if (argc<2 || argc>3) goto arity;
+            if (range->initialized) return rb_builtin_error(s,RB_CORE_FROZEN_ERROR,"already initialized range");
+            if (other!=RB_NIL && f->values[base+1]!=RB_NIL && !(rb_is_fixnum(other) && rb_is_fixnum(f->values[base+1]))) {
+                if (!c->stage) return core_send(s,frame,other,"<=>",f->values[base+1],1,1,0);
+                if (f->values[base+argc]==RB_NIL) return rb_builtin_error(s,RB_CORE_ARGUMENT_ERROR,"bad value for range");
+            }
+            rb_gc_store(s,&range->h,&range->first,other); rb_gc_store(s,&range->h,&range->last,f->values[base+1]);
+            range->exclusive=argc==3 && rb_truthy(f->values[base+2]); range->initialized=1; range->h.flags|=RB_OBJ_FROZEN;
+            return rb_builtin_return(s,self);
+        }
+        if (argc) goto arity;
+        return rb_builtin_return(s,id==B_RANGE_BEGIN ? range->first : id==B_RANGE_END ? range->last : boolean((int)range->exclusive));
+    }
     if (id>=B_ENUM_FIRST && id<B_ENUM_LAST) return rb_enumerator_step(s,frame,id);
     if (id==B_ADD || id==B_SUB || (id>=B_NUMBER_FIRST && id<B_NUMBER_LAST)) return numeric_operation(s,frame,id);
     if (id >= B_KEY_FIRST && id < B_KEY_LAST) return rb_key_step(s, frame, id);
@@ -486,6 +599,7 @@ rb_step rb_core_step(rb_state *s, rb_index frame, unsigned id) {
     if (id <= B_GREATER_EQUAL || id == B_STRING_ADD || id == B_STRING_EQUAL ||
         id == B_ARRAY_APPEND || id == B_ARRAY_EQUAL || id == B_CASE_EQUAL) { if (argc != 1) goto arity; }
     else if (id != B_ARRAY_PUSH && argc) goto arity;
+    if (id==B_TO_TEXT) { rb_value v=basic_text(s,self); return v==RB_UNDEF ? rb_builtin_fail(s,RB_OOM) : rb_builtin_return(s,v); }
     if (id==B_CHECK_SPLAT) {
         if (c->stage==RB_INDEX_RESULT || c->stage==RB_INDEX_SPECULATIVE)
             return rb_builtin_return(s,other==RB_UNDEF ? RB_NIL : other);

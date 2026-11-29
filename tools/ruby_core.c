@@ -72,7 +72,7 @@ int main(int argc, char **argv) {
         printf("boot_requested_bytes=%" PRIu64 "\n",(uint64_t)stats.heap_bytes); rb_close(s); return 0;
     }
     if (rb_scope_open(s,&scope)!=RB_OK) { free(owned_source); rb_close(s); return 1; }
-    status=rb_eval(&scope,source,length,NULL,&result);
+    status=rb_eval_named(&scope,source,length,argv[1],1,NULL,&result);
     free(owned_source);
     if (status==RB_OK && rb_get_integer(&scope,result,&integer)==RB_OK) printf("%" PRId64 "\n",integer);
     else if (status==RB_OK && rb_get_float(&scope,result,&floating)==RB_OK) printf("%.17g\n",floating);
