@@ -81,6 +81,9 @@ static rb_value edge(rb_header *h, uint64_t *cursor, int *done) {
     else {
         n -= 2;
         switch (h->type) {
+        case RB_T_RANGE: {
+            rb_range *r=(rb_range *)h; if (!n) return r->first; if (n==1) return r->last; *done=1; break;
+        }
         case RB_T_CLASS: case RB_T_MODULE: {
             rb_class *c = (rb_class *)h;
             rb_header *refs[] = {(rb_header *)c->superclass, (rb_header *)c->methods,
@@ -280,12 +283,12 @@ void rb_object_free(rb_state *s, rb_header *h) {
 
 static int root_step(rb_state *s) {
     uint64_t n = s->gc.root_cursor++;
-    if (n < 48) rb_gc_shade_value(s, s->core[n]);
-    else if (n == 48) rb_gc_shade_value(s, s->pending_error);
-    else if (n == 49) rb_gc_shade_value(s, s->handoff);
-    else if (n == 50) rb_gc_shade(s, (rb_header *)s->current);
-    else if (n == 51) rb_gc_shade(s, (rb_header *)s->main_fiber);
-    else if (n - 52 < s->root_count) rb_gc_shade_value(s, s->roots[n - 52].value);
+    if (n < RB_CORE_COUNT) rb_gc_shade_value(s, s->core[n]);
+    else if (n == RB_CORE_COUNT) rb_gc_shade_value(s, s->pending_error);
+    else if (n == RB_CORE_COUNT+1) rb_gc_shade_value(s, s->handoff);
+    else if (n == RB_CORE_COUNT+2) rb_gc_shade(s, (rb_header *)s->current);
+    else if (n == RB_CORE_COUNT+3) rb_gc_shade(s, (rb_header *)s->main_fiber);
+    else if (n - (RB_CORE_COUNT+4) < s->root_count) rb_gc_shade_value(s, s->roots[n - (RB_CORE_COUNT+4)].value);
     else return 0;
     return 1;
 }

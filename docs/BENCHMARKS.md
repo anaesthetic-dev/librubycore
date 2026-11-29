@@ -1,5 +1,21 @@
 # Measurements and evidence boundaries
 
+## Phase 1 Windows x64 measurement
+
+MinGW GCC 16.2.0/UCRT, Ninja release preset, same flags and boundaries as the Phase 0 table. The two-file v2 prelude image is **2,502 bytes** and is included in the CLI.
+
+| Measurement | Phase 1 bytes | Change from Phase 0 |
+|---|---:|---:|
+| Whole CLI, GNU `objcopy --strip-all` | 215,040 | +30,208 |
+| CLI before stripping | 266,266 | +33,017 |
+| `.text` / `.rdata` | 179,632 / 20,824 | +26,080 / +3,888 |
+| `boot_published` requested | 60,036 | +8,476 |
+| `boot_published` isolated allocator-inclusive | 77,936 | +8,192 |
+
+`ruby-measure-control memory winheap` reported 624 live allocations, 77,824 committed bytes plus 112 bytes of tracker context. Startup transient requested peak was **64,290 bytes**. The measured stripped CLI and allocator-inclusive boot are within the Core-Minimal ceilings of 320,000 and 128,000 bytes respectively. No Phase 1 timing comparison was made.
+
+In the separate retained-graph workload, `parked_again` held 176,489 requested bytes (221,296 allocator-inclusive). After dropping handles and closing the application scope, the live state held 65,057 requested bytes; the private allocator still retained its committed backing. These are workload measurements, not boot costs. No JIT code pages were allocated.
+
 ## Phase 0 Windows x64 baseline
 
 Native MinGW GCC 16.2.0/UCRT, Ninja, CMake release preset: C11, `-O2` hot, `-Os` for `rb_compile.c` and `rb_image.c`, cache 32, fast Fixnum on, minimum word width one. The CLI includes the runtime frontend and the 633-byte logical prelude image. No sanitizer, observer, ASM or JIT. The following are measurements, not predictions for other compilers/ABIs.

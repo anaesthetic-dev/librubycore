@@ -15,3 +15,5 @@ file(GLOB scripts "${CMAKE_CURRENT_LIST_DIR}/../spec/reference_*.rb")
 foreach(script IN LISTS scripts)
   execute_process(COMMAND "${ruby}" --disable-gems "--parser=${PARSER}" "${script}" COMMAND_ERROR_IS_FATAL ANY)
 endforeach()
+execute_process(COMMAND "${CMAKE_COMMAND}" -E env "PHASE1_PARSER=${PARSER}"
+  "${ruby}" --disable-gems "${CMAKE_CURRENT_LIST_DIR}/../spec/phase1_grammar.rb" COMMAND_ERROR_IS_FATAL ANY)

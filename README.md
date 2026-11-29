@@ -3,7 +3,7 @@
 A small, embeddable Ruby interpreter written from scratch in C11, targeting
 Ruby 3.4 semantics on little-endian x86-64 and AArch64. The runtime includes
 its own lexer, compiler, bytecode interpreter, incremental collector, and a
-small core-library [prelude](prelude/enumerable.rb) written in Ruby.
+small core-library [prelude](prelude/) written in Ruby.
 
 It runs real Ruby programs today, but implements a subset of Ruby 3.4.
 `eval`, `Binding`, open classes, method replacement, shared closure cells,
@@ -98,10 +98,11 @@ compiled at `-O2`/`/O2`, without a prelude and with private compiler intrinsics.
 
 ### Prelude and cross compilation
 
-Native CMake builds compile `prelude/enumerable.rb` to a logical image in
+Native CMake builds compile `prelude/enumerable.rb` and `prelude/range.rb` to a logical image in
 the **binary tree**. Neither ordinary builds nor CTest update tracked files.
 `prelude-check` compares the generator output with `src/rb_prelude_data.c`;
-`prelude-test` also runs compiler/image allocation-failure recovery sweeps.
+`prelude-test` also runs compiler/image allocation-failure recovery sweeps. `prelude-units`
+executes a two-file fixture and checks that reversing the input order gives identical bytes.
 To deliberately update the snapshot after editing the prelude or generator:
 
 ```sh
@@ -147,7 +148,8 @@ Values are accessed through handles in LIFO scopes, not raw Ruby object
 pointers. A native callback may synchronously reenter Ruby; propagate an
 `RB_TRANSFER` outcome unchanged. An allocator callback must not reenter the
 state. See [the public C11 API](include/ruby_core.h) for return and ownership
-rules, and [architecture](docs/ARCHITECTURE.md) for their implementation.
+rules, and [architecture](docs/ARCHITECTURE.md) for their implementation. Use
+`rb_eval_named` to supply a filename and first line for exception backtraces.
 
 ## Qualification and roadmap
 
@@ -156,7 +158,7 @@ transient and persistent OOM, weak cache invalidation, image verification,
 numeric oracles, tools, and exact example output. External MRI **3.4.1** is
 only an optional behavioral oracle. LuaJIT is only an optional benchmark peer.
 Use `RUBY_BIN` and `cmake -DPARSER=prism -P cmake/run_reference.cmake` for
-the surviving reference scripts; repeat with `"-DPARSER=parse.y"`.
+the ten surviving reference scripts and the Phase 1 grammar fixtures; repeat with `"-DPARSER=parse.y"`.
 
 - [Architecture](docs/ARCHITECTURE.md): current ownership, GC, bytecode and native boundaries.
 - [Compatibility](docs/COMPATIBILITY.md): implemented behavior, known differences and staged features.

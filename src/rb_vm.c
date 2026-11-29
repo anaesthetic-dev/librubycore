@@ -194,7 +194,8 @@ static uint32_t redo_body(rb_code *code) {
         if (n<8 || rb_code_word(code,0)!=OP_SET) return RB_NO_INDEX;
         pc=4;
     }
-    while ((op=rb_code_word(code,pc))==OP_DEFAULT || op==OP_KEY_DEFAULT) {
+    if (rb_code_word(code,pc)==OP_AUTOSPLIT) {pc+=4; if (pc>=n) return RB_NO_INDEX;}
+    while ((op=rb_code_word(code,pc))==OP_DEFAULT || op==OP_KEY_DEFAULT || op==OP_PATTERN) {
         end=rb_code_word(code,pc+2);
         if ((code->flags & (C_FOR|C_DECOMPOSE)) || (end&3u) || end<=pc || end>=n) return RB_NO_INDEX;
         pc=end;
@@ -477,8 +478,12 @@ static rb_step construct(rb_state *s, rb_index frame, rb_value self) {
     if (!rb_type(self, RB_T_CLASS)) {
         return vm_error(s,RB_CORE_TYPE_ERROR, "constructor receiver must be a class");
     }
-    for (at = (rb_class *)rb_header_of(self); at && rb_heap_value(at) != s->core[RB_CORE_HASH]; at = at->superclass) {}
-    if (at) {
+    for (at = (rb_class *)rb_header_of(self); at && rb_heap_value(at)!=s->core[RB_CORE_RANGE] && rb_heap_value(at)!=s->core[RB_CORE_HASH]; at=at->superclass) {}
+    if (at && rb_heap_value(at)==s->core[RB_CORE_RANGE]) {
+        rb_range *range=(rb_range *)rb_object_new(s,RB_T_RANGE,sizeof(*range),RB_CORE_RANGE);
+        if (!range) return failed(s,RB_OOM);
+        range->first=range->last=RB_NIL; o=&range->h;
+    } else if (at) {
         rb_value hash = rb_hash_new(s);
         if (hash == RB_UNDEF) return failed(s, RB_OOM);
         o = rb_header_of(hash);
@@ -590,6 +595,7 @@ rb_step rb_builtin_step(rb_state *s, rb_index frame) {
         }
         if (argc) goto arity;
         if (id == B_EXCEPTION_CAUSE) return returned(s, e->cause);
+        if (id == B_EXCEPTION_TRACE) return returned(s,e->backtrace);
         if (c->stage) return returned(s, f->values[base]);
         if (id == B_EXCEPTION_MESSAGE) return builtin_call(s, frame, self, "to_s", base, 0, base);
         if (e->message == RB_NIL) return returned(s, e->h.klass->name);
@@ -665,20 +671,28 @@ rb_step rb_builtin_step(rb_state *s, rb_index frame) {
     if (id == B_EVAL) {
         rb_binding *b;
         rb_code *code;
-        if (argc != 1) goto arity;
-        if (c->stage) return returned(s, f->values[base+2]);
-        if (rb_type(self, RB_T_BINDING)) b = (rb_binding *)rb_header_of(self);
+        int bound=rb_type(self,RB_T_BINDING); uint32_t file_at=bound ? 1u : 2u,slot=base+argc;
+        rb_value file=RB_NIL; int64_t line=1;
+        if (!argc || argc>file_at+2) goto arity;
+        if (c->stage) return returned(s, f->values[slot+1]);
+        if (argc>file_at) {file=f->values[base+file_at];if (!rb_type(file,RB_T_STRING)) return vm_error(s,RB_CORE_TYPE_ERROR,"filename must be String");}
+        if (argc>file_at+1) {rb_value n=f->values[base+file_at+1];if (!rb_is_fixnum(n)) return vm_error(s,RB_CORE_TYPE_ERROR,"line must be Integer");line=rb_fixnum_get(n);}
+        if (bound) b = (rb_binding *)rb_header_of(self);
+        else if (argc>=2 && f->values[base+1]!=RB_NIL) {
+            if (!rb_type(f->values[base+1],RB_T_BINDING)) return vm_error(s,RB_CORE_TYPE_ERROR,"Binding required");
+            b=(rb_binding *)rb_header_of(f->values[base+1]);
+        }
         else {
             if (r->previous == RB_NO_INDEX) return failed(s, RB_LIMIT);
             status = rb_bind_value(s, r->previous, &result);
             if (status != RB_OK) return failed(s, status);
             b = (rb_binding *)rb_header_of(result);
         }
-        rb_root_store(s, &f->values[base+1], rb_heap_value(b));
+        rb_root_store(s, &f->values[slot], rb_heap_value(b));
         c->stage = 1;
-        status = rb_compile_text(s, f->values[base], b, &code);
+        status = rb_compile_named(s,f->values[base],b,file,line,&code);
         if (status != RB_OK) return failed(s, status);
-        status = rb_push_code(s, code, b->env, b, b->self, b->return_home, 0, 0, base+2);
+        status = rb_push_code(s, code, b->env, b, b->self, b->return_home, 0, 0, slot+1);
         if (status != RB_OK) return failed(s, status);
         return RB_STEP_DISPATCH;
     }
@@ -870,6 +884,90 @@ rb_step rb_vm_step(rb_state *s) {
         if (op == OP_JUMP || (op == OP_BRANCH_TRUE) == rb_truthy(f->values[base+a])) r->pc = b;
         return RB_STEP_DISPATCH;
     case OP_CONST: value = code->constants[b]; break;
+    case OP_CASE_NEXT: {
+        rb_array *list; int64_t i;
+        if (a>=r->nslot || r->nslot-a<3 || b>=r->nslot || c || !rb_is_fixnum(f->values[base+a]) || !rb_type(f->values[base+b],RB_T_ARRAY)) return vm_error(s,RB_CORE_RUNTIME_ERROR,"invalid when list");
+        list=(rb_array *)rb_header_of(f->values[base+b]); i=rb_fixnum_get(f->values[base+a]);
+        if (i<0 || i>=list->length) {f->values[base+a+2]=RB_FALSE;return RB_STEP_DISPATCH;}
+        rb_root_store(s,&f->values[base+a+1],list->items[i]); f->values[base+a+2]=RB_TRUE;value=rb_fixnum(i+1);break;
+    }
+    case OP_PROBE: {
+        rb_value receiver,selector; rb_class *klass; rb_method *m; rb_ancestor *origin;
+        if (a>=r->nslot || r->nslot-a<2 || b>=r->nslot) return vm_error(s,RB_CORE_RUNTIME_ERROR,"invalid defined? operands");
+        receiver=f->values[base+b]; selector=f->values[base+a]; value=RB_FALSE;
+        if (c==RB_PROBE_YIELD) {if (rb_type(r->block,RB_T_PROC)) value=RB_TRUE;break;}
+        if (c==RB_PROBE_SUPER) {rb_env *e; status=rb_method_environment(s,f->frame_count-1,&e); if(status!=RB_OK) return failed(s,status);
+            if (e && e->lookup_origin && e->method) {origin=rb_ancestor_next(e->lookup_origin); m=rb_lookup_chain(&origin,e->method->selector); if(rb_method_body(m,&origin)) value=RB_TRUE;} break;}
+        if (!rb_is_symbol(selector)) return vm_error(s,RB_CORE_RUNTIME_ERROR,"invalid defined? selector");
+        if (c==RB_PROBE_CONST) {if (constant_lookup(s,r->cref,selector)!=RB_UNDEF) value=RB_TRUE;break;}
+        if (c==RB_PROBE_AT) {
+            if (rb_type(receiver,RB_T_MODULE) || rb_type(receiver,RB_T_CLASS)) for (origin=((rb_class *)rb_header_of(receiver))->lookup_head;origin;origin=rb_ancestor_next(origin))
+                if (rb_table_get(origin->module->constants,selector)!=RB_UNDEF) {value=RB_TRUE;break;}
+            break;
+        }
+        klass=rb_lookup_class(s,receiver); status=rb_class_prepare(s,klass); if(status!=RB_OK) return failed(s,status);
+        origin=klass->lookup_head; m=rb_lookup_chain(&origin,selector);
+        if (rb_method_body(m,&origin)) {
+            if (!m->visibility || (c==RB_PROBE_IMPLICIT && m->visibility==1) || (m->visibility==2 && rb_class_has(rb_lookup_class(s,r->self),m->owner))) value=RB_TRUE;
+        } else {
+            rb_value hook=rb_intern(s,"respond_to_missing?",19); if (hook==RB_UNDEF) return failed(s,RB_OOM);
+            m=rb_lookup(klass,hook); if (m && m->builtin_id!=B_RESPOND_MISSING) {
+                f->values[base+a+1]=c==RB_PROBE_IMPLICIT ? RB_TRUE : RB_FALSE;
+                return rb_private_request(s,receiver,hook,base+a,2,base+a);
+            }
+        }
+        break;
+    }
+    case OP_UNIT: {
+        rb_target home={0,0};
+        if (a>=r->nslot || b>=code->constant_count || c || !rb_type(code->constants[b],RB_T_CODE)) return vm_error(s,RB_CORE_RUNTIME_ERROR,"invalid prelude unit");
+        status=rb_push_code(s,(rb_code *)rb_header_of(code->constants[b]),NULL,NULL,r->self,home,0,0,base+a);
+        return status==RB_OK ? RB_STEP_DISPATCH : failed(s,status);
+    }
+    case OP_RANGE_COMPARE: {
+        rb_value left,right,cmp;
+        if (a>=r->nslot || b>=r->nslot || r->nslot-b<2 || c) return vm_error(s,RB_CORE_RUNTIME_ERROR,"invalid range comparison");
+        left=f->values[base+b];right=f->values[base+b+1];
+        if (left==RB_NIL || right==RB_NIL || (rb_is_fixnum(left) && rb_is_fixnum(right))) {value=RB_TRUE;break;}
+        cmp=rb_intern(s,"<=>",3); if (cmp==RB_UNDEF) return failed(s,RB_OOM);
+        return rb_private_request(s,left,cmp,base+b+1,1,base+a);
+    }
+    case OP_RANGE: {
+        rb_range *range;
+        if (a>=r->nslot || b>=r->nslot || r->nslot-b<2 || c>1) return vm_error(s,RB_CORE_RUNTIME_ERROR,"invalid range operands");
+        if (f->values[base+a]==RB_NIL) return vm_error(s,RB_CORE_ARGUMENT_ERROR,"bad value for range");
+        range=(rb_range *)rb_object_new(s,RB_T_RANGE,sizeof(*range),RB_CORE_RANGE); if (!range) return failed(s,RB_OOM);
+        rb_gc_store(s,&range->h,&range->first,f->values[base+b]); rb_gc_store(s,&range->h,&range->last,f->values[base+b+1]);
+        range->exclusive=c; range->initialized=1; range->h.flags|=RB_OBJ_FROZEN; value=rb_heap_value(range); break;
+    }
+    case OP_STRINGIFY:
+        if (a>=r->nslot || b>=r->nslot || c>1) return vm_error(s,RB_CORE_RUNTIME_ERROR,"invalid string conversion");
+        value=f->values[base+b];
+        if (!c && !rb_type(value,RB_T_STRING)) {
+            rb_value selector=rb_intern(s,"to_s",4); if (selector==RB_UNDEF) return failed(s,RB_OOM);
+            return rb_private_request(s,value,selector,base+a,0,base+a);
+        }
+        if (c) { if (rb_type(f->values[base+a],RB_T_STRING)) return RB_STEP_DISPATCH; value=rb_object_text(s,value); }
+        if (value==RB_UNDEF) return failed(s,RB_OOM);
+        break;
+    case OP_INTERN_TEXT: {
+        rb_string *str;
+        if (a>=r->nslot || b>=r->nslot || c || !rb_type(f->values[base+b],RB_T_STRING)) return vm_error(s,RB_CORE_RUNTIME_ERROR,"invalid symbol text");
+        str=(rb_string *)rb_header_of(f->values[base+b]); value=rb_intern(s,(const char *)str->bytes,str->length);
+        if (value==RB_UNDEF) return failed(s,RB_OOM);
+        break;
+    }
+    case OP_TEXT_JOIN: {
+        uint32_t i,total=0,at=0; rb_string *out;
+        if (a>=r->nslot || b>r->nslot || c>r->nslot-b) return vm_error(s,RB_CORE_RUNTIME_ERROR,"invalid string window");
+        for (i=0;i<c;++i) { rb_value v=f->values[base+b+i]; if (!rb_type(v,RB_T_STRING)) return vm_error(s,RB_CORE_TYPE_ERROR,"String required");
+            uint32_t n=((rb_string *)rb_header_of(v))->length; if (n>UINT32_MAX-total) return failed(s,RB_LIMIT); total+=n; }
+        value=rb_string_new(s,"",0); if (value==RB_UNDEF) return failed(s,RB_OOM); out=(rb_string *)rb_header_of(value);
+        if (total) { out->bytes=rb_mem(s,NULL,0,total); if (!out->bytes) return failed(s,RB_OOM); out->length=out->capacity=total; }
+        for (i=0;i<c;++i) { rb_string *part=(rb_string *)rb_header_of(f->values[base+b+i]);
+            if (part->length) { memcpy(out->bytes+at,part->bytes,part->length); at+=part->length; } }
+        break;
+    }
     case OP_MOVE: value = f->values[base+b]; break;
     case OP_SELF: value = r->self; break;
     case OP_PRIMITIVE: return rb_primitive_step(s,f->frame_count-1,a,b);
@@ -993,7 +1091,8 @@ rb_step rb_vm_step(rb_state *s) {
         f->request.args_base=args; f->request.argc=count; f->request.destination=base+a;
         f->request.call_flags=RB_CALL_SUPER | 4u | (site.flags & RB_CALL_LITERAL); return RB_STEP_CALL;
     }
-    case OP_DEFAULT: case OP_DECOMPOSE: case OP_ARG_CONVERT: case OP_ARG_CHECK: case OP_ARG_APPEND: case OP_FORWARD:
+    case OP_PATTERN: return RB_STEP_DISPATCH; /* b is the body entry used by redo. */
+    case OP_AUTOSPLIT: case OP_PART: case OP_DEFAULT: case OP_DECOMPOSE: case OP_ARG_CONVERT: case OP_ARG_CHECK: case OP_ARG_APPEND: case OP_FORWARD:
     case OP_KEY_DEFAULT: case OP_KEY_MERGE: case OP_KEY_FORWARD:
         return rb_argument_step(s,f->frame_count-1,op,a,b,c);
     case OP_ARRAY: {
@@ -1196,6 +1295,7 @@ bad_region:
     return vm_error(s,RB_CORE_RUNTIME_ERROR,"invalid exception region");
 }
 
+#include "rb_trace.inc"
 rb_status rb_run(rb_state *s, uint32_t boundary, rb_value *out) {
     rb_fiber *entry_fiber = s->current;
     rb_step step = RB_STEP_DISPATCH;
@@ -1230,6 +1330,10 @@ rb_status rb_run(rb_state *s, uint32_t boundary, rb_value *out) {
             int targeted = t.kind == RB_X_RETURN || t.kind == RB_X_METHOD_RETURN || t.kind == RB_X_BREAK || t.kind == RB_X_NEXT || t.kind==RB_X_REDO;
             int restarting=t.kind==RB_X_REDO && r.invocation==t.target.invocation;
             int looped=t.kind>=RB_X_LOOP_BREAK && t.kind<=RB_X_LOOP_RESCUE_NEXT;
+            if (t.kind==RB_X_RAISE && t.value!=s->core[RB_CORE_OOM] && rb_type(t.value,RB_T_EXCEPTION)) {
+                rb_exception *e=(rb_exception *)rb_header_of(t.value);
+                if (e->backtrace==RB_NIL && !capture_trace(s,e)) {step=failed(s,RB_OOM);continue;}
+            }
             if (looped && (t.target.fiber!=f->identity || t.target.invocation!=r.invocation || r.handler==RB_NO_INDEX)) {
                 step=failed(s,rb_fail(s,RB_CORE_RUNTIME_ERROR,"inactive loop target")); continue;
             }

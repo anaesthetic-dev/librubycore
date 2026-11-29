@@ -41,7 +41,7 @@ enum rb_object_type {
     RB_T_OBJECT, RB_T_CLASS, RB_T_MODULE, RB_T_FLOAT, RB_T_BIGINT,
     RB_T_STRING, RB_T_ARRAY, RB_T_TABLE, RB_T_HASH, RB_T_NAME,
     RB_T_CODE, RB_T_CREF, RB_T_METHOD, RB_T_ENV, RB_T_UPVALUE,
-    RB_T_PROC, RB_T_BINDING, RB_T_FIBER, RB_T_ENUMERATOR, RB_T_EXCEPTION, RB_T_ANCESTOR
+    RB_T_PROC, RB_T_BINDING, RB_T_FIBER, RB_T_ENUMERATOR, RB_T_EXCEPTION, RB_T_ANCESTOR, RB_T_RANGE
 };
 enum { RB_GRAY = 1, RB_BLACK = 2, RB_GC_QUEUED = 1u, RB_OBJ_FROZEN = 2u };
 struct rb_header {
@@ -54,6 +54,7 @@ struct rb_header {
 };
 
 typedef struct rb_float { rb_header h; uint64_t bits; } rb_float;
+typedef struct rb_range { rb_header h; rb_value first,last; uint32_t exclusive,initialized; } rb_range;
 typedef struct rb_bigint {
     rb_header h;
     uint32_t *limbs; /* Little-endian base 2^32 magnitude. */
@@ -317,7 +318,7 @@ enum rb_core_id {
     RB_CORE_RANGE_ERROR, RB_CORE_SYNTAX_ERROR, RB_CORE_STOP_ITERATION,
     RB_CORE_RUNTIME_ERROR, RB_CORE_ENCODING_ERROR, RB_CORE_INDEX_ERROR, RB_CORE_FLOAT_DOMAIN_ERROR,
     RB_CORE_ZERO_DIVISION_ERROR, RB_CORE_KEY_ERROR, RB_CORE_FROZEN_ERROR, RB_CORE_SCRIPT_ERROR,
-    RB_CORE_TOP_SELF, RB_CORE_OOM, RB_CORE_HASH_STORE,
+    RB_CORE_RANGE, RB_CORE_TOP_SELF, RB_CORE_OOM, RB_CORE_HASH_STORE,
      RB_CORE_ENUM_DRIVER, RB_CORE_ENUM_SINK, RB_CORE_ENUM_RESUME, RB_CORE_HASH_PROBE, RB_CORE_HASH_MERGE, RB_CORE_MISSING_DRIVER,
       RB_CORE_CHECK_SPLAT, RB_CORE_COUNT
 };
@@ -326,7 +327,7 @@ struct rb_state {
     void *allocator_context;
     rb_gc gc;
     rb_fiber *current, *main_fiber;
-    rb_value core[48];       /* Classes, top-level objects, emergency OOM. */
+    rb_value core[RB_CORE_COUNT]; /* Classes, top-level objects, emergency OOM. */
     rb_value pending_error, handoff;
     rb_root_slot *roots;
     rb_symbol_entry *symbols;
@@ -394,6 +395,5 @@ _Static_assert(sizeof(rb_hash) == 72 && offsetof(rb_hash, iterators) == 64 &&
                sizeof(rb_table) == 80 && sizeof(rb_entry) == 32, "Hash table layout");
 _Static_assert(sizeof(rb_name_pair)==16 && !((unsigned)RB_TABLE_PAIRS & (RB_GC_QUEUED|RB_OBJ_FROZEN)), "name pair storage");
 _Static_assert(sizeof(rb_fiber) == 264 && offsetof(rb_fiber, handled_exception) == 104, "fiber exception layout");
-_Static_assert(RB_CORE_COUNT <= 48, "core root capacity");
 
 #endif

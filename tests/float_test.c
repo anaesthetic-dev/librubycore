@@ -143,7 +143,7 @@ static void nt_semantics(void) {
         "class NTRaising; def coerce(x); raise('coercion'); end; end; begin; 1.0+NTRaising.new; false; rescue=>e; e.message=='coercion'; end",
         "h={1.0=>40,1=>2}; h[1.0]+h[1]==42 && h.size==2"
     };
-    static const char *const bad[]={"1.0e", "1e+", "1e-", "1e_2", "1.0__2", "1.0_", ".5", "1.2.3", "1e1.2", "1.2r", "1.2i", "1.0**2", "1.0/", "1.0*", "def nt_splat(); yield *[1]; end"};
+    static const char *const bad[]={"1.0e", "1e+", "1e-", "1e_2", "1.0__2", "1.0_", ".5", "1.2.3", "1e1.2", "1.2r", "1.2i", "1.0**", "1.0/", "1.0*", "def nt_splat(); yield *[1.0e]; end"};
     for (i=0;i<sizeof(cases)/sizeof(*cases);++i) { nt_true(&scope,cases[i]); nt_idle(s); nt_collect(s,&t); }
     for (i=0;i<sizeof(bad)/sizeof(*bad);++i) {
         rb_handle h; NT(rb_eval(&scope,bad[i],strlen(bad[i]),NULL,&h)==RB_EXCEPTION);

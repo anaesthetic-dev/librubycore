@@ -7,25 +7,33 @@ static int digit(unsigned char c) { return c>='0' && c<='9'; }
 
 enum { T_EOF = 256, T_ID, T_INT, T_STRING, T_SYMBOL, T_FLOAT,
        T_EQ, T_NE, T_LE, T_GE, T_SHL, T_AND, T_OR, T_ARROW, T_CASE_EQ, T_EXCEPTION, T_SCOPE, T_LAMBDA,
-       T_LABEL, T_DSTAR, T_FORWARD, T_QUOTED_LABEL };
-enum { P_OR = 1, P_AND, P_EQUAL, P_ORDER, P_SHIFT, P_ADD, P_MULTIPLY };
+       T_LABEL, T_DSTAR, T_FORWARD, T_QUOTED_LABEL, T_OP_ASSIGN, T_SHR, T_RANGE, T_CMP, T_QUOTED_SYMBOL };
+enum { P_RANGE=1, P_OR, P_AND, P_EQUAL, P_ORDER, P_BIT_OR, P_BIT_AND, P_SHIFT, P_ADD, P_MULTIPLY, P_POWER };
 typedef struct parser {
     rb_state *s;
     rb_handle_scope roots;
     const char *source;
-    size_t size, position, start, length;
+    size_t size, position, start, length, heredoc_line, heredoc_end;
     int token, quote;
     unsigned depth;
     rb_status status;
     uint64_t integer;
+    rb_value filename; int64_t first_line; size_t line_cursor; uint32_t line_delta;
 } parser;
+typedef struct query_entry {uint32_t first,pad,guard,op_pc,check_pc,deps,kind; const char *description;} query_entry;
+typedef struct query_link {uint32_t value,next;} query_link;
+typedef struct query_list {uint32_t first,last;} query_list;
+typedef struct query {query_entry *entries; query_link *links; uint32_t base,capacity,miss,used,empty,truth;} query;
+enum { Q_CALL=1, Q_IMPLICIT=2, Q_HASH=4, Q_COMPOUND=8 };
 typedef struct compiler {
     parser *p;
     struct compiler *outer;
     rb_binding *binding;
     rb_code *code;
+    query *query;
+    uint32_t last_line,file_index;
     uint32_t temps, handler, retry, loop, truth_reg, shadow_start;
-    int condition, void_value, block_body, free_redo, effects, truth_value;
+    int condition, void_value, block_body, free_redo, effects, truth_value, command, bar_header;
 } compiler;
 enum { CATCH_EFFECT=1, FREE_EFFECT=2 }; /* a suffix loop can claim the latter */
 #define TEMP UINT32_C(0x80000000)
@@ -64,7 +72,7 @@ static int parameter_name(parser *p) {
 }
 static int statement_end(parser *p) {
     return p->token == ';' || p->token == T_EOF || p->token == '}' ||
-           word(p, "end") || word(p, "ensure") || word(p, "else") || word(p, "elsif") || word(p, "rescue");
+           word(p, "end") || word(p, "ensure") || word(p, "else") || word(p, "elsif") || word(p, "rescue") || word(p,"when");
 }
 static size_t identifier_end(parser *p, size_t i) {
     const char *s = p->source;
@@ -82,6 +90,24 @@ static size_t digits_end(parser *p, size_t i) {
         ++i;
     }
     return i;
+}
+/* Locate the closing delimiter without interpreting tokens inside #{...} as
+ * outer string text. Nested strings and brace groups share a depth bound. */
+static size_t delimiter(parser *p,size_t i,int close,unsigned depth) {
+    const char *s=p->source;
+    if (depth>=64) { error(p,"string nesting limit exceeded"); return p->size; }
+    while (i<p->size) {
+        int ch=(unsigned char)s[i++];
+        if (ch==close) return i;
+        if (ch=='\\' && i<p->size) ++i;
+        else if (close=='"' && ch=='#' && i<p->size && s[i]=='{') i=delimiter(p,i+1,'}',depth+1);
+        else if (close=='}') {
+            if (ch=='"' || ch=='\'') i=delimiter(p,i,ch,depth+1);
+            else if (ch=='{') i=delimiter(p,i,'}',depth+1);
+            else if (ch=='#') while (i<p->size && s[i]!='\n') ++i;
+        }
+    }
+    error(p,"unterminated string or interpolation"); return i;
 }
 static void next(parser *p) {
     const char *s = p->source;
@@ -121,18 +147,16 @@ static void next(parser *p) {
             n=n*radix+d;
         }
         p->integer=n;
-    } else if (p->token == '\'' || p->token == '"') {
-        p->quote = p->token;
-        while (i < p->size && s[i] != p->quote) {
-            if (s[i] == '\\' && i + 1 < p->size) ++i;
-            ++i;
-        }
-        if (i == p->size) error(p, "unterminated string");
-        else ++i;
-        p->token = T_STRING;
-        if (i<p->size && s[i]==':' && (i+1==p->size || s[i+1]!=':')) { ++i; p->token=T_QUOTED_LABEL; }
+    } else if (p->token == '\'' || p->token == '"' || (p->token==':' && i<p->size && (s[i]=='\'' || s[i]=='"'))) {
+        int symbol=p->token==':'; p->quote=symbol ? s[i++] : p->token;
+        i=delimiter(p,i,p->quote,0);
+        p->token = symbol ? T_QUOTED_SYMBOL : T_STRING;
+        if (!symbol && i<p->size && s[i]==':' && (i+1==p->size || s[i+1]!=':')) { ++i; p->token=T_QUOTED_LABEL; }
     } else if (p->token=='.' && i+1<p->size && s[i]=='.' && s[i+1]=='.') { i+=2; p->token=T_FORWARD;
+    } else if (p->token=='.' && i<p->size && s[i]=='.') { ++i; p->token=T_RANGE;
     } else if (p->token=='*' && i<p->size && s[i]=='*') { ++i; p->token=T_DSTAR;
+    } else if (p->token=='>' && i<p->size && s[i]=='>') { ++i; p->token=T_SHR;
+    } else if (p->token=='<' && i+1<p->size && s[i]=='=' && s[i+1]=='>') { i+=2; p->token=T_CMP;
     } else if (p->token == '-' && i < p->size && s[i] == '>') { ++i; p->token = T_LAMBDA;
     } else if (p->token == ':' && i < p->size && s[i] == ':') { ++i; p->token = T_SCOPE;
     } else if (p->token==':' && i<p->size && memchr("+-*/%&|^~<>=![]",s[i],sizeof("+-*/%&|^~<>=![]")-1)) {
@@ -154,7 +178,14 @@ static void next(parser *p) {
                 p->token = T_EQ + (int)j; ++i; break;
             }
     }
+    if (i<p->size && s[i]=='=' && (p->token==T_SHL || p->token==T_SHR || p->token==T_DSTAR ||
+        p->token==T_AND || p->token==T_OR || (p->token>0 && p->token<128 && strchr("+-*/%&|^",p->token)))) {
+        ++i; p->token=T_OP_ASSIGN;
+    }
     p->length = i - p->start; p->position = i;
+    if (p->heredoc_end && p->start==p->heredoc_line && s[p->start]=='\n') {
+        p->position=p->heredoc_end; p->heredoc_end=0;
+    }
 }
 static int peek_token(parser *p) {
     parser peek = *p;
@@ -173,13 +204,17 @@ static void newlines(parser *p) {
 }
 static int operator_precedence(int token) {
     switch (token) {
+    case T_FORWARD: case T_RANGE: return P_RANGE;
     case T_OR: return P_OR;
     case T_AND: return P_AND;
-    case T_EQ: case T_NE: case T_CASE_EQ: return P_EQUAL;
+    case T_EQ: case T_NE: case T_CASE_EQ: case T_CMP: return P_EQUAL;
     case '<': case '>': case T_LE: case T_GE: return P_ORDER;
-    case T_SHL: return P_SHIFT;
+    case '|': case '^': return P_BIT_OR;
+    case '&': return P_BIT_AND;
+    case T_SHL: case T_SHR: return P_SHIFT;
     case '+': case '-': return P_ADD;
     case '*': case '/': case '%': return P_MULTIPLY;
+    case T_DSTAR: return P_POWER;
     default: return 0;
     }
 }
@@ -244,6 +279,30 @@ static uint32_t metadata(compiler *c, const void *record) {
 static uint32_t literal(compiler *c, rb_value value) {
     uint32_t r = temp(c); emit(c, OP_CONST, r, constant(c, value), 0); return r;
 }
+static void source_location(compiler *c) {
+    parser *p=c->p; uint32_t delta; int64_t line; uint64_t bits; rb_site map;
+    if (p->status!=RB_OK) return;
+    if (p->start<p->line_cursor) {p->line_cursor=0;p->line_delta=0;}
+    while (p->line_cursor<p->start) p->line_delta+=p->source[p->line_cursor++]=='\n';
+    delta=p->line_delta;
+    if (delta==c->last_line && (c->code->linemap_offset || (p->filename==RB_NIL && p->first_line==1))) return;
+    if (p->first_line>INT64_MAX-delta) {p->status=RB_LIMIT;return;}
+    if (p->filename!=RB_NIL && !c->file_index) {
+        c->file_index=constant(c,p->filename)+1; if (c->file_index>RB_LINE_FILE) {p->status=RB_LIMIT;return;}
+    }
+    line=p->first_line+delta; bits=(uint64_t)line; map=(rb_site){c->code->word_count,(uint32_t)bits,(uint32_t)(bits>>32),RB_META_LINE|c->file_index};
+    uint32_t pos=metadata(c,&map); if (!c->code->linemap_offset) c->code->linemap_offset=pos+1;
+    c->last_line=delta;
+}
+static void move_locations(rb_code *b,uint32_t start,uint32_t cut,uint32_t split,uint32_t before,uint32_t after) {
+    uint32_t i; if (!b->linemap_offset) return;
+    for (i=b->linemap_offset-1;i<b->metadata_bytes;i+=sizeof(rb_site)) {
+        rb_site m; memcpy(&m,b->metadata+i,sizeof(m));
+        if ((m.flags & ~RB_LINE_FILE)==RB_META_LINE && m.selector>=start && m.selector<split) {
+            m.selector+=m.selector<cut ? before : after; memcpy(b->metadata+i,&m,sizeof(m));
+        }
+    }
+}
 static rb_value name(parser *p) {
     rb_value symbol;
     if (p->status != RB_OK) return RB_UNDEF;
@@ -251,14 +310,17 @@ static rb_value name(parser *p) {
     if (symbol == RB_UNDEF) p->status = RB_OOM;
     return symbol;
 }
-static uint32_t setter_name(compiler *c) {
+static uint32_t setter_symbol(compiler *c) {
     parser *p=c->p; size_t n=p->length; rb_value symbol; char *text;
     if (p->status!=RB_OK) return 0;
     text=rb_mem(p->s,NULL,0,n+1);
     if (!text) { p->status=RB_OOM; return 0; }
     memcpy(text,p->source+p->start,n); text[n]='=';
     symbol=rb_intern(p->s,text,n+1); rb_mem(p->s,text,n+1,0);
-    next(p); expect(p,'='); return constant(c,symbol);
+    return constant(c,symbol);
+}
+static uint32_t setter_name(compiler *c) {
+    uint32_t k=setter_symbol(c); next(c->p); expect(c->p,'='); return k;
 }
 static uint32_t method_name(compiler *c) {
     parser *p = c->p;
@@ -330,6 +392,8 @@ static uint32_t statement(compiler *c);
 static uint32_t definition(compiler *c);
 static uint32_t sequence(compiler *c, int brace);
 static uint32_t conditional(compiler *c);
+static uint32_t case_expression(compiler *c);
+static uint32_t rescue_modifier(compiler *c,uint32_t start,uint32_t first,uint32_t body);
 static uint32_t protected_body(compiler *c);
 static uint32_t block_clauses(compiler *c,uint32_t start,uint32_t first,uint32_t body);
 static uint32_t prefix_loop(compiler *c);
@@ -414,6 +478,7 @@ static void finish(compiler *c,uint32_t body_pc) {
         else if (op == OP_LEAVE) mask = 6u;
         else if (op == OP_RESCUE_MATCH) mask = 7u;
         else if (op == OP_MOVE || op == OP_SEND || op == OP_ARRAY || op == OP_CONSTANT_AT ||
+                 op==OP_STRINGIFY || op==OP_TEXT_JOIN || op==OP_INTERN_TEXT || op==OP_RANGE || op==OP_RANGE_COMPARE || op==OP_CASE_NEXT || op==OP_PART || op==OP_PROBE ||
                  op==OP_ARG_CONVERT || op==OP_ARG_CHECK || op==OP_ARG_APPEND || op==OP_KEY_MERGE) mask = 3u;
         for (j = 0; j < 3; ++j) if ((mask & (1u << j)) && (b->words[i+j+1] & TEMP))
             b->words[i+j+1] = b->local_count + (b->words[i+j+1] & ~TEMP);
@@ -431,7 +496,7 @@ static void finish(compiler *c,uint32_t body_pc) {
             if (klass.flags & (RB_CLASS_SUPER | RB_CLASS_SINGLETON))
                 klass.superclass = b->local_count + (klass.superclass & ~TEMP);
             memcpy(b->metadata + i, &klass, sizeof(klass));
-        } else if (!(site.flags & RB_META_PARAMETER)) {
+        } else if (!(site.flags & (RB_META_PARAMETER|RB_META_LINE))) {
             site.args = b->local_count + (site.args & ~TEMP);
             memcpy(b->metadata + i, &site, sizeof(site));
         }
@@ -496,17 +561,73 @@ static rb_status header_shadows(compiler *c,rb_code *b,uint32_t depth) {
     }
     return RB_OK;
 }
+/* Prefix an already compiled interval. Handler IDs stay stable; only absolute
+ * PCs in this interval (including its old end) move by one instruction. */
+static void prefix_word(compiler *c,uint32_t start,uint32_t first,uint32_t op,uint32_t a) {
+    rb_code *b=c->code; uint32_t cut=b->word_count,i;
+    emit(c,op,a,0,0); if (c->p->status!=RB_OK) return;
+    memmove(b->words+start+4,b->words+start,(cut-start)*sizeof(*b->words));
+    b->words[start]=op; b->words[start+1]=a; b->words[start+2]=b->words[start+3]=0;
+    for (i=start+4;i<=cut;i+=4) {
+        uint32_t x=b->words[i];
+        if (x==OP_BRANCH_FALSE || x==OP_BRANCH_TRUE || x==OP_JUMP || x==OP_DEFAULT || x==OP_KEY_DEFAULT) b->words[i+2]+=4;
+    }
+    for (i=first;i<b->handler_count;++i) {
+        rb_handler *h=b->handlers+i; h->start_pc+=4; h->resume_pc+=4;
+        if (h->entry_pc) h->entry_pc+=4;
+        if (h->end_pc) h->end_pc+=4;
+    }
+    move_locations(b,start,cut,cut,4,4);
+}
+/* Preorder tree limited like other headers. Names are declared while parsing;
+ * extraction runs after defaults and before the redo entry of the body. */
+typedef struct pattern_node { uint32_t slot,end,rest,value; } pattern_node;
+static void pattern_group(compiler *c,pattern_node *nodes,uint32_t *used,uint32_t root,unsigned depth) {
+    parser *p=c->p; int rest=0; expect(p,'('); newlines(p);
+    if (depth>=32) {error(p,"parameter pattern nesting limit");return;}
+    do {
+        uint32_t i=*used;
+        if (i==RB_PARAMETER_LIMIT) {p->status=RB_LIMIT;return;}
+        ++*used; nodes[i].rest=(uint32_t)take(p,'*'); nodes[i].slot=RB_NO_INDEX;
+        if (nodes[i].rest && rest++) {error(p,"multiple rest targets");return;}
+        if (!nodes[i].rest && p->token=='(') pattern_group(c,nodes,used,i,depth+1);
+        else if (parameter_name(p)) nodes[i].slot=declare_local(c,NULL);
+        else if (!nodes[i].rest) {error(p,"parameter pattern target expected");return;}
+        nodes[i].end=*used; newlines(p);
+        if (!take(p,',')) break;
+        newlines(p);
+    } while (p->status==RB_OK && p->token!=')');
+    expect(p,')'); nodes[root].end=*used;
+}
+static void pattern_emit(compiler *c,pattern_node *nodes,uint32_t root,uint32_t input) {
+    uint32_t end=nodes[root].end,i,pre=0,post=0,index=0,rest=0,ary=temp(c);
+    emit(c,OP_ARG_CONVERT,ary,input,3); emit(c,OP_ARG_CHECK,ary,input,3);
+    for (i=root+1;i<end;i=nodes[i].end) {if (nodes[i].rest) rest=1; else if (rest) ++post; else ++pre;}
+    rest=0;
+    for (i=root+1;i<end;i=nodes[i].end) {
+        uint32_t mode=nodes[i].rest ? 1u : rest ? 2u : 0u;
+        nodes[i].value=temp(c); emit(c,OP_PART,nodes[i].value,ary,mode|(pre<<2)|(post<<10)|(index<<18));
+        if (nodes[i].rest) {rest=1;index=0;} else ++index;
+    }
+    for (i=root+1;i<end;i=nodes[i].end) {
+        if (nodes[i].end>i+1) pattern_emit(c,nodes,i,nodes[i].value);
+        else if (nodes[i].slot!=RB_NO_INDEX) emit(c,OP_SET,nodes[i].value,0,nodes[i].slot);
+    }
+}
 static rb_code *nested(compiler *parent, unsigned flags, int brace, int redo_barrier) {
     parser *p = parent->p;
     compiler c;
     uint32_t count=0, optional=0, phase=RB_PARAM_PRE, i;
     rb_parameter params[RB_PARAMETER_LIMIT]; int mapped=0, rest=0, arrow=brace==2, header=0, end=0;
+    pattern_node nodes[RB_PARAMETER_LIMIT]; uint32_t used=0;
     if (!child_scope(&c,parent,flags)) return NULL;
     if (!arrow && (flags & C_PROC) && take(p,T_OR)) { /* Empty block parameters. */ }
     else if (!arrow && (flags & C_PROC) && take(p,'|')) { header=1; end='|'; }
     else if (((flags & C_METHOD) || arrow) && take(p,'(')) { header=1; end=')'; }
     else if (arrow && p->token!='{' && !word(p,"do")) header=1;
+    else if ((flags & C_METHOD) && p->token!=';' && p->token!=T_EOF) { header=1; end=';'; }
     if (header) {
+        c.bar_header=end=='|';
         newlines(p);
         int trailing=0, shadows=(flags & C_PROC) && end; uint32_t rest_end=0;
         if (p->token!=end && !(shadows && p->token==';')) do {
@@ -521,7 +642,7 @@ static rb_code *nested(compiler *parent, unsigned flags, int brace, int redo_bar
                 }
                 for (i=0;i<3;++i) params[count++]=(rb_parameter){
                     local_add(&c,rb_intern(p->s,names[i],strlen(names[i]))),kinds[i],0,RB_META_PARAMETER};
-                c.code->flags|=C_FORWARD; mapped=1; phase=RB_PARAM_BLOCK; newlines(p); break;
+                c.code->flags|=C_FORWARD; mapped=1; phase=RB_PARAM_BLOCK; if (end!=';') newlines(p); break;
             }
             if (take(p,T_DSTAR)) {
                 if (phase>=RB_PARAM_KEYREST) { error(p,"invalid keyword rest order"); break; }
@@ -537,7 +658,7 @@ static rb_code *nested(compiler *parent, unsigned flags, int brace, int redo_bar
                 if (phase>RB_PARAM_KEYREQ) { error(p,"invalid keyword parameter order"); break; }
                 --p->length; p->token=T_ID;
                 if (!parameter_name(p)) { error(p,"local keyword name expected"); break; }
-                local=declare_local(&c,&first); newlines(p); mapped=1; phase=RB_PARAM_KEYREQ;
+                local=declare_local(&c,&first); if (end!=';') newlines(p); mapped=1; phase=RB_PARAM_KEYREQ;
                 kind=RB_PARAM_KEYREQ;
                 if (p->token!=',' && p->token!=end && !(shadows && p->token==';') && !(arrow && (p->token=='{' || word(p,"do")))) {
                     kind=RB_PARAM_KEY; jump=emit(&c,OP_KEY_DEFAULT,local,0,0);
@@ -552,7 +673,13 @@ static rb_code *nested(compiler *parent, unsigned flags, int brace, int redo_bar
                 kind=RB_PARAM_REST; rest=1; mapped=1;
             } else if (take(p,'&')) { kind=RB_PARAM_BLOCK; mapped=1; }
             else if (phase>=RB_PARAM_KEYREQ) { error(p,"positional parameter after keywords"); break; }
-            if (!parameter_name(p)) {
+            if (p->token=='(' && kind!=RB_PARAM_REST && kind!=RB_PARAM_BLOCK) {
+                uint32_t root=used;
+                if (used==RB_PARAMETER_LIMIT) {p->status=RB_LIMIT;break;}
+                ++used; mapped=1; local=append_value(&c,&c.code->local_names,&c.code->local_count,RB_NIL);
+                nodes[root].slot=local; pattern_group(&c,nodes,&used,root,0);
+                if (p->token=='=') error(p,"pattern cannot have a default");
+            } else if (!parameter_name(p)) {
                 if (kind!=RB_PARAM_REST && kind!=RB_PARAM_BLOCK) { error(p, "local parameter name expected"); break; }
                 local=local_add(&c,rb_intern(p->s,kind==RB_PARAM_REST ? "*" : "&",1));
             } else local=declare_local(&c,&first);
@@ -570,17 +697,24 @@ static rb_code *nested(compiler *parent, unsigned flags, int brace, int redo_bar
             params[count++]=(rb_parameter){local,kind,default_pc,RB_META_PARAMETER};
             if (kind==RB_PARAM_REST) phase=RB_PARAM_POST;
             if (kind==RB_PARAM_BLOCK) phase=RB_PARAM_BLOCK;
-            newlines(p);
+            if (end!=';') newlines(p);
             if (!take(p,',')) break;
             newlines(p);
             if (end=='|' && !mapped && (p->token=='|' || p->token==';')) {
                 trailing=1; break;
             }
         } while (p->status==RB_OK);
-        if (end=='|' && (trailing || (count>1 && (!mapped || (rest_end && phase==RB_PARAM_POST))))) {
+        if (!used && end=='|' && (trailing || (count>1 && (!mapped || (rest_end && phase==RB_PARAM_POST))))) {
             c.code->flags|=C_DECOMPOSE; emit(&c,OP_DECOMPOSE,temp(&c),mapped,mapped ? count-rest_end : 0);
-        } else if (end=='|' && phase==RB_PARAM_OPTIONAL && count>1)
+        } else if (!used && end=='|' && phase==RB_PARAM_OPTIONAL && count>1)
             c.code->flags|=C_DECOMPOSE; /* The first OP_DEFAULT also performs checked conversion. */
+        else if (end=='|' && p->status==RB_OK) {
+            uint32_t positional=0,required=0;
+            for (i=0;i<count;++i) if (params[i].kind<=RB_PARAM_POST && params[i].kind!=RB_PARAM_REST) {
+                ++positional; required+=params[i].kind!=RB_PARAM_OPTIONAL;
+            }
+            if (positional>1 || (rest && required)) prefix_word(&c,0,0,OP_AUTOSPLIT,temporaries(&c,2));
+        }
         if (shadows && take(p,';')) {
             c.shadow_start=c.code->local_count;
             do {
@@ -595,6 +729,7 @@ static rb_code *nested(compiler *parent, unsigned flags, int brace, int redo_bar
                     }
         }
         if (end) expect(p,end);
+        c.bar_header=0;
     }
     c.code->flags|=count;
     if (mapped) {
@@ -615,6 +750,11 @@ static rb_code *nested(compiler *parent, unsigned flags, int brace, int redo_bar
         if (take(p,'{')) brace=1;
         else if (!parent->condition && word(p,"do")) { next(p); brace=0; }
         else error(p,"lambda body expected");
+    }
+    if (used && p->status==RB_OK) {
+        uint32_t marker=emit(&c,OP_PATTERN,0,0,0);
+        for (i=0;i<used;i=nodes[i].end) { uint32_t value=temp(&c); emit(&c,OP_GET,value,0,nodes[i].slot); pattern_emit(&c,nodes,i,value); }
+        jump_target(&c,marker,c.code->word_count);
     }
     return child_body(&c,brace,redo_barrier ? NULL : parent);
 }
@@ -694,11 +834,26 @@ static void merge_keywords(compiler *c, uint32_t *keywords, uint32_t *init, uint
  * by word index until the whole run has evaluated; nested expressions may
  * relocate the code buffer. Insertion callbacks then run in source order. */
 enum { HASH_BATCH=128 };
-typedef struct { uint32_t first,last,count; } pair_run;
+static void query_record(compiler *,uint32_t,uint32_t,const char *,int);
+static query_entry *query_at(query *,uint32_t);
+static void query_add(compiler *c,query_list *list,uint32_t value) {
+    query *q=c->query; if (!q) return;
+    void *links=q->links; if (!grow(c,&links,q->used,sizeof(query_link))) return;
+    q->links=links; q->links[q->used]=(query_link){value,0}; ++q->used;
+    if (list->last) q->links[list->last-1].next=q->used; else list->first=q->used;
+    list->last=q->used;
+}
+static void query_detail(compiler *c,uint32_t r,uint32_t pc,uint32_t kind,query_list list) {
+    if (!c->query || c->p->status!=RB_OK) return;
+    query_record(c,r,pc,NULL,0); query_entry *e=query_at(c->query,r);
+    if (e) {e->check_pc=pc; e->kind=kind; e->deps=list.first;}
+}
+typedef struct { uint32_t first,last,count; query_list deps; } pair_run;
 static void queue_pair(compiler *c, pair_run *run, uint32_t key, uint32_t value) {
     uint32_t base=temporaries(c,2),link=emit(c,OP_MOVE,base,key,0)+1;
     emit(c,OP_MOVE,base+1,value,0);
     if (c->p->status!=RB_OK) return;
+    query_add(c,&run->deps,key); query_add(c,&run->deps,value);
     if (run->last) c->code->words[run->last+2]=link; else run->first=link;
     run->last=link; ++run->count;
 }
@@ -725,34 +880,13 @@ static void keyword_pairs(compiler *c, uint32_t *keywords, uint32_t *init, pair_
     if (skip!=RB_NO_INDEX) jump_target(c,skip,entry);
     run->first=run->last=run->count=0;
 }
-static rb_value string_token(parser *p) {
-    int label=p->token==T_QUOTED_LABEL;
-    rb_value v=rb_string_new(p->s,p->source+p->start+1,p->length-(label ? 3u : 2u));
-    if (v!=RB_UNDEF) {
-        rb_string *s=(rb_string *)rb_header_of(v); uint32_t i,out=0;
-        for (i=0;i<s->length;++i) {
-            unsigned ch=s->bytes[i];
-            if (ch=='#' && p->quote=='"' && i+1<s->length && s->bytes[i+1]=='{') error(p,"interpolation is not implemented yet");
-            if (ch=='\\' && i+1<s->length) {
-                unsigned q=s->bytes[++i];
-                if (p->quote=='\'' && q!='\\' && q!='\'') s->bytes[out++]='\\';
-                else if (q=='n') q='\n'; else if (q=='t') q='\t'; else if (q=='0') q=0;
-                else if (q!='\\' && q!=(unsigned)p->quote) error(p,"unsupported string escape");
-                ch=q;
-            }
-            s->bytes[out++]=(unsigned char)ch;
-        }
-        s->length=out;
-        if (label) v=rb_intern(p->s,(const char *)s->bytes,out);
-    }
-    return v;
-}
+#include "rb_literals.inc"
 static int hash_label(parser *p) { return p->token==T_LABEL || p->token==T_QUOTED_LABEL; }
 static void label_pair(compiler *c, int close, pair_run *run) {
     parser *p=c->p; int quoted=p->token==T_QUOTED_LABEL,uppercase=upper(p->source[p->start]);
     char last=p->source[p->start+p->length-2]; uint32_t depth,index,value;
-    rb_value symbol=quoted ? string_token(p) : rb_intern(p->s,p->source+p->start,p->length-1);
-    uint32_t key=literal(c,symbol); next(p); newlines(p);
+    rb_value symbol=quoted ? RB_NIL : rb_intern(p->s,p->source+p->start,p->length-1);
+    uint32_t key=quoted ? quoted_text(c,1) : literal(c,symbol); next(p); newlines(p);
     if (p->token!=',' && p->token!=close && (close || (!statement_end(p) && p->token!=')'))) value=expression(c,0);
     else {
         value=temp(c);
@@ -771,7 +905,7 @@ static uint32_t hash_body(compiler *c, int close, uint32_t first_key) {
         if (take(p,T_DSTAR)) {
             uint32_t value;
             keyword_pairs(c,&hash,&init,&run,0); mutable_keywords(c,&hash,&init); newlines(p);
-            value=converted_argument(c,expression(c,0),2); emit(c,OP_KEY_MERGE,hash,value,0);
+            value=expression(c,0); query_add(c,&run.deps,value); value=converted_argument(c,value,2); emit(c,OP_KEY_MERGE,hash,value,0);
         } else if (hash_label(p)) label_pair(c,close,&run);
         else {
             uint32_t key=first_key==RB_NO_INDEX ? expression(c,0) : first_key;
@@ -783,21 +917,51 @@ static uint32_t hash_body(compiler *c, int close, uint32_t first_key) {
         newlines(p);
     }
     if (close) expect(p,close);
-    keyword_pairs(c,&hash,&init,&run,0); mutable_keywords(c,&hash,&init); return hash;
+    keyword_pairs(c,&hash,&init,&run,0); mutable_keywords(c,&hash,&init);
+    query_detail(c,hash,c->code->word_count-4,Q_HASH,run.deps); return hash;
+}
+/* Whitespace distinguishes f -1 from f - 1 and f [1] from f[1]. A name
+ * already classified as a local never comes here for an implicit send. */
+static int command_operand(parser *p) {
+    if (!p->start || !strchr(" \t\r",p->source[p->start-1])) return 0;
+    switch (p->token) {
+    case T_ID: return !keyword(p) || word(p,"nil") || word(p,"false") || word(p,"true") || word(p,"self") || word(p,"defined?");
+    case T_STRING: case T_INT: case T_FLOAT: case T_SYMBOL: case T_QUOTED_SYMBOL: case T_EXCEPTION: case T_LAMBDA:
+    case T_LABEL: case T_QUOTED_LABEL: case '[': return 1;
+    case T_SHL: return p->position<p->size && (alpha(p->source[p->position]) || strchr("_'\"-~",p->source[p->position]));
+    case '+': case '-': case '*': case '&': case T_DSTAR:
+        return p->position<p->size && !strchr(" \t\r\n;",p->source[p->position]);
+    default: return 0;
+    }
+}
+/* An operator assignment keeps its receiver/index window across arbitrary
+ * Ruby calls. Lazy operators branch over both the RHS and the write. */
+static uint32_t update_rhs(compiler *c,uint32_t old,uint32_t *skip) {
+    parser *p=c->p; const char *op=p->source+p->start; size_t n=p->length-1;
+    if (n==2 && (op[0]=='|' || op[0]=='&')) {
+        *skip=emit(c,op[0]=='|' ? OP_BRANCH_TRUE : OP_BRANCH_FALSE,old,0,0);
+        next(p); newlines(p); emit(c,OP_MOVE,old,expression(c,0),0); return old;
+    } else {
+        uint32_t selector=constant(c,rb_intern(p->s,op,n)),rhs;
+        *skip=RB_NO_INDEX; next(p); newlines(p); rhs=expression(c,0);
+        return invocation(c,old,selector,&rhs,1,0);
+    }
 }
 static uint32_t arguments(compiler *c, uint32_t recv, uint32_t selector, uint32_t flags, int end, int assignable) {
     uint32_t args[128], count=0, vector=0, keywords=0, block_arg=RB_NO_INDEX;
     pair_run pairs={0}; uint32_t key_init=RB_NO_INDEX;
     parser *p = c->p;
-    if (end || take(p, '(')) {
-        int close=end ? end : ')', condition=c->condition;
-        c->condition=0; newlines(p);
+    int command=!end && p->token!='(' && command_operand(p);
+    unsigned query_kind=Q_CALL|((flags & 1u) && !end ? Q_IMPLICIT : 0u);
+    if (end || take(p, '(') || command) {
+        int close=end ? end : command ? 0 : ')', condition=c->condition;
+        int outer_command=c->command; c->command=command; c->condition=command; if (!command) newlines(p);
         while (p->status==RB_OK && p->token!=close) {
             uint32_t value; int key=take(p,T_DSTAR),splat=!key && take(p,'*'),block=!key && !splat && take(p,'&');
             if (count==128) { error(p,"argument limit exceeded"); break; }
             if (block && (flags & RB_META_YIELD)) error(p,"yield does not accept a block argument");
             if (key || block) keyword_pairs(c,&keywords,&key_init,&pairs,key);
-            if (take(p,T_FORWARD)) {
+            if (p->token==T_FORWARD && (peek_token(p)==close || peek_token(p)==',')) { next(p);
                 if (key || splat || block || keywords || pairs.first || !ellipsis_allowed(c) || (flags & RB_META_YIELD)) error(p,"invalid argument forwarding");
                 pack_arguments(c,args,&count,&vector,&flags);
                 value=converted_argument(c,hidden_argument(c,"*"),0); emit(c,OP_ARG_APPEND,vector,value,1);
@@ -812,8 +976,9 @@ static uint32_t arguments(compiler *c, uint32_t recv, uint32_t selector, uint32_
             if ((key || splat || block) && (p->token==close || p->token==','))
                 value=hidden_argument(c,key ? "**" : splat ? "*" : "&");
             else value=expression(c,0);
+            if (!block && (key || splat || p->token!=T_ARROW)) query_add(c,&pairs.deps,value);
             if (key || splat || block) value=converted_argument(c,value,key ? 2u : (unsigned)block);
-            if (block) { block_arg=value; flags|=2u; newlines(p); break; }
+            if (block) { block_arg=value; flags|=2u; if (!command) newlines(p); break; }
             if (key) merge_keywords(c,&keywords,&key_init,value);
             else if (take(p,T_ARROW)) {
                 newlines(p); queue_pair(c,&pairs,value,expression(c,0));
@@ -827,16 +992,20 @@ next_argument:
                 if (keywords) keyword_pairs(c,&keywords,&key_init,&pairs,0);
                 else emit(c,OP_JUMP,0,c->code->word_count+4,0);
             }
-            newlines(p); if (!take(p,',')) break; newlines(p);
+            if (!command) newlines(p);
+            if (!take(p,',')) break;
+            newlines(p);
         }
-        expect(p,close); c->condition=condition;
+        if (!command) expect(p,close);
+        c->condition=condition; c->command=outer_command;
     }
     keyword_pairs(c,&keywords,&key_init,&pairs,0);
-    if (end == ']' && take(p, '=')) {
-        uint32_t rhs;
+    if (end == ']' && (p->token=='=' || p->token==T_OP_ASSIGN)) {
+        uint32_t rhs,skip=RB_NO_INDEX; int compound=p->token==T_OP_ASSIGN;
         if (!assignable) error(p, "invalid index assignment position");
         if (keywords) error(p,"keywords are not allowed in index assignment");
-        newlines(p); rhs = expression(c, 0);
+        if (p->token==T_OP_ASSIGN) rhs=update_rhs(c,invocation(c,recv,selector,args,count,flags),&skip);
+        else { next(p); newlines(p); rhs = expression(c, 0); }
         if (count == 128) error(p, "argument limit exceeded");
         else if (flags & RB_ARGS_PACKED) {
             emit(c,OP_ARG_APPEND,vector,rhs,0);
@@ -846,6 +1015,11 @@ next_argument:
             args[count++] = rhs;
             selector = constant(c, p->status == RB_OK ? rb_intern(p->s, "[]=", 3) : RB_UNDEF);
             (void)invocation(c, recv, selector, args, count, flags);
+        }
+        if (skip!=RB_NO_INDEX) jump_target(c,skip,c->code->word_count);
+        if (c->query && p->status==RB_OK) {
+            uint32_t pc=c->code->word_count-4,out=temp(c); query_add(c,&pairs.deps,rhs); emit(c,OP_MOVE,out,rhs,0);
+            query_detail(c,out,pc,compound ? Q_COMPOUND : Q_CALL,pairs.deps); return out;
         }
         return rhs; /* Assignment keeps its RHS even if []= returns something else. */
     }
@@ -864,7 +1038,8 @@ next_argument:
     }
     if (keywords) { if (count==128) error(p,"argument limit exceeded"); else args[count++]=keywords; flags|=RB_ARGS_KEYWORDS; }
     if (flags & 2u) { if (count==128) error(p,"argument limit exceeded"); else args[count++]=block_arg; }
-    return invocation(c, recv, selector, args, count, flags);
+    uint32_t result=invocation(c,recv,selector,args,count,flags);
+    query_detail(c,result,c->code->word_count-4,query_kind,pairs.deps); return result;
 }
 static uint32_t number_literal(compiler *c, int negative) {
     parser *p=c->p; rb_value v; uint32_t result;
@@ -908,15 +1083,47 @@ static uint32_t scalar_for(compiler *c) {
     c->void_value=0;
     return invocation(c,recv,constant(c,p->status==RB_OK ? rb_intern(p->s,"each",4) : RB_UNDEF),&block,1,2u|RB_CALL_LITERAL);
 }
+static uint32_t defined_expression(compiler *c);
+/* A queried receiver may need its ordinary value. Reserve a return jump after
+ * that exact expression; argument checks can then invoke just this interval. */
+static void query_record(compiler *c,uint32_t r,uint32_t first,const char *desc,int receiver) {
+    query *q=c->query; uint32_t slot,cap; query_entry *ent;
+    if (!q || c->p->status!=RB_OK || !(r&TEMP) || (r&~TEMP)<q->base) return;
+    slot=(r&~TEMP)-q->base;
+    if (slot>=q->capacity) {
+        cap=(uint32_t)rb_code_capacity((size_t)slot+1); ent=rb_mem(c->p->s,q->entries,(size_t)q->capacity*sizeof(*ent),(size_t)cap*sizeof(*ent));
+        if (!ent) {c->p->status=RB_OOM;return;}
+        memset(ent+q->capacity,0,(cap-q->capacity)*sizeof(*ent)); q->entries=ent; q->capacity=cap;
+    }
+    ent=q->entries+slot;
+    if (ent->op_pc && first<ent->first) ent->first=first;
+    if (desc || !ent->op_pc || (ent->pad ? ent->pad+4 : ent->op_pc+4)!=c->code->word_count) {
+        ent->first=first; ent->op_pc=c->code->word_count-4; ent->pad=0; ent->description=desc;
+    }
+    if (receiver && !ent->pad) {
+        ent->guard=temp(c);ent->pad=emit(c,OP_BRANCH_TRUE,ent->guard,c->code->word_count+4,0);
+    }
+}
+static uint32_t range_literal(compiler *c,uint32_t left) {
+    parser *p=c->p; unsigned exclusive=p->token==T_FORWARD; uint32_t base=temporaries(c,2),right,r=temp(c);
+    next(p);
+    right=statement_end(p) || p->token==')' || p->token==']' || p->token==',' || word(p,"then") ? literal(c,RB_NIL) : expression(c,P_RANGE);
+    emit(c,OP_MOVE,base,left,0); emit(c,OP_MOVE,base+1,right,0); emit(c,OP_RANGE_COMPARE,r,base,0); emit(c,OP_RANGE,r,base,exclusive);
+    if (p->token==T_RANGE || p->token==T_FORWARD) error(p,"range operators cannot be chained");
+    return r;
+}
 static uint32_t primary(compiler *c, int assignable) {
     parser *p = c->p;
-    uint32_t r = 0;
+    uint32_t r = 0,first=c->code->word_count; const char *description=NULL;
     if (p->status != RB_OK) return 0;
     c->void_value=0;
     if (++p->depth > 64) { error(p, "parser nesting limit exceeded"); --p->depth; return 0; }
     if (word(p,"break") || word(p,"next") || word(p,"redo") || word(p,"retry") || word(p,"return"))
         error(p,"unexpected void value expression");
-    else if (word(p, "if") || word(p, "unless")) r = conditional(c);
+    else if (word(p,"defined?")) {r=defined_expression(c); description="expression";}
+    else if (word(p, "if") || word(p, "unless")) {r = conditional(c); description="expression";}
+    else if (word(p,"case")) r=case_expression(c);
+    else if (p->token==T_RANGE || p->token==T_FORWARD) r=range_literal(c,literal(c,RB_NIL));
     else if (loop_word(p)) r=prefix_loop(c);
     else if (word(p,"for")) r=scalar_for(c);
     else if (word(p,"class") || word(p,"module")) r=definition(c);
@@ -925,15 +1132,16 @@ static uint32_t primary(compiler *c, int assignable) {
     else if (p->token==T_INT || p->token==T_FLOAT) r=number_literal(c,0);
     else if (p->token == T_SYMBOL) {
         r = literal(c, rb_intern(p->s, p->source + p->start + 1, p->length - 1)); next(p);
-    } else if (p->token == T_STRING) {
-        r=literal(c,string_token(p)); next(p);
+    } else if (p->token == T_STRING || p->token==T_QUOTED_SYMBOL) {
+        r=quoted_text(c,p->token==T_QUOTED_SYMBOL); next(p);
+    } else if (p->token==T_SHL) { r=heredoc(c); next(p);
     } else if (take(p, '(')) {
-        int condition=c->condition; c->condition=0;
+        int condition=c->condition,bar=c->bar_header,command=c->command; c->condition=c->bar_header=c->command=0;
         newlines(p); r = p->token == ')' ? literal(c, RB_NIL) : statement(c);
         while (p->status==RB_OK && take(p,';')) if (p->token!=';' && p->token!=')') {
             rb_gc_poll(p->s); r=statement(c);
         }
-        expect(p, ')'); c->condition=condition;
+        expect(p, ')'); c->condition=condition; c->bar_header=bar; c->command=command;
     }
     else if (take(p, '{')) {
         int condition=c->condition; c->condition=0;
@@ -951,17 +1159,12 @@ static uint32_t primary(compiler *c, int assignable) {
         r=temp(c); if (child) emit(c,OP_PROC,r,constant(c,rb_heap_value(child)),RB_PROC_LAMBDA);
     } else if (word(p, "super")) {
         uint32_t flags=RB_META_SUPER;
-        next(p); if (p->token!='(') flags|=RB_SUPER_FORWARD;
+        next(p); if (p->token!='(' && !command_operand(p)) flags|=RB_SUPER_FORWARD;
         r=arguments(c,0,0,flags,0,0);
     } else if (word(p, "yield")) {
-        int parenthesized;
-        if (!control_context(c, C_METHOD)) error(p, "yield outside a method");
-        next(p); parenthesized = p->token == '(';
+        if (!c->query && !control_context(c, C_METHOD)) error(p, "yield outside a method");
+        next(p);
         r = arguments(c, 0, 0, RB_META_YIELD, 0, 0);
-        /* Without parentheses unary signs/splats start yield's Ruby arguments,
-         * rather than arithmetic on the result of a zero-argument yield. */
-        if (!parenthesized && (p->token == '+' || p->token == '-' || p->token == '*'))
-            error(p, "yield arguments currently require parentheses");
     } else if (word(p, "nil") || word(p, "true") || word(p, "false")) {
         r = literal(c, word(p, "nil") ? RB_NIL : (word(p, "true") ? RB_TRUE : RB_FALSE)); next(p);
     } else if (word(p, "self")) { r = temp(c); emit(c, OP_SELF, r, 0, 0); next(p); }
@@ -983,18 +1186,21 @@ static uint32_t primary(compiler *c, int assignable) {
             r=temp(c); emit(c,OP_GET,r,depth,index);
         } else {
             uint32_t receiver = temp(c); emit(c, OP_SELF, receiver, 0, 0);
+            query_record(c,receiver,first,"self",1);
             r = arguments(c, receiver, k, 1, 0, 0);
         }
     } else if (take(p, '-')) {
-        if (p->token==T_INT || p->token==T_FLOAT) r=number_literal(c,1);
+        if ((p->token==T_INT || p->token==T_FLOAT) && peek_token(p)!=T_DSTAR) r=number_literal(c,1);
         else {
-            uint32_t receiver = primary(c, 0);
+            uint32_t receiver = expression(c,P_MULTIPLY);
+            query_record(c,receiver,first,NULL,1);
             r = invocation(c, receiver, constant(c, rb_intern(p->s, "-@", 2)), NULL, 0, 0);
         }
     } else if (take(p, '+')) {
         if (p->token==T_INT || p->token==T_FLOAT) r=number_literal(c,0);
         else {
             uint32_t receiver=primary(c,0);
+            query_record(c,receiver,first,NULL,1);
             r=invocation(c,receiver,constant(c,rb_intern(p->s,"+@",2)),NULL,0,0);
         }
     } else { error(p, "expression expected"); if (p->token != T_EOF) next(p); }
@@ -1003,6 +1209,7 @@ static uint32_t primary(compiler *c, int assignable) {
         int literal_self = c->code->word_count>=4 &&
             c->code->words[c->code->word_count-4]==OP_SELF &&
             c->code->words[c->code->word_count-3]==r;
+        query_record(c,r,first,description,1); description=NULL;
         if (c->void_value) { error(p,"unexpected void value expression"); break; }
         if (take(p,T_SCOPE)) {
             uint32_t result=temp(c);
@@ -1010,18 +1217,29 @@ static uint32_t primary(compiler *c, int assignable) {
                 error(p,"constant name expected");
             selector=constant(c,name(p)); next(p); emit(c,OP_CONSTANT_AT,result,r,selector); r=result;
         } else if (take(p, '.')) {
-            if (p->token==T_ID && !method_suffix(p) && peek_token(p)=='=') {
+            if (p->token==T_ID && !method_suffix(p) && peek_token(p)==T_OP_ASSIGN) {
+                uint32_t get=constant(c,name(p)),set=setter_symbol(c),old,skip,rhs;
+                if (!assignable) error(p,"invalid attribute assignment position");
+                next(p); old=invocation(c,r,get,NULL,0,literal_self ? 1u : 0u); rhs=update_rhs(c,old,&skip);
+                (void)invocation(c,r,set,&rhs,1,literal_self ? 1u : 0u);
+                if (skip!=RB_NO_INDEX) jump_target(c,skip,c->code->word_count);
+                r=rhs; description="assignment";
+            } else if (p->token==T_ID && !method_suffix(p) && peek_token(p)=='=') {
                 uint32_t rhs;
                 if (!assignable) error(p,"invalid attribute assignment position");
                 selector=setter_name(c); newlines(p); rhs=expression(c,0);
                 (void)invocation(c,r,selector,&rhs,1,literal_self ? 1u : 0u); r=rhs;
-            } else { selector = method_name(c); r = arguments(c, r, selector, literal_self ? 1u : 0u, 0, 0); }
+                if (c->query && p->status==RB_OK) {query_list deps={0};uint32_t pc=c->code->word_count-4;
+                    r=temp(c);emit(c,OP_MOVE,r,rhs,0);query_add(c,&deps,rhs);query_detail(c,r,pc,Q_CALL,deps);}
+            } else { selector = method_name(c); r = arguments(c, r, selector, literal_self ? 1u : 0u, 0, 0);
+                if (c->query && p->status==RB_OK) {query_entry *e=query_at(c->query,r); if(e) e->kind&=~Q_IMPLICIT;}
+            }
         } else {
             next(p); selector = constant(c, rb_intern(p->s, "[]", 2));
             r = arguments(c, r, selector, literal_self ? 1u : 0u, ']', assignable);
         }
     }
-    --p->depth; return r;
+    query_record(c,r,first,description,0); --p->depth; return r;
 }
 /* A statement or a short-circuited RHS need not produce a value. In every
  * required operand position diagnose the syntactic result, not reachability. */
@@ -1043,7 +1261,7 @@ static int guard_truth(compiler *c,uint32_t r) {
     return -1;
 }
 static uint32_t parsed_expression(compiler *c, int precedence) {
-    uint32_t left;
+    uint32_t left,start=c->code->word_count,first=c->code->handler_count;
     parser *p = c->p;
     int level;
     if (p->status != RB_OK) return 0;
@@ -1052,23 +1270,29 @@ static uint32_t parsed_expression(compiler *c, int precedence) {
     if (precedence <= P_AND && p->token == T_ID && !keyword(p)) {
         int token = peek_token(p);
         if (p->status != RB_OK) { --p->depth; return 0; }
-        if (token == '=') {
+        if (token == '=' || token==T_OP_ASSIGN) {
             rb_value symbol = name(p);
             uint32_t depth, index;
             if (upper(p->source[p->start])) error(p,"constant assignment is not implemented yet");
             else if (!local_name(p)) error(p, "invalid local assignment name");
             if (p->status != RB_OK) { --p->depth; return 0; }
             local_target(c,symbol,&depth,&index);
-            next(p); next(p); newlines(p); left=expression(c,0);
+            next(p);
+            uint32_t skip=RB_NO_INDEX;
+            if (token==T_OP_ASSIGN) { left=temp(c); emit(c,OP_GET,left,depth,index); left=update_rhs(c,left,&skip); }
+            else { next(p); newlines(p); left=expression(c,0); }
             emit(c,OP_SET,left,depth,index);
+             if (skip!=RB_NO_INDEX) jump_target(c,skip,c->code->word_count);
+             query_record(c,left,start,"assignment",0);
             --p->depth; return left;
         }
     }
     left = primary(c, precedence <= P_AND);
-    while (p->status == RB_OK && (level = operator_precedence(p->token)) > precedence) {
+    while (p->status == RB_OK && !(c->bar_header && p->token=='|') && (level = operator_precedence(p->token)) > precedence) {
         uint32_t right;
         if (c->void_value) { error(p,"unexpected void value expression"); break; }
-        if (level <= P_AND) {
+        if (level==P_RANGE) left=range_literal(c,left);
+        else if (level <= P_AND) {
             uint32_t result = temp(c), skip;
             int truth=guard_truth(c,left),short_value=level==P_OR;
             emit(c, OP_MOVE, result, left, 0);
@@ -1080,12 +1304,15 @@ static uint32_t parsed_expression(compiler *c, int precedence) {
             left = result;
         } else {
             uint32_t selector = constant(c, name(p));
-            next(p); newlines(p); right = expression(c, level);
+            query_record(c,left,start,NULL,1);
+            next(p); newlines(p); right = expression(c, level-(level==P_POWER));
             left = invocation(c, left, selector, &right, 1, 0);
+            query_record(c,left,start,NULL,0);
             if (level == P_EQUAL && operator_precedence(p->token) == P_EQUAL)
                 error(p, "equality operators require parentheses to chain");
         }
     }
+    if (!precedence && !c->command && p->status==RB_OK && word(p,"rescue")) left=rescue_modifier(c,start,first,left);
     --p->depth; return left;
 }
 static uint32_t conditional(compiler *c) {
@@ -1122,6 +1349,43 @@ static uint32_t conditional(compiler *c) {
     }
     c->effects=effects; c->void_value=void_value; return result;
 }
+static void resolve_jumps(compiler *c,uint32_t chain,uint32_t pc) {
+    while (c->p->status==RB_OK && chain!=RB_NO_INDEX) {
+        uint32_t prev=c->code->words[chain+2]; jump_target(c,chain,pc); chain=prev;
+    }
+}
+static uint32_t case_expression(compiler *c) {
+    parser *p=c->p; uint32_t result=literal(c,RB_NIL),subject=RB_NO_INDEX,exits=RB_NO_INDEX;
+    int void_value=1;
+    next(p);
+    if (p->token!=';' && !word(p,"when")) subject=expression(c,0);
+    while (take(p,';')) {}
+    if (!word(p,"when")) error(p,"when expected");
+    while (p->status==RB_OK && word(p,"when")) {
+        uint32_t matches=RB_NO_INDEX,skip,body;
+        next(p);
+        do {
+            uint32_t test,head=0,end=0; newlines(p); int splat=take(p,'*'); test=expression(c,0);
+            if (splat) {
+                uint32_t work=temporaries(c,3),copy=temp(c); test=converted_argument(c,test,0);
+                emit(c,OP_ARRAY,copy,0,0); emit(c,OP_ARG_APPEND,copy,test,1);
+                emit(c,OP_CONST,work,constant(c,rb_fixnum(0)),0); head=emit(c,OP_CASE_NEXT,work,copy,0);
+                end=emit(c,OP_BRANCH_FALSE,work+2,0,0); test=work+1;
+            }
+            if (subject!=RB_NO_INDEX) test=invocation(c,test,constant(c,rb_intern(p->s,"===",3)),&subject,1,0);
+            matches=emit(c,OP_BRANCH_TRUE,test,matches,0);
+            if (splat) {emit(c,OP_JUMP,0,head,0);jump_target(c,end,c->code->word_count);}
+        } while (take(p,','));
+        if (word(p,"then")) next(p); else if (!take(p,';')) error(p,"when requires then or separator");
+        skip=emit(c,OP_JUMP,0,0,0); resolve_jumps(c,matches,c->code->word_count);
+        body=sequence(c,0); void_value&=c->void_value; emit(c,OP_MOVE,result,body,0);
+        exits=emit(c,OP_JUMP,0,exits,0); jump_target(c,skip,c->code->word_count);
+    }
+    if (word(p,"else")) { uint32_t body; next(p); body=sequence(c,0); void_value&=c->void_value; emit(c,OP_MOVE,result,body,0); }
+    else void_value=0;
+    if (word(p,"end")) next(p); else error(p,"end expected");
+    resolve_jumps(c,exits,c->code->word_count); c->void_value=void_value; return result;
+}
 static uint32_t region(compiler *c, unsigned kind) {
     uint32_t id=c->code->handler_count;
     void *data=c->code->handlers;
@@ -1131,6 +1395,86 @@ static uint32_t region(compiler *c, unsigned kind) {
     c->code->handlers[id].next=c->handler; c->handler=id;
     c->code->handlers[id].kind=kind; c->code->handlers[id].value_slot=temp(c);
     return id;
+}
+static query_entry *query_at(query *q,uint32_t r) {
+    uint32_t n=(r&~TEMP)-q->base;
+    return (r&TEMP) && n<q->capacity && q->entries[n].op_pc ? &q->entries[n] : NULL;
+}
+static const char *query_test(compiler *c,query *q,uint32_t r,unsigned depth,int need_value) {
+    query_entry *e=query_at(q,r),*recv; rb_code *b=c->code; uint32_t w[4],i,n=0,mode=RB_NO_INDEX,key=0,receiver=0,probe,entry,pc;
+    const char *description="expression";
+    if (!e || c->p->status!=RB_OK) return description;
+    if (depth==64) {error(c->p,"defined? nesting limit");return description;}
+    entry=e->first; pc=e->kind ? e->check_pc : e->op_pc;
+    if (e->description || e->kind==Q_COMPOUND) {description=e->description ? e->description : "assignment";goto done;}
+    memcpy(w,b->words+pc,sizeof(w));
+    if (e->kind!=Q_HASH)
+    switch (w[0]) {
+    case OP_CONST: {rb_value v=b->constants[w[2]]; description=v==RB_NIL ? "nil" : v==RB_TRUE ? "true" : v==RB_FALSE ? "false" : description;goto done;}
+    case OP_SELF: description="self";goto done;
+    case OP_SET: description="assignment";goto done;
+    case OP_EXCEPTION: description="global-variable";goto done;
+    case OP_GET: description="local-variable";goto done;
+    case OP_CONSTANT: case OP_CONSTANT_AT:
+        mode=w[0]==OP_CONSTANT ? RB_PROBE_CONST : RB_PROBE_AT; description="constant";
+        key=w[0]==OP_CONSTANT ? w[2] : w[3]; receiver=w[0]==OP_CONSTANT ? 0 : w[2]; break;
+    case OP_SEND: case OP_YIELD: case OP_SUPER: {
+        rb_site site; memcpy(&site,b->metadata+(w[0]==OP_SEND ? w[3] : w[2]),sizeof(site)); n=site.argc;
+        if (site.flags & RB_CALL_LITERAL) goto done;
+        mode=w[0]==OP_YIELD ? RB_PROBE_YIELD : w[0]==OP_SUPER ? RB_PROBE_SUPER : (e->kind & Q_IMPLICIT) ? RB_PROBE_IMPLICIT : RB_PROBE_CALL;
+        description=w[0]==OP_YIELD ? "yield" : w[0]==OP_SUPER ? "super" : "method";
+        receiver=w[0]==OP_SEND ? w[2] : 0; key=site.selector; break;
+    }
+    case OP_ARRAY: n=w[3]; mode=RB_NO_INDEX; break;
+    default: goto done;
+    }
+    /* Ordinary invocation and Array literals end with their contiguous MOVEs.
+     * Probe their expressions before evaluating the receiver, as MRI does. */
+    if (mode!=RB_PROBE_SUPER && mode!=RB_PROBE_YIELD) for (i=e->deps;i && c->p->status==RB_OK;i=q->links[i-1].next)
+        (void)query_test(c,q,q->links[i-1].value,depth+1,0);
+    if (!e->kind) for (i=0;i<n && c->p->status==RB_OK;++i) {
+        uint32_t move=e->op_pc-4*(n-i);
+        if (b->words[move]==OP_MOVE) (void)query_test(c,q,b->words[move+2],depth+1,0);
+    }
+    if (mode==RB_NO_INDEX || c->p->status!=RB_OK) goto done;
+    recv=query_at(q,receiver);
+    if (recv && recv->pad) {
+        (void)query_test(c,q,receiver,depth+1,1); entry=recv->pad+4;
+    }
+    probe=temporaries(c,2);
+    if (mode<=RB_PROBE_AT) emit(c,OP_CONST,probe,key,0);
+    emit(c,OP_PROBE,probe,receiver,mode); q->miss=emit(c,OP_BRANCH_FALSE,probe,q->miss,0);
+done:
+    if (need_value && e->pad) {
+        /* The same receiver span can run normally later, e.g. as an argument
+         * of a send whose result is another queried receiver. */
+        emit(c,OP_CONST,e->guard,q->truth,0);emit(c,OP_JUMP,0,entry,0);jump_target(c,e->pad,b->word_count);
+        emit(c,OP_MOVE,e->guard,q->empty,0);
+    }
+    return description;
+}
+static uint32_t defined_expression(compiler *c) {
+    parser *p=c->p; rb_code *b=c->code; query q={0},*outer=c->query; uint32_t result=literal(c,RB_NIL),id=region(c,RB_H_RESCUE);
+    uint32_t skip,operand,text,caught,klass,yes,miss; int effects=c->effects; const char *desc;
+    if (id==RB_NO_INDEX) return 0;
+    b->handlers[id].start_pc=emit(c,OP_ENTER,id,0,0); skip=emit(c,OP_JUMP,0,0,0);
+    q.base=c->temps; q.miss=RB_NO_INDEX; c->query=&q; next(p);
+    if (take(p,'(')) {newlines(p); operand=expression(c,0); newlines(p); expect(p,')');}
+    else operand=expression(c,0);
+    c->query=NULL; jump_target(c,skip,b->word_count); q.empty=result;q.truth=constant(c,RB_TRUE);
+    for (uint32_t i=0;i<q.capacity;++i) if (q.entries[i].pad) emit(c,OP_MOVE,q.entries[i].guard,result,0);
+    desc=query_test(c,&q,operand,0,0);
+    rb_mem(p->s,q.entries,(size_t)q.capacity*sizeof(*q.entries),0);
+    rb_mem(p->s,q.links,rb_code_capacity(q.used)*sizeof(*q.links),0);
+    rb_value message=p->status==RB_OK ? rb_string_new(p->s,desc,strlen(desc)) : RB_NIL;
+    if (rb_type(message,RB_T_STRING)) rb_header_of(message)->flags|=RB_OBJ_FROZEN;
+    text=literal(c,message);
+    emit(c,OP_LEAVE,id,text,result); resolve_jumps(c,q.miss,b->word_count); emit(c,OP_LEAVE,id,result,result);
+    b->handlers[id].entry_pc=b->word_count; caught=temp(c); yes=temp(c); emit(c,OP_CAUGHT,caught,id,0);
+    klass=literal(c,p->s->core[RB_CORE_STANDARD_ERROR]); emit(c,OP_RESCUE_MATCH,yes,klass,caught);
+    miss=emit(c,OP_BRANCH_FALSE,yes,0,0); emit(c,OP_RESCUE_BODY,id,0,0); emit(c,OP_LEAVE,id,result,result);
+    jump_target(c,miss,b->word_count); emit(c,OP_RERAISE,id,0,0);
+    b->handlers[id].resume_pc=b->word_count; c->handler=b->handlers[id].next; c->query=outer; c->effects=effects; c->void_value=0; return result;
 }
 static uint32_t prefix_loop(compiler *c) {
     parser *p=c->p;
@@ -1240,6 +1584,21 @@ static void enclose(compiler *c,uint32_t first,uint32_t last,uint32_t start,uint
         }
     }
 }
+static uint32_t rescue_modifier(compiler *c,uint32_t start,uint32_t first,uint32_t body) {
+    rb_code *b=c->code; parser *p=c->p; uint32_t last=region(c,RB_H_RESCUE),cut=b->word_count;
+    uint32_t result=temp(c),caught=temp(c),yes=temp(c),miss,klass,other;
+    if (last==RB_NO_INDEX) return 0;
+    enclose(c,first,last,start,cut);
+    prefix_word(c,start,first+1,OP_ENTER,first); if (p->status!=RB_OK) return 0;
+    b->handlers[first].start_pc=start; emit(c,OP_LEAVE,first,body,result);
+    b->handlers[first].entry_pc=b->word_count; emit(c,OP_CAUGHT,caught,first,0);
+    klass=literal(c,p->s->core[RB_CORE_STANDARD_ERROR]); emit(c,OP_RESCUE_MATCH,yes,klass,caught);
+    miss=emit(c,OP_BRANCH_FALSE,yes,0,0); emit(c,OP_RESCUE_BODY,first,0,0);
+    next(p); newlines(p); other=expression(c,0); emit(c,OP_LEAVE,first,other,result);
+    jump_target(c,miss,b->word_count); emit(c,OP_RERAISE,first,0,0);
+    b->handlers[first].resume_pc=b->word_count; c->handler=b->handlers[first].next; c->effects|=CATCH_EFFECT;
+    return result;
+}
 static uint32_t block_clauses(compiler *c,uint32_t start,uint32_t first,uint32_t body) {
     rb_code *b=c->code; uint32_t last=region(c,0);
     if (last==RB_NO_INDEX) return 0;
@@ -1270,6 +1629,7 @@ static void test_first(rb_code *b,uint32_t start,uint32_t cut,uint32_t first,uin
         if (child->end_pc) child->end_pc+=delta;
     }
     b->words[split-2]=leave;
+    move_locations(b,start,cut,split,split-cut,start-cut);
     reverse_words(b->words,start,cut); reverse_words(b->words,cut,split); reverse_words(b->words,start,split);
 }
 static uint32_t guarded(compiler *c,uint32_t start,uint32_t first,uint32_t body) {
@@ -1418,6 +1778,7 @@ static uint32_t bare_statement(compiler *c) {
 static uint32_t statement(compiler *c) {
     parser *p=c->p; uint32_t start=c->code->word_count,first=c->code->handler_count,chain=0;
     int begins=word(p,"begin"),previous=c->free_redo,effects=c->effects; uint32_t result;
+    source_location(c);
     c->free_redo=c->effects=0; result=bare_statement(c);
     while (p->status==RB_OK && (loop_word(p) || guard_word(p))) {
         /* Only a bare begin immediately before its first modifier is post-test.
@@ -1434,7 +1795,7 @@ static uint32_t sequence(compiler *c, int brace) {
     int void_value=0;
     if (++p->depth > 64) { error(p, "parser nesting limit exceeded"); --p->depth; return result; }
     while (p->status == RB_OK && p->token != T_EOF && !(brace && p->token == '}') &&
-           !word(p, "end") && !word(p, "ensure") && !word(p, "else") && !word(p, "elsif") && !word(p, "rescue")) {
+           !word(p, "end") && !word(p, "ensure") && !word(p, "else") && !word(p, "elsif") && !word(p, "rescue") && !word(p,"when")) {
         if (take(p, ';')) continue;
         result=statement(c); void_value=c->void_value;
         if (!statement_end(p)) error(p, "statement separator expected");
@@ -1442,7 +1803,7 @@ static uint32_t sequence(compiler *c, int brace) {
     }
     --p->depth; c->void_value=void_value; return result;
 }
-rb_status rb_compile_text(rb_state *s, rb_value source, rb_binding *binding, rb_code **out) {
+rb_status rb_compile_named(rb_state *s,rb_value source,rb_binding *binding,rb_value filename,int64_t first_line,rb_code **out) {
     parser p;
     compiler c;
     rb_string *text;
@@ -1453,10 +1814,12 @@ rb_status rb_compile_text(rb_state *s, rb_value source, rb_binding *binding, rb_
     if (!rb_type(source, RB_T_STRING)) return rb_fail(s, RB_CORE_TYPE_ERROR, "source must be String");
     if (((rb_string *)rb_header_of(source))->length>RB_SOURCE_LIMIT) return RB_LIMIT;
     memset(&p, 0, sizeof(p)); memset(&c, 0, sizeof(c)); p.s = s; c.p = &p; c.binding = binding;
+    p.filename=filename; p.first_line=first_line;
     c.handler = c.retry = c.loop = RB_NO_INDEX;
     status = rb_scope_open(s, &p.roots);
     if (status != RB_OK) return status;
     status = rb_handle_push(&p.roots, source, &source_root);
+    if (status==RB_OK && filename!=RB_NIL) status=rb_handle_push(&p.roots,filename,&source_root);
     if (status == RB_OK && binding)
         status = rb_handle_push(&p.roots, rb_heap_value(binding), &binding_root);
     if (status != RB_OK) {
@@ -1482,4 +1845,7 @@ rb_status rb_compile_text(rb_state *s, rb_value source, rb_binding *binding, rb_
     if (p.status == RB_OK) p.status = status;
     *out = p.status == RB_OK ? c.code : NULL;
     return p.status;
+}
+rb_status rb_compile_text(rb_state *s,rb_value source,rb_binding *binding,rb_code **out) {
+    return rb_compile_named(s,source,binding,RB_NIL,1,out);
 }

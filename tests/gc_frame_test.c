@@ -216,7 +216,7 @@ static void gf_remark(void) {
     GF_CHECK(b->epoch != s->gc.epoch);
     /* Seed a root directly to isolate REMARK enumeration from insertion shading. */
     s->roots[second.index].value = rb_heap_value(b);
-    GF_UNTIL(s, &t, s->gc.root_cursor > 52 + first.index);
+    GF_UNTIL(s, &t, s->gc.root_cursor > RB_CORE_COUNT + 4u + first.index);
     rb_root_store(s, &s->roots[first.index].value, rb_heap_value(c));
     GF_CHECK(c->epoch == s->gc.epoch);
     gf_finish(s, &t);

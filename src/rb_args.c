@@ -155,19 +155,11 @@ static uint32_t post_width(uint32_t argc, uint32_t pre, uint32_t declared) {
     uint32_t left=argc>pre ? argc-pre : 0;
     return left<declared ? left : declared;
 }
-rb_status rb_assign_arguments(rb_state *s, uint32_t frame, uint32_t args, uint32_t argc,
-                              const rb_parameters *params) {
+static rb_status assign_positionals(rb_state *s,uint32_t frame,uint32_t args,uint32_t argc,
+                                    const rb_parameters *params,rb_array *source,uint32_t original) {
     rb_fiber *f=s->current; rb_frame *r=&f->frames[frame]; rb_code *code=r->code;
-    rb_parameters p=*params; rb_array *source=NULL; uint32_t pre,post,optional,tail,i,lead=0,opt=0,last=0,original=argc;
+    rb_parameters p=*params; uint32_t pre,post,optional,tail,i,lead=0,opt=0,last=0;
     rb_status status;
-    if (!rb_accepts_keywords(&p) && rb_keyword_count(r->keywords)) ++argc;
-    if ((code->flags & C_PROC) && !(r->flags & RB_F_LAMBDA) && argc==1 &&
-        !(r->keywords!=RB_UNDEF && (rb_accepts_keywords(&p) || ((code->flags & C_DECOMPOSE) && (code->flags & C_ARGMAP)))) &&
-        ((code->flags & C_DECOMPOSE) || p.pre+p.optional+p.post>1 || (p.rest!=RB_NO_INDEX && p.pre+p.post>0))) {
-        rb_value one=original ? f->values[args] : r->keywords;
-        if (rb_type(one,RB_T_ARRAY)) { source=(rb_array *)rb_header_of(one); argc=source->length; }
-        else if (code->flags & C_DECOMPOSE) f->values[r->base+code->local_count]=RB_UNDEF;
-    }
     if ((code->flags & C_PROC) && !(r->flags & RB_F_LAMBDA) && p.rest==RB_NO_INDEX && argc>p.pre+p.optional+p.post)
         argc=p.pre+p.optional+p.post;
     r->argc=argc;
@@ -190,7 +182,26 @@ rb_status rb_assign_arguments(rb_state *s, uint32_t frame, uint32_t args, uint32
         if (at<argc) v=source ? source->items[at] : at==original ? r->keywords : f->values[args+at];
         rb_local_set(s,frame,param.local,v);
     }
-    return rb_keyword_bind(s,frame,&p);
+    return RB_OK;
+}
+rb_status rb_assign_arguments(rb_state *s,uint32_t frame,uint32_t args,uint32_t argc,const rb_parameters *p) {
+    rb_fiber *f=s->current; rb_frame *r=&f->frames[frame]; rb_code *code=r->code;
+    uint32_t original=argc; rb_array *source=NULL; rb_status status;
+    int autosplit=(code->flags & C_PROC) && code->word_count>=4 && rb_code_word(code,0)==OP_AUTOSPLIT;
+    if (!rb_accepts_keywords(p) && rb_keyword_count(r->keywords)) ++argc;
+    if ((code->flags & C_PROC) && !(r->flags & RB_F_LAMBDA) && argc==1 &&
+        !(r->keywords!=RB_UNDEF && (autosplit || rb_accepts_keywords(p) || ((code->flags & C_DECOMPOSE) && (code->flags & C_ARGMAP)))) &&
+        ((code->flags & C_DECOMPOSE) || p->pre+p->optional+p->post>1 || (p->rest!=RB_NO_INDEX && p->pre+p->post>0))) {
+        rb_value one=original ? f->values[args] : r->keywords;
+        if (rb_type(one,RB_T_ARRAY)) {source=(rb_array *)rb_header_of(one);argc=source->length;}
+        else if (autosplit) {
+            uint32_t a=rb_code_word(code,1);
+            if (a<code->local_count || a>=r->nslot || r->nslot-a<2) return rb_fail(s,RB_CORE_RUNTIME_ERROR,"invalid argument scratch");
+            rb_root_store(s,&f->values[r->base+a],one); f->values[r->base+a+1]=RB_UNDEF;
+        } else if (code->flags & C_DECOMPOSE) f->values[r->base+code->local_count]=RB_UNDEF;
+    }
+    status=assign_positionals(s,frame,args,argc,p,source,original);
+    return status==RB_OK ? rb_keyword_bind(s,frame,p) : status;
 }
 void rb_block_parameter(rb_state *s, uint32_t frame, rb_value block) {
     rb_code *code=s->current->frames[frame].code; uint32_t count;
@@ -219,12 +230,12 @@ static rb_step arg_fail(rb_state *s, rb_status status) {
 }
 static rb_step convert(rb_state *s, rb_value value, uint32_t destination, int kind) {
     rb_fiber *f=s->current; rb_value name;
-    if ((kind && value==RB_NIL) || (kind==2 && value==RB_UNDEF) || rb_type(value,kind==2 ? RB_T_HASH : kind ? RB_T_PROC : RB_T_ARRAY)) {
+    if (((kind==1 || kind==2) && value==RB_NIL) || (kind==2 && value==RB_UNDEF) || rb_type(value,kind==2 ? RB_T_HASH : kind==1 ? RB_T_PROC : RB_T_ARRAY)) {
         rb_root_store(s,&f->values[destination],value); return RB_STEP_DISPATCH;
     }
     if (kind!=1) {
         rb_step step=rb_private_request(s,value,RB_NIL,destination,0,destination);
-        f->request.call_flags=kind ? RB_CALL_TO_HASH : RB_CALL_TO_A; return step;
+        f->request.call_flags=kind==3 ? RB_CALL_TO_ARY : kind ? RB_CALL_TO_HASH : RB_CALL_TO_A; return step;
     }
     name=rb_intern(s,"to_proc",7);
     if (name==RB_UNDEF) return rb_builtin_fail(s,RB_OOM);
@@ -327,6 +338,28 @@ rb_step rb_argument_step(rb_state *s, uint32_t frame, unsigned op, uint32_t a, u
     rb_fiber *f=s->current; rb_frame *r=&f->frames[frame]; uint32_t base=r->base;
     rb_status status; rb_value value;
     if (a>=r->nslot) goto invalid;
+    if (op==OP_AUTOSPLIT) {
+        rb_parameters params; rb_array *ary;
+        if (r->pc!=4 || a<r->code->local_count || r->nslot-a<2 || b || c) goto invalid;
+        value=f->values[base+a+1];
+        if (value==RB_UNDEF) {r->pc=0; f->values[base+a+1]=RB_NIL; return convert(s,f->values[base+a],base+a+1,3);}
+        if (value==RB_NIL) return RB_STEP_DISPATCH;
+        if (!rb_type(value,RB_T_ARRAY)) goto conversion;
+        ary=(rb_array *)rb_header_of(value); status=rb_parameters_read(s,r->code,&params);
+        if (status==RB_OK) status=assign_positionals(s,frame,0,ary->length,&params,ary,RB_NO_INDEX);
+        return status==RB_OK ? RB_STEP_DISPATCH : arg_fail(s,status);
+    }
+    if (op==OP_PART) {
+        rb_array *ary; uint32_t mode=c&3,pre=(c>>2)&255,posts=(c>>10)&255,index=c>>18,post,tail;
+        if (mode>2 || b>=r->nslot || !rb_type(f->values[base+b],RB_T_ARRAY)) goto invalid;
+        ary=(rb_array *)rb_header_of(f->values[base+b]); post=post_width(ary->length,pre,posts); tail=ary->length-post;
+        if (mode==1) {
+            value=array_new(s); if (value==RB_UNDEF) return rb_builtin_fail(s,RB_OOM);
+            for (index=pre;index<tail;++index) {status=append(s,(rb_array *)rb_header_of(value),ary->items[index],0);if (status!=RB_OK) return arg_fail(s,status);}
+        } else if (mode==2) value=index<post ? ary->items[tail+index] : RB_NIL;
+        else value=index<ary->length ? ary->items[index] : RB_NIL;
+        rb_root_store(s,&f->values[base+a],value); return RB_STEP_DISPATCH;
+    }
     if (op==OP_DECOMPOSE) {
         uint32_t n=r->code->flags & 0xffffu;
         if (!(r->code->flags & C_DECOMPOSE) || r->pc!=4 || a!=r->code->local_count ||
@@ -396,13 +429,13 @@ rb_step rb_argument_step(rb_state *s, uint32_t frame, unsigned op, uint32_t a, u
         if (status!=RB_OK) return arg_fail(s,status);
         rb_root_store(s,&f->values[base+a+1],rb_fixnum((index/2+1)*2)); r->pc-=4; return RB_STEP_DISPATCH;
     }
-    if (b>=r->nslot || c>2) goto invalid;
+    if (b>=r->nslot || c>(op==OP_ARG_APPEND ? 2u : 3u)) goto invalid;
     value=f->values[base+b];
     if (op==OP_ARG_CONVERT) return convert(s,value,base+a,(int)c);
     if (op==OP_ARG_CHECK) {
         rb_value converted=f->values[base+a];
         if (c==2) { if (!rb_type(converted,RB_T_HASH) && !(converted==value && (value==RB_NIL || value==RB_UNDEF))) goto conversion; }
-        else if (c) { if (!rb_type(converted,RB_T_PROC) && !(converted==RB_NIL && value==RB_NIL)) goto conversion; }
+        else if (c==1) { if (!rb_type(converted,RB_T_PROC) && !(converted==RB_NIL && value==RB_NIL)) goto conversion; }
         else {
             if (converted!=RB_NIL && !rb_type(converted,RB_T_ARRAY)) goto conversion;
             if (converted==RB_NIL) {

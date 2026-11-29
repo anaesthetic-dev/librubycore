@@ -341,9 +341,9 @@ static void bf_syntax(void) {
         "if true then proc { 1 } }", "if true then break end", "unless false then next end",
         "if true then yield end", "def f(); if true then class BranchBad; end; end; end",
         "1 if", "1 unless (redo)", "return if true then 1", "proc { next if }",
-        "true &&", "|| true", "true & false", "true | false", "a&&=1", "a||=1",
+        "true &&", "|| true", "true &", "true |", "a&&=;1", "a||=;1",
         "1==", "1<", "1<=", "1!==2", "1====2", "1<>2", "1=>2", "1<a=2",
-        "1==1==true", "1!=2!=false", "a[1]=", "a.[]=(1,,2)", "a[1..2]", "a[1;2]",
+        "1==1==true", "1!=2!=false", "a[1]=", "a.[]=(1,,2)", "a[1..2..3]", "a[1;2]",
         "a[1", "a[,1]", "a[1,,2]", "def []=(,x); end", "def &&(x); end", "def ||(x); end",
         "def [x](v); end", "self.&&", "self.====(1)", "def <=(if); end"
     };

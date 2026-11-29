@@ -602,7 +602,11 @@ static size_t g1_phase_fault(g1_fixture *c, int64_t *after) {
         g1_message(&c->scope, result, "g1 transaction end");
         for (i = 1; i <= 4; ++i) G1_CHECK(c->tracker.stage_attempts[i] > 0);
         for (i = 0; i < 3; ++i) G1_CHECK(c->tracker.moves[i] > moves[i]);
-        G1_CHECK(c->tracker.stage_attempts[4] == 1);
+        /* The explicit raise now also snapshots its bytecode frames. Verify
+         * their allocation points in the same persistent-denial sweep. */
+        rb_exception *e=(rb_exception *)rb_header_of(g1_value(&c->scope,result));
+        G1_CHECK(rb_type(e->backtrace,RB_T_ARRAY));
+        G1_CHECK(c->tracker.stage_attempts[4]==3+2*((rb_array *)rb_header_of(e->backtrace))->length);
     }
     failure_stage = c->tracker.stage; c->tracker.stage = 0;
     g1_idle(c, roots + 1);

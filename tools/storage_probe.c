@@ -136,10 +136,10 @@ static void sp_image(void) {
     for (mode=0;mode<14;++mode) {
         unsigned char image[128]; size_t used=16,i; uint32_t hash=UINT32_C(2166136261);
         uint32_t slot=mode==0 ? 0 : 300;
-        uint32_t words[]={0,0,slot+1,8,1,0,0,OP_CONST,slot,0,0,OP_FINISH,slot,0,0,I_TRUE};
+        uint32_t words[]={1,0,0,slot+1,8,1,0,0,0,OP_CONST,slot,0,0,OP_FINISH,slot,0,0,I_TRUE};
         rb_code *code=NULL; rb_handle keep; rb_value result; rb_target home={0,0}; rb_status status;
-        if (mode>=2 && mode<10) words[0]=flags[mode-1];
-        if (mode>=10) words[7+mode-10]=UINT32_MAX;
+        if (mode>=2 && mode<10) words[1]=flags[mode-1];
+        if (mode>=10) words[9+mode-10]=UINT32_MAX;
         for (i=0;i<sizeof(words)/sizeof(*words);++i) {
             uint32_t n=words[i]; do { SP(used<sizeof(image)); image[used++]=(unsigned char)((n & 127u)|(n>127 ? 128u : 0u)); n>>=7; } while (n);
         }

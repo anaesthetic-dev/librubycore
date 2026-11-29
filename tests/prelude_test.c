@@ -134,14 +134,16 @@ static void pf_images(void) {
 static void pf_failures(void) {
     static const char *const setups[]={
         "proc {[1,2,42].find {|x| x==42}}",
-        "proc {e=[1,2].detect(->(){42}); e.next; e.feed(false); e.next; e.feed(false); begin; e.next; rescue StopIteration=>x; x.result; end}"
+        "proc {e=[1,2].detect(->(){42}); e.next; e.feed(false); e.next; e.feed(false); begin; e.next; rescue StopIteration=>x; x.result; end}",
+        "def pf_parts((a,*r), k:); n=a; pf_bridge(binding); s=\"#{n}:#{r[0]}\"; case s; when '40:2' then n+k; end; end; proc {pf_parts [39,2], k: 2}"
     };
     size_t total=0; unsigned which,transient;
-    for (which=0;which<2;++which) {
+    for (which=0;which<sizeof(setups)/sizeof(*setups);++which) {
         size_t calls=0,i;
         for (transient=0;transient<2;++transient) for (i=0;i<=calls;++i) {
             pf_tracker t={0}; rb_handle_scope scope; rb_state *s=pf_open(&t,&scope); rb_handle proc,out,retained; rb_status status;
-            size_t before;
+             size_t before;
+             if (which==2) PF_CHECK(rb_define_native(s,"pf_bridge",pf_bridge,NULL)==RB_OK);
             retained=pf_eval(&scope,"n=40; p=proc {n}; f=Fiber.new {Fiber.yield(2); n+2}; f.resume; e=[42].each; e.peek; binding",NULL);
             proc=pf_eval(&scope,setups[which],NULL); rb_collect(s); rb_collect(s);
             before=t.calls;

@@ -20,6 +20,7 @@ if(rb_cache_remainder)
 endif()
 
 set(rb_input "${PROJECT_SOURCE_DIR}/prelude/enumerable.rb")
+set(rb_extra "${PROJECT_SOURCE_DIR}/prelude/range.rb")
 set(rb_snapshot "${PROJECT_SOURCE_DIR}/src/rb_prelude_data.c")
 set(rb_generated "${PROJECT_BINARY_DIR}/generated")
 if(RB_PRELUDE_TOOL)
@@ -34,7 +35,7 @@ elseif(HOST_CC)
   if(CMAKE_HOST_WIN32)
     string(APPEND rb_gen ".exe")
   endif()
-  file(GLOB rb_host_headers CONFIGURE_DEPENDS src/*.h src/*.def include/*.h)
+  file(GLOB rb_host_headers CONFIGURE_DEPENDS src/*.h src/*.def src/*.inc include/*.h)
   add_custom_command(OUTPUT "${rb_gen}"
     COMMAND "${CMAKE_COMMAND}" -S "${PROJECT_SOURCE_DIR}/cmake/host" -B "${rb_host_dir}" -G Ninja
       "-DCMAKE_C_COMPILER=${HOST_CC}" -DCMAKE_BUILD_TYPE=Release
@@ -51,11 +52,11 @@ if(DEFINED rb_gen)
   set(rb_image "${rb_generated}/rb_prelude_data.c")
   add_custom_command(OUTPUT "${rb_generated}/prelude.stamp" BYPRODUCTS "${rb_image}"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${rb_generated}"
-    COMMAND "${rb_gen}" "${rb_input}" "${rb_image}"
+    COMMAND "${rb_gen}" "${rb_input}" "${rb_image}" ${rb_extra}
     COMMAND "${CMAKE_COMMAND}" -E touch "${rb_generated}/prelude.stamp"
-    DEPENDS ${rb_gen_dep} "${rb_input}" VERBATIM)
+    DEPENDS ${rb_gen_dep} "${rb_input}" ${rb_extra} VERBATIM)
   add_custom_target(rb_image_data DEPENDS "${rb_generated}/prelude.stamp")
-  add_custom_target(update-prelude COMMAND "${rb_gen}" "${rb_input}" "${rb_snapshot}" DEPENDS ${rb_gen_dep} VERBATIM)
+  add_custom_target(update-prelude COMMAND "${rb_gen}" "${rb_input}" "${rb_snapshot}" ${rb_extra} DEPENDS ${rb_gen_dep} VERBATIM)
 else()
   set(rb_image "${rb_snapshot}")
   message(STATUS "Cross-build: using the checked-in prelude snapshot")
@@ -125,8 +126,10 @@ if(RB_BUILD_TESTS)
   add_executable(value-check spec/check_machine.c)
   rb_target(value-check)
   if(DEFINED rb_gen)
-    add_test(NAME prelude-check COMMAND "${rb_gen}" "${rb_input}" "${rb_snapshot}" --check)
-    add_test(NAME prelude-test COMMAND "${rb_gen}" "${rb_input}" "${rb_snapshot}" --test)
+    add_test(NAME prelude-check COMMAND "${rb_gen}" "${rb_input}" "${rb_snapshot}" ${rb_extra} --check)
+    add_test(NAME prelude-test COMMAND "${rb_gen}" "${rb_input}" "${rb_snapshot}" ${rb_extra} --test)
+    add_test(NAME prelude-units COMMAND "${CMAKE_COMMAND}" "-DGEN=${rb_gen}" "-DSOURCE_DIR=${PROJECT_SOURCE_DIR}"
+      "-DBINARY_DIR=${PROJECT_BINARY_DIR}" -P "${PROJECT_SOURCE_DIR}/cmake/check_image_units.cmake")
   endif()
   if(NOT CMAKE_CROSSCOMPILING)
     add_test(NAME core-test COMMAND core-test)
