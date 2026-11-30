@@ -3,7 +3,6 @@
 #ifndef RB_CODE_FORCE_WIDE
 #define RB_CODE_FORCE_WIDE 0
 #endif
-enum { RB_I_AD=OP_COUNT, RB_I_PAIR=2*OP_COUNT, RB_I_WIDE16=254, RB_I_WIDE32=255 };
 _Static_assert(3*OP_COUNT<=RB_I_WIDE16,"physical opcode ranges");
 static inline unsigned rb_b_shift(uint32_t op,uint32_t d) {
     switch (op) {

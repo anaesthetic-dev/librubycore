@@ -8,7 +8,8 @@ small core-library [prelude](prelude/) written in Ruby.
 It runs real Ruby programs today, but implements a subset of Ruby 3.4.
 `eval`, `Binding`, open classes, method replacement, shared closure cells,
 Fiber switches, external Enumerators, and exception unwinding are part of
-the machine contract. There is no JIT or Assembly executor in this release.
+the machine contract. The shipping executor is C11; Windows x64 has a test-only
+Assembly path for five bytecodes. There is no JIT.
 See the [compatibility matrix](docs/COMPATIBILITY.md) before choosing a workload.
 
 ## Build and run
@@ -72,11 +73,12 @@ or `asan` to run that profile. `check-layouts` requires Clang; it compiles the
 machine assertions for four targets without an SDK or a target emulator.
 These checks complement the native CI jobs; they do not execute target code.
 
-For the Phase 3 Windows x64 ABI test, configure `test` with `-DRB_CHECK_WIN64_ABI=ON`,
-build `win64-abi`, then run `ctest --preset test -R win64-abi`. It uses Clang's
-integrated assembler and the selected C compiler. On any host with Clang,
-`cmake --build build/test --target check-win64-asm` cross-assembles the same COFF
-object and verifies its offsets without a Windows SDK or emulator.
+On Windows x64, configure `test` with `-DRB_CHECK_WIN64_ABI=ON`, build the preset,
+then run `ctest --preset test -R win64` for the Phase 3 ABI, core suite, examples
+and GC/backtrace differential. `ruby-core-win64` runs the experimental Assembly
+handlers; `ruby-core` is the C reference. Both use the same `rubycore` archive.
+On any host with Clang, `cmake --build build/test --target check-win64-asm`
+cross-assembles the COFF objects and checks the offsets without a Windows SDK or emulator.
 
 On Windows, configure the ordinary presets with `-DCMAKE_C_COMPILER=gcc` for
 MinGW, or `-DCMAKE_C_COMPILER=cl` in an x64 developer shell for Microsoft C11.
@@ -98,6 +100,7 @@ use native [GitHub Actions jobs](.github/workflows/ci.yml).
 | `RB_BUILD_TESTS` | top-level only | Register native CTest coverage |
 | `RB_BUILD_TOOLS` | `OFF` | Build measurement and diagnostic executables |
 | `RB_ENABLE_ASAN` | `OFF` | Instrument the selected toolchain |
+| `RB_CHECK_WIN64_ABI` | `OFF` | Build the Windows x64 Assembly trial and its native tests (requires Clang's assembler) |
 | `HOST_CC` | native compiler | Explicit distinct host compiler; also accepted from the environment |
 | `RB_PRELUDE_TOOL` | unset | Use this existing host generator (takes precedence over `HOST_CC`) |
 

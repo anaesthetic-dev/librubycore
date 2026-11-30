@@ -64,7 +64,9 @@ Windows x64 first, including PE unwind metadata and local ABI tests; System V x8
 
 **Start point:** Phase 2 landed on `main` at `44d9ccf` via [PR #2](https://github.com/anaesthetic-dev/librubycore/pull/2), with [nine native jobs green](https://github.com/anaesthetic-dev/librubycore/actions/runs/46515073890). Use that C executor and its [measured workload ratios](BENCHMARKS.md#interpreter-comparison) as the baseline.
 
-**Windows x64 ABI checkpoint:** `win64-abi` exercises a native callback through an Assembly frame with PE unwind metadata. It checks the published Ruby PC, stack alignment, nonvolatile registers, relocation and reentry against the C path. The shipping executor is still C. Next, execute a small group of same-frame instructions in Assembly, hand off at a precise logical PC, and compare results, exceptions/backtraces and GC boundaries with C before timing the full workloads.
+**Windows x64 ABI checkpoint:** `win64-abi` exercises a native callback through an Assembly frame with PE unwind metadata. It checks the published Ruby PC, stack alignment, nonvolatile registers, relocation and reentry against the C path.
+
+**First instruction checkpoint:** the Windows trial executes compact loads, moves and forward branches. `win64-slice-diff` compares register contents and the published PC at GC polls, error handoffs and named backtraces against C. The [five-workload comparison](BENCHMARKS.md#phase-3-windows-x64-instruction-trial) found no elapsed-time win. C remains the default. Next, measure skipping entries that cannot execute an instruction; qualify depth-zero local access separately, especially when a Binding or closure owns the cell.
 
 ## Phase 4 — full interpreter profile
 

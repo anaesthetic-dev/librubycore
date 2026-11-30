@@ -1,0 +1,173 @@
+#include "../../src/rb_internal.h"
+#include <inttypes.h>
+#include <stdio.h>
+
+#define CHECK(x) do { if (!(x)) { fprintf(stderr,"slice:%d: %s\n",__LINE__,#x); exit(1); } } while (0)
+static unsigned watching,polls;
+static uint64_t initial;
+#ifdef RB_COUNT_SLICE
+static unsigned retired,longest;
+static int profiling;
+static struct {uint64_t entries,empty,insns,send,get,set,wide;} profile;
+unsigned rb_win64_slice(rb_fiber *,rb_frame *,unsigned);
+unsigned rb_observed_slice(rb_fiber *f,rb_frame *r,unsigned budget) {
+    uint32_t pc=r->pc; unsigned n=rb_win64_slice(f,r,budget);
+    CHECK(n<=budget && (n ? r->pc>pc : r->pc==pc));
+    if (watching) {retired+=n; if (n>longest) longest=n;}
+    if (profiling) {
+        ++profile.entries; profile.insns+=n; profile.empty+=!n;
+        if (n<budget && r->pc<r->code->word_count && (r->code->flags&C_WORD_MASK)) {
+            unsigned tag=r->code->words[r->pc/4]&255u;
+            if (tag>=RB_I_PAIR) ++profile.wide;
+            else {
+                if (tag>=RB_I_AD) tag-=RB_I_AD;
+                profile.send+=tag==OP_SEND; profile.get+=tag==OP_GET; profile.set+=tag==OP_SET;
+            }
+        }
+    }
+    return n;
+}
+/* Inventory runs are separate from timing. Exclude boot and verify the
+ * result on the same Ruby file and integer oracle as the CLI comparison. */
+static void inventory(const char *path,int64_t expected) {
+    FILE *file=fopen(path,"rb"); long len; char *src; rb_handle out;
+    rb_state *s; rb_handle_scope scope; int64_t result; uint64_t start;
+    CHECK(file && !fseek(file,0,SEEK_END)); len=ftell(file);
+    CHECK(len>=0 && (unsigned long)len<=RB_SOURCE_LIMIT && !fseek(file,0,SEEK_SET));
+    src=malloc((size_t)len+1); CHECK(src && fread(src,1,(size_t)len,file)==(size_t)len && !fclose(file));
+    CHECK(rb_open(NULL,&s)==RB_OK && rb_scope_open(s,&scope)==RB_OK);
+    start=s->instructions; profiling=1;
+    CHECK(rb_eval_named(&scope,src,(size_t)len,path,1,NULL,&out)==RB_OK); profiling=0;
+    CHECK(rb_get_integer(&scope,out,&result)==RB_OK && result==expected);
+    printf("result=%" PRId64 " vm_steps=%" PRIu64 " slice_entries=%" PRIu64 " empty=%" PRIu64
+           " retired=%" PRIu64 " stop_send=%" PRIu64 " stop_get=%" PRIu64 " stop_set=%" PRIu64 " stop_wide=%" PRIu64 "\n",
+           result,s->instructions-start,profile.entries,profile.empty,profile.insns,profile.send,profile.get,profile.set,profile.wide);
+    CHECK(rb_scope_close(&scope)==RB_OK); rb_close(s); free(src);
+}
+#endif
+
+/* The two independent executables print each actual collector boundary, not
+ * a digest or elapsed time. Never print process-specific object addresses. */
+uint64_t rb_measure_gc_begin(rb_state *s) {
+    if (watching) {
+        rb_fiber *f=s->current; rb_frame *r=&f->frames[f->frame_count-1];
+        unsigned i; printf("poll %" PRIu64 " %u %u phase=%u",s->instructions-initial,f->frame_count,r->pc,s->gc.phase);
+        for (i=0;i<r->nslot && i<4;++i) {
+            rb_value v=f->values[r->base+i];
+            if (rb_is_heap(v)) printf(" heap:%u",(unsigned)rb_header_of(v)->type);
+            else printf(" %" PRIx64,v);
+        }
+        putchar('\n');
+        ++polls;
+    }
+    return 0;
+}
+void rb_measure_gc_end(rb_state *s,uint32_t budget,uint64_t start) {
+    (void)start; if (watching) printf("  budget=%u work=%u\n",budget,s->gc.metrics.last_step);
+}
+
+static rb_code *stream(rb_handle_scope *scope,unsigned count,unsigned slots,unsigned constants) {
+    rb_state *s=scope->state; rb_handle keep; unsigned i;
+    rb_code *c=(rb_code *)rb_object_new(s,RB_T_CODE,sizeof(*c),RB_CORE_COUNT);
+    CHECK(c && rb_handle_push(scope,rb_heap_value(c),&keep)==RB_OK);
+    c->words=rb_mem(s,NULL,0,count*4*sizeof(*c->words)); CHECK(c->words);
+    c->register_count=slots; c->word_count=count*4;
+    memset(c->words,0,c->word_count*sizeof(*c->words));
+    for (i=0;i<count;++i) c->words[i*4]=OP_MOVE;
+    c->constants=rb_mem(s,NULL,0,constants*sizeof(*c->constants)); CHECK(c->constants);
+    for (i=0;i<constants;++i) c->constants[i]=RB_NIL;
+    c->constant_count=constants; return c;
+}
+static void emit(rb_code *c,unsigned i,unsigned op,unsigned a,unsigned b) {
+    uint32_t *w=c->words+4*i; w[0]=op; w[1]=a; w[2]=b;
+}
+static void run(rb_handle_scope *scope,rb_code *c,unsigned insns,unsigned normal_polls,unsigned fast,unsigned max) {
+    rb_state *s=scope->state; rb_target home={0,0}; rb_value result;
+    unsigned stress=!!(s->flags&RB_STRESS);
+    CHECK(rb_code_seal(s,c,RB_SEAL_SOURCE)==RB_OK);
+    CHECK(rb_push_code(s,c,NULL,NULL,s->core[RB_CORE_TOP_SELF],home,0,0,RB_NO_INDEX)==RB_OK);
+    rb_collect(s); s->gc.debt=s->gc.allocated_bytes; /* Start real marking at entry. */
+    initial=s->instructions; polls=0; watching=1;
+#ifdef RB_COUNT_SLICE
+    retired=longest=0;
+#endif
+    CHECK(rb_run(s,0,&result)==RB_OK && result==rb_fixnum(42)); watching=0;
+    CHECK(s->instructions-initial==insns && polls==(stress ? insns : normal_polls));
+#ifdef RB_COUNT_SLICE
+    CHECK(retired==(RB_CODE_FORCE_WIDE ? 0u : fast));
+    CHECK(longest==(RB_CODE_FORCE_WIDE ? 0u : stress ? 1u : max));
+#else
+    (void)fast; (void)max;
+#endif
+    printf("result=42 instructions=%u polls=%u\n",insns,polls); rb_request_clear(s);
+}
+static void streams(rb_handle_scope *scope) {
+    rb_state *s=scope->state; rb_code *c=stream(scope,271,257,257);
+    rb_gc_store(s,&c->h,&c->constants[0],RB_FALSE);
+    rb_gc_store(s,&c->h,&c->constants[1],rb_intern(s,"slice_name",10));
+    rb_gc_store(s,&c->h,&c->constants[256],rb_fixnum(42));
+    emit(c,64,OP_CONST,1,0); emit(c,65,OP_BRANCH_FALSE,1,259*4);
+    emit(c,259,OP_CONST,2,256); emit(c,260,OP_BRANCH_TRUE,2,263*4);
+    emit(c,263,OP_JUMP,0,265*4); emit(c,265,OP_MOVE,3,2);
+    emit(c,266,OP_ARRAY,0,0); emit(c,267,OP_MOVE,256,3); /* WIDE */
+    emit(c,268,OP_MOVE,0,0); emit(c,269,OP_CONST,1,1); /* heap and Symbol stores */
+    emit(c,270,OP_FINISH,256,0); run(scope,c,75,3,70,64);
+
+    c=stream(scope,8,2,3); c->constants[0]=RB_TRUE; c->constants[1]=RB_FALSE; c->constants[2]=rb_fixnum(42);
+    emit(c,0,OP_CONST,0,0); emit(c,1,OP_CONST,1,1);
+    emit(c,2,OP_BRANCH_FALSE,0,24); emit(c,3,OP_BRANCH_TRUE,1,24);
+    emit(c,4,OP_MOVE,0,1); emit(c,5,OP_JUMP,0,8); /* taken backedge: only C schedules the poll */
+    emit(c,6,OP_CONST,0,2); emit(c,7,OP_FINISH,0,0); run(scope,c,9,2,7,5);
+}
+static void exception_trace(rb_handle_scope *scope) {
+    static const char source[]="def slice_leaf(flag)\n if flag\n  40\n else\n  9\n end\n SliceMissing\nend\nslice_leaf(true)";
+    static const char *const lines[]={"slice.rb:36:in 'Object#slice_leaf'","slice.rb:38:in '<main>'"};
+    rb_handle out; rb_value v; rb_exception *e; rb_array *a; unsigned i;
+    CHECK(rb_eval_named(scope,source,sizeof(source)-1,"slice.rb",30,NULL,&out)==RB_EXCEPTION);
+    CHECK(rb_handle_get(scope,out,&v)==RB_OK && rb_header_of(v)->klass==(rb_class *)rb_header_of(scope->state->core[RB_CORE_NAME_ERROR]));
+    e=(rb_exception *)rb_header_of(v); CHECK(rb_type(e->backtrace,RB_T_ARRAY)); a=(rb_array *)rb_header_of(e->backtrace);
+    CHECK(a->length==2);
+    for (i=0;i<a->length;++i) {
+        rb_string *line=(rb_string *)rb_header_of(a->items[i]);
+        CHECK(line->length==strlen(lines[i]) && !memcmp(line->bytes,lines[i],line->length));
+        printf("NameError %.*s\n",(int)line->length,(const char *)line->bytes);
+    }
+}
+static void invalid_handoffs(rb_handle_scope *scope) {
+    static const struct {unsigned op,b,c; const char *message;} bad[]={
+        {OP_CONST,1,0,"invalid constant operand"},{OP_MOVE,2,0,"invalid move operand"},
+        {OP_BRANCH_TRUE,12,0,"invalid branch target or condition"},
+        {OP_BRANCH_TRUE,8,1,"invalid branch target or condition"}
+    };
+    rb_state *s=scope->state; rb_target home={0,0}; unsigned i;
+    for (i=0;i<sizeof(bad)/sizeof(*bad);++i) {
+        rb_code *c=stream(scope,3,2,1); rb_value result; rb_exception *e; rb_string *m; uint64_t before;
+        emit(c,0,OP_CONST,0,0); emit(c,1,bad[i].op,0,bad[i].b); c->words[7]=bad[i].c;
+        emit(c,2,OP_FINISH,0,0);
+        CHECK(rb_code_pack(s,c)==RB_OK); /* Intentionally bypass control-flow sealing. */
+        CHECK(rb_push_code(s,c,NULL,NULL,s->core[RB_CORE_TOP_SELF],home,0,0,RB_NO_INDEX)==RB_OK);
+        before=s->instructions; CHECK(rb_run(s,0,&result)==RB_EXCEPTION && s->instructions-before==2);
+        CHECK(rb_type(s->pending_error,RB_T_EXCEPTION)); e=(rb_exception *)rb_header_of(s->pending_error);
+        CHECK(e->h.klass==(rb_class *)rb_header_of(s->core[RB_CORE_RUNTIME_ERROR]) && rb_type(e->message,RB_T_STRING));
+        m=(rb_string *)rb_header_of(e->message);
+        CHECK(m->length==strlen(bad[i].message) && !memcmp(m->bytes,bad[i].message,m->length));
+        rb_request_clear(s); rb_root_store(s,&s->pending_error,RB_NIL);
+    }
+}
+int main(int argc,char **argv) {
+    unsigned stress;
+#ifdef RB_COUNT_SLICE
+    if (argc==3) {char *end; int64_t expected=strtoll(argv[2],&end,10); CHECK(end!=argv[2] && !*end); inventory(argv[1],expected); return 0;}
+#else
+    (void)argv;
+#endif
+    CHECK(argc==1);
+    for (stress=0;stress<=1;++stress) {
+        rb_state *s; rb_handle_scope scope;
+        CHECK(rb_open(NULL,&s)==RB_OK && rb_scope_open(s,&scope)==RB_OK);
+        if (stress) s->flags|=RB_STRESS;
+        streams(&scope); exception_trace(&scope); invalid_handoffs(&scope);
+        CHECK(rb_scope_close(&scope)==RB_OK); rb_close(s);
+    }
+    return 0;
+}

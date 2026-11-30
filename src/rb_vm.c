@@ -904,6 +904,9 @@ rb_status rb_start_call(rb_state *s) {
     return start_call(s,0,NULL);
 }
 
+#ifdef RB_WIN64_SLICE
+unsigned RB_WIN64_SLICE(rb_fiber *, rb_frame *, unsigned);
+#endif
 static rb_step vm_exec(rb_state *s, int single) {
     rb_fiber *f = s->current;
     rb_frame *r = &f->frames[f->frame_count-1];
@@ -924,6 +927,14 @@ dispatch:
             rb_gc_poll(s);
             countdown = s->flags & RB_STRESS ? 1u : 64u;
         }
+#ifdef RB_WIN64_SLICE
+        /* countdown includes the current instruction. A short slice leaves
+         * its first miss for this very dispatch, without charging a second poll. */
+        unsigned retired=RB_WIN64_SLICE(f,r,countdown);
+        s->instructions+=retired;
+        countdown-=retired;
+        if (!countdown) {countdown=1; goto dispatch;}
+#endif
         ++s->instructions;
     }
     if (!rb_code_fetch(code,r->pc,instruction)) {
@@ -948,7 +959,9 @@ dispatch:
             r->pc = b;
         }
         goto next;
-    case OP_CONST: value = code->constants[b]; break;
+    case OP_CONST:
+        if (a>=r->nslot || b>=code->constant_count) return vm_error(s,RB_CORE_RUNTIME_ERROR,"invalid constant operand");
+        value = code->constants[b]; break;
     case OP_CASE_NEXT: {
         rb_array *list; int64_t i;
         if (a>=r->nslot || r->nslot-a<3 || b>=r->nslot || c || !rb_is_fixnum(f->values[base+a]) || !rb_type(f->values[base+b],RB_T_ARRAY)) return vm_error(s,RB_CORE_RUNTIME_ERROR,"invalid when list");
@@ -1042,7 +1055,9 @@ dispatch:
             if (part->length) { memcpy(out->bytes+at,part->bytes,part->length); at+=part->length; } }
         goto store_and_poll;
     }
-    case OP_MOVE: value = f->values[base+b]; break;
+    case OP_MOVE:
+        if (a>=r->nslot || b>=r->nslot) return vm_error(s,RB_CORE_RUNTIME_ERROR,"invalid move operand");
+        value = f->values[base+b]; break;
     case OP_SELF: value = r->self; break;
     case OP_IVAR_GET: case OP_IVAR_SET:
         if (a>=r->nslot || b>=code->constant_count || !rb_is_symbol(code->constants[b]) || c>(uint32_t)(op==OP_IVAR_GET))

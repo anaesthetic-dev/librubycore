@@ -1,6 +1,7 @@
 #ifndef RB_INTERNAL_H
 #define RB_INTERNAL_H
 #include "rb_machine.h"
+#include "rb_opcode.h"
 #include <string.h>
 #include <stdlib.h>
 #include <assert.h>
@@ -15,10 +16,6 @@ enum { RB_BOOT = 1u, RB_STRESS = 2u, RB_IN_ALLOCATOR = 4u, RB_COMPILE_PRELUDE = 
 #define RB_SOURCE_LIMIT (8u * 1024u * 1024u)
 enum { C_PROC = 1u << 16, C_METHOD = 1u << 17, C_CLASS = 1u << 18, C_BLOCK = 1u << 19,
         C_RAW_ARGS = 1u << 20, C_ARGMAP = 1u << 21, C_FORWARD = 1u << 22 }; /* RAW_ARGS: private Enumerator sink. */
-/* Sealed code has an instruction directory, optionally followed by a WIDE tail. */
-#define C_COMPACT (1u << 23)
-#define C_WIDE (1u << 24)
-#define C_WORD_MASK (C_COMPACT | C_WIDE)
 /* Live counts and spare builder capacity have independent ownership. */
 enum { C_SPARE_WORDS=1u<<25, C_SPARE_CONSTANTS=1u<<26, C_SPARE_LOCALS=1u<<27,
        C_SPARE_HANDLERS=1u<<28, C_SPARE_METADATA=1u<<29 };
@@ -53,17 +50,6 @@ rb_status rb_code_seal(rb_state *s, rb_code *code, enum rb_code_origin origin);
 uint32_t rb_code_redo_body(const rb_code *code);
 rb_status rb_frame_environment(rb_state *s, uint32_t frame);
 rb_status rb_method_environment(rb_state *s, uint32_t frame, rb_env **out);
-enum { OP_CONST, OP_MOVE, OP_GET, OP_SET, OP_CELL_GET, OP_CELL_SET,
-       OP_SEND, OP_PROC, OP_BIND, OP_ARRAY, OP_RETURN, OP_FINISH,
-       OP_ENTER, OP_LEAVE, OP_END_ENSURE, OP_DEF, OP_CLASS, OP_SELF, OP_CONSTANT, OP_CLASS_EXT,
-       OP_BREAK, OP_NEXT, OP_YIELD, OP_JUMP, OP_BRANCH_FALSE, OP_BRANCH_TRUE,
-       OP_RESCUE_ELSE, OP_CAUGHT, OP_RESCUE_BODY, OP_RESCUE_MATCH, OP_RERAISE, OP_RETRY, OP_EXCEPTION,
-        OP_HASH, OP_ENUM_DRIVE, OP_ENUM_YIELD, OP_SUPER, OP_DEF_EXT, OP_CONSTANT_AT,
-         OP_DEFAULT, OP_ARG_CONVERT, OP_ARG_CHECK, OP_ARG_APPEND, OP_FORWARD,
-            OP_KEY_DEFAULT, OP_KEY_MERGE, OP_KEY_FORWARD, OP_KEY_INIT, OP_PRIMITIVE, OP_ALIAS, OP_UNDEF,
-               OP_LOOP_ENTER, OP_LOOP_LEAVE, OP_LOOP_CONTROL, OP_OUTER_REDO, OP_DECOMPOSE,
-               OP_STRINGIFY, OP_TEXT_JOIN, OP_INTERN_TEXT, OP_RANGE, OP_UNIT,
-                OP_AUTOSPLIT, OP_PATTERN, OP_PART, OP_PROBE, OP_RANGE_COMPARE, OP_CASE_NEXT, OP_IVAR_GET, OP_IVAR_SET, OP_COUNT };
 #include "rb_insn.h"
 enum { RB_PROBE_CALL, RB_PROBE_IMPLICIT, RB_PROBE_CONST, RB_PROBE_AT, RB_PROBE_YIELD, RB_PROBE_SUPER };
 enum { B_ADD = 1, B_SUB, B_CALL, B_BINDING, B_EVAL, B_EACH, B_RAISE, B_GC, B_NEW,

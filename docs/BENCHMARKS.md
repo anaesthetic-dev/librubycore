@@ -1,5 +1,44 @@
 # Measurements and evidence boundaries
 
+## Phase 3 Windows x64 instruction trial
+
+The first five handlers are `CONST`, `MOVE`, `JUMP`, `BRANCH_FALSE` and `BRANCH_TRUE`. The experimental CLI uses an Assembly VM object in front of the same C archive as the reference CLI. Both have the same runtime operand checks, prelude, 64-entry cache and poll cadence. Windows x64, Intel Celeron G1840, MinGW GCC 16.2.0/UCRT, CMake Release, ordinary mixed optimization; Clang cross-assembles Windows COFF. The 300-byte Assembly routine has a PE unwind record describing its three nonvolatile pushes.
+
+| Footprint (decimal bytes) | C | Trial |
+|---|---:|---:|
+| Stripped CLI | 239,104 | 239,616 |
+| Unstripped CLI | 291,853 | 292,578 |
+| `.text` / `.rdata` | 190,608 / 32,392 | 191,104 / 32,392 |
+| Published boot (allocator-inclusive / requested) | 114,800 / 85,586 | 114,800 / 85,586 |
+
+The `memory winheap` probes measured the same requested startup peak (95,231 bytes) and 869 live blocks at publication. The shipping CLI remains the C reference.
+
+**Dispatch counts.** `slice-observed <source.rb> <expected-integer>` instruments the handoff, checks the result and excludes boot. VM steps include builtin steps. Empty entries hand their first instruction back to C. Counts are from separate processes from the timings.
+
+| Workload | Assembly instructions / VM steps | Empty entries / all entries |
+|---|---:|---:|
+| Numeric | 22,654,886 / 48,329,871 | 11,149,987 / 25,274,983 |
+| Calls | 6,035,991 / 14,003,982 | 3,803,991 / 7,679,987 |
+| Records | 3,578,991 / 12,397,978 | 4,186,988 / 6,577,984 |
+| Wide | 7 / 2,000,025 | 2,000,014 / 2,000,017 |
+| Instance variables | 720,010 / 2,190,034 | 810,012 / 1,320,021 |
+
+The numeric run handed 9,899,992 compact `GET`s and 8,299,994 compact `SEND`s back to C; the wide loop stopped at 1,900,011 WIDE slots. Those are distinct opportunities: avoiding a call into Assembly on a known miss and extending the operations that can safely stay there.
+
+**Release comparison.** [`compare-cli.ps1`](../benchmarks/compare-cli.ps1) ran four balanced pairs (AB, BA, BA, AB) per workload, sequentially in fresh processes. Each run checked the exact output, empty stderr and exit status. Elapsed and child CPU milliseconds are medians [min–max] from process creation through exit. CPU time on this host is quantized in 15.625 ms increments. SHA-256 prefixes for the uninstrumented C and trial executables are `bd54a08d7f23` and `6789737ef11b` respectively.
+
+| Workload (checksum) | C elapsed | Trial elapsed | C CPU | Trial CPU |
+|---|---:|---:|---:|---:|
+| Numeric (245382) | 1312.6 [1254.7–1487.9] | 1442.4 [1326.3–1516.8] | 1117.2 [1000.0–1281.3] | 1156.3 [1125.0–1250.0] |
+| Calls (269037) | 512.2 [483.4–562.7] | 541.4 [528.0–567.0] | 460.9 [453.1–500.0] | 453.1 [421.9–531.3] |
+| Records (165370) | 1007.8 [993.9–1044.4] | 1014.9 [1000.1–1056.7] | 882.8 [859.4–906.3] | 859.4 [796.9–890.6] |
+| Wide loop (935003) | 68.5 [67.4–147.5] | 86.2 [82.1–90.0] | 62.5 [46.9–62.5] | 39.1 [31.3–62.5] |
+| Instance variables (450314970) | 134.9 [131.1–150.2] | 141.8 [139.2–149.1] | 117.2 [109.4–125.0] | 140.6 [125.0–140.6] |
+
+**Decision:** keep the five-handler path experimental. All five elapsed medians were higher, all elapsed ranges overlap, and none of the programs averaged one completed Assembly instruction per entry. The experiment establishes the handoff and safepoint contract; it does not establish a speedup. Next compare a cheaper entry policy on the same five loads before expanding the handler set.
+
+To reproduce, configure a native GCC build with `-DCMAKE_BUILD_TYPE=Release -DRB_BUILD_TESTS=ON -DRB_CHECK_WIN64_ABI=ON`, build `ruby-core` and `ruby-core-win64`, and pass the executables to `benchmarks/compare-cli.ps1 -Baseline ... -Candidate ... -Workload numeric,calls,records,wide,ivars`. Run the inventory and `memory winheap` probes separately from the timing window.
+
 ## Phase 2 prelude review follow-up
 
 The audit follow-up preserves the observed MRI 3.4.1 packet and Range edge cases. Comparable's comparison body is rooted outside method lookup. `Range#each` uses the original `Range#size` code by a size flag, replacing a size Proc and captured cells for each Enumerator.
