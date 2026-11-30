@@ -307,6 +307,7 @@ void rb_gc_step(rb_state *s, uint32_t budget) {
     if (s->flags & (RB_BOOT | RB_IN_ALLOCATOR)) return;
     if (g->phase == RB_GC_IDLE) {
         if (g->debt < 4096 && !(s->flags & RB_STRESS)) return;
+        assert(!g->remembered);
         g->debt = 0; g->epoch ^= 1; g->root_cursor = 0; g->phase = RB_GC_ROOTS;
     }
     metric_inc(&g->metrics.steps);
@@ -352,6 +353,15 @@ void rb_gc_step(rb_state *s, uint32_t budget) {
             else { g->active->color = RB_BLACK; g->active = NULL; }
         } else if (g->phase == RB_GC_MARK) {
             g->phase = RB_GC_REMARK; g->root_cursor = 0;
+        } else if (g->remembered) {
+            rb_fiber *f = g->remembered;
+            assert(g->phase == RB_GC_REMARK && f->h.epoch == g->epoch && f->h.color == RB_BLACK);
+            g->remembered = f->remembered_next;
+            f->remembered_next = NULL;
+            f->h.flags &= (uint8_t)~RB_FIBER_REMEMBERED;
+            /* Use the ordinary budgeted scan, including its Symbol handling.
+             * Drain gray work again before taking another remembered Fiber. */
+            rb_gc_rescan(s, &f->h);
         } else if (!root_step(s)) {
             rb_call_cache_clear(s);
             g->phase = RB_GC_SWEEP; g->unswept = g->objects; g->objects = NULL;

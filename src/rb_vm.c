@@ -837,47 +837,69 @@ body_scope:
     return RB_STEP_DISPATCH;
 }
 
-rb_step rb_vm_step(rb_state *s) {
+static rb_step vm_exec(rb_state *s, int single) {
     rb_fiber *f = s->current;
     rb_frame *r = &f->frames[f->frame_count-1];
     rb_code *code = r->code;
     uint32_t op, a, b, c, instruction[4], base = r->base;
-    rb_value value = RB_NIL;
+    unsigned countdown = 1;
+    rb_value value;
     rb_status status;
-    if (r->flags & RB_F_BUILTIN) return rb_builtin_step(s, f->frame_count-1);
-    if ((r->pc & 3u) || r->pc>code->word_count || code->word_count-r->pc<4 ||
-        !code->words || (code->flags & C_WORD_MASK)==C_WORD_MASK ||
-        (RB_CODE_MIN_WIDTH==2 && (code->flags & C_WORD8))) {
+    if (r->flags & RB_F_BUILTIN) {
+        if (!single) { rb_gc_poll(s); ++s->instructions; }
+        return rb_builtin_step(s, f->frame_count-1);
+    }
+dispatch:
+    if (!single) {
+        if (!--countdown) {
+            /* Entry from the trampoline and the previous instruction's
+             * published result are safe for tracing. */
+            rb_gc_poll(s);
+            countdown = s->flags & RB_STRESS ? 1u : 64u;
+        }
+        ++s->instructions;
+    }
+    if (!rb_code_fetch(code,r->pc,instruction)) {
         return vm_error(s,RB_CORE_RUNTIME_ERROR, "invalid instruction position");
     }
-    rb_code_fetch(code,r->pc,instruction);
     op=instruction[0]; a=instruction[1]; b=instruction[2]; c=instruction[3];
     r->pc += 4;
+    value = RB_NIL;
     switch (op) {
-    case OP_LOOP_ENTER: case OP_LOOP_LEAVE: case OP_LOOP_CONTROL:
-        return loop_step(s,op,a,b,c);
+    case OP_LOOP_ENTER: case OP_LOOP_LEAVE: case OP_LOOP_CONTROL: {
+        rb_step step = loop_step(s,op,a,b,c);
+        if (step != RB_STEP_DISPATCH) return step;
+        goto next;
+    }
     case OP_OUTER_REDO: return outer_redo(s,a|b|c);
     case OP_JUMP: case OP_BRANCH_FALSE: case OP_BRANCH_TRUE:
         if (c || b % 4 || b >= code->word_count || (op != OP_JUMP && a >= r->nslot)) {
             return vm_error(s,RB_CORE_RUNTIME_ERROR, "invalid branch target or condition");
         }
-        if (op == OP_JUMP || (op == OP_BRANCH_TRUE) == rb_truthy(f->values[base+a])) r->pc = b;
-        return RB_STEP_DISPATCH;
+        if (op == OP_JUMP || (op == OP_BRANCH_TRUE) == rb_truthy(f->values[base+a])) {
+            if (b < r->pc) countdown = 1; /* r->pc already advanced past this branch. */
+            r->pc = b;
+        }
+        goto next;
     case OP_CONST: value = code->constants[b]; break;
     case OP_CASE_NEXT: {
         rb_array *list; int64_t i;
         if (a>=r->nslot || r->nslot-a<3 || b>=r->nslot || c || !rb_is_fixnum(f->values[base+a]) || !rb_type(f->values[base+b],RB_T_ARRAY)) return vm_error(s,RB_CORE_RUNTIME_ERROR,"invalid when list");
         list=(rb_array *)rb_header_of(f->values[base+b]); i=rb_fixnum_get(f->values[base+a]);
-        if (i<0 || i>=list->length) {f->values[base+a+2]=RB_FALSE;return RB_STEP_DISPATCH;}
-        rb_root_store(s,&f->values[base+a+1],list->items[i]); f->values[base+a+2]=RB_TRUE;value=rb_fixnum(i+1);break;
+        if (i<0 || i>=list->length) {f->values[base+a+2]=RB_FALSE;goto next;}
+        rb_register_store(s,f,base+a+1,list->items[i]); f->values[base+a+2]=RB_TRUE;value=rb_fixnum(i+1);break;
     }
     case OP_PROBE: {
         rb_value receiver,selector; rb_class *klass; rb_method *m; rb_ancestor *origin;
         if (a>=r->nslot || r->nslot-a<2 || b>=r->nslot) return vm_error(s,RB_CORE_RUNTIME_ERROR,"invalid defined? operands");
         receiver=f->values[base+b]; selector=f->values[base+a]; value=RB_FALSE;
         if (c==RB_PROBE_YIELD) {if (rb_type(r->block,RB_T_PROC)) value=RB_TRUE;break;}
-        if (c==RB_PROBE_SUPER) {rb_env *e; status=rb_method_environment(s,f->frame_count-1,&e); if(status!=RB_OK) return failed(s,status);
-            if (e && e->lookup_origin && e->method) {origin=rb_ancestor_next(e->lookup_origin); m=rb_lookup_chain(&origin,e->method->selector); if(rb_method_body(m,&origin)) value=RB_TRUE;} break;}
+        if (c==RB_PROBE_SUPER) {
+            rb_env *e;
+            status=rb_method_environment(s,f->frame_count-1,&e); if(status!=RB_OK) return failed(s,status);
+            if (e && e->lookup_origin && e->method) {origin=rb_ancestor_next(e->lookup_origin); m=rb_lookup_chain(&origin,e->method->selector); if(rb_method_body(m,&origin)) value=RB_TRUE;}
+            goto store_and_poll;
+        }
         if (!rb_is_symbol(selector)) return vm_error(s,RB_CORE_RUNTIME_ERROR,"invalid defined? selector");
         if (c==RB_PROBE_CONST) {if (constant_lookup(s,r->cref,selector)!=RB_UNDEF) value=RB_TRUE;break;}
         if (c==RB_PROBE_AT) {
@@ -896,7 +918,7 @@ rb_step rb_vm_step(rb_state *s) {
                 return rb_private_request(s,receiver,hook,base+a,2,base+a);
             }
         }
-        break;
+        goto store_and_poll;
     }
     case OP_UNIT: {
         rb_target home={0,0};
@@ -918,7 +940,8 @@ rb_step rb_vm_step(rb_state *s) {
         if (f->values[base+a]==RB_NIL) return vm_error(s,RB_CORE_ARGUMENT_ERROR,"bad value for range");
         range=(rb_range *)rb_object_new(s,RB_T_RANGE,sizeof(*range),RB_CORE_RANGE); if (!range) return failed(s,RB_OOM);
         rb_gc_store(s,&range->h,&range->first,f->values[base+b]); rb_gc_store(s,&range->h,&range->last,f->values[base+b+1]);
-        range->exclusive=c; range->initialized=1; range->h.flags|=RB_OBJ_FROZEN; value=rb_heap_value(range); break;
+        range->exclusive=c; range->initialized=1; range->h.flags|=RB_OBJ_FROZEN; value=rb_heap_value(range);
+        goto store_and_poll;
     }
     case OP_STRINGIFY:
         if (a>=r->nslot || b>=r->nslot || c>1) return vm_error(s,RB_CORE_RUNTIME_ERROR,"invalid string conversion");
@@ -927,15 +950,19 @@ rb_step rb_vm_step(rb_state *s) {
             rb_value selector=rb_intern(s,"to_s",4); if (selector==RB_UNDEF) return failed(s,RB_OOM);
             return rb_private_request(s,value,selector,base+a,0,base+a);
         }
-        if (c) { if (rb_type(f->values[base+a],RB_T_STRING)) return RB_STEP_DISPATCH; value=rb_object_text(s,value); }
-        if (value==RB_UNDEF) return failed(s,RB_OOM);
+        if (c) {
+            if (rb_type(f->values[base+a],RB_T_STRING)) goto next;
+            value=rb_object_text(s,value);
+            if (value==RB_UNDEF) return failed(s,RB_OOM);
+            goto store_and_poll;
+        }
         break;
     case OP_INTERN_TEXT: {
         rb_string *str;
         if (a>=r->nslot || b>=r->nslot || c || !rb_type(f->values[base+b],RB_T_STRING)) return vm_error(s,RB_CORE_RUNTIME_ERROR,"invalid symbol text");
         str=(rb_string *)rb_header_of(f->values[base+b]); value=rb_intern(s,(const char *)str->bytes,str->length);
         if (value==RB_UNDEF) return failed(s,RB_OOM);
-        break;
+        goto store_and_poll;
     }
     case OP_TEXT_JOIN: {
         uint32_t i,total=0,at=0; rb_string *out;
@@ -946,7 +973,7 @@ rb_step rb_vm_step(rb_state *s) {
         if (total) { out->bytes=rb_mem(s,NULL,0,total); if (!out->bytes) return failed(s,RB_OOM); out->length=out->capacity=total; }
         for (i=0;i<c;++i) { rb_string *part=(rb_string *)rb_header_of(f->values[base+b+i]);
             if (part->length) { memcpy(out->bytes+at,part->bytes,part->length); at+=part->length; } }
-        break;
+        goto store_and_poll;
     }
     case OP_MOVE: value = f->values[base+b]; break;
     case OP_SELF: value = r->self; break;
@@ -964,7 +991,7 @@ rb_step rb_vm_step(rb_state *s) {
         }
         value = rb_hash_new(s);
         if (value == RB_UNDEF) return failed(s, RB_OOM);
-        break;
+        goto store_and_poll;
     case OP_KEY_INIT:
         if (a>r->nslot || !b || b>r->nslot-a || c)
             return vm_error(s,RB_CORE_RUNTIME_ERROR,"invalid keyword initialization");
@@ -972,11 +999,11 @@ rb_step rb_vm_step(rb_state *s) {
         value=RB_UNDEF; break;
     case OP_EXCEPTION: value = f->handled_exception; break;
     case OP_GET: value = env_get(s, r, b, c); break;
-    case OP_SET: env_set(s, r, b, c, f->values[base+a]); return RB_STEP_DISPATCH;
+    case OP_SET: env_set(s, r, b, c, f->values[base+a]); goto next;
     case OP_CELL_GET: value = ((rb_upvalue *)rb_header_of(code->constants[b]))->closed; break;
     case OP_CELL_SET: {
         rb_upvalue *u = (rb_upvalue *)rb_header_of(code->constants[b]);
-        rb_gc_store(s, &u->h, &u->closed, f->values[base+a]); return RB_STEP_DISPATCH;
+        rb_gc_store(s, &u->h, &u->closed, f->values[base+a]); goto next;
     }
     case OP_CONSTANT:
         value = constant_lookup(s, r->cref, code->constants[b]);
@@ -1071,10 +1098,14 @@ rb_step rb_vm_step(rb_state *s) {
         f->request.args_base=args; f->request.argc=count; f->request.destination=base+a;
         f->request.call_flags=RB_CALL_SUPER | 4u | (site.flags & RB_CALL_LITERAL); return RB_STEP_CALL;
     }
-    case OP_PATTERN: return RB_STEP_DISPATCH; /* b is the body entry used by redo. */
+    case OP_PATTERN: goto next; /* b is the body entry used by redo. */
     case OP_AUTOSPLIT: case OP_PART: case OP_DEFAULT: case OP_DECOMPOSE: case OP_ARG_CONVERT: case OP_ARG_CHECK: case OP_ARG_APPEND: case OP_FORWARD:
-    case OP_KEY_DEFAULT: case OP_KEY_MERGE: case OP_KEY_FORWARD:
-        return rb_argument_step(s,f->frame_count-1,op,a,b,c);
+    case OP_KEY_DEFAULT: case OP_KEY_MERGE: case OP_KEY_FORWARD: {
+        rb_step step = rb_argument_step(s,f->frame_count-1,op,a,b,c);
+        if (step != RB_STEP_DISPATCH) return step;
+        countdown = 1; /* Argument helpers can allocate before publishing their result. */
+        goto next;
+    }
     case OP_ARRAY: {
         rb_array *v = (rb_array *)rb_object_new(s, RB_T_ARRAY, sizeof(*v), RB_CORE_ARRAY);
         uint32_t i;
@@ -1085,7 +1116,7 @@ rb_step rb_vm_step(rb_state *s) {
         }
         v->capacity = v->length = c;
         for (i = 0; i < c; ++i) rb_gc_store(s, &v->h, &v->items[i], f->values[base+b+i]);
-        value = rb_heap_value(v); break;
+        value = rb_heap_value(v); goto store_and_poll;
     }
     case OP_PROC: {
         rb_proc *p;
@@ -1102,7 +1133,7 @@ rb_step rb_vm_step(rb_state *s) {
         rb_gc_link(s, &p->h, (rb_header *)r->cref); p->cref = r->cref;
         rb_gc_store(s, &p->h, &p->self, r->self); p->return_home = r->return_home;
         rb_gc_store(s, &p->h, &p->block, r->block);
-        value = rb_heap_value(p); break;
+        value = rb_heap_value(p); goto store_and_poll;
     }
     case OP_FINISH: return returned(s, f->values[base+a]);
     case OP_RETURN: {
@@ -1151,7 +1182,7 @@ rb_step rb_vm_step(rb_state *s) {
         rb_root_store(s, &f->values[base+h->value_slot], f->handled_exception);
         u->stage = RB_REGION_BODY; u->pending.kind = RB_X_NONE;
         u->pending.value = RB_NIL;
-        r->handler = a; return RB_STEP_DISPATCH;
+        r->handler = a; goto next;
     }
     case OP_RESCUE_ELSE: case OP_RESCUE_BODY: case OP_RERAISE:
         if (a!=r->handler || !exception_region(f,r,a) || !(code->handlers[a].kind & RB_H_RESCUE) || b || c) goto bad_region;
@@ -1159,7 +1190,7 @@ rb_step rb_vm_step(rb_state *s) {
             rb_root_store(s,&s->pending_error,f->continuations[r->unwind_base+a].pending.value); return raised(s);
         }
         f->continuations[r->unwind_base+a].stage=op==OP_RESCUE_ELSE ? RB_REGION_ELSE : RB_REGION_RESCUE;
-        return RB_STEP_DISPATCH;
+        goto next;
     case OP_CAUGHT:
         if (b!=r->handler || !exception_region(f,r,b) || !(code->handlers[b].kind & RB_H_RESCUE) || a>=r->nslot || c) goto bad_region;
         value = f->continuations[r->unwind_base+b].pending.value; break;
@@ -1186,13 +1217,13 @@ rb_step rb_vm_step(rb_state *s) {
         if (!(h->kind & RB_H_ENSURE)) {
             rb_root_store(s, &f->values[base+c], f->values[base+b]);
             u->pending.kind = RB_X_NONE; u->pending.value = RB_NIL;
-            r->handler = h->next; r->pc = h->resume_pc; return RB_STEP_DISPATCH;
+            r->handler = h->next; r->pc = h->resume_pc; goto next;
         }
         u->kind = RB_C_ENSURE; u->stage = RB_REGION_ENSURE;
         u->pending.kind = RB_X_NONE; u->root_base = base+c;
         rb_root_store(s, &u->pending.value, f->values[base+b]);
         r->pc = h->end_pc;
-        return RB_STEP_DISPATCH;
+        goto next;
     }
     case OP_END_ENSURE: {
         rb_cont *u;
@@ -1209,7 +1240,7 @@ rb_step rb_vm_step(rb_state *s) {
         }
         rb_root_store(s, &f->values[u->root_base], u->pending.value);
         u->pending.value = RB_NIL;
-        r->pc = code->handlers[a].resume_pc; return RB_STEP_DISPATCH;
+        r->pc = code->handlers[a].resume_pc; goto next;
     }
     case OP_ALIAS: case OP_UNDEF: {
         rb_class *owner=r->cref ? r->cref->scope : (rb_class *)rb_header_of(s->core[RB_CORE_OBJECT]);
@@ -1269,10 +1300,22 @@ rb_step rb_vm_step(rb_state *s) {
     }
     default: return vm_error(s,RB_CORE_RUNTIME_ERROR, "unknown opcode");
     }
-    rb_root_store(s, &f->values[base+a], value);
+store:
+    rb_register_store(s, f, base+a, value);
+next:
+    /* Only same-frame paths reach the next fetch with these pointers. Calls,
+     * transfers and handlers that can grow the stack return to rb_run. */
+    if (!single) goto dispatch;
     return RB_STEP_DISPATCH;
+store_and_poll:
+    countdown = 1;
+    goto store;
 bad_region:
     return vm_error(s,RB_CORE_RUNTIME_ERROR,"invalid exception region");
+}
+
+rb_step rb_vm_step(rb_state *s) {
+    return vm_exec(s, 1);
 }
 
 #include "rb_trace.inc"
@@ -1441,8 +1484,7 @@ rb_status rb_run(rb_state *s, uint32_t boundary, rb_value *out) {
             }
             continue;
         }
-        rb_gc_poll(s); ++s->instructions;
-        step = rb_vm_step(s);
+        step = vm_exec(s, 0);
         if (step == RB_STEP_SWITCH) {
             f = s->current;
             step = f->transfer.kind == RB_X_NONE ? RB_STEP_DISPATCH : RB_STEP_TRANSFER;

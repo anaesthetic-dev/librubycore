@@ -423,12 +423,12 @@ static void legacy_class_instruction(void) {
     rb_state *s = lookup_open(&t, &scope);
     rb_code *code = lookup_compile(&scope, "class Legacy; def value(); 67; end; end; Legacy.new.value");
     rb_value result = RB_NIL;
-    uint32_t pc, rewritten = 0;
+    uint32_t pc, rewritten = 0,*words=test_writable_words(s,code);
     for (pc = 0; pc < code->word_count; pc += 4) if (rb_code_word(code,pc) == OP_CLASS_EXT) {
         rb_class_site site;
         memcpy(&site, code->metadata+rb_code_word(code,pc+2), sizeof(site));
         CHECK(site.flags == RB_META_CLASS);
-        test_set_word(code,pc,OP_CLASS); test_set_word(code,pc+2,site.name); test_set_word(code,pc+3,site.body);
+        words[pc]=OP_CLASS; words[pc+2]=site.name; words[pc+3]=site.body;
         ++rewritten;
     }
     CHECK(rewritten == 1 && lookup_execute(s, code, &result) == RB_OK);

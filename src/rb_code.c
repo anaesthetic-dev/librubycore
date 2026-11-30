@@ -122,22 +122,66 @@ invalid:
     return rb_fail(s,RB_CORE_RUNTIME_ERROR,"invalid bytecode control flow");
 }
 
-/* Allocate/copy before publishing the width. On denial the full-width owner
- * remains intact; collection and all public handles continue to see it. */
+static unsigned pair_field(unsigned op) {return op==OP_GET || op==OP_SET ? 3u : 2u;}
+/* Full WIDE32 records are raw logical operands, including sentinels. All
+ * other forms use instruction and site ordinals, expanded only after fetch. */
+int rb_code_fetch_wide(const rb_code *c,uint32_t head,uint32_t w[4]) {
+    uint32_t op=head&255u,at=head>>8,extent; const uint32_t *tail;
+    if (!(c->flags&C_WIDE)) return 0;
+    tail=c->words+c->word_count/4; extent=*tail++;
+    if (at>=extent) return 0;
+    if (op<3*OP_COUNT) {
+        uint32_t p=tail[at]; w[0]=op-RB_I_PAIR; w[1]=p&UINT16_MAX; w[2]=w[3]=0; w[pair_field(w[0])]=p>>16;
+    } else if (op==RB_I_WIDE16 && extent-at>=2) {
+        uint32_t p=tail[at],q=tail[at+1]; w[0]=p&UINT16_MAX; if (w[0]>=OP_COUNT) return 0;
+        w[1]=p>>16; w[2]=q&UINT16_MAX; w[3]=q>>16;
+    } else if (op==RB_I_WIDE32 && extent-at>=4) {
+        memcpy(w,tail+at,4*sizeof(*w)); return w[0]<OP_COUNT;
+    } else return 0;
+    rb_insn_unscale(w); return 1;
+}
+uint32_t rb_code_word(const rb_code *c,uint32_t i) {
+    uint32_t w[4]; return rb_code_fetch(c,i&~3u,w) ? w[i&3u] : RB_NO_INDEX;
+}
+/* Count and emit with the same decision. The optional extent word keeps the
+ * allocation self-describing without growing every code header. */
+static uint32_t encode(const uint32_t w[4],uint32_t at,uint32_t *head,uint32_t *tail) {
+    uint32_t op=w[0],a=w[1],b=w[2],d=w[3],h,n; unsigned k=rb_b_shift(op,d);
+    if (!RB_CODE_FORCE_WIDE && !(b&((1u<<k)-1)) && !(op==OP_SEND && (d&15u))) {
+        b>>=k; if (op==OP_SEND) d>>=4;
+        if ((a|b|d)<=255) {h=op|a<<8|b<<16|d<<24; n=0;}
+        else if (a<=255 && b<=UINT16_MAX && !d) {h=(op+RB_I_AD)|a<<8|b<<16; n=0;}
+        else if ((a|b|d)<=UINT16_MAX) {
+            unsigned third=pair_field(op)==3;
+            if (!(third ? b : d)) {
+                h=(op+RB_I_PAIR)|at<<8; n=1; if (tail) tail[at]=a|(third ? d : b)<<16;
+            } else {
+                h=RB_I_WIDE16|at<<8; n=2; if (tail) {tail[at]=op|a<<16; tail[at+1]=b|d<<16;}
+            }
+        } else goto full;
+    } else {
+full:   h=RB_I_WIDE32|at<<8; n=4; if (tail) memcpy(tail+at,w,4*sizeof(*w));
+    }
+    if (head) *head=h;
+    return n;
+}
+/* Allocate and fill before exchanging owners. No state is published on denial. */
 rb_status rb_code_pack(rb_state *s, rb_code *code) {
-    uint32_t i,maximum=0; unsigned width,j; unsigned char *packed; uint32_t *old; size_t old_bytes;
+    uint32_t i,extra=0,at=0,slots=code->word_count/4,*packed,*tail=NULL,*old; size_t old_bytes;
     if (code->flags & C_WORD_MASK) return RB_OK;
-    if (!code->word_count) return RB_OK;
-    for (i=0;i<code->word_count;++i) maximum|=code->words[i];
-    width=maximum<=UINT8_MAX && RB_CODE_MIN_WIDTH==1 ? 1u : maximum<=UINT16_MAX ? 2u : 4u;
-    if (width==4) return RB_OK;
-    packed=rb_mem(s,NULL,0,(size_t)code->word_count*width);
+    if (!slots || (code->word_count&3u) || !code->words) goto invalid;
+    for (i=0;i<slots;++i) {
+        if (code->words[4*i]>=OP_COUNT) goto invalid;
+        extra+=encode(code->words+4*i,extra,NULL,NULL); if (extra>(1u<<24)) return RB_LIMIT;
+    }
+    packed=rb_mem(s,NULL,0,((size_t)slots+(extra!=0)+extra)*sizeof(*packed));
     if (!packed) return RB_OOM;
-    for (i=0;i<code->word_count;++i)
-        for (j=0;j<width;++j) packed[(size_t)i*width+j]=(unsigned char)(code->words[i]>>(j*8));
-    old=code->words; old_bytes=rb_code_bytes(code); code->words=(uint32_t *)(void *)packed;
-    code->flags&=~C_SPARE_WORDS;
-    code->flags|=width==1 ? C_WORD8 : C_WORD16;
+    if (extra) {packed[slots]=extra; tail=packed+slots+1;}
+    for (i=0;i<slots;++i) at+=encode(code->words+4*i,at,packed+i,tail);
+    old=code->words; old_bytes=rb_code_bytes(code); code->words=packed;
+    code->flags=(code->flags&~C_SPARE_WORDS)|(extra ? C_WIDE : C_COMPACT);
     rb_mem(s,old,old_bytes,0);
     return RB_OK;
+invalid:
+    return rb_fail(s,RB_CORE_RUNTIME_ERROR,"invalid instruction buffer");
 }

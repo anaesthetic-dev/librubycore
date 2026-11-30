@@ -15,26 +15,24 @@ enum {
     FI_CODES,FI_INSTRUCTIONS,FI_CODE_BYTES,FI_CONSTANT_BYTES,FI_LOCAL_BYTES,FI_HANDLER_BYTES,FI_METADATA_BYTES,
     FI_HEADER_BYTES,FI_DUP_IMMEDIATE,FI_DUP_HEAP,FI_WIDTH8_CODES,FI_WIDTH16_CODES,FI_WIDTH32_CODES,
     FI_WIDTH_BYTES,FI_FIXED16_BYTES,FI_BRANCH_FORWARD,FI_BRANCH_BACKWARD,FI_BRANCH_ZERO,
-    FI_STORAGE8,FI_STORAGE16,FI_STORAGE32,FI_COUNT
+    FI_COMPACT,FI_WIDE,FI_COUNT
 };
 static const char *const front_metric_names[]={
     "codes","instructions","code_bytes","constant_bytes","local_bytes","handler_bytes","metadata_bytes",
     "header_bytes","duplicate_immediates","duplicate_heap_references","width8_codes","width16_codes","width32_codes",
     "per_code_width_model_bytes","fixed16_or32_model_bytes","branch_forward","branch_backward","branch_zero",
-    "stored8_codes","stored16_codes","stored32_codes"
+    "compact_codes","codes_with_wide_tail"
 };
 _Static_assert(sizeof(front_metric_names)/sizeof(*front_metric_names)==FI_COUNT,"inventory metric names");
-#include "front_encoding.h"
 typedef struct front_inventory {
     uint64_t n[FI_COUNT],ops[FRONT_OP_COUNT],pairs[FRONT_OP_COUNT][FRONT_OP_COUNT];
-    uint64_t registers[4],operands[4],branches[4],constants[9],forms[FE_FORMS],encoded_bytes;
+    uint64_t registers[4],operands[4],branches[4],constants[9],forms[5];
     uint32_t max_registers,max_branch,max_words,max_constants;
 } front_inventory;
 typedef struct front_graph { rb_code **codes; size_t count,capacity; } front_graph;
 static unsigned front_bin(uint32_t n) { return n<=UINT8_MAX ? 0 : n<=UINT16_MAX ? 1 : n<UINT32_MAX ? 2 : 3; }
 static unsigned front_width(uint32_t n) { return n<=UINT8_MAX ? 1 : n<=UINT16_MAX ? 2 : 4; }
-/* Round-trip actual words, including sentinel/flag bits, through the proposed
- * per-code width. The one-byte mode cost is counted; there is no runtime decoder. */
+/* Compare the historical uniform-width storage model against the live slots. */
 static void front_roundtrip(const uint32_t *words, uint32_t count, unsigned width) {
     uint32_t i; unsigned j;
     for (i=0;i<count;++i) {
@@ -57,7 +55,7 @@ static void front_code(front_inventory *v, rb_code *c) {
     uint32_t i,j,maximum=0; size_t capacity=1; uint32_t *unique;
     ++v->n[FI_CODES]; v->n[FI_INSTRUCTIONS]+=c->word_count/4;
     v->n[FI_CODE_BYTES]+=rb_code_bytes(c);
-    ++v->n[rb_code_width(c)==1 ? FI_STORAGE8 : rb_code_width(c)==2 ? FI_STORAGE16 : FI_STORAGE32];
+    CHECK(c->flags&C_WORD_MASK); ++v->n[c->flags&C_WIDE ? FI_WIDE : FI_COMPACT];
     v->n[FI_CONSTANT_BYTES]+=(uint64_t)c->constant_count*sizeof(*c->constants);
     v->n[FI_LOCAL_BYTES]+=(uint64_t)c->local_count*sizeof(*c->local_names);
     v->n[FI_HANDLER_BYTES]+=(uint64_t)c->handler_count*sizeof(*c->handlers);
@@ -67,13 +65,13 @@ static void front_code(front_inventory *v, rb_code *c) {
     if (c->word_count>v->max_words) v->max_words=c->word_count;
     if (c->constant_count>v->max_constants) v->max_constants=c->constant_count;
     CHECK(c->word_count && !(c->word_count%4));
-    v->encoded_bytes+=fe_inventory(c,v->forms);
     for (i=0;i<c->word_count;++i) if (rb_code_word(c,i)>maximum) maximum=rb_code_word(c,i);
     j=front_width(maximum); ++v->n[j==1 ? FI_WIDTH8_CODES : j==2 ? FI_WIDTH16_CODES : FI_WIDTH32_CODES];
     v->n[FI_WIDTH_BYTES]+=(uint64_t)c->word_count*j+1;
     v->n[FI_FIXED16_BYTES]+=(uint64_t)c->word_count*(j<=2 ? 2 : 4)+1;
     for (i=0;i<c->word_count;i+=4) {
-        uint32_t words[4]; rb_code_fetch(c,i,words); front_roundtrip(words,4,j);
+        uint32_t words[4],tag=c->words[i/4]&255u; CHECK(rb_code_fetch(c,i,words)); front_roundtrip(words,4,j);
+        ++v->forms[tag<RB_I_AD ? 0 : tag<RB_I_PAIR ? 1 : tag<RB_I_WIDE16 ? 2 : tag==RB_I_WIDE16 ? 3 : 4];
     }
     for (i=0;i<c->word_count;i+=4) {
         unsigned op=rb_code_word(c,i); CHECK(op<FRONT_OP_COUNT); ++v->ops[op];
@@ -120,8 +118,8 @@ static void front_report_inventory(const char *group, const front_inventory *v) 
     printf(" max_registers=%u max_word_count=%u max_constants=%u max_branch_distance=%u\n",
         v->max_registers,v->max_words,v->max_constants,v->max_branch);
     printf("encoding32 group=%s abc=%" PRIu64 " ad=%" PRIu64 " wide_pair=%" PRIu64 " wide16=%" PRIu64 " wide32=%" PRIu64
-        " bytes=%" PRIu64 " without_pair_bytes=%" PRIu64 " packed_bytes=%" PRIu64 "\n",group,v->forms[FE_ABC],v->forms[FE_AD],
-        v->forms[FE_PAIR],v->forms[FE_WIDE16],v->forms[FE_WIDE32],v->encoded_bytes,v->encoded_bytes+4*v->forms[FE_PAIR],v->n[FI_CODE_BYTES]);
+        " bytes=%" PRIu64 " extent_bytes=%" PRIu64 " previous_uniform_bytes=%" PRIu64 "\n",group,v->forms[0],v->forms[1],
+        v->forms[2],v->forms[3],v->forms[4],v->n[FI_CODE_BYTES],4*v->n[FI_WIDE],v->n[FI_WIDTH_BYTES]-v->n[FI_CODES]);
     for (i=0;i<4;++i) printf("width group=%s bin=%u register_counts=%" PRIu64 " raw_operands=%" PRIu64 " branch_magnitudes=%" PRIu64 "\n",
         group,i,v->registers[i],v->operands[i],v->branches[i]);
     for (i=0;i<9;++i) printf("constants group=%s kind=%u count=%" PRIu64 "\n",group,i,v->constants[i]);
@@ -197,7 +195,7 @@ static void frontend_run(int private_heap, int argc, char **paths) {
     };
     static const uint32_t boundaries[]={0,255,256,65535,65536,UINT32_MAX};
     front_inventory v={0}; char label[64]; unsigned i,j; char *source; size_t used,capacity=262144;
-    clock_init(); front_roundtrip(boundaries,2,1); front_roundtrip(boundaries,4,2); front_roundtrip(boundaries,6,4); fe_boundaries();
+    clock_init(); front_roundtrip(boundaries,2,1); front_roundtrip(boundaries,4,2); front_roundtrip(boundaries,6,4);
     printf("frontend_profile=%s allocator_context_bytes=%zu inventory_bytes=%zu clock_frequency=%.0f\n",
         private_heap ? "isolated_heap_moving_walk_each" : "crt_realloc_no_heap_walk",sizeof(tracker),sizeof(v),frequency);
     puts("frontend_boundary=rb_compile_text_or_image_load source_copy_excluded_from_time_included_in_payload tool_scratch_and_native_stack_excluded");

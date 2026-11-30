@@ -26,7 +26,7 @@ Initial acceptance requires a clean tree and a green native GitHub run for Linux
 
 Add interpolation, escape sequences, basic heredocs, command calls and unparenthesized headers with correct parse-order local recognition, compound operators, ranges, `case`/`when`, `defined?`, inline and implicit rescue, and backtraces. Complete optional/rest/post/keywords and nested parameter destructuring. Exercise lexical cells, cleanup and native reentry at new grammar boundaries. Extend the logical image to multiple prelude sources with deterministic ordering, loops, handlers, keyword metadata and numeric/string constants. Verify images and failure publication before installing definitions; image versioning is independent of in-memory instruction format.
 
-The implementation and evidence boundaries are recorded in [architecture](ARCHITECTURE.md), the [compatibility ledger](COMPATIBILITY.md), and the [Phase 1 measurements](BENCHMARKS.md). Run `ctest --preset test` for the grammar, v2 multi-file execution, failure recovery and snapshot checks. Optional MRI replay uses the same grammar inputs; native CI runs the general and width-two executors, sanitizer and platform-specific checks.
+The implementation and evidence boundaries are recorded in [architecture](ARCHITECTURE.md), the [compatibility ledger](COMPATIBILITY.md), and the [Phase 1 measurements](BENCHMARKS.md). Run `ctest --preset test` for the grammar, v2 multi-file execution, failure recovery and snapshot checks. Optional MRI replay uses the same grammar inputs. Phase 1 used a width-two diagnostic; Phase 2 runs the general and forced-WIDE profiles, sanitizer and platform-specific checks.
 
 ## Phase 2 — C executor and first library expansion
 
@@ -38,7 +38,13 @@ The implementation and evidence boundaries are recorded in [architecture](ARCHIT
 
 Gate: Core-Minimal footprint, semantic equivalence, published heap and measured movement toward the C interpreter ratio. Measure the effect of each change independently; speculative speed targets do not justify combining failures.
 
-**Progress on item 1:** compiler output, decoded image units, the installation wrapper and Enumerator shims now share a control-flow check before packing. The frontend probe round-trips a candidate 32-bit encoding and reports [instruction density](BENCHMARKS.md#phase-2-bytecode-experiment). The production executor still uses uniform-width packing. The next decision needs actual compiler high-water and execution measurements with the candidate, including large-register code, before replacing that packer.
+**Bytecode checkpoint.** The compiler, image loader and VM-authored code use sealed 32-bit instruction slots. The shared control-flow checks run before encoding. See the [live comparison](BENCHMARKS.md#phase-2-live-bytecode) for compile high-water, retained bytes and checked execution timings.
+
+**C executor checkpoint.** The C11 `switch` loop executes consecutive instructions in one frame. Calls and stack changes route through the trampoline. The [dispatch comparison](BENCHMARKS.md#phase-2-portable-c-dispatch) uses the same bytecode and GC cadence in both arms. The [computed goto trial](BENCHMARKS.md#phase-2-computed-goto-trial) had overlapping timing ranges and increased code size. Keep the switch as the reference for the remembered-Fiber queue and safepoint work in step 3.
+
+**Remembered registers checkpoint.** Plain active register writes remember a Fiber during roots or mark when a potentially white referent needs a rescan. Remark drains the list and uses eager shading for new register writes. The [barrier comparison](BENCHMARKS.md#phase-2-remembered-fiber-registers) isolates this change at the same per-step polling cadence.
+
+**Safepoints checkpoint.** Dispatch polls at published frame boundaries, after allocating handlers and taken backedges, and on a 64-instruction countdown. Stress mode retains per-step polling. The [safepoint comparison](BENCHMARKS.md#phase-2-vm-safepoints) measures this cadence over the remembered-register control. Next, qualify guarded primitives and per-site weak caches.
 
 ## Phase 3 — Assembly executor
 

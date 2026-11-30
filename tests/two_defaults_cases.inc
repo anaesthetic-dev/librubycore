@@ -7,10 +7,11 @@ static void td_shape(rb_handle_scope *scope) {
     const uint32_t at[]={2,second,second+1,second+2,second+2,second+2,second+2,second+3,second-4,body-4,body-3,body-2,body-1,body};
     const uint32_t bad[]={body,OP_CONST,2,second,second+4,body-1,c->word_count,0,OP_GET,OP_GET,c->register_count,1,c->local_count,OP_DEFAULT};
     AR(rb_parameters_read(scope->state,c,&p)==RB_OK && p.pre==1 && p.optional==2 && !p.post && p.rest==RB_NO_INDEX);
-    AR(rb_code_width(c)==RB_CODE_MIN_WIDTH && rb_code_word(c,second)==OP_DEFAULT && rb_code_word(c,second+1)==3 && rb_code_word(c,second+3)==1);
+    AR(rb_code_word(c,second)==OP_DEFAULT && rb_code_word(c,second+1)==3 && rb_code_word(c,second+3)==1);
     AR(second>4 && body==rb_code_word(c,second+2) && body>second && rb_code_word(c,body)==OP_ENTER);
     AR(rb_code_word(c,second-1)==4 && rb_code_word(c,body-1)==4);
-    for(i=0;i<sizeof(at)/sizeof(at[0]);++i){uint32_t old=rb_code_word(c,at[i]); test_set_word(c,at[i],bad[i]); AR(!rb_decompose_header(c)); test_set_word(c,at[i],old);}
+    {uint32_t *w=test_writable_words(scope->state,c);
+     for(i=0;i<sizeof(at)/sizeof(at[0]);++i){uint32_t old=w[at[i]]; w[at[i]]=bad[i]; AR(!rb_decompose_header(c)); w[at[i]]=old;}}
     {unsigned char *m=c->metadata+c->argmap_offset+2*sizeof(rb_parameter);
      for(i=0;i<sizeof(rb_parameter);++i){m[i]^=1; AR(!rb_decompose_header(c)); m[i]^=1;}}
     AR(rb_decompose_header(c)==body);
@@ -25,7 +26,7 @@ static void td_wide(rb_handle_scope *scope) {
         if(j) for(i=0;i<16384;++i){memcpy(s+k,"nil;",4); k+=4;}
         AR(k+strlen(end)<cap); memcpy(s+k,end,strlen(end)+1); h=ar_eval(scope,s,NULL); free(s);
         c=((rb_proc *)rb_header_of(ar_value(scope,h)))->code; second=rb_code_word(c,2); body=rb_decompose_header(c);
-        AR(rb_code_width(c)==(j ? 4u : 2u) && second>UINT8_MAX && body>(unsigned)(j ? UINT16_MAX : UINT8_MAX));
+        AR((c->flags&C_WIDE) && second>UINT8_MAX && body>(unsigned)(j ? UINT16_MAX : UINT8_MAX));
         AR(rb_code_word(c,second+1)==262 && body==rb_code_word(c,second+2));
         AR(rb_call(scope,h,"call",1,&o,&val)==RB_OK && ar_value(scope,val)==rb_fixnum(42));
         a=ar_eval(scope,"o={}; def o.to_ary(); [1,2,9]; end; o",NULL);

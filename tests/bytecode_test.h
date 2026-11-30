@@ -36,25 +36,28 @@ static rb_code *bc_code(rb_state *s, rb_handle_scope *scope, uint32_t words, uin
     }
     return c;
 }
-static unsigned bc_width(uint32_t maximum) {
-    return maximum<=UINT8_MAX && RB_CODE_MIN_WIDTH==1 ? 1u : maximum<=UINT16_MAX ? 2u : 4u;
-}
 static void bc_storage(void) {
-    static const uint32_t limits[]={0,1,255,256,65535,65536,UINT32_MAX}; size_t n;
-    for (n=0;n<sizeof(limits)/sizeof(*limits);++n) {
+    static const struct {uint32_t w[4],tag,extra;} cases[]={
+        {{OP_CONST,0,1,0},OP_CONST,0},{{OP_ARRAY,255,255,255},OP_ARRAY,0},
+        {{OP_CONST,255,256,0},RB_I_AD+OP_CONST,0},{{OP_BRANCH_TRUE,255,65535*4,0},RB_I_AD+OP_BRANCH_TRUE,0},
+        {{OP_CONST,256,65535,0},RB_I_PAIR+OP_CONST,1},{{OP_SET,65535,0,256},RB_I_PAIR+OP_SET,1},
+        {{OP_SEND,256,1,65535*16},RB_I_WIDE16,2},{{OP_BRANCH_FALSE,256,65536*4,0},RB_I_WIDE32,4},
+        {{OP_UNDEF,0,1,UINT32_MAX},RB_I_WIDE32,4}
+    }; size_t n;
+    for (n=0;n<sizeof(cases)/sizeof(*cases);++n) {
         bc_tracker t={0}; rb_handle_scope scope; rb_state *s=bc_open(&t,&scope);
-        rb_code *c=bc_code(s,&scope,8,1,0); uint32_t original[8],i,decoded[4]; size_t calls;
-        unsigned width=bc_width(limits[n]); uint32_t *before=c->words;
-        for (i=0;i<8;++i) c->words[i]=original[i]=limits[n]>>i;
-        if (width<4) {
-            t.deny=1; BC(rb_code_pack(s,c)==RB_OOM);
-            BC(c->words==before && !(c->flags & C_WORD_MASK) && !memcmp(c->words,original,sizeof(original)));
-            rb_root_store(s,&s->pending_error,RB_NIL); bc_collect(s,&t);
-        }
-        BC(rb_code_pack(s,c)==RB_OK && rb_code_width(c)==width && rb_code_bytes(c)==8u*width);
+        rb_code *c=bc_code(s,&scope,8,1,0); uint32_t *before=c->words,i,decoded[4],extra=RB_CODE_FORCE_WIDE ? 4 : cases[n].extra; size_t calls;
+        memcpy(before,cases[n].w,sizeof(decoded)); memcpy(before+4,cases[n].w,sizeof(decoded));
+        t.deny=1; BC(rb_code_pack(s,c)==RB_OOM);
+        BC(c->words==before && !(c->flags&C_WORD_MASK) && !memcmp(c->words,cases[n].w,sizeof(decoded)));
+        rb_root_store(s,&s->pending_error,RB_NIL); bc_collect(s,&t);
+        BC(rb_code_pack(s,c)==RB_OK && rb_code_bytes(c)==4*(2+(extra!=0)+2*extra));
+        BC((c->words[0]&255u)==(RB_CODE_FORCE_WIDE ? RB_I_WIDE32 : cases[n].tag));
+        if (extra) BC(c->words[2]==2*extra && c->words[1]>>8==extra);
         calls=t.calls; BC(rb_code_pack(s,c)==RB_OK && t.calls==calls); bc_collect(s,&t);
-        for (i=0;i<8;++i) BC(rb_code_word(c,i)==original[i]);
-        for (i=0;i<8;i+=4) { rb_code_fetch(c,i,decoded); BC(!memcmp(decoded,original+i,sizeof(decoded))); }
+        for (i=0;i<8;++i) BC(rb_code_word(c,i)==cases[n].w[i%4]);
+        for (i=0;i<8;i+=4) BC(rb_code_fetch(c,i,decoded) && !memcmp(decoded,cases[n].w,sizeof(decoded)));
+        BC(!rb_code_fetch(c,1,decoded) && !rb_code_fetch(c,8,decoded) && !rb_code_fetch(c,12,decoded));
         bc_close(s,&t,&scope);
     }
 }
@@ -67,13 +70,21 @@ static void bc_execute(void) {
         bc_tracker t={0}; rb_handle_scope scope; rb_state *s=bc_open(&t,&scope); rb_target home={0,0};
         uint32_t slot=slots[n]; rb_code *c=bc_code(s,&scope,8,slot+1,slot+1);
         c->words[0]=OP_CONST; c->words[1]=c->words[2]=slot; c->words[4]=OP_FINISH; c->words[5]=slot;
-        BC(rb_code_seal(s,c,RB_SEAL_SOURCE)==RB_OK && rb_code_width(c)==bc_width(slot)); bc_collect(s,&t);
+        BC(rb_code_seal(s,c,RB_SEAL_SOURCE)==RB_OK); bc_collect(s,&t);
+        /* Invalid tag, out-of-tail offset, and truncated full-width payload.
+         * The VM rejects fetch before any constant, operand or result is used. */
+        {uint32_t head=c->words[0],j,bad[]={3*OP_COUNT,UINT32_MAX,RB_I_WIDE32};
+         if (c->flags&C_WIDE) bad[2]|=(c->words[2]-1)<<8;
+         for (j=0;j<3;++j) { rb_value out; c->words[0]=bad[j];
+             BC(rb_push_code(s,c,NULL,NULL,s->core[RB_CORE_TOP_SELF],home,0,0,RB_NO_INDEX)==RB_OK && rb_run(s,0,&out)==RB_EXCEPTION);
+             rb_request_clear(s); rb_root_store(s,&s->pending_error,RB_NIL); bc_collect(s,&t);
+         } c->words[0]=head;}
         BC(rb_push_code(s,c,NULL,NULL,s->core[RB_CORE_TOP_SELF],home,0,0,RB_NO_INDEX)==RB_OK);
         bc_result(s); bc_close(s,&t,&scope);
     }
 }
 static void bc_branches(void) {
-    static const uint32_t targets[]={252,256,65532,65536}; size_t n;
+    static const uint32_t targets[]={255*4,256*4,65535*4,65536*4}; size_t n;
     for (n=0;n<sizeof(targets)/sizeof(*targets);++n) {
         bc_tracker t={0}; rb_handle_scope scope; rb_state *s=bc_open(&t,&scope); rb_target home={0,0};
         uint32_t target=targets[n]; rb_code *c=bc_code(s,&scope,target+8,1,1); rb_frame *r;
@@ -81,7 +92,8 @@ static void bc_branches(void) {
         c->words[4]=OP_CONST; c->words[8]=OP_FINISH;
         c->words[target]=OP_JUMP; c->words[target+2]=4;
         c->words[target+4]=OP_FINISH;
-        BC(rb_code_seal(s,c,RB_SEAL_SOURCE)==RB_OK && rb_code_width(c)==bc_width(target));
+        BC(rb_code_seal(s,c,RB_SEAL_SOURCE)==RB_OK && (c->words[0]&255u)==
+            (uint32_t)(RB_CODE_FORCE_WIDE || n==3 ? RB_I_WIDE32 : n ? RB_I_AD+OP_JUMP : OP_JUMP));
         BC(rb_push_code(s,c,NULL,NULL,s->core[RB_CORE_TOP_SELF],home,0,0,RB_NO_INDEX)==RB_OK);
         BC(rb_vm_step(s)==RB_STEP_DISPATCH); r=&s->current->frames[0]; BC(r->pc==target);
         bc_collect(s,&t); BC(rb_vm_step(s)==RB_STEP_DISPATCH && s->current->frames[0].pc==4);
@@ -129,6 +141,6 @@ static void bc_seal(void) {
 }
 static void rb_test_bytecode(void) {
     bc_storage(); bc_execute(); bc_branches(); bc_seal();
-    puts("Bytecode: 7 lossless width boundaries, pack denial/recovery, wide registers/constants, forward/backward PCs, GC and 16 invalid-PC recoveries passed");
+    puts("Bytecode: ABC/AD and three WIDE forms, pack denial/recovery, wide registers/constants, forward/backward PCs, malformed extensions and invalid-PC recovery passed");
 }
 #undef BC

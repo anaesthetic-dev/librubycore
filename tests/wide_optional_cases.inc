@@ -11,8 +11,8 @@ static void wo_limit(rb_handle_scope *scope) {
     AR(k<sizeof(src)-sizeof("v]}")); memcpy(src+k,"v]}",sizeof("v]}"));
     p=ar_eval(scope,src,NULL); c=((rb_proc *)rb_header_of(ar_value(scope,p)))->code; body=rb_decompose_header(c);
     AR(rb_parameters_read(s,c,&args)==RB_OK && args.pre==127 && args.optional==1 && !args.post && args.rest==RB_NO_INDEX);
-    AR(body==rb_code_word(c,2) && body>4 && rb_code_word(c,1)==127 && c->local_count==258 && rb_code_width(c)==2);
-    {unsigned char *map=c->metadata+c->argmap_offset+63*sizeof(rb_parameter); size_t n; uint16_t *words=(uint16_t *)c->words;
+    AR(body==rb_code_word(c,2) && body>4 && rb_code_word(c,1)==127 && c->local_count==258 && (c->flags&C_WIDE));
+    {unsigned char *map=c->metadata+c->argmap_offset+63*sizeof(rb_parameter); size_t n; uint32_t *words=test_writable_words(s,c);
      for(n=0;n<sizeof(rb_parameter);++n){map[n]^=1; AR(!rb_decompose_header(c)); map[n]^=1;}
      words[1]=126; AR(!rb_decompose_header(c)); words[1]=127; c->flags+=1; words[1]=128; AR(!rb_decompose_header(c)); c->flags-=1; words[1]=127;
      AR(rb_decompose_header(c)==body);}
@@ -33,7 +33,7 @@ static void wo_skips(rb_handle_scope *scope) {
     for(j=0;j<2;++j){size_t n=padding[j],i,k=sizeof(start)-1; char *text=malloc(k+4*n+sizeof(end)); rb_handle p; rb_code *c; uint32_t body;
         AR(text); memcpy(text,start,k); for(i=0;i<n;++i){memcpy(text+k,"nil;",4); k+=4;} memcpy(text+k,end,sizeof(end));
         p=ar_eval(scope,text,NULL); free(text); c=((rb_proc *)rb_header_of(ar_value(scope,p)))->code; body=rb_decompose_header(c);
-        AR(rb_code_width(c)==(j ? 4u : 2u) && body>(unsigned)(j ? UINT16_MAX : UINT8_MAX) && body==rb_code_word(c,2) && rb_code_word(c,body)==OP_ENTER);
+        AR(body>(unsigned)(j ? UINT16_MAX : UINT8_MAX) && body==rb_code_word(c,2) && rb_code_word(c,body)==OP_ENTER);
         AR(rb_call(scope,p,"call",1,&o,&v)==RB_OK && ar_value(scope,v)==rb_fixnum(42));
         {rb_handle direct=ar_eval(scope,"[1,2,8]",NULL); AR(rb_call(scope,p,"call",1,&direct,&v)==RB_OK && ar_value(scope,v)==rb_fixnum(9));}}
 }

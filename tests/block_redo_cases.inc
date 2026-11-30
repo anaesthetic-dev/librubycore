@@ -73,16 +73,16 @@ static void rd_streams(rb_handle_scope *scope) {
                 lp_stream_run(scope,c,0,RB_NIL); c->words[k]=old;
             }
         }
-        CT_CHECK(rb_code_seal(s,c,RB_SEAL_SOURCE)==RB_OK && rb_code_width(c)==(i==0 ? RB_CODE_MIN_WIDTH : i==1 ? 2u : 4u));
+        CT_CHECK(rb_code_seal(s,c,RB_SEAL_SOURCE)==RB_OK && rb_code_word(c,2)==at);
         lp_stream_run(scope,c,1,RB_TRUE);
     }
     {
         rb_handle p=ct_eval(scope,"proc {while true; begin; break 7; ensure; 1; end; end}",NULL);
-        rb_code *c=((rb_proc *)rb_header_of(ct_value(scope,p)))->code; uint32_t pc; unsigned w=rb_code_width(c); unsigned char old[12],*args;
+        rb_code *c=((rb_proc *)rb_header_of(ct_value(scope,p)))->code; uint32_t pc,old[3],*args;
         for (pc=0;pc<c->word_count;pc+=4) if (rb_code_word(c,pc)==OP_LOOP_CONTROL) break;
-        CT_CHECK(pc<c->word_count && rb_code_word(c,0)==OP_CONST); args=(unsigned char *)c->words+(pc+1)*w;
-        memcpy(old,args,3*w); memset(args,0,3*w); args[2*w]=RB_X_REDO; lp_stream_run(scope,c,0,RB_NIL);
-        memcpy(args,old,3*w); lp_stream_run(scope,c,1,rb_fixnum(7));
+        CT_CHECK(pc<c->word_count && rb_code_word(c,0)==OP_CONST); args=test_writable_words(s,c)+pc+1;
+        memcpy(old,args,sizeof(old)); args[0]=args[1]=0; args[2]=RB_X_REDO; lp_stream_run(scope,c,0,RB_NIL);
+        memcpy(args,old,sizeof(old)); lp_stream_run(scope,c,1,rb_fixnum(7));
     }
 }
 static size_t rd_fault(size_t point,int persistent) {

@@ -83,7 +83,7 @@ static void gf_begin(rb_state *s, gf_tracker *t) {
 static void gf_finish(rb_state *s, gf_tracker *t) {
     unsigned steps = 0;
     while (s->gc.phase != RB_GC_IDLE) { GF_CHECK(++steps < 1000000); gf_step(s, t); }
-    GF_CHECK(!s->gc.gray && !s->gc.active && !s->gc.unswept);
+    GF_CHECK(!s->gc.gray && !s->gc.active && !s->gc.remembered && !s->gc.unswept);
     GF_CHECK(!s->gc.overflow && !s->gc.recovery);
 }
 static void gf_collect(rb_state *s, gf_tracker *t) {
@@ -199,6 +199,131 @@ static void gf_mutations(void) {
     for (i = 0; i < 7; ++i) GF_CHECK(gf_live(s, addresses[i]));
     GF_CHECK(a->h.ivars == ivars && born->items[0] == rb_heap_value(children[6]));
     GF_CHECK(rb_scope_close(&scope) == RB_OK); gf_collect(s, &t); gf_close(s, &t);
+}
+
+static void gf_remembered_registers(void) {
+    gf_tracker t = {0}; rb_state *s = gf_open(&t); rb_handle_scope scope;
+    rb_fiber *main = s->current, *parked;
+    rb_code *code; rb_value fiber, name, late_name;
+    rb_header *behind, *parked_child, *late, *rescanned;
+    uintptr_t behind_address, parked_address, late_address, old_values;
+    uint32_t name_slot, late_name_slot, base;
+    GF_CHECK(rb_scope_open(s, &scope) == RB_OK);
+    code = gf_code(&scope, "remembered", 4, 16, 0);
+    gf_push(s, code, NULL);
+    base = main->frames[0].base;
+    fiber = rb_fiber_new(s, RB_NIL);
+    GF_CHECK(rb_type(fiber, RB_T_FIBER));
+    (void)gf_root(&scope, fiber);
+    parked = (rb_fiber *)rb_header_of(fiber);
+    s->current = parked; gf_push(s, code, NULL);
+    parked->status = RB_FIBER_SUSPENDED; s->current = main;
+    behind = gf_object(s); parked_child = gf_object(s); late = gf_object(s); rescanned = gf_object(s);
+    behind_address = (uintptr_t)behind; parked_address = (uintptr_t)parked_child;
+    late_address = (uintptr_t)late;
+    name = rb_intern(s, "gf_remembered_mark", sizeof("gf_remembered_mark")-1);
+    late_name = rb_intern(s, "gf_remembered_remark", sizeof("gf_remembered_remark")-1);
+    GF_CHECK(rb_is_symbol(name) && rb_is_symbol(late_name));
+    name_slot = rb_symbol_index(name); late_name_slot = rb_symbol_index(late_name);
+
+    gf_begin(s, &t);
+    GF_CHECK(main->h.epoch != s->gc.epoch);
+    rb_register_store(s, main, base+3, rb_heap_value(behind));
+    GF_CHECK(!s->gc.remembered); /* A white Fiber will be scanned from its start. */
+    rb_register_store(s, main, base+3, RB_NIL);
+    GF_UNTIL(s, &t, s->gc.active == &main->h && s->gc.scan_cursor >= 16);
+    GF_CHECK(s->gc.phase == RB_GC_MARK);
+    t.no_positive = 1;
+    rb_register_store(s, main, base, rb_fixnum(42));
+    GF_CHECK(!s->gc.remembered);
+    rb_register_store(s, main, base, rb_heap_value(behind));
+    rb_local_set(s, 0, 1, name);
+    GF_CHECK(s->gc.remembered == main && !main->remembered_next && (main->h.flags & RB_FIBER_REMEMBERED));
+    GF_CHECK(behind->epoch != s->gc.epoch && s->symbols[name_slot].name->epoch != s->gc.epoch);
+    t.no_positive = 0;
+    old_values = (uintptr_t)main->values;
+    GF_CHECK(rb_stack_reserve(s,main->value_capacity+1,main->frame_count,main->cont_count) == RB_OK);
+    GF_CHECK((uintptr_t)main->values != old_values && s->gc.remembered == main);
+
+    GF_UNTIL(s, &t, main->h.color == RB_BLACK && parked->h.epoch == s->gc.epoch && parked->h.color == RB_BLACK);
+    GF_CHECK(s->gc.phase == RB_GC_MARK);
+    t.no_positive = 1;
+    s->current = parked; rb_local_set(s, 0, 0, rb_heap_value(rescanned)); s->current = main;
+    rb_gc_rescan(s, &parked->h);
+    gf_queue(s);
+    GF_CHECK(s->gc.remembered == parked && parked->remembered_next == main && !main->remembered_next);
+    t.no_positive = 0;
+    GF_UNTIL(s, &t, parked->h.color == RB_BLACK);
+    GF_CHECK(rescanned->epoch == s->gc.epoch && parked_child->epoch != s->gc.epoch);
+    /* This replacement must survive via the remembered list even though
+     * the ordinary gray scan of the parked Fiber has already finished. */
+    s->current = parked; rb_local_set(s, 0, 0, rb_heap_value(parked_child)); s->current = main;
+
+    GF_UNTIL(s, &t, s->gc.phase == RB_GC_REMARK && s->gc.active == &main->h && s->gc.scan_cursor >= 16);
+    GF_CHECK(behind->epoch == s->gc.epoch && s->symbols[name_slot].name->epoch == s->gc.epoch);
+    GF_CHECK(parked_child->epoch == s->gc.epoch);
+    t.no_positive = 1;
+    rb_register_store(s, main, base, rb_heap_value(late));
+    rb_local_set(s, 0, 1, late_name);
+    GF_CHECK(late->epoch == s->gc.epoch && s->symbols[late_name_slot].name->epoch == s->gc.epoch);
+    GF_CHECK(!s->gc.remembered && !(main->h.flags & RB_FIBER_REMEMBERED));
+    t.no_positive = 0;
+    gf_finish(s, &t);
+    GF_CHECK(!main->remembered_next && !parked->remembered_next && !(parked->h.flags & RB_FIBER_REMEMBERED));
+    GF_CHECK(gf_live(s, behind_address) && gf_live(s, parked_address) && gf_live(s, late_address));
+
+    gf_collect(s, &t);
+    GF_CHECK(!gf_live(s, behind_address) && !s->symbols[name_slot].name);
+    GF_CHECK(gf_live(s, parked_address) && gf_live(s, late_address) && s->symbols[late_name_slot].name);
+    s->current = parked; gf_pop(s);
+    s->current = main; gf_pop(s);
+    GF_CHECK(rb_scope_close(&scope) == RB_OK); gf_collect(s, &t); gf_close(s, &t);
+}
+
+static void gf_born_fiber(void) {
+    gf_tracker t = {0}; rb_state *s = gf_open(&t); rb_handle_scope scope;
+    rb_fiber *main = s->current, *born; rb_value fiber;
+    rb_code *code; rb_header *child; uintptr_t address;
+    GF_CHECK(rb_scope_open(s,&scope) == RB_OK);
+    code = gf_code(&scope,"remembered_born",1,4,0);
+    child = gf_object(s); address = (uintptr_t)child;
+    gf_begin(s,&t); GF_UNTIL(s,&t,s->gc.phase == RB_GC_MARK);
+    fiber = rb_fiber_new(s,RB_NIL); GF_CHECK(rb_type(fiber,RB_T_FIBER));
+    (void)gf_root(&scope,fiber);
+    born = (rb_fiber *)rb_header_of(fiber);
+    GF_CHECK(born->h.epoch == s->gc.epoch && born->h.color == RB_BLACK);
+    s->current = born; gf_push(s,code,NULL);
+    rb_local_set(s,0,0,rb_heap_value(child));
+    GF_CHECK(s->gc.remembered == born && child->epoch != s->gc.epoch);
+    born->status = RB_FIBER_SUSPENDED; s->current = main;
+    gf_finish(s,&t);
+    GF_CHECK(gf_live(s,address) && !born->remembered_next && !(born->h.flags & RB_FIBER_REMEMBERED));
+    s->current = born; gf_pop(s); s->current = main;
+    GF_CHECK(rb_scope_close(&scope) == RB_OK); gf_collect(s,&t); gf_close(s,&t);
+}
+
+static void gf_open_register_publication(void) {
+    gf_tracker t = {0}; rb_state *s = gf_open(&t); rb_handle_scope scope;
+    rb_fiber *f = s->current; rb_handle keep; rb_value name;
+    rb_code *code; rb_header *child; uint32_t symbol;
+    GF_CHECK(rb_scope_open(s,&scope) == RB_OK);
+    code = gf_code(&scope,"open_register",1,4,0); gf_push(s,code,NULL);
+    GF_CHECK(rb_capture_local(s,0,0,&keep) == RB_OK);
+    GF_CHECK(f->frames[0].env->cells[0]->state == RB_UV_OPEN);
+    child = gf_object(s);
+    name = rb_intern(s,"gf_open_register_name",sizeof("gf_open_register_name")-1);
+    GF_CHECK(rb_is_symbol(name)); symbol = rb_symbol_index(name);
+    gf_begin(s,&t);
+    GF_UNTIL(s,&t,s->gc.phase == RB_GC_MARK && f->h.epoch == s->gc.epoch && f->h.color == RB_BLACK);
+    GF_CHECK(child->epoch != s->gc.epoch && s->symbols[symbol].name->epoch != s->gc.epoch);
+    t.no_positive = 1;
+    rb_local_set(s,0,0,rb_heap_value(child));
+    GF_CHECK(child->epoch == s->gc.epoch && !s->gc.remembered);
+    rb_local_set(s,0,0,name);
+    GF_CHECK(s->symbols[symbol].name->epoch == s->gc.epoch && !s->gc.remembered);
+    t.no_positive = 0;
+    gf_finish(s,&t); gf_pop(s);
+    GF_CHECK(rb_scope_close(&scope) == RB_OK); gf_collect(s,&t); gf_close(s,&t);
 }
 
 static void gf_remark(void) {
@@ -660,7 +785,8 @@ static void gf_nested_compilation(void) {
 
 void rb_test_gc_frame(void) {
     size_t promotion_points, binding_points;
-    gf_mutations(); gf_remark(); gf_fiber_truncation(); gf_unlink_barriers(); gf_suspended_environment();
+    gf_mutations(); gf_remembered_registers(); gf_born_fiber(); gf_open_register_publication();
+    gf_remark(); gf_fiber_truncation(); gf_unlink_barriers(); gf_suspended_environment();
     gf_symbols_and_metadata(); gf_lexical_block_edge(); gf_symbol_reintern(); gf_reserve_failures();
     promotion_points = gf_promotion_failures(); binding_points = gf_binding_name_failures();
     gf_limits_and_debt(); gf_oom_ensures(); gf_escaped_reflection(); gf_nested_compilation();

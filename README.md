@@ -56,7 +56,7 @@ release preset for comparable size and performance measurements.
 | `release` / `default` | Optimized CLI and static `rubycore` library |
 | `test` | Mixed optimization with debug information, tests and measurement tools |
 | `test-general` | Same suite with both the weak call cache and guarded Fixnums disabled |
-| `test-width2` | Same suite with two-byte minimum physical bytecode words |
+| `test-wide` | Same suite with every target instruction stored in a full WIDE record |
 | `asan` | Clang AddressSanitizer, including core, generator, probes, and executable links |
 | `tools` | Optimized CLI plus standalone probes, without the test executable |
 
@@ -67,13 +67,16 @@ ctest --preset test
 cmake --build build/test --target check-layouts
 ```
 
-Replace `test` in the first three commands with `test-general`, `test-width2`,
+Replace `test` in the first three commands with `test-general`, `test-wide`,
 or `asan` to run that profile. `check-layouts` requires Clang; it compiles the
 machine assertions for four targets without an SDK or a target emulator.
 These checks complement the native CI jobs; they do not execute target code.
 
 On Windows, configure the ordinary presets with `-DCMAKE_C_COMPILER=gcc` for
 MinGW, or `-DCMAKE_C_COMPILER=cl` in an x64 developer shell for Microsoft C11.
+With localized MSVC diagnostics, run `chcp 65001` in that shell before configuring
+and building so Ninja can parse `/showIncludes`. `ninja -C <build-dir> -t deps`
+lists the project headers tracked for each object.
 The `asan` preset uses LLVM Clang with the Microsoft SDK/CRT on Windows.
 Use separate build directories when switching compilers. All four platforms
 use native [GitHub Actions jobs](.github/workflows/ci.yml).
@@ -84,7 +87,7 @@ use native [GitHub Actions jobs](.github/workflows/ci.yml).
 |---|---:|---|
 | `RB_CALL_CACHE_SIZE` | `32` | Weak, direct-mapped entries; zero or a power of two |
 | `RB_FAST_FIXNUM` | `1` | Enable guarded small-integer operations; `0` uses general dispatch |
-| `RB_CODE_MIN_WIDTH` | `1` | Physical word floor: `1` or `2` bytes |
+| `RB_CODE_FORCE_WIDE` | `OFF` | Exercise the full-width extension path on every target instruction |
 | `RB_BUILD_TESTS` | top-level only | Register native CTest coverage |
 | `RB_BUILD_TOOLS` | `OFF` | Build measurement and diagnostic executables |
 | `RB_ENABLE_ASAN` | `OFF` | Instrument the selected toolchain |

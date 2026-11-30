@@ -33,7 +33,7 @@ static void gb_finish(rb_state *s, gb_tracker *t) {
     while (s->gc.phase != RB_GC_IDLE) {
         GB(++i < 1000000); gb_step(s,t,i%3 == 0 ? 8 : i%3);
     }
-    GB(!s->gc.active && !s->gc.gray && !s->gc.unswept && !s->gc.recovery);
+    GB(!s->gc.active && !s->gc.gray && !s->gc.remembered && !s->gc.unswept && !s->gc.recovery);
 }
 static rb_handle gb_root(rb_handle_scope *scope, rb_value value) {
     rb_handle out; GB(rb_handle_push(scope,value,&out) == RB_OK); return out;
@@ -77,6 +77,108 @@ static void gb_production(void) {
     rb_collect(s); rb_collect(s); GB(t.bytes==baseline);
     GB(rb_scope_close(&scope)==RB_OK); rb_close(s); GB(!t.bytes);
 }
+static void gb_register_progress(void) {
+    enum { white_count = 64 };
+    gb_tracker t = {0}; rb_config config = {gb_allocate,&t,8u*1024u*1024u};
+    rb_state *s; rb_handle_scope scope; rb_code *code; rb_target home = {0, 0};
+    rb_fiber *f;
+    rb_header *mark, *white[white_count]; uintptr_t addresses[white_count];
+    unsigned steps = 0, writes = 0, i; uint32_t slot;
+    bool remembered = false;
+    GB(rb_open(&config,&s) == RB_OK && rb_scope_open(s,&scope) == RB_OK);
+    code = (rb_code *)rb_object_new(s,RB_T_CODE,sizeof(*code),RB_CORE_COUNT); GB(code);
+    (void)gb_root(&scope,rb_heap_value(code));
+    code->register_count = 128;
+    GB(rb_push_code(s,code,NULL,NULL,s->core[RB_CORE_TOP_SELF],home,0,0,RB_NO_INDEX) == RB_OK);
+    f = s->current; slot = f->frames[0].base;
+    mark = gb_object(s);
+    for (i = 0; i < white_count; ++i) {
+        white[i] = gb_object(s);
+        addresses[i] = (uintptr_t)white[i];
+    }
+    memset(&s->gc.metrics,0,sizeof(s->gc.metrics));
+    s->gc.debt = 4096; gb_step(s,&t,1);
+    while (s->gc.phase != RB_GC_IDLE) {
+        GB(++steps < 200000);
+        if (s->gc.active == &f->h && s->gc.scan_cursor >= 15) {
+            if (s->gc.phase == RB_GC_MARK && !remembered) {
+                rb_register_store(s,f,slot,rb_heap_value(mark));
+                GB(s->gc.remembered == f && mark->epoch != s->gc.epoch);
+                remembered = true;
+            } else if (s->gc.phase == RB_GC_REMARK && writes < white_count) {
+                rb_header *h = white[writes++];
+                GB(remembered && !s->gc.remembered && h->epoch != s->gc.epoch);
+                rb_register_store(s,f,slot,rb_heap_value(h));
+                GB(!s->gc.remembered && h->epoch == s->gc.epoch);
+            }
+        }
+        gb_step(s,&t,1);
+    }
+    GB(writes == white_count && s->gc.metrics.max_step == 1 && !s->gc.remembered);
+    GB(!f->remembered_next && !(f->h.flags & RB_FIBER_REMEMBERED));
+    for (i = 0; i < writes; ++i) GB(gb_alive(s,addresses[i]));
+    GB(rb_scope_close(&scope) == RB_OK); rb_close(s); GB(!t.bytes);
+}
+
+static rb_value gb_vm_trace(rb_state *s, gb_tracker *t, rb_code *code, unsigned instructions, unsigned polls) {
+    rb_target home = {0, 0}; rb_value result;
+    uint64_t before, steps;
+    GB(s->gc.phase == RB_GC_IDLE);
+    GB(rb_push_code(s,code,NULL,NULL,s->core[RB_CORE_TOP_SELF],home,0,0,RB_NO_INDEX) == RB_OK);
+    s->gc.debt = 4096; gb_step(s,t,1);
+    before = s->instructions; steps = s->gc.metrics.steps;
+    GB(rb_run(s,0,&result) == RB_OK);
+    GB(s->instructions-before == instructions && s->gc.metrics.steps-steps == polls);
+    return result;
+}
+
+static void gb_vm_safepoints(void) {
+    static const uint32_t loop[] = {
+        OP_CONST,0,0,0, OP_CONST,1,1,0, OP_CASE_NEXT,1,0,0,
+        OP_BRANCH_TRUE,3,8,0, OP_FINISH,1,0,0
+    };
+    static const uint32_t allocation[] = { OP_ARRAY,0,0,0, OP_MOVE,0,0,0, OP_FINISH,0,0,0 };
+    gb_tracker t = {0}; rb_config config = {gb_allocate,&t,8u*1024u*1024u};
+    rb_state *s; rb_handle_scope scope; rb_code *code; rb_array *array;
+    rb_target home = {0, 0}; rb_value result; uint64_t before, steps; unsigned i;
+    GB(rb_open(&config,&s) == RB_OK && rb_scope_open(s,&scope) == RB_OK);
+    code = (rb_code *)rb_object_new(s,RB_T_CODE,sizeof(*code),RB_CORE_COUNT); GB(code);
+    (void)gb_root(&scope,rb_heap_value(code));
+    code->words = rb_mem(s,NULL,0,129*4*sizeof(*code->words)); GB(code->words);
+    code->word_count = 129*4; code->register_count = 4;
+    memset(code->words,0,129*4*sizeof(*code->words));
+    for (i = 0; i < 128; ++i) code->words[i*4] = OP_MOVE;
+    code->words[128*4] = OP_FINISH;
+    GB(gb_vm_trace(s,&t,code,129,3) == RB_NIL);
+    gb_finish(s,&t);
+
+    array = (rb_array *)rb_object_new(s,RB_T_ARRAY,sizeof(*array),RB_CORE_ARRAY); GB(array);
+    array->items = rb_mem(s,NULL,0,6*sizeof(*array->items)); GB(array->items);
+    array->capacity = array->length = 6;
+    for (i = 0; i < 6; ++i) array->items[i] = rb_fixnum(i);
+    code->constants = rb_mem(s,NULL,0,2*sizeof(*code->constants)); GB(code->constants);
+    code->constant_count = 2; code->constants[0] = rb_heap_value(array); code->constants[1] = rb_fixnum(0);
+    memcpy(code->words,loop,sizeof(loop));
+    GB(gb_vm_trace(s,&t,code,17,7) == rb_fixnum(6));
+    gb_finish(s,&t);
+
+    memcpy(code->words,allocation,sizeof(allocation));
+    result = gb_vm_trace(s,&t,code,3,2);
+    GB(rb_type(result,RB_T_ARRAY));
+    gb_finish(s,&t);
+
+    s->flags |= RB_STRESS;
+    GB(rb_push_code(s,code,NULL,NULL,s->core[RB_CORE_TOP_SELF],home,0,0,RB_NO_INDEX) == RB_OK);
+    s->gc.debt = 4096; gb_step(s,&t,1);
+    before = s->instructions; steps = s->gc.metrics.steps;
+    GB(rb_vm_step(s) == RB_STEP_DISPATCH && s->current->frames[0].pc == 4);
+    GB(s->instructions == before && s->gc.metrics.steps == steps);
+    GB(rb_run(s,0,&result) == RB_OK && rb_type(result,RB_T_ARRAY));
+    GB(s->instructions-before == 2 && s->gc.metrics.steps-steps == 2);
+    s->flags &= ~RB_STRESS; gb_finish(s,&t);
+    GB(rb_scope_close(&scope) == RB_OK); rb_close(s); GB(!t.bytes);
+}
+
 void rb_test_gc_budget(void) {
     gb_tracker t = {0}; rb_config config = {gb_allocate,&t,32u*1024u*1024u};
     rb_state *s; rb_handle_scope scope, inner;
@@ -129,4 +231,6 @@ void rb_test_gc_budget(void) {
     GB(s->gc.metrics.steps == UINT64_MAX && s->gc.metrics.units == UINT64_MAX && s->gc.metrics.roots == UINT64_MAX);
     rb_close(s); GB(!t.bytes);
     gb_production();
+    gb_register_progress();
+    gb_vm_safepoints();
 }

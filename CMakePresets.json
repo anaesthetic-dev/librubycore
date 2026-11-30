@@ -7,20 +7,20 @@
     {"name":"default","inherits":"release"},
     {"name":"test","inherits":"base","cacheVariables":{"CMAKE_BUILD_TYPE":"RelWithDebInfo","RB_BUILD_TESTS":"ON","RB_BUILD_TOOLS":"ON"}},
     {"name":"test-general","inherits":"test","cacheVariables":{"RB_CALL_CACHE_SIZE":"0","RB_FAST_FIXNUM":"0"}},
-    {"name":"test-width2","inherits":"test","cacheVariables":{"RB_CODE_MIN_WIDTH":"2"}},
+    {"name":"test-wide","inherits":"test","cacheVariables":{"RB_CODE_FORCE_WIDE":"ON"}},
     {"name":"asan","inherits":"test","cacheVariables":{"CMAKE_C_COMPILER":"clang","RB_ENABLE_ASAN":"ON"}},
     {"name":"tools","inherits":"release","cacheVariables":{"RB_BUILD_TOOLS":"ON"}}
   ],
   "buildPresets": [
     {"name":"release","configurePreset":"release"}, {"name":"default","configurePreset":"default"},
     {"name":"test","configurePreset":"test"}, {"name":"test-general","configurePreset":"test-general"},
-    {"name":"test-width2","configurePreset":"test-width2"}, {"name":"asan","configurePreset":"asan"},
+    {"name":"test-wide","configurePreset":"test-wide"}, {"name":"asan","configurePreset":"asan"},
     {"name":"tools","configurePreset":"tools"}
   ],
   "testPresets": [
     {"name":"test","configurePreset":"test","output":{"outputOnFailure":true}},
     {"name":"test-general","configurePreset":"test-general","output":{"outputOnFailure":true}},
-    {"name":"test-width2","configurePreset":"test-width2","output":{"outputOnFailure":true}},
+    {"name":"test-wide","configurePreset":"test-wide","output":{"outputOnFailure":true}},
     {"name":"asan","configurePreset":"asan","output":{"outputOnFailure":true}}
   ]
 }

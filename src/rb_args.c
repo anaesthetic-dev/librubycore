@@ -7,8 +7,7 @@ uint32_t rb_decompose_header(const rb_code *c) {
     uint32_t count=c->flags & 0xffffu, mapped=(c->flags & C_ARGMAP)!=0,i,post,body=4,op,split;
     if ((rb_code_flags(c) & ~(0xffffu|C_ARGMAP|C_SPARE_MASK))!=(C_DECOMPOSE|C_PROC|C_BLOCK) || !count ||
         count>c->local_count || c->local_count>=c->register_count || !c->words ||
-        c->word_count<8 || (c->word_count&3u) || (c->flags & C_WORD_MASK)==C_WORD_MASK ||
-        (RB_CODE_MIN_WIDTH==2 && (c->flags & C_WORD8))) return 0;
+        c->word_count<8 || (c->word_count&3u) || (c->flags & C_WORD_MASK)==C_WORD_MASK) return 0;
     op=rb_code_word(c,0); post=rb_code_word(c,3);
     if (!decompose_shape(count,mapped,post)) return 0;
     split=count-1-post;

@@ -151,7 +151,7 @@ typedef struct rb_parameter { uint32_t local, kind, default_pc, flags; } rb_para
 _Static_assert(sizeof(rb_parameter)==16 && offsetof(rb_parameter,flags)==12,"parameter metadata layout");
 struct rb_code {
     rb_header h;
-    uint32_t *words; /* Full-width while building; flags select sealed 8/16/32-bit storage. */
+    uint32_t *words; /* Builder quads or sealed 32-bit instruction slots and WIDE tail. */
     rb_value *constants, *local_names;
     rb_handler *handlers;
     unsigned char *metadata; /* Source/line/argument maps, indexed by offsets. */
@@ -267,6 +267,7 @@ typedef struct rb_call_cache {
 } rb_call_cache;
 
 enum rb_fiber_status { RB_FIBER_NEW, RB_FIBER_RUNNING, RB_FIBER_SUSPENDED, RB_FIBER_DEAD };
+enum { RB_FIBER_REMEMBERED = 4u }; /* Private Fiber header flag. */
 struct rb_fiber {
     rb_header h;
     rb_value *values;
@@ -281,6 +282,7 @@ struct rb_fiber {
     uint32_t value_count, value_capacity, frame_count, frame_capacity;
     uint32_t cont_count, cont_capacity, resumer_destination, status;
     uint32_t api_depth, flags;
+    rb_fiber *remembered_next; /* Collector worklist link. */
 };
 typedef struct rb_enumerator {
     rb_header h;
@@ -301,6 +303,7 @@ typedef struct rb_gc_metrics {
 } rb_gc_metrics;
 typedef struct rb_gc {
     rb_header *objects, *unswept, *gray, *active, *recovery_cursor;
+    rb_fiber *remembered;
     uint64_t scan_cursor, root_cursor, debt, allocated_bytes;
     uint32_t phase;
     uint8_t epoch, overflow, recovery, reserved;
@@ -394,6 +397,7 @@ _Static_assert(sizeof(rb_handler) == 32 && offsetof(rb_handler, value_slot) == 2
 _Static_assert(sizeof(rb_hash) == 72 && offsetof(rb_hash, iterators) == 64 &&
                sizeof(rb_table) == 80 && sizeof(rb_entry) == 32, "Hash table layout");
 _Static_assert(sizeof(rb_name_pair)==16 && !((unsigned)RB_TABLE_PAIRS & (RB_GC_QUEUED|RB_OBJ_FROZEN)), "name pair storage");
-_Static_assert(sizeof(rb_fiber) == 264 && offsetof(rb_fiber, handled_exception) == 104, "fiber exception layout");
+_Static_assert(!((unsigned)RB_FIBER_REMEMBERED & (RB_GC_QUEUED|RB_OBJ_FROZEN)), "fiber remembered flag");
+_Static_assert(sizeof(rb_fiber) == 272 && offsetof(rb_fiber, handled_exception) == 104, "fiber exception layout");
 
 #endif

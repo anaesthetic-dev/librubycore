@@ -69,7 +69,7 @@ static void xr_streams(rb_handle_scope *scope,ct_tracker *t) {
         w[pc]=OP_CONST; w[pc+4]=OP_FINISH;
         owner=ct_code(scope,w,n,1,C_PROC); free(w); ct_constant(s,owner,rb_fixnum(42));
         owner->h.flags|=RB_CODE_REDO_CATCH; CT_CHECK(rb_code_pack(s,owner)==RB_OK);
-        CT_CHECK(rb_code_width(owner)==(i==0 ? RB_CODE_MIN_WIDTH : i==1 ? 2u : 4u));
+        CT_CHECK((owner->words[0]&255u)==(RB_CODE_FORCE_WIDE ? RB_I_WIDE32 : OP_KEY_DEFAULT+(pc/4>255 ? RB_I_AD : 0u)));
         CT_CHECK(rb_push_code(s,owner,NULL,NULL,RB_NIL,home,0,0,RB_NO_INDEX)==RB_OK);
         /* Model the caller paused just past its first body instruction, with
          * an empty result slot. Only a restart at the full word PC fills it. */

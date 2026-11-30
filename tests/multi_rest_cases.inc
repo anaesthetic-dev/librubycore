@@ -9,7 +9,7 @@ static void mr_shape(rb_handle_scope *scope) {
     for(i=0;i<130;++i) at+=(size_t)snprintf(src+at,sizeof(src)-at,"%cz%u",i ? ',' : ';',i);
     AR(at<=sizeof(src)-sizeof("| [a0,a126,r]}")); memcpy(src+at,"| [a0,a126,r]}",sizeof("| [a0,a126,r]}"));
     h=ar_eval(scope,src,NULL); c=((rb_proc *)rb_header_of(ar_value(scope,h)))->code;
-    AR(rb_parameters_read(scope->state,c,&p)==RB_OK && p.pre==127 && p.rest==127 && rb_code_width(c)==2 && rb_code_word(c,1)==258);
+    AR(rb_parameters_read(scope->state,c,&p)==RB_OK && p.pre==127 && p.rest==127 && (c->flags&C_WIDE) && rb_code_word(c,1)==258);
     o=ar_eval(scope,"o={}; def o.to_ary(); a=[]; i=0; while i<129; a<<i; i=i+1; end; a; end; o",NULL);
     AR(rb_call(scope,h,"call",1,&o,&v)==RB_OK);
     { rb_array *a=(rb_array *)rb_header_of(ar_value(scope,v)),*r; AR(a->length==3 && a->items[0]==rb_fixnum(0) && a->items[1]==rb_fixnum(126));

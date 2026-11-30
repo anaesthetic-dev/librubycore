@@ -14,7 +14,7 @@ Target: MRI Ruby 3.4.x core language; pinned observations below use **3.4.1**. T
 | Iteration | Fiber resume/yield, external Enumerator next/peek/feed/rewind/result, internal iteration; prelude `Enumerable#find`/`detect`; inclusive/exclusive, beginless and endless Range literals, endpoint comparison, scalar `cover?`/`===`, integer `each` | Range slicing, range-valued coverage, successor-based iteration and size; Enumerable/Comparable completion, Enumerator constructors/lazy/chains, wider Fiber storage/context |
 | Text and I/O | Length-aware strings, embedded NULs, quoted Symbol/label interpolation; byte, octal, hex and Unicode escapes; basic quoted, indented and squiggly heredocs including CRLF; small file/eval CLI | Full encodings/Unicode, every escape/delimiter form, project-owned Regexp, Ruby `IO`/`File`, Struct and pattern matching |
 | Other runtime surface | Single-owner states, opaque runtime values, public C handles | Threads/Ractors need an explicit concurrency contract; tracing, finalizers and weak references need lifetime/observability contracts. Stdlib packages/gems and CRuby native extensions are separate scope |
-| Engines | Portable C11 interpreter and general dispatch reference | Closed-loop C, ISA executors and optional JIT are roadmap items, not current features |
+| Engines | Portable closed-loop C11 `switch` interpreter and general dispatch reference | Compiler-specific dispatch, ISA executors and optional JIT |
 
 ## Evidence and provenance
 
@@ -26,7 +26,13 @@ All ten scripts passed on Windows x64 with both MRI 3.4.1 parsers during Phase 0
 
 Phase 1 adds [47 shared grammar cases](../tests/grammar_cases.inc). Each runs in a fresh stress-GC state in `core-test` and can be replayed in a fresh MRI process by [the optional driver](../spec/phase1_grammar.rb). Both must produce the Integer `42`. The cases check callback order, lazy writes, closure cells, Fiber suspension in interpolation/parameter conversion, and a named eval backtrace. These are additional observations, not additions to the historical counts above.
 
-Phase 2's first checks concern the private machine. `core-test` rejects misaligned, end-of-code and wrapping targets during sealing, including in skipped instructions; it also checks rejected loop/redo records, Enumerator shim modes, and recovery after a denied pack on a moving allocator. The existing live-frame corruption tests still exercise runtime rejection. `frontend-crt` round-trips the measurement-only encoding against the production instructions. These checks add no Ruby language or speed claim.
+Phase 2's first checks concern the private machine. `core-test` rejects misaligned, end-of-code and wrapping targets during sealing, including in skipped instructions; it also checks rejected loop/redo records, Enumerator shim modes, and recovery after a denied pack on a moving allocator. The runtime executes 32-bit slots: tests cross the 255/256 and 65,535/65,536 boundaries in registers, constants and branch ordinals, reject invalid tags and truncated/out-of-range extensions, and resume after rejection. `test-wide` runs semantic and allocation-failure fixtures with full-width records throughout. These checks add no Ruby language claim.
+
+The closed C11 `switch` loop passed the Windows x64 suites with GCC (`test`, `test-general`, `test-wide`), MSVC `/W4 /WX` and Clang AddressSanitizer. The direct C bootstrap ran all 41 examples, the embedder passed its named-eval check, and the four target layout checks passed.
+
+The remembered-register fixtures cover writes behind the cursor during mark and remark, a parked Fiber that survives through the remembered list, Symbol-to-NAME shading, and completion with one-unit steps during repeated register writes. The Windows x64 GCC `test`, `test-general` and `test-wide` suites passed, as did clean MSVC `/W4 /WX` and Clang AddressSanitizer builds and the four target layout checks.
+
+The safepoint fixtures check a 64-instruction countdown, taken backedges, polling after allocation, per-step stress polling and the single-step entry contract. The remembered-register fixtures also exercise 64 distinct white writes behind the remark cursor, a Fiber born black, eager publication through an OPEN cell, and register-vector relocation while a Fiber is remembered. Windows x64 passed all three GCC profiles, MSVC `/W4 /WX` and Clang AddressSanitizer. The four target layout checks passed. The direct C11 build passed all 41 examples and a fresh parent-project CMake build passed `embedded-eval` on Windows x64.
 
 To run the surviving observations and shared cases, set `RUBY_BIN` to MRI 3.4.1 (or use `ruby` on PATH):
 
