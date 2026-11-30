@@ -1,4 +1,5 @@
 #include "rb_internal.h"
+#include "rb_send_probe.h"
 
 /* Visibility forwarding continues after the selected stable occurrence. */
 rb_method *rb_method_body(rb_method *m, rb_ancestor **origin) {
@@ -368,20 +369,23 @@ fallback:
 #endif
 
 #if RB_FAST_FIXNUM && RB_CALL_CACHE_SIZE
+#define DECLINE(why) (RB_SEND_GUARD(s,r,selector,why),RB_UNDEF)
 static rb_value guarded_send(rb_state *s, const rb_frame *r, rb_value selector,
                              uint32_t flags, rb_value left, rb_value right,
                              const rb_call_cache **resolved) {
     const rb_call_cache *cache;
     uint32_t pc=r->pc-4;
     rb_value result;
-    if (!rb_is_fixnum(left) || !rb_is_fixnum(right) || s->gc.phase==RB_GC_SWEEP ||
-        s->next_identity==UINT64_MAX) return RB_UNDEF;
+    if (!rb_is_fixnum(left) || !rb_is_fixnum(right)) return DECLINE(SG_OPERANDS);
+    if (s->gc.phase==RB_GC_SWEEP) return DECLINE(SG_SWEEP);
+    if (s->next_identity==UINT64_MAX) return DECLINE(SG_SERIAL);
     cache=rb_call_site_slot(s,r->code,pc);
-    if (cache->epoch!=s->lookup_epoch || cache->call_flags!=(flags|RB_CACHE_SITE) ||
-        cache->code!=r->code || cache->pc!=pc || cache->selector!=selector || cache->cref!=r->cref ||
-        cache->klass!=(rb_class *)rb_header_of(s->core[RB_CORE_INTEGER]) ||
-        !cache->body || cache->entry->visibility || cache->body->code ||
-        !fixnum_primitive(cache->body->builtin_id)) return RB_UNDEF;
+    if (cache->epoch!=s->lookup_epoch) return DECLINE(cache->epoch ? SG_STALE : SG_KEY);
+    if (cache->call_flags!=(flags|RB_CACHE_SITE) || cache->code!=r->code || cache->pc!=pc ||
+        cache->selector!=selector || cache->cref!=r->cref || cache->klass!=(rb_class *)rb_header_of(s->core[RB_CORE_INTEGER]))
+        return DECLINE(SG_KEY);
+    if (!cache->body || cache->entry->visibility || cache->body->code || !fixnum_primitive(cache->body->builtin_id))
+        return DECLINE(SG_TARGET);
     result=fixnum_result(cache->body->builtin_id,left,right);
     RB_CACHE_EVENT(s,RB_CACHE_HIT);
     if (result!=RB_UNDEF) {
@@ -392,8 +396,10 @@ static rb_value guarded_send(rb_state *s, const rb_frame *r, rb_value selector,
         *resolved=cache;
         RB_CACHE_EVENT(s,RB_FAST_MISS);
     }
+    RB_SEND_BODY(s,r,selector,result!=RB_UNDEF ? SG_INLINE : SG_RESULT,cache->body->builtin_id);
     return result;
 }
+#undef DECLINE
 #endif
 
 static rb_status prepare_call(rb_state *s, int site, const rb_call_cache *resolved) {
@@ -504,8 +510,12 @@ static rb_status prepare_call(rb_state *s, int site, const rb_call_cache *resolv
 }
 
 static rb_status start_call(rb_state *s, int site, const rb_call_cache *resolved) {
+#ifdef RB_COUNT_SLICE
+    uint32_t callers=s->current->frame_count;
+#endif
     rb_status status=prepare_call(s,site,resolved);
     if (status!=RB_OK) rb_request_clear(s);
+    if (site) RB_SEND_SETUP(s,callers,status);
     return status;
 }
 
@@ -1151,24 +1161,30 @@ dispatch:
     case OP_SEND: {
         rb_site site; uint32_t args,count,extra; rb_value block,keywords;
         const rb_call_cache *resolved=NULL;
-        if (a>=r->nslot || b>=r->nslot || c>code->metadata_bytes || sizeof(site)>code->metadata_bytes-c)
+        if (a>=r->nslot || b>=r->nslot || c>code->metadata_bytes || sizeof(site)>code->metadata_bytes-c) {
+            RB_SEND_GUARD(s,r,RB_UNDEF,SG_INVALID);
             return vm_error(s,RB_CORE_RUNTIME_ERROR,"invalid call metadata");
+        }
         memcpy(&site,code->metadata+c,sizeof(site)); extra=((site.flags & 2u)!=0)+((site.flags & RB_ARGS_KEYWORDS)!=0);
         if (site.selector>=code->constant_count || site.args>r->nslot || site.argc>r->nslot-site.args || site.argc<extra ||
-            ((site.flags & RB_ARGS_PACKED) && site.argc!=extra+1))
+            ((site.flags & RB_ARGS_PACKED) && site.argc!=extra+1)) {
+            RB_SEND_GUARD(s,r,RB_UNDEF,SG_INVALID);
             return vm_error(s,RB_CORE_RUNTIME_ERROR,"invalid call argument window");
+        }
         args=base+site.args; count=site.argc-extra;
 #if RB_FAST_FIXNUM && RB_CALL_CACHE_SIZE
         if (!single && site.argc==1 && !(site.flags & ~1u)) {
             value=guarded_send(s,r,code->constants[site.selector],site.flags,f->values[base+b],f->values[args],&resolved);
             if (value!=RB_UNDEF) { f->values[base+a]=value; goto next; }
-        }
+        } else RB_SEND_GUARD(s,r,code->constants[site.selector],SG_PACKET);
+#else
+        RB_SEND_GUARD(s,r,code->constants[site.selector],SG_DISABLED);
 #endif
         block=site.flags & 2u ? f->values[args+site.argc-1] : RB_NIL;
         keywords=site.flags & RB_ARGS_KEYWORDS ? f->values[args+count] : RB_UNDEF;
         if (site.flags & RB_ARGS_PACKED) {
             status=rb_argument_window(s,f->frame_count-1,f->values[args],&args,&count);
-            if (status!=RB_OK) return failed(s,status);
+            if (status!=RB_OK) { RB_SEND_SETUP(s,f->frame_count,status); return failed(s,status); }
         }
         rb_root_store(s, &f->request.receiver, f->values[base+b]);
         rb_root_store(s, &f->request.selector, code->constants[site.selector]);

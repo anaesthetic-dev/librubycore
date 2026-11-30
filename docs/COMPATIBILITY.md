@@ -18,6 +18,8 @@ Target: MRI Ruby 3.4.x core language; pinned observations below use **3.4.1**. T
 
 ## Evidence and provenance
 
+The Windows send differential reuses one sealed `+` site across definition, alias to subtraction, restoration, overflow, visibility and arity changes. It checks the first call after mutation, then collects and checks cold-to-warm replay. Ordinary, GC-stress and forced-WIDE runs check the results or exception classes against C. The counted normal run also distinguishes inline addition/subtraction, post-lookup results, Ruby/builtin/missing frames and setup errors. These are executor checks, not additional MRI observations.
+
 `win64-slice-diff` compares the C and partial Assembly executors at each GC poll on sealed streams: instruction count, frame depth, logical PC, register values or heap types, GC phase, budget and work. It also checks exact named exception frames, invalid operand rejection, and handoff across WIDE instructions and traced stores. The counted build checks both completed instructions and the number of calls into Assembly, including zero calls for raw builders, C single steps and forced-WIDE code. A malformed stream ending after a compact load must charge the failed fetch once in normal and stress modes. `core-test-win64` runs the existing C suite against the trial, including relocation, allocation denial and suspended Fiber graphs.
 
 The local-read differential includes a lazy frame borrowing an outer with closed cells, a materialized frame with no cells, and a frame where only a neighboring local is captured. It checks handoff for open cells, a `Binding#eval` write to a closed cell, reads at outer lexical depth and a heap value. It exercises entry and mid-run decisions, with per-instruction GC stress and forced-WIDE runs.

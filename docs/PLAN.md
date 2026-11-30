@@ -70,7 +70,9 @@ Windows x64 first, including PE unwind metadata and local ABI tests; System V x8
 
 **Guarded entry checkpoint:** a read-only C check eliminated every empty Assembly call in the five workloads while preserving instruction coverage and poll traces. The [comparison with both C builds and the previous trial](BENCHMARKS.md#windows-x64-skipping-empty-assembly-calls) found no repeatable wall-time advantage.
 
-**Depth-zero `GET` checkpoint:** the sixth handler reads uncaptured immediate locals; lexical outers, open/closed cells and traced stores go through C. The [native differential and full runs](BENCHMARKS.md#windows-x64-register-backed-local-reads) raised the mean numeric run from 1.60 to 2.50 instructions per entry. C remains the shipping executor. Next, classify the compact `SEND` handoffs by selector and existing C guard outcome, including method mutation, before choosing a fast path.
+**Depth-zero `GET` checkpoint:** the sixth handler reads uncaptured immediate locals; lexical outers, open/closed cells and traced stores go through C. The [native differential and full runs](BENCHMARKS.md#windows-x64-register-backed-local-reads) raised the mean numeric run from 1.60 to 2.50 instructions per entry. C remains the shipping executor.
+
+**`SEND` selection checkpoint:** the [selector and guard inventory](BENCHMARKS.md#windows-x64-compact-send-handoffs) accounts for every one of the 7,474,995 numeric handoffs. Warm public Fixnum addition is the first candidate. Test the resolved builtin, including mutation and aliasing, before comparing to the six-handler trial and both C baselines.
 
 ## Phase 4 — full interpreter profile
 

@@ -1,5 +1,25 @@
 # Measurements and evidence boundaries
 
+## Windows x64: compact SEND handoffs
+
+On the six-handler trial, **1,929,894 of 7,474,995** productive numeric runs ended at `+` (25.82%). Five fresh processes agreed on every selector total, checksum `245382`, 48,329,871 VM steps and zero empty calls. The table separates the first process's warm C guard hits from sends that needed lookup. The range is the warm-hit count over all five processes; the fixed cache hashes the code address, so slot collisions vary between launches.
+
+| Selector | Handoffs | Warm inline, first run [five-run range] | Immediate after lookup, first run | Builtin frame |
+|---|---:|---:|---:|---:|
+| `+` | 1,929,894 | 1,426,777 [1,426,777–1,919,911] | 503,117 | 0 |
+| `-` | 1,420,103 | 1,220,240 [1,185,059–1,414,341] | 199,863 | 0 |
+| `*` | 1,225,000 | 1,193,853 [797,076–1,219,044] | 31,147 | 0 |
+| `%` | 849,999 | 821,271 [422,107–845,883] | 28,728 | 0 |
+| `<` | 825,000 | 614,464 [423,393–821,442] | 210,536 | 0 |
+| `>` | 824,999 | 821,816 [422,914–821,816] | 3,183 | 0 |
+| `/` | 399,999 | 0 | 0 | 399,999 |
+| `!=` | 1 | 0 | 0 | 1 |
+| **Total** | **7,474,995** | **6,098,421 [5,365,118–6,818,490]** | **976,574** | **400,000** |
+
+The first rejected guard in that process was a cold/mismatched cache key 951,667 times, sweep 26,445 times and an ineligible resolved target 398,462 times. No lookup ran just to collect statistics. All six arithmetic/comparison selectors above ultimately returned an immediate; `/` and `!=` always entered a builtin frame. Other workloads ended at `+` 515,999 times (calls), 290,999 (records), 180,000 (ivars) and zero (wide). The WIDE workload's single compact send handoff was `wide_sum`, a Ruby method.
+
+To reproduce, run `slice-observed --sends benchmarks/lua_compare/numeric.rb 245382` in a native Release test build with `RB_CHECK_WIN64_ABI=ON`. This counts only compact sends immediately following a nonempty slice that returned short of its poll budget. Each row reports the selector, the first guard decision, the actual builtin on inline success, and the setup route on a miss. It excludes boot and sends that start in C. The probe compiled out of both Release CLIs: `.text` and `.rdata` matched the `54c6210` builds byte-for-byte. **Candidate:** test a warm, public, resolved Fixnum addition inside an existing slice. The selector spelling alone is insufficient: `+` aliased to `-` selected subtraction at the same PC.
+
 ## Windows x64: register-backed local reads
 
 Adding a compact depth-zero `GET` to the guarded trial moved 11,378,975 more instructions into Assembly across the five workloads. VM step counts and results matched the [five-handler run](#windows-x64-skipping-empty-assembly-calls); neither trial made an empty call. The change specifically excludes locals with a cell and values other than Fixnums, `nil` and booleans.
