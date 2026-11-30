@@ -11,8 +11,6 @@
 #endif
 
 enum { RB_BOOT = 1u, RB_STRESS = 2u, RB_IN_ALLOCATOR = 4u, RB_COMPILE_PRELUDE = 8u };
-/* Frame-only: env borrows the lexical outer until own materialization. */
-#define RB_F_LAZY_ENV 128u
 #define RB_SOURCE_LIMIT (8u * 1024u * 1024u)
 enum { C_PROC = 1u << 16, C_METHOD = 1u << 17, C_CLASS = 1u << 18, C_BLOCK = 1u << 19,
         C_RAW_ARGS = 1u << 20, C_ARGMAP = 1u << 21, C_FORWARD = 1u << 22 }; /* RAW_ARGS: private Enumerator sink. */

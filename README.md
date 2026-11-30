@@ -9,7 +9,7 @@ It runs real Ruby programs today, but implements a subset of Ruby 3.4.
 `eval`, `Binding`, open classes, method replacement, shared closure cells,
 Fiber switches, external Enumerators, and exception unwinding are part of
 the machine contract. The shipping executor is C11; Windows x64 has a test-only
-Assembly path for five bytecodes. There is no JIT.
+Assembly path for six bytecodes, including register-backed local reads. There is no JIT.
 See the [compatibility matrix](docs/COMPATIBILITY.md) before choosing a workload.
 
 ## Build and run

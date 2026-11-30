@@ -909,9 +909,15 @@ unsigned RB_WIN64_SLICE(rb_fiber *, rb_frame *, unsigned);
 /* Admission is read-only. Inspect the decoder's logical operands before
  * publishing the next PC; a rejected instruction is already decoded for C. */
 static inline int slice_accepts(const rb_fiber *f,const rb_frame *r,const uint32_t w[4]) {
-    uint32_t a=w[1],b=w[2]; rb_value v;
-    if (w[3]) return 0;
-    switch (w[0]) {
+    uint32_t op=w[0],a=w[1],b=w[2]; rb_value v;
+    if (op==OP_GET) {
+        uint32_t local=w[3];
+        if (b || local>=r->code->local_count) return 0;
+        /* A lazy frame borrows its outer; those cells are not its locals. */
+        if (!(r->flags&RB_F_LAZY_ENV) && r->env && r->env->cells && r->env->cells[local]) return 0;
+        b=local; op=OP_MOVE;
+    } else if (w[3]) return 0;
+    switch (op) {
     case OP_CONST:
         if (a>=r->nslot || b>=r->code->constant_count) return 0;
         v=r->code->constants[b]; break;
@@ -1116,7 +1122,10 @@ dispatch:
         for (c=1;c<b;++c) f->values[base+a+c] = RB_NIL;
         value=RB_UNDEF; break;
     case OP_EXCEPTION: value = f->handled_exception; break;
-    case OP_GET: value = env_get(s, r, b, c); break;
+    case OP_GET:
+        if (a>=r->nslot || (!b && (c>=code->local_count || c>=r->nslot)))
+            return vm_error(s,RB_CORE_RUNTIME_ERROR,"invalid local read operand");
+        value = env_get(s, r, b, c); break;
     case OP_SET: env_set(s, r, b, c, f->values[base+a]); goto next;
     case OP_CELL_GET: value = ((rb_upvalue *)rb_header_of(code->constants[b]))->closed; break;
     case OP_CELL_SET: {

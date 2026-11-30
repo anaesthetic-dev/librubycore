@@ -48,8 +48,12 @@ rb_win64_slice:
     cmp ecx, RB_ASM_AD
     jb .Labc
     sub ecx, RB_ASM_AD                  /* WIDE and reserved tags still miss */
+    cmp ecx, RB_ASM_GET
+    je .Lget_ad                         /* implicit local zero, D = depth */
     jmp .Ldecode
 .Labc:
+    cmp ecx, RB_ASM_GET
+    je .Lget_abc                        /* B = depth, C = local */
     cmp eax, 255                        /* selected ABC forms have C=0 */
     ja .Lexit
 .Ldecode:
@@ -93,6 +97,27 @@ rb_win64_slice:
     mov rcx, [rsi + RB_ASM_CODE_CONSTANTS]
     mov rax, [rcx + rax*8]
     jmp .Lvalue
+.Lget_ad:
+    test eax, eax
+    jnz .Lexit
+    jmp .Llocal
+.Lget_abc:
+    test al, al
+    jnz .Lexit                          /* outer environments belong to C */
+    shr eax, 8
+.Llocal:
+    cmp eax, [rsi + RB_ASM_CODE_NLOCAL]
+    jae .Lexit
+    test dword ptr [rdi + RB_ASM_FRAME_FLAGS], RB_ASM_LAZY_ENV
+    jnz .Lmove                          /* borrowed outer, own slot is direct */
+    mov rcx, [rdi + RB_ASM_FRAME_ENV]
+    test rcx, rcx
+    jz .Lmove
+    mov rcx, [rcx + RB_ASM_ENV_CELLS]
+    test rcx, rcx
+    jz .Lmove
+    cmp qword ptr [rcx + rax*8], 0
+    jne .Lexit                          /* let C resolve open and closed cells */
 .Lmove:
     cmp eax, [rdi + RB_ASM_FRAME_NSLOT]
     jae .Lexit

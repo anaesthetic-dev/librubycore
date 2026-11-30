@@ -224,7 +224,8 @@ typedef struct rb_binding {
 
 enum rb_frame_flags {
     RB_F_BYTECODE = 1u, RB_F_BUILTIN = 2u, RB_F_ENSURE = 4u,
-    RB_F_LAMBDA = 8u, RB_F_API_BOUNDARY = 16u, RB_F_RESCUE = 32u, RB_F_HASH_ITERATION = 64u
+    RB_F_LAMBDA = 8u, RB_F_API_BOUNDARY = 16u, RB_F_RESCUE = 32u, RB_F_HASH_ITERATION = 64u,
+    RB_F_LAZY_ENV = 128u /* Frame borrows the lexical outer until own materialization. */
 };
 typedef struct rb_frame {
     uint64_t invocation;

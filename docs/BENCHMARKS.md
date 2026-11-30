@@ -1,5 +1,39 @@
 # Measurements and evidence boundaries
 
+## Windows x64: register-backed local reads
+
+Adding a compact depth-zero `GET` to the guarded trial moved 11,378,975 more instructions into Assembly across the five workloads. VM step counts and results matched the [five-handler run](#windows-x64-skipping-empty-assembly-calls); neither trial made an empty call. The change specifically excludes locals with a cell and values other than Fixnums, `nil` and booleans.
+
+| Workload | Assembly instructions with `GET` | Calls into Assembly | Mean instructions per call, before → after |
+|---|---:|---:|---:|
+| Numeric | 30,029,877 | 11,999,997 | 1.60 → 2.50 |
+| Calls | 8,327,981 | 3,143,997 | 1.56 → 2.65 |
+| Records | 4,990,982 | 1,996,997 | 1.50 → 2.50 |
+| Wide loop | 7 | 3 | 2.33 → 2.33 |
+| Instance variables | 1,020,013 | 570,011 | 1.41 → 1.79 |
+
+The numeric share rose from 46.88% to 62.14% of all VM steps. Instance-variable code made 60,002 *more* calls into Assembly because more starting instructions became eligible. The WIDE loop's coverage did not change. Footprint: 240,640 bytes stripped (+512 over the guarded five), 293,602 unstripped; current C is 239,104 bytes stripped. Both heap probes measured 114,800 bytes allocator-inclusive and 85,586 requested at publication. The 390-byte Assembly routine uses the same three saved registers and PE unwind record format.
+
+**Full-process comparison:** the same eight balanced quartets per workload, 160 checked launches, on the Windows x64 GCC Release setup below. Use `-Baseline $guardedFive -Candidate $withGet -Reference $currentC,$phase2C`. SHA-256 prefixes in command order: `44dbcd2fc281` (`ea717cf`), `c90519892337`, `24e5f41d2b22`, `185d8436950c` (`44d9ccf`). Each cell is a median [min–max] in milliseconds, from this window only.
+
+| Elapsed | Phase 2 C | Current C | Guarded five | With `GET` |
+|---|---:|---:|---:|---:|
+| Numeric | 1169.0 [1142.4–1362.8] | 1202.4 [1148.0–1337.9] | 1277.3 [1202.2–1412.5] | 1236.8 [1192.5–1368.2] |
+| Calls | 461.9 [440.5–496.9] | 464.7 [437.9–496.2] | 508.0 [474.0–658.6] | 474.8 [457.5–499.4] |
+| Records | 930.7 [911.3–955.8] | 961.5 [940.6–1123.0] | 958.0 [944.1–1005.0] | 959.7 [934.1–1161.3] |
+| Wide loop | 59.6 [58.3–67.0] | 61.5 [59.8–72.4] | 54.4 [52.6–62.3] | 54.3 [53.1–58.2] |
+| Instance variables | 123.8 [119.1–129.9] | 123.7 [119.5–133.8] | 127.6 [124.2–138.7] | 128.4 [125.3–134.0] |
+
+| Child CPU | Phase 2 C | Current C | Guarded five | With `GET` |
+|---|---:|---:|---:|---:|
+| Numeric | 1101.6 [1062.5–1171.9] | 1164.1 [1078.1–1234.4] | 1210.9 [1171.9–1281.3] | 1171.9 [1140.6–1265.6] |
+| Calls | 453.1 [437.5–468.8] | 437.5 [375.0–484.4] | 468.8 [453.1–500.0] | 460.9 [421.9–500.0] |
+| Records | 851.6 [843.8–921.9] | 906.3 [828.1–937.5] | 914.1 [843.8–953.1] | 906.3 [828.1–984.4] |
+| Wide loop | 46.9 [31.3–62.5] | 54.7 [46.9–62.5] | 46.9 [31.3–62.5] | 46.9 [46.9–62.5] |
+| Instance variables | 109.4 [93.8–125.0] | 109.4 [109.4–140.6] | 125.0 [109.4–125.0] | 125.0 [109.4–125.0] |
+
+**Decision:** keep `GET` in the Windows trial. Compared with five handlers, median elapsed time fell 3.2% on numeric and 6.5% on calls; the ranges overlapped and the other three medians changed by less than 1%. Phase 2 C still had the lower median on all four workloads whose Assembly coverage grew. WIDE's lower elapsed time versus C cannot be credited to `GET`: both Assembly builds ran the same seven instructions there. A compact `SEND` ended 7,474,995 numeric slices; classify those handoffs before choosing the next handler.
+
 ## Windows x64: skipping empty Assembly calls
 
 The five handlers at `bf644c5` are unchanged. The new dispatcher first decodes the instruction in C and enters Assembly only for a compact load, move or forward branch it can execute. In separate counted runs this removed **21,950,992 empty calls** across the five workloads. Every workload retired exactly as many instructions in Assembly as before.

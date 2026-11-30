@@ -146,6 +146,59 @@ static void raw_and_single(rb_handle_scope *scope) {
         rb_request_clear(s);
     }
 }
+static rb_code *local_stream(rb_handle_scope *scope,unsigned count) {
+    rb_state *s=scope->state; rb_code *c=stream(scope,count,4,1);
+    rb_value x=rb_intern(s,"x",1),slot=rb_intern(s,"slot",4);
+    CHECK(rb_is_symbol(x) && rb_is_symbol(slot));
+    c->local_names=rb_mem(s,NULL,0,2*sizeof(rb_value)); CHECK(c->local_names);
+    c->local_count=2; rb_gc_store(s,&c->h,c->local_names,x); rb_gc_store(s,&c->h,c->local_names+1,slot);
+    return c;
+}
+static void local_reads(rb_handle_scope *scope) {
+    enum { LAZY, MATERIALIZED, SPARSE, OPEN_CELL, BOUND, OUTER, HEAP };
+    rb_state *s=scope->state; rb_target home={0,0}; rb_handle binding,cell,out;
+    rb_code *parent=local_stream(scope,1); rb_env *outer; rb_value result; unsigned mode;
+    emit(parent,0,OP_FINISH,0,0); CHECK(rb_code_seal(s,parent,RB_SEAL_SOURCE)==RB_OK);
+    CHECK(rb_push_code(s,parent,NULL,NULL,s->core[RB_CORE_TOP_SELF],home,0,0,RB_NO_INDEX)==RB_OK);
+    rb_local_set(s,0,1,rb_fixnum(71)); CHECK(rb_materialize_binding(s,0,&binding)==RB_OK);
+    outer=s->current->frames[0].env; CHECK(outer->cells[1]->closed==rb_fixnum(71));
+    CHECK(rb_run(s,0,&result)==RB_OK); rb_request_clear(s);
+    for (mode=LAZY;mode<=HEAP;++mode) {
+        rb_code *c=local_stream(scope,4); rb_frame *r; rb_value expected=rb_fixnum(42);
+        c->flags=C_PROC;
+        /* First GET is inside a slice after CONST. If it misses, the other
+         * GET is a fresh admission decision; stress makes every one fresh. */
+        emit(c,0,OP_CONST,3,0); emit(c,1,OP_GET,2,mode==OUTER); c->words[7]=1;
+        emit(c,2,OP_GET,3,mode==OUTER); c->words[11]=1; emit(c,3,OP_FINISH,2,0);
+        CHECK(rb_code_seal(s,c,RB_SEAL_SOURCE)==RB_OK);
+        CHECK(rb_push_code(s,c,outer,NULL,s->core[RB_CORE_TOP_SELF],home,0,0,RB_NO_INDEX)==RB_OK);
+        r=s->current->frames; CHECK((r->flags&RB_F_LAZY_ENV) && r->env==outer);
+        rb_local_set(s,0,1,expected);
+        switch (mode) {
+        case MATERIALIZED: CHECK(rb_frame_environment(s,0)==RB_OK && !s->current->frames[0].env->cells); break;
+        case SPARSE: CHECK(rb_capture_local(s,0,0,&cell)==RB_OK && !s->current->frames[0].env->cells[1]); break;
+        case OPEN_CELL: CHECK(rb_capture_local(s,0,1,&cell)==RB_OK && s->current->frames[0].env->cells[1]->state==RB_UV_OPEN); break;
+        case BOUND:
+            rb_local_set(s,0,1,rb_fixnum(17)); CHECK(rb_materialize_binding(s,0,&binding)==RB_OK);
+            CHECK(rb_eval(scope,"slot=42",7,&binding,&out)==RB_OK);
+            CHECK(s->current->values[s->current->frames[0].base+1]==RB_NIL && rb_local_get(s,0,1)==expected); break;
+        case OUTER: expected=rb_fixnum(71); break;
+        case HEAP: expected=rb_string_new(s,"local",5); CHECK(rb_type(expected,RB_T_STRING)); rb_local_set(s,0,1,expected); break;
+        default: break;
+        }
+        rb_collect(s); s->gc.debt=s->gc.allocated_bytes; polls=0; initial=s->instructions; watching=1;
+#ifdef RB_COUNT_SLICE
+        admissions=retired=0;
+#endif
+        CHECK(rb_run(s,0,&result)==RB_OK && result==expected); watching=0;
+        CHECK(s->instructions-initial==4 && polls==((s->flags&RB_STRESS) ? 4u : 1u));
+#ifdef RB_COUNT_SLICE
+        CHECK(retired==(RB_CODE_FORCE_WIDE ? 0u : mode<=SPARSE ? 3u : 1u));
+        CHECK(admissions==(RB_CODE_FORCE_WIDE ? 0u : (s->flags&RB_STRESS) ? retired : 1u));
+#endif
+        printf("local mode=%u instructions=4 polls=%u\n",mode,polls); rb_request_clear(s);
+    }
+}
 static void exception_trace(rb_handle_scope *scope) {
     static const char source[]="def slice_leaf(flag)\n if flag\n  40\n else\n  9\n end\n SliceMissing\nend\nslice_leaf(true)";
     static const char *const lines[]={"slice.rb:36:in 'Object#slice_leaf'","slice.rb:38:in '<main>'"};
@@ -161,15 +214,17 @@ static void exception_trace(rb_handle_scope *scope) {
     }
 }
 static void invalid_handoffs(rb_handle_scope *scope) {
-    static const struct {unsigned op,b,c; const char *message;} bad[]={
-        {OP_CONST,1,0,"invalid constant operand"},{OP_MOVE,2,0,"invalid move operand"},
-        {OP_BRANCH_TRUE,12,0,"invalid branch target or condition"},
-        {OP_BRANCH_TRUE,8,1,"invalid branch target or condition"}
+    static const struct {unsigned op,a,b,c; const char *message;} bad[]={
+        {OP_CONST,0,1,0,"invalid constant operand"},{OP_MOVE,0,2,0,"invalid move operand"},
+        {OP_BRANCH_TRUE,0,12,0,"invalid branch target or condition"},
+        {OP_BRANCH_TRUE,0,8,1,"invalid branch target or condition"},
+        {OP_GET,0,0,1,"invalid local read operand"},{OP_GET,4,0,0,"invalid local read operand"}
     };
     rb_state *s=scope->state; rb_target home={0,0}; unsigned i;
     for (i=0;i<sizeof(bad)/sizeof(*bad);++i) {
-        rb_code *c=stream(scope,3,2,1); rb_value result; rb_exception *e; rb_string *m; uint64_t before;
-        emit(c,0,OP_CONST,0,0); emit(c,1,bad[i].op,0,bad[i].b); c->words[7]=bad[i].c;
+        rb_code *c=bad[i].a ? local_stream(scope,3) : stream(scope,3,2,1);
+        rb_value result; rb_exception *e; rb_string *m; uint64_t before;
+        emit(c,0,OP_CONST,0,0); emit(c,1,bad[i].op,bad[i].a,bad[i].b); c->words[7]=bad[i].c;
         emit(c,2,OP_FINISH,0,0);
         CHECK(rb_code_pack(s,c)==RB_OK); /* Intentionally bypass control-flow sealing. */
         CHECK(rb_push_code(s,c,NULL,NULL,s->core[RB_CORE_TOP_SELF],home,0,0,RB_NO_INDEX)==RB_OK);
@@ -203,7 +258,7 @@ int main(int argc,char **argv) {
         rb_state *s; rb_handle_scope scope;
         CHECK(rb_open(NULL,&s)==RB_OK && rb_scope_open(s,&scope)==RB_OK);
         if (stress) s->flags|=RB_STRESS;
-        streams(&scope); raw_and_single(&scope); exception_trace(&scope); invalid_handoffs(&scope);
+        streams(&scope); raw_and_single(&scope); local_reads(&scope); exception_trace(&scope); invalid_handoffs(&scope);
         CHECK(rb_scope_close(&scope)==RB_OK); rb_close(s);
     }
     return 0;
