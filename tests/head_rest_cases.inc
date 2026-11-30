@@ -30,7 +30,7 @@ static size_t hr_fault(const hr_case *test,size_t point,int transient) {
 static void hr_shape(rb_handle_scope *scope) {
     rb_handle h=ar_eval(scope,"proc {|a,*r;s| r}",NULL); rb_code *c=((rb_proc *)rb_header_of(ar_value(scope,h)))->code;
     rb_state *s=scope->state; rb_parameters p; unsigned char *map=c->metadata+c->argmap_offset;
-    size_t i; uint32_t offset=c->argmap_offset; unsigned char *mode=(unsigned char *)c->words+2*rb_code_width(c);
+    size_t i; uint32_t offset=c->argmap_offset,*mode=test_writable_words(s,c)+2;
     AR(rb_decompose_header(c) && rb_code_word(c,2)==1 && rb_parameters_read(s,c,&p)==RB_OK && p.rest==1 && p.pre==1);
     for(i=0;i<2*sizeof(rb_parameter);++i){map[i]^=1; AR(rb_parameters_read(s,c,&p)==RB_EXCEPTION); map[i]^=1;}
     c->argmap_offset=c->metadata_bytes; AR(rb_parameters_read(s,c,&p)==RB_EXCEPTION); c->argmap_offset=offset;

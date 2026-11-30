@@ -30,17 +30,17 @@ static void dc_header(rb_handle_scope *scope) {
     rb_handle h=ar_eval(scope,"proc {|a,b,x=(g=a; q=b),y=(k=x),z=(u=y),w=z| nil}",NULL),out;
     rb_code *c=((rb_proc *)rb_header_of(ar_value(scope,h)))->code;
     rb_parameter *map=(rb_parameter *)(void *)(c->metadata+c->argmap_offset); uint32_t body=rb_decompose_header(c),i,pc=map[4].default_pc;
-    uint32_t local=map[4].local,last=c->word_count-4,saved[4];
-    AR(rb_code_width(c)==RB_CODE_MIN_WIDTH && body>pc && last>body && rb_code_word(c,last)==OP_FINISH);
+    uint32_t local=map[4].local,last=c->word_count-4,saved[4],*w=test_writable_words(scope->state,c);
+    AR(body>pc && last>body && rb_code_word(c,last)==OP_FINISH);
     /* Matching the opcode and the map is insufficient if slots alias or go backwards. */
-    for(i=0;i<2;++i){uint32_t bad=map[3].local-i; AR(bad>=4); map[4].local=bad; test_set_word(c,pc+1,bad); AR(!rb_decompose_header(c));}
-    map[4].local=local; test_set_word(c,pc+1,local);
+    for(i=0;i<2;++i){uint32_t bad=map[3].local-i; AR(bad>=4); map[4].local=bad; w[pc+1]=bad; AR(!rb_decompose_header(c));}
+    map[4].local=local; w[pc+1]=local;
     for(i=0;i<6;++i){map[i].default_pc^=4; AR(!rb_decompose_header(c)); map[i].default_pc^=4;}
     AR(rb_decompose_header(c)==body);
     /* A valid-looking copy outside the indexed header cannot reenter a default. */
-    rb_code_fetch(c,last,saved); for(i=0;i<4;++i) test_set_word(c,last+i,rb_code_word(c,pc+i)); AR(rb_decompose_header(c)==body);
+    memcpy(saved,w+last,sizeof(saved)); memcpy(w+last,w+pc,sizeof(saved)); AR(rb_decompose_header(c)==body);
     AR(rb_call(scope,h,"call",0,NULL,&out)==RB_EXCEPTION && rb_header_of(ar_value(scope,out))->klass==(rb_class *)rb_header_of(scope->state->core[RB_CORE_RUNTIME_ERROR]));
-    for(i=0;i<4;++i) test_set_word(c,last+i,saved[i]);
+    memcpy(w+last,saved,sizeof(saved));
     AR(rb_call(scope,h,"call",0,NULL,&out)==RB_OK && ar_value(scope,out)==RB_NIL);
 }
 static void dc_far(rb_handle_scope *scope) {
@@ -48,7 +48,7 @@ static void dc_far(rb_handle_scope *scope) {
     size_t i,k=sizeof(start)-1; char *src=malloc(k+16384*4+sizeof(end)); rb_handle h,o,out; rb_code *c; rb_parameter m;
     AR(src); memcpy(src,start,k); for(i=0;i<16384;++i){memcpy(src+k,"nil;",4); k+=4;} memcpy(src+k,end,sizeof(end));
     h=ar_eval(scope,src,NULL); free(src); c=((rb_proc *)rb_header_of(ar_value(scope,h)))->code; m=rb_parameter_at(c,5);
-    AR(rb_code_width(c)==4 && rb_parameter_at(c,3).default_pc>UINT16_MAX && rb_decompose_header(c)==rb_code_word(c,m.default_pc+2));
+    AR(rb_parameter_at(c,3).default_pc>UINT16_MAX && rb_decompose_header(c)==rb_code_word(c,m.default_pc+2));
     o=ar_eval(scope,"o={}; def o.to_ary(); [1,2,nil,4,41]; end; o",NULL); AR(rb_call(scope,h,"call",1,&o,&out)==RB_OK && ar_value(scope,out)==rb_fixnum(42));
 }
 static void dc_tests(void) {

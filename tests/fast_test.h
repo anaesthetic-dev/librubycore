@@ -22,7 +22,8 @@ static void fast_semantics(void) {
         CHECK(reentries==(unsigned)(i+1==sizeof(cases)/sizeof(*cases)));
         lookup_collect(s,&t); lookup_close(&t,&scope);
     }
-    puts("fast Fixnum: 20 mutation/coercion/keyword/block/native/suspended cases, production/stress passed");
+    printf("fast Fixnum: %zu mutation/coercion/keyword/block/native/suspended cases, production/stress passed\n",
+        sizeof(cases)/sizeof(*cases));
 }
 static void fast_boundaries(void) {
     static const int64_t values[]={RB_FIX_MIN,RB_FIX_MIN+1,-2147483648LL,-1,0,1,2147483647, RB_FIX_MAX-1,RB_FIX_MAX};
@@ -64,6 +65,7 @@ static void fast_boundaries(void) {
         q->args_base=q->destination=destination; q->argc=1; q->call_flags=0;
         serial=s->next_identity; s->next_identity=UINT64_MAX;
         CHECK(rb_start_call(s)==RB_LIMIT && s->current->frame_count==1 && s->current->values[destination]==rb_fixnum(2));
+        CHECK(q->receiver==RB_NIL && q->selector==RB_NIL && q->keywords==RB_UNDEF && !q->lookup_origin);
         s->next_identity=serial; rb_request_clear(s);
     }
     CHECK(rb_run(s,0,&result)==RB_OK && result==rb_fixnum(7)); lookup_close(&t,&scope);

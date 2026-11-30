@@ -17,11 +17,7 @@ static size_t sp_codes(sp_tracker *t, size_t *spare) {
         if (h->type==RB_T_CODE) {
             rb_code *c=(rb_code *)h;
             bytes+=sp_size(c->words)+sp_size(c->constants)+sp_size(c->local_names)+sp_size(c->handlers)+sp_size(c->metadata);
-#ifdef C_WORD_MASK
-            live+=(size_t)c->word_count*rb_code_width(c);
-#else
-            live+=(size_t)c->word_count*4;
-#endif
+            live+=c->flags&C_WORD_MASK ? rb_code_bytes(c) : (size_t)c->word_count*4;
             live+=(size_t)c->constant_count*8+(size_t)c->local_count*8+(size_t)c->handler_count*sizeof(rb_handler)+c->metadata_bytes;
         }
     SP(bytes>=live); *spare=bytes-live;
@@ -66,20 +62,6 @@ static rb_handle sp_eval(rb_handle_scope *scope, const char *source, const rb_ha
 static void sp_number(rb_handle_scope *scope, const char *source, const rb_handle *binding, int64_t expected) {
     int64_t result; SP(rb_get_integer(scope,sp_eval(scope,source,binding),&result)==RB_OK && result==expected);
 }
-static unsigned sp_width(rb_code *c) {
-#ifdef C_WORD_MASK
-    return rb_code_width(c);
-#else
-    (void)c; return 4;
-#endif
-}
-static uint32_t sp_word(rb_code *c, uint32_t i) {
-#ifdef C_WORD_MASK
-    return rb_code_word(c,i);
-#else
-    return c->words[i];
-#endif
-}
 static char *sp_source(unsigned n, int keyword) {
     size_t capacity=(size_t)n*2+1024,used; unsigned i; char *text=malloc(capacity); SP(text);
     used=(size_t)snprintf(text,capacity,"def wide(a%s(if true; ",keyword ? ": " : "=");
@@ -95,19 +77,13 @@ static void sp_wide(void) {
         sp_tracker t={0}; rb_handle_scope scope; rb_state *s=sp_open(&t,&scope);
         char *source=sp_source(sizes[size],(int)keyword); rb_handle binding=sp_eval(&scope,source,NULL),inner,supplied;
         rb_method *m=rb_lookup(rb_class_of(s,s->core[RB_CORE_TOP_SELF]),rb_intern(s,"wide",4));
-        rb_code *c; uint32_t pc,max_target=0,defaults=0; unsigned wanted;
+        rb_code *c; uint32_t pc,max_target=0,defaults=0;
         SP(m && m->code); c=m->code;
-        for (pc=0;pc<c->word_count;pc+=4) if (sp_word(c,pc)==(unsigned)(keyword ? OP_KEY_DEFAULT : OP_DEFAULT)) {
-            ++defaults; max_target=sp_word(c,pc+2);
+        for (pc=0;pc<c->word_count;pc+=4) if (rb_code_word(c,pc)==(unsigned)(keyword ? OP_KEY_DEFAULT : OP_DEFAULT)) {
+            ++defaults; max_target=rb_code_word(c,pc+2);
         }
         SP(defaults==1 && c->handler_count && max_target<c->word_count);
-        wanted=max_target<=255 ? 1 : max_target<=65535 ? 2 : 4;
-#ifdef RB_CODE_MIN_WIDTH
-        if (wanted<RB_CODE_MIN_WIDTH) wanted=RB_CODE_MIN_WIDTH;
-        SP(sp_width(c)==wanted);
-#else
-        (void)wanted;
-#endif
+        SP((c->flags&C_WORD_MASK) && (size==0 ? max_target<=255 : size==1 ? max_target>255 && max_target<=65535 : max_target>65535));
         sp_number(&scope,"f.resume",&binding,7); sp_collect(&t);
         inner=sp_eval(&scope,"f.resume",&binding); sp_collect(&t);
         sp_number(&scope,"a=2",&inner,2);
@@ -120,8 +96,8 @@ static void sp_wide(void) {
         sp_number(&scope,"g.resume",&binding,99); sp_collect(&t);
         sp_number(&scope,"g.resume",&binding,43);
         sp_number(&scope,"a",&inner,2);
-        printf("wide keyword=%u padding=%u width=%u words=%u default_target=%u handlers=%u retained_resume=passed\n",
-            keyword,sizes[size],sp_width(c),c->word_count,max_target,c->handler_count);
+        printf("wide keyword=%u padding=%u bytes=%zu words=%u default_target=%u handlers=%u retained_resume=passed\n",
+            keyword,sizes[size],rb_code_bytes(c),c->word_count,max_target,c->handler_count);
         free(source); sp_close(&t,&scope);
     }
 }

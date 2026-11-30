@@ -4,17 +4,18 @@ static void oo_widths(rb_handle_scope *scope) {
     const char end[]="1; end),b=(g=a+1);again| unless again; again=true; b=b+1; redo; end; b; ensure; nil; end";
     rb_handle o=ar_eval(scope,"o={}; def o.to_ary(); []; end; o",NULL),a=ar_eval(scope,"[40,41]",NULL),p,out;
     size_t i,j; rb_code *c; rb_parameters params; rb_parameter *map;
-    for(i=0;i<3;++i){size_t at=sizeof(start)-1; char *text=malloc(at+4*padding[i]+sizeof(end)); uint32_t pc,body;
+    for(i=0;i<3;++i){size_t at=sizeof(start)-1; char *text=malloc(at+4*padding[i]+sizeof(end)); uint32_t pc,body,*w;
         AR(text); memcpy(text,start,at); for(j=0;j<padding[i];++j){memcpy(text+at,"nil;",4); at+=4;} memcpy(text+at,end,sizeof(end));
         p=ar_eval(scope,text,NULL); free(text); c=((rb_proc *)rb_header_of(ar_value(scope,p)))->code;
-        AR(rb_code_width(c)==(i ? 1u<<i : RB_CODE_MIN_WIDTH) && rb_parameters_read(scope->state,c,&params)==RB_OK && !params.pre && params.optional==2);
+        AR(rb_parameters_read(scope->state,c,&params)==RB_OK && !params.pre && params.optional==2);
         pc=rb_code_word(c,2); body=rb_decompose_header(c); map=(rb_parameter *)(void *)(c->metadata+c->argmap_offset);
         AR(body==rb_code_word(c,pc+2) && body>pc && (i!=2 || pc>UINT16_MAX) && !map[0].local && !map[0].default_pc && map[1].default_pc==pc);
         {const uint32_t ix[]={1,2,2,3,pc-4,pc+2,pc+3,body-4,body}; const uint32_t bad[]={1,8,pc-1,1,OP_GET,pc+8,0,OP_GET,OP_FINISH};
-         for(j=0;j<sizeof(ix)/sizeof(*ix);++j){uint32_t old=rb_code_word(c,ix[j]); test_set_word(c,ix[j],bad[j]); AR(!rb_decompose_header(c)); test_set_word(c,ix[j],old);}}
+         w=test_writable_words(scope->state,c);
+         for(j=0;j<sizeof(ix)/sizeof(*ix);++j){uint32_t old=w[ix[j]]; w[ix[j]]=bad[j]; AR(!rb_decompose_header(c)); w[ix[j]]=old;}}
         map[0].local=1; AR(!rb_decompose_header(c)); map[0].local=0;
         map[0].default_pc=pc; AR(!rb_decompose_header(c)); map[0].default_pc=0;
-        {uint32_t save=map[1].local; map[1].local=0; test_set_word(c,pc+1,0); AR(!rb_decompose_header(c)); map[1].local=save; test_set_word(c,pc+1,save);}
+         {uint32_t save=map[1].local; map[1].local=0; w[pc+1]=0; AR(!rb_decompose_header(c)); map[1].local=save; w[pc+1]=save;}
         AR(rb_call(scope,p,"call",1,&o,&out)==RB_OK && ar_value(scope,out)==rb_fixnum(42));
         AR(rb_call(scope,p,"call",1,&a,&out)==RB_OK && ar_value(scope,out)==rb_fixnum(42));}
     p=ar_eval(scope,"proc {|a=(g=7);x,y| a}",NULL); c=((rb_proc *)rb_header_of(ar_value(scope,p)))->code;

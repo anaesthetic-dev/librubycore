@@ -6,11 +6,12 @@ static void oh_entry(rb_handle_scope *scope,ar_tracker *t) {
     h=ar_eval(scope,"proc do |h,v=h+2| v; ensure; nil; end",NULL); p=(rb_proc *)rb_header_of(ar_value(scope,h)); c=p->code;
     body=rb_decompose_header(c); AR(body>4 && body==rb_code_word(c,2) && rb_code_word(c,0)==OP_DEFAULT && rb_code_word(c,body)==OP_ENTER);
     AR(rb_parameters_read(s,c,&params)==RB_OK && params.pre==1 && params.optional==1 && params.rest==RB_NO_INDEX && !params.post);
-    AR(rb_code_width(c)==RB_CODE_MIN_WIDTH); map=c->metadata+c->argmap_offset;
+    map=c->metadata+c->argmap_offset;
     for(i=0;i<2*sizeof(rb_parameter);++i){map[i]^=1; AR(!rb_decompose_header(c)); map[i]^=1;}
     {const uint32_t at[]={0,1,2,2,2,3,body-4,body-3,body-2,body-1,body};
      const uint32_t bad[]={OP_DECOMPOSE,0,4,body-1,c->word_count,1,OP_GET,c->register_count,1,c->local_count,OP_FINISH};
-     for(i=0;i<sizeof(at)/sizeof(*at);++i){uint32_t old=rb_code_word(c,at[i]); test_set_word(c,at[i],bad[i]); AR(!rb_decompose_header(c)); test_set_word(c,at[i],old);}}
+      uint32_t *w=test_writable_words(s,c);
+      for(i=0;i<sizeof(at)/sizeof(*at);++i){uint32_t old=w[at[i]]; w[at[i]]=bad[i]; AR(!rb_decompose_header(c)); w[at[i]]=old;}}
     AR(rb_scope_open(s,&tmp)==RB_OK); o=ar_eval(&tmp,"class OhOnly; private; def to_ary(); [40]; end; end; OhOnly.new",NULL);
     recv=ar_value(&tmp,o); AR(rb_stack_reserve(s,64,8,8)==RB_OK); f->value_count=1; rb_root_store(s,&f->values[0],recv);
     AR(rb_push_proc(s,p,1,0,RB_NO_INDEX)==RB_OK && rb_local_get(s,0,0)==recv && rb_local_get(s,0,1)==RB_NIL);

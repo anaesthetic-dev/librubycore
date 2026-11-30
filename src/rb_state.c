@@ -363,6 +363,7 @@ void rb_close(rb_state *s) {
     rb_call_cache_clear(s);
     for (h = s->gc.objects; h; h = next) { next = h->alloc_next; rb_object_free(s, h); }
     for (h = s->gc.unswept; h; h = next) { next = h->alloc_next; rb_object_free(s, h); }
+    if (s->shapes) rb_mem(s,s->shapes,RB_SHAPE_LIMIT*sizeof(*s->shapes),0);
     if (s->roots) rb_mem(s, s->roots, (size_t)s->root_capacity * sizeof(*s->roots), 0);
     if (s->symbols) rb_mem(s, s->symbols, (size_t)s->symbol_capacity * sizeof(*s->symbols), 0);
     if (s->natives) rb_mem(s, s->natives, (size_t)s->native_capacity * sizeof(*s->natives), 0);

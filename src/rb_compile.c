@@ -7,7 +7,7 @@ static int digit(unsigned char c) { return c>='0' && c<='9'; }
 
 enum { T_EOF = 256, T_ID, T_INT, T_STRING, T_SYMBOL, T_FLOAT,
        T_EQ, T_NE, T_LE, T_GE, T_SHL, T_AND, T_OR, T_ARROW, T_CASE_EQ, T_EXCEPTION, T_SCOPE, T_LAMBDA,
-       T_LABEL, T_DSTAR, T_FORWARD, T_QUOTED_LABEL, T_OP_ASSIGN, T_SHR, T_RANGE, T_CMP, T_QUOTED_SYMBOL };
+       T_LABEL, T_DSTAR, T_FORWARD, T_QUOTED_LABEL, T_OP_ASSIGN, T_SHR, T_RANGE, T_CMP, T_QUOTED_SYMBOL, T_IVAR };
 enum { P_RANGE=1, P_OR, P_AND, P_EQUAL, P_ORDER, P_BIT_OR, P_BIT_AND, P_SHIFT, P_ADD, P_MULTIPLY, P_POWER };
 typedef struct parser {
     rb_state *s;
@@ -124,6 +124,9 @@ static void next(parser *p) {
         i = identifier_end(p, i);
         p->token = T_ID;
         if (i<p->size && s[i]==':' && (i+1==p->size || s[i+1]!=':')) { ++i; p->token=T_LABEL; }
+    } else if (p->token=='@' && i<p->size && (alpha(s[i]) || s[i]=='_')) {
+        do { ++i; } while (i<p->size && (alpha(s[i]) || digit(s[i]) || s[i]=='_'));
+        p->token=T_IVAR;
     } else if (p->token == ':' && i < p->size &&
                (alpha(s[i]) || s[i] == '_')) {
         i = identifier_end(p, i + 1);
@@ -422,25 +425,6 @@ static rb_code *new_code(parser *p) {
     if (status != RB_OK) { p->status = status; return NULL; }
     return code;
 }
-/* Allocate/copy before publishing the width. On denial the full-width owner
- * remains intact; collection and all public handles continue to see it. */
-rb_status rb_code_pack(rb_state *s, rb_code *code) {
-    uint32_t i,maximum=0; unsigned width,j; unsigned char *packed; uint32_t *old; size_t old_bytes;
-    if (code->flags & C_WORD_MASK) return RB_OK;
-    if (!code->word_count) return RB_OK;
-    for (i=0;i<code->word_count;++i) maximum|=code->words[i];
-    width=maximum<=UINT8_MAX && RB_CODE_MIN_WIDTH==1 ? 1u : maximum<=UINT16_MAX ? 2u : 4u;
-    if (width==4) return RB_OK;
-    packed=rb_mem(s,NULL,0,(size_t)code->word_count*width);
-    if (!packed) return RB_OOM;
-    for (i=0;i<code->word_count;++i)
-        for (j=0;j<width;++j) packed[(size_t)i*width+j]=(unsigned char)(code->words[i]>>(j*8));
-    old=code->words; old_bytes=rb_code_bytes(code); code->words=(uint32_t *)(void *)packed;
-    code->flags&=~C_SPARE_WORDS;
-    code->flags|=width==1 ? C_WORD8 : C_WORD16;
-    rb_mem(s,old,old_bytes,0);
-    return RB_OK;
-}
 /* A partial seal remains a valid owner if a later shrink is denied. */
 static void *seal_buffer(compiler *c, void *data, size_t count, size_t stride, unsigned flag) {
     size_t capacity=rb_code_capacity(count); void *p;
@@ -502,7 +486,7 @@ static void finish(compiler *c,uint32_t body_pc) {
         }
     }
     b->register_count = b->local_count + c->temps;
-    c->p->status=rb_code_pack(c->p->s,b);
+    c->p->status=rb_code_seal(c->p->s,b,RB_SEAL_SOURCE);
     if (b->flags & C_SPARE_WORDS) b->words=seal_buffer(c,b->words,b->word_count,4,C_SPARE_WORDS);
     b->constants=seal_buffer(c,b->constants,b->constant_count,8,C_SPARE_CONSTANTS);
     b->local_names=seal_buffer(c,b->local_names,b->local_count,8,C_SPARE_LOCALS);
@@ -554,7 +538,7 @@ static rb_status header_shadows(compiler *c,rb_code *b,uint32_t depth) {
         }
         b->words[pc+3]=slot;
     }
-    if (repack && (status=rb_code_pack(c->p->s,b))!=RB_OK) return status;
+    if (repack && (status=rb_code_seal(c->p->s,b,RB_SEAL_SOURCE))!=RB_OK) return status;
     for (i=0;i<b->constant_count;++i) if (rb_type(b->constants[i],RB_T_CODE)) {
         rb_code *child=(rb_code *)rb_header_of(b->constants[i]);
         if ((child->flags & C_PROC) && (status=header_shadows(c,child,depth+1))!=RB_OK) return status;
@@ -927,7 +911,7 @@ static int command_operand(parser *p) {
     switch (p->token) {
     case T_ID: return !keyword(p) || word(p,"nil") || word(p,"false") || word(p,"true") || word(p,"self") || word(p,"defined?");
     case T_STRING: case T_INT: case T_FLOAT: case T_SYMBOL: case T_QUOTED_SYMBOL: case T_EXCEPTION: case T_LAMBDA:
-    case T_LABEL: case T_QUOTED_LABEL: case '[': return 1;
+    case T_LABEL: case T_QUOTED_LABEL: case T_IVAR: case '[': return 1;
     case T_SHL: return p->position<p->size && (alpha(p->source[p->position]) || strchr("_'\"-~",p->source[p->position]));
     case '+': case '-': case '*': case '&': case T_DSTAR:
         return p->position<p->size && !strchr(" \t\r\n;",p->source[p->position]);
@@ -1054,7 +1038,13 @@ static uint32_t number_literal(compiler *c, int negative) {
 #ifdef RB_PRELUDE_COMPILER
 static int primitive_name(parser *p) {
     static const char *const names[]={"__core_block_given__","__core_enumerator__","__core_pack__",
-        "__core_yield_packet__","__core_same__","__core_send__","__core_alias__"};
+        "__core_yield_packet__","__core_same__","__core_send__","__core_alias__","__core_array_append__",
+        "__core_receiver_enumerator__","__core_fixed_enumerator__","__core_integer_order__",
+        "__core_integer_add__","__core_comparison_active__","__core_argument_count__","__core_range_part__",
+        "__core_array_enumerator__","__core_array_part__","__core_hash_pairs__",
+        "__core_range_enumerator__","__core_range_count__","__core_hash_size__",
+        "__core_register_compare__","__core_register_range_size__","__core_comparison_order__"};
+    _Static_assert(sizeof(names)/sizeof(*names)==P_COUNT,"prelude primitive names");
     unsigned i;
     if (p->s->flags & RB_COMPILE_PRELUDE)
         for (i=0;i<P_COUNT;++i) if (word(p,names[i])) return (int)i;
@@ -1130,6 +1120,10 @@ static uint32_t primary(compiler *c, int assignable) {
     else if (take(p, T_EXCEPTION)) { r = temp(c); emit(c, OP_EXCEPTION, r, 0, 0); }
     else if (word(p, "begin")) r = protected_body(c);
     else if (p->token==T_INT || p->token==T_FLOAT) r=number_literal(c,0);
+    else if (p->token==T_IVAR) {
+        uint32_t key=constant(c,name(p));
+        r=temp(c); emit(c,OP_IVAR_GET,r,key,0); next(p);
+    }
     else if (p->token == T_SYMBOL) {
         r = literal(c, rb_intern(p->s, p->source + p->start + 1, p->length - 1)); next(p);
     } else if (p->token == T_STRING || p->token==T_QUOTED_SYMBOL) {
@@ -1266,22 +1260,25 @@ static uint32_t parsed_expression(compiler *c, int precedence) {
     int level;
     if (p->status != RB_OK) return 0;
     if (++p->depth > 64) { error(p,"parser nesting limit exceeded"); --p->depth; return 0; }
-    /* Ruby permits a local assignment on the RHS of &&/|| without parentheses. */
-    if (precedence <= P_AND && p->token == T_ID && !keyword(p)) {
+    /* Ruby permits an assignment on the RHS of &&/|| without parentheses. */
+    if (precedence <= P_AND && (p->token==T_IVAR || (p->token==T_ID && !keyword(p)))) {
         int token = peek_token(p);
         if (p->status != RB_OK) { --p->depth; return 0; }
         if (token == '=' || token==T_OP_ASSIGN) {
             rb_value symbol = name(p);
-            uint32_t depth, index;
-            if (upper(p->source[p->start])) error(p,"constant assignment is not implemented yet");
-            else if (!local_name(p)) error(p, "invalid local assignment name");
+            int ivar=p->token==T_IVAR;
+            uint32_t key=0, index=0, skip=RB_NO_INDEX;
+            if (ivar) key=constant(c,symbol);
+            else {
+                if (upper(p->source[p->start])) error(p,"constant assignment is not implemented yet");
+                else if (!local_name(p)) error(p,"invalid local assignment name");
+                if (p->status==RB_OK) local_target(c,symbol,&key,&index);
+            }
             if (p->status != RB_OK) { --p->depth; return 0; }
-            local_target(c,symbol,&depth,&index);
             next(p);
-            uint32_t skip=RB_NO_INDEX;
-            if (token==T_OP_ASSIGN) { left=temp(c); emit(c,OP_GET,left,depth,index); left=update_rhs(c,left,&skip); }
+            if (token==T_OP_ASSIGN) { left=temp(c); emit(c,ivar ? OP_IVAR_GET : OP_GET,left,key,index); left=update_rhs(c,left,&skip); }
             else { next(p); newlines(p); left=expression(c,0); }
-            emit(c,OP_SET,left,depth,index);
+            emit(c,ivar ? OP_IVAR_SET : OP_SET,left,key,index);
              if (skip!=RB_NO_INDEX) jump_target(c,skip,c->code->word_count);
              query_record(c,left,start,"assignment",0);
             --p->depth; return left;
@@ -1415,6 +1412,10 @@ static const char *query_test(compiler *c,query *q,uint32_t r,unsigned depth,int
     case OP_SET: description="assignment";goto done;
     case OP_EXCEPTION: description="global-variable";goto done;
     case OP_GET: description="local-variable";goto done;
+    case OP_IVAR_GET:
+        probe=temp(c); emit(c,OP_IVAR_GET,probe,w[2],1);
+        q->miss=emit(c,OP_BRANCH_FALSE,probe,q->miss,0);
+        description="instance-variable";goto done;
     case OP_CONSTANT: case OP_CONSTANT_AT:
         mode=w[0]==OP_CONSTANT ? RB_PROBE_CONST : RB_PROBE_AT; description="constant";
         key=w[0]==OP_CONSTANT ? w[2] : w[3]; receiver=w[0]==OP_CONSTANT ? 0 : w[2]; break;

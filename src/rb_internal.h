@@ -5,16 +5,20 @@
 #include <stdlib.h>
 #include <assert.h>
 
+#ifndef RB_IVAR_SHAPES
+#define RB_IVAR_SHAPES 1
+#endif
+
 enum { RB_BOOT = 1u, RB_STRESS = 2u, RB_IN_ALLOCATOR = 4u, RB_COMPILE_PRELUDE = 8u };
 /* Frame-only: env borrows the lexical outer until own materialization. */
 #define RB_F_LAZY_ENV 128u
 #define RB_SOURCE_LIMIT (8u * 1024u * 1024u)
 enum { C_PROC = 1u << 16, C_METHOD = 1u << 17, C_CLASS = 1u << 18, C_BLOCK = 1u << 19,
         C_RAW_ARGS = 1u << 20, C_ARGMAP = 1u << 21, C_FORWARD = 1u << 22 }; /* RAW_ARGS: private Enumerator sink. */
-/* Physical widths do not change logical four-word PCs or semantic flags. */
-#define C_WORD8 (1u << 23)
-#define C_WORD16 (1u << 24)
-#define C_WORD_MASK (C_WORD8 | C_WORD16)
+/* Sealed code has an instruction directory, optionally followed by a WIDE tail. */
+#define C_COMPACT (1u << 23)
+#define C_WIDE (1u << 24)
+#define C_WORD_MASK (C_COMPACT | C_WIDE)
 /* Live counts and spare builder capacity have independent ownership. */
 enum { C_SPARE_WORDS=1u<<25, C_SPARE_CONSTANTS=1u<<26, C_SPARE_LOCALS=1u<<27,
        C_SPARE_HANDLERS=1u<<28, C_SPARE_METADATA=1u<<29 };
@@ -35,39 +39,18 @@ static inline size_t rb_code_capacity(size_t count) {
 static inline size_t rb_code_storage(const rb_code *c, size_t count, size_t stride, unsigned flag) {
     return (c->flags & flag ? rb_code_capacity(count) : count)*stride;
 }
-#ifndef RB_CODE_MIN_WIDTH
-#define RB_CODE_MIN_WIDTH 1
-#endif
-_Static_assert(RB_CODE_MIN_WIDTH==1 || RB_CODE_MIN_WIDTH==2,"bytecode candidate width");
-static inline unsigned rb_code_width(const rb_code *c) {
-#if RB_CODE_MIN_WIDTH==1
-    if (c->flags & C_WORD8) return 1u;
-#endif
-    return c->flags & C_WORD16 ? 2u : 4u;
-}
 static inline uint32_t rb_code_flags(const rb_code *c) { return c->flags & ~C_WORD_MASK; }
 static inline size_t rb_code_bytes(const rb_code *c) {
-    return rb_code_storage(c,c->word_count,rb_code_width(c),C_SPARE_WORDS);
+    size_t slots=c->word_count/4;
+    if (c->flags&C_WIDE) return (slots+1+c->words[slots])*sizeof(*c->words);
+    if (c->flags&C_COMPACT) return slots*sizeof(*c->words);
+    return rb_code_storage(c,c->word_count,sizeof(*c->words),C_SPARE_WORDS);
 }
-static inline uint32_t rb_code_word(const rb_code *c, uint32_t i) {
-    const unsigned char *p=(const unsigned char *)c->words;
-#if RB_CODE_MIN_WIDTH==1
-    if (c->flags & C_WORD8) return p[i];
-#endif
-    if (c->flags & C_WORD16) return (uint32_t)p[(size_t)i*2] | (uint32_t)p[(size_t)i*2+1]<<8;
-    return c->words[i];
-}
-static inline void rb_code_fetch(const rb_code *c, uint32_t pc, uint32_t out[4]) {
-    unsigned i; const unsigned char *p=(const unsigned char *)c->words;
-#if RB_CODE_MIN_WIDTH==1
-    if (c->flags & C_WORD8) { for (i=0;i<4;++i) out[i]=p[pc+i]; return; }
-#endif
-    if (c->flags & C_WORD16) {
-        p+=(size_t)pc*2;
-        for (i=0;i<4;++i) out[i]=(uint32_t)p[i*2] | (uint32_t)p[i*2+1]<<8;
-    } else memcpy(out,c->words+pc,4*sizeof(*out));
-}
+/* Raw representation operation; production code producers go through seal. */
 rb_status rb_code_pack(rb_state *s, rb_code *code);
+enum rb_code_origin { RB_SEAL_SOURCE, RB_SEAL_UNITS, RB_SEAL_ENUM_DRIVER, RB_SEAL_ENUM_SINK };
+rb_status rb_code_seal(rb_state *s, rb_code *code, enum rb_code_origin origin);
+uint32_t rb_code_redo_body(const rb_code *code);
 rb_status rb_frame_environment(rb_state *s, uint32_t frame);
 rb_status rb_method_environment(rb_state *s, uint32_t frame, rb_env **out);
 enum { OP_CONST, OP_MOVE, OP_GET, OP_SET, OP_CELL_GET, OP_CELL_SET,
@@ -80,7 +63,8 @@ enum { OP_CONST, OP_MOVE, OP_GET, OP_SET, OP_CELL_GET, OP_CELL_SET,
             OP_KEY_DEFAULT, OP_KEY_MERGE, OP_KEY_FORWARD, OP_KEY_INIT, OP_PRIMITIVE, OP_ALIAS, OP_UNDEF,
                OP_LOOP_ENTER, OP_LOOP_LEAVE, OP_LOOP_CONTROL, OP_OUTER_REDO, OP_DECOMPOSE,
                OP_STRINGIFY, OP_TEXT_JOIN, OP_INTERN_TEXT, OP_RANGE, OP_UNIT,
-               OP_AUTOSPLIT, OP_PATTERN, OP_PART, OP_PROBE, OP_RANGE_COMPARE, OP_CASE_NEXT, OP_COUNT };
+                OP_AUTOSPLIT, OP_PATTERN, OP_PART, OP_PROBE, OP_RANGE_COMPARE, OP_CASE_NEXT, OP_IVAR_GET, OP_IVAR_SET, OP_COUNT };
+#include "rb_insn.h"
 enum { RB_PROBE_CALL, RB_PROBE_IMPLICIT, RB_PROBE_CONST, RB_PROBE_AT, RB_PROBE_YIELD, RB_PROBE_SUPER };
 enum { B_ADD = 1, B_SUB, B_CALL, B_BINDING, B_EVAL, B_EACH, B_RAISE, B_GC, B_NEW,
        B_NEG, B_INITIALIZE, B_PUBLIC, B_PRIVATE, B_PROTECTED,
@@ -109,6 +93,7 @@ enum { B_ADD = 1, B_SUB, B_CALL, B_BINDING, B_EVAL, B_EACH, B_RAISE, B_GC, B_NEW
 #define RB_CALL_TO_A 8192u
 #define RB_CALL_TO_HASH 16384u
 #define RB_CALL_TO_ARY 32768u
+#define RB_CALL_HASH_PAIRS 65536u
 /* OP_ARG_APPEND mode 2: append one ordinary Hash only when it has entries. */
 #define RB_APPEND_NONEMPTY_HASH 2u
 enum { RB_PROC_LAMBDA = 1u };
@@ -166,6 +151,17 @@ rb_table *rb_table_new(rb_state *s, unsigned storage);
 rb_status rb_pairs_reserve(rb_state *s, rb_table *table, uint32_t need);
 rb_value rb_table_get(rb_table *t, rb_value key);
 rb_status rb_table_set(rb_state *s, rb_table *t, rb_value key, rb_value value);
+rb_status rb_array_append(rb_state *s, rb_array *array, rb_value value);
+rb_value rb_ivar_get(rb_value receiver, rb_value name);
+bool rb_ivar_name(const rb_state *s, rb_value value);
+rb_status rb_ivar_set(rb_state *s, rb_value receiver, rb_value name, rb_value value);
+rb_status rb_ivars_copy(rb_state *s, rb_header *destination, rb_table *source);
+void rb_shape_release(rb_shape *shape);
+static inline uint32_t rb_shape_count(const rb_table *t) { return t->shape ? t->shape->slot+1 : 0; }
+static inline rb_value rb_shape_key(const rb_shape *shape, uint32_t slot) {
+    while (shape->slot!=slot) shape=shape->parent;
+    return shape->name;
+}
 rb_class *rb_class_of(rb_state *s, rb_value value);
 rb_class *rb_lookup_class(rb_state *s, rb_value receiver);
 rb_method *rb_lookup(rb_class *klass, rb_value selector);
@@ -175,6 +171,16 @@ rb_method *rb_lookup_chain(rb_ancestor **origin, rb_value selector);
 rb_method *rb_method_body(rb_method *method, rb_ancestor **origin);
 rb_method *rb_call_lookup(rb_state *s, rb_class *klass, const rb_request *request,
                          rb_method **entry, rb_ancestor **origin);
+rb_method *rb_call_lookup_site(rb_state *s, rb_class *klass, const rb_request *request,
+                              rb_method **entry, rb_ancestor **origin, const rb_frame *caller);
+#if RB_CALL_CACHE_SIZE
+#define RB_CACHE_SITE UINT32_C(0x80000000)
+static inline rb_call_cache *rb_call_site_slot(rb_state *s, const rb_code *code, uint32_t pc) {
+    uint64_t hash = ((uint64_t)(uintptr_t)code >> 3) ^ ((uint64_t)pc >> 2);
+    hash ^= hash >> 11;
+    return &s->call_cache[hash & (RB_CALL_CACHE_SIZE-1)];
+}
+#endif
 void rb_call_cache_clear(rb_state *s);
 enum { RB_CACHE_HIT, RB_CACHE_MISS, RB_CACHE_BYPASS, RB_CACHE_COLLISION,
        RB_CACHE_INVALIDATE, RB_CACHE_CLEAR, RB_CACHE_WRAP, RB_FAST_HIT, RB_FAST_MISS, RB_CACHE_EVENTS };
@@ -246,6 +252,7 @@ rb_status rb_run(rb_state *s, uint32_t boundary, rb_value *out);
 rb_status rb_bind_value(rb_state *s, uint32_t frame, rb_value *out);
 rb_status rb_capture_environment(rb_state *s, uint32_t frame);
 rb_value rb_integer_add(rb_state *s, rb_value left, rb_value right, int subtract);
+rb_value rb_integer_order(rb_value left, rb_value right);
 rb_value rb_integer_literal(rb_state *s, uint64_t magnitude, int negative);
 enum { N_ADD, N_SUB, N_MUL, N_QUO, N_DIV, N_MOD, N_MODULO, N_DIVMOD, N_REMAINDER };
 /* Numeric scratch results at base+argc+2/+3; partial limbs stay rooted there. */
@@ -267,6 +274,21 @@ static inline int rb_type(rb_value v, unsigned type) {
 }
 static inline void rb_publish(rb_state *s, rb_header *h) {
     if (rb_gc_marking(s) && h) rb_gc_shade(s, h);
+}
+/* Only plain indexed registers of the current Fiber use deferred publication.
+ * Remark shades eagerly so register writes cannot restart its pending scans. */
+static inline void rb_register_store(rb_state *s, rb_fiber *f, rb_index slot, rb_value value) {
+    assert(f == s->current && slot < f->value_count);
+    f->values[slot] = value;
+    if (!rb_gc_marking(s) || !(rb_is_heap(value) || rb_is_symbol(value))) return;
+    if (s->gc.phase == RB_GC_REMARK) {
+        rb_gc_shade_value(s, value);
+    } else if (f->h.epoch == s->gc.epoch && !(f->h.flags & (RB_GC_QUEUED|(unsigned)RB_FIBER_REMEMBERED))) {
+        if (rb_is_heap(value) && rb_header_of(value)->epoch == s->gc.epoch) return;
+        f->h.flags |= RB_FIBER_REMEMBERED;
+        f->remembered_next = s->gc.remembered;
+        s->gc.remembered = f;
+    }
 }
 static inline void rb_request_clear(rb_state *s) {
     rb_request *q=&s->current->request;

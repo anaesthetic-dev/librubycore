@@ -26,7 +26,7 @@ Initial acceptance requires a clean tree and a green native GitHub run for Linux
 
 Add interpolation, escape sequences, basic heredocs, command calls and unparenthesized headers with correct parse-order local recognition, compound operators, ranges, `case`/`when`, `defined?`, inline and implicit rescue, and backtraces. Complete optional/rest/post/keywords and nested parameter destructuring. Exercise lexical cells, cleanup and native reentry at new grammar boundaries. Extend the logical image to multiple prelude sources with deterministic ordering, loops, handlers, keyword metadata and numeric/string constants. Verify images and failure publication before installing definitions; image versioning is independent of in-memory instruction format.
 
-The implementation and evidence boundaries are recorded in [architecture](ARCHITECTURE.md), the [compatibility ledger](COMPATIBILITY.md), and the [Phase 1 measurements](BENCHMARKS.md). Run `ctest --preset test` for the grammar, v2 multi-file execution, failure recovery and snapshot checks. Optional MRI replay uses the same grammar inputs; native CI runs the general and width-two executors, sanitizer and platform-specific checks.
+The implementation and evidence boundaries are recorded in [architecture](ARCHITECTURE.md), the [compatibility ledger](COMPATIBILITY.md), and the [Phase 1 measurements](BENCHMARKS.md). Run `ctest --preset test` for the grammar, v2 multi-file execution, failure recovery and snapshot checks. Optional MRI replay uses the same grammar inputs. Phase 1 used a width-two diagnostic; Phase 2 runs the general and forced-WIDE profiles, sanitizer and platform-specific checks.
 
 ## Phase 2 — C executor and first library expansion
 
@@ -37,6 +37,26 @@ The implementation and evidence boundaries are recorded in [architecture](ARCHIT
 5. Move Comparable, Enumerable and Array/Hash/Integer/Range combinators into `prelude/` as their primitives become qualified. Test actual `each` dispatch, block exits, callbacks, redefinitions, packed yields and Enumerator identity/size. Keep raw storage, direct block invocation, arithmetic, encoding operations, ordered hashes, Fiber/native machinery and runtime compiler in C. Private intrinsics are for required internal operations, not an alternate public object model.
 
 Gate: Core-Minimal footprint, semantic equivalence, published heap and measured movement toward the C interpreter ratio. Measure the effect of each change independently; speculative speed targets do not justify combining failures.
+
+**Bytecode checkpoint.** The compiler, image loader and VM-authored code use sealed 32-bit instruction slots. The shared control-flow checks run before encoding. See the [live comparison](BENCHMARKS.md#phase-2-live-bytecode) for compile high-water, retained bytes and checked execution timings.
+
+**C executor checkpoint.** The C11 `switch` loop executes consecutive instructions in one frame. Calls and stack changes route through the trampoline. The [dispatch comparison](BENCHMARKS.md#phase-2-portable-c-dispatch) uses the same bytecode and GC cadence in both arms. The [computed goto trial](BENCHMARKS.md#phase-2-computed-goto-trial) had overlapping timing ranges and increased code size. Keep the switch as the reference for the remembered-Fiber queue and safepoint work in step 3.
+
+**Remembered registers checkpoint.** Plain active register writes remember a Fiber during roots or mark when a potentially white referent needs a rescan. Remark drains the list and uses eager shading for new register writes. The [barrier comparison](BENCHMARKS.md#phase-2-remembered-fiber-registers) isolates this change at the same per-step polling cadence.
+
+**Safepoints checkpoint.** Dispatch polls at published frame boundaries, after allocating handlers and taken backedges, and on a 64-instruction countdown. Stress mode retains per-step polling. The [safepoint comparison](BENCHMARKS.md#phase-2-vm-safepoints) measures this cadence over the remembered-register control.
+
+**Dispatch and object storage checkpoint.** Bytecode sends use a bounded weak cache keyed by call site. A public Fixnum guard can finish arithmetic and comparisons inside the interpreter loop. Instance variables use bounded shared shapes with a name-pair dictionary fallback. The [dispatch and shape comparisons](BENCHMARKS.md#phase-2-guarded-sends-and-object-shapes) measure these changes separately.
+
+**First library expansion.** `Enumerable#grep` and `grep_v` run in the prelude through the receiver's `each` and the pattern's `===`. They share packed block invocation and the same C append as `Array#<<`. `each_with_object` keeps its accumulator in the normal argument packet and its Enumerator checks the receiver's live `size`. The [filter measurements](BENCHMARKS.md#phase-2-prelude-pattern-filters) and [Enumerator measurements](BENCHMARKS.md#phase-2-receiver-sized-enumerators) record the footprint and check dispatch on the existing corpus.
+
+**Comparison and Integer iteration.** The prelude implements `Comparable` relations, `between?`, `clamp` and `Integer#times`. Shared cases check recursive equality, private comparison callbacks, Range bounds and sized Integer Enumerators against MRI 3.4.1. The [isolated comparison](BENCHMARKS.md#phase-2-comparable-and-integer-iteration) records the boot and workload costs.
+
+**Mapping.** `Enumerable#map` uses the receiver's `each`. `Array#map` reads live storage and honors changes in length during iteration. Their independent `collect` aliases retain the selector in their sized Enumerators. Shared cases check packet arity, redefinitions, block exits, `feed` and `rewind`. The [isolated comparison](BENCHMARKS.md#phase-2-array-and-enumerable-mapping) records footprint and timing ranges.
+
+**Hash and Range.** `Hash#any?` combines ordered C traversal with Ruby pattern dispatch, block invocation and early exit. `Range#each` preserves the raw Integer path and supports Ruby successors. Its Enumerator defers size calculation, and `Range#to_a` collects packets from the current `each`. `Integer#succ` and `next` share the C increment used by the Integer Range path.
+
+**Step 5 qualification.** The prelude passed the native matrix and the shared MRI 3.4.1 corpus. The [review follow-up](BENCHMARKS.md#phase-2-prelude-review-follow-up) records the additional compatibility checks and allocation reductions. Published footprint remains within Core-Minimal. The [phase-level comparison](BENCHMARKS.md#phase-2-prelude-qualification) shows lower CPU time on all four checked loads since `46db6d5`. The [LuaJIT ratio](BENCHMARKS.md#interpreter-comparison) remains above the `2–4` hypothesis.
 
 ## Phase 3 — Assembly executor
 

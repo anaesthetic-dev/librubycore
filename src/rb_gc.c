@@ -108,6 +108,11 @@ static rb_value edge(rb_header *h, uint64_t *cursor, int *done) {
         }
         case RB_T_TABLE: {
             rb_table *t = (rb_table *)h;
+            if (t->h.flags & RB_TABLE_SHAPED) {
+                if (n / 2 < rb_shape_count(t))
+                    return n&1 ? t->shaped_values[n/2] : rb_shape_key(t->shape,(uint32_t)(n/2));
+                *done = 1; break;
+            }
             if (n / 2 < t->used) {
                 if (t->h.flags & RB_TABLE_PAIRS) {
                     rb_name_pair *pair=&t->pairs[n/2]; return (n&1) ? pair->value : pair->key;
@@ -251,9 +256,13 @@ void rb_object_free(rb_state *s, rb_header *h) {
     case RB_T_ARRAY: { rb_array *v = (rb_array *)h;
         FREE(v->items, (size_t)v->capacity * sizeof(rb_value)); break; }
     case RB_T_TABLE: { rb_table *v = (rb_table *)h;
-        if (h->flags & RB_TABLE_PAIRS) { FREE(v->pairs, (size_t)v->capacity * sizeof(*v->pairs)); }
-        else { FREE(v->entries, (size_t)v->capacity * sizeof(*v->entries)); }
-        FREE(v->buckets, (size_t)v->bucket_count * 4); break; }
+        if (h->flags & RB_TABLE_SHAPED) rb_shape_release(v->shape);
+        else if (h->flags & RB_TABLE_PAIRS) { FREE(v->pairs, (size_t)v->capacity * sizeof(*v->pairs)); }
+        else {
+            FREE(v->entries, (size_t)v->capacity * sizeof(*v->entries));
+            FREE(v->buckets, (size_t)v->bucket_count * sizeof(*v->buckets));
+        }
+        break; }
     case RB_T_CODE: { rb_code *v = (rb_code *)h;
         FREE(v->words, rb_code_bytes(v));
         FREE(v->constants, rb_code_storage(v,v->constant_count,8,C_SPARE_CONSTANTS));
@@ -307,6 +316,7 @@ void rb_gc_step(rb_state *s, uint32_t budget) {
     if (s->flags & (RB_BOOT | RB_IN_ALLOCATOR)) return;
     if (g->phase == RB_GC_IDLE) {
         if (g->debt < 4096 && !(s->flags & RB_STRESS)) return;
+        assert(!g->remembered);
         g->debt = 0; g->epoch ^= 1; g->root_cursor = 0; g->phase = RB_GC_ROOTS;
     }
     metric_inc(&g->metrics.steps);
@@ -352,6 +362,15 @@ void rb_gc_step(rb_state *s, uint32_t budget) {
             else { g->active->color = RB_BLACK; g->active = NULL; }
         } else if (g->phase == RB_GC_MARK) {
             g->phase = RB_GC_REMARK; g->root_cursor = 0;
+        } else if (g->remembered) {
+            rb_fiber *f = g->remembered;
+            assert(g->phase == RB_GC_REMARK && f->h.epoch == g->epoch && f->h.color == RB_BLACK);
+            g->remembered = f->remembered_next;
+            f->remembered_next = NULL;
+            f->h.flags &= (uint8_t)~RB_FIBER_REMEMBERED;
+            /* Use the ordinary budgeted scan, including its Symbol handling.
+             * Drain gray work again before taking another remembered Fiber. */
+            rb_gc_rescan(s, &f->h);
         } else if (!root_step(s)) {
             rb_call_cache_clear(s);
             g->phase = RB_GC_SWEEP; g->unswept = g->objects; g->objects = NULL;

@@ -142,4 +142,37 @@ static void guard_lookup_keys(void) {
     lookup_close(&t,&scope);
     puts("guard call-form/lexical/super keys and absent/undef distinction: passed");
 }
-static void guard_tests(void) { guard_semantics(); guard_lookup_keys(); guard_weak_ownership(); guard_failures(); }
+#if RB_CALL_CACHE_SIZE
+static void guard_bytecode_sites(void) {
+    lookup_tracker t={0}; rb_handle_scope scope, temporary; rb_state *s=lookup_open(&t,&scope);
+    rb_code *code; rb_call_cache *cache; rb_header *h;
+    rb_value value; uint32_t pc; uintptr_t address;
+    rb_target home={0,0};
+    s->flags &= ~RB_STRESS;
+    CHECK(rb_scope_open(s,&temporary)==RB_OK);
+    code=lookup_compile(&temporary,"2+3");
+    address=(uintptr_t)code;
+    CHECK(lookup_execute(s,code,&value)==RB_OK && value==rb_fixnum(5));
+    for (pc=0;pc<code->word_count;pc+=4) if (rb_code_word(code,pc)==OP_SEND) break;
+    CHECK(pc<code->word_count);
+    cache=rb_call_site_slot(s,code,pc);
+    CHECK((cache->call_flags & RB_CACHE_SITE) && cache->epoch==s->lookup_epoch && cache->code==code && cache->pc==pc);
+    /* An interrupted call can leave rooted request values while unwinding. */
+    rb_root_store(s,&s->current->request.receiver,rb_heap_value(code));
+    CHECK(rb_push_code(s,code,NULL,NULL,s->core[RB_CORE_TOP_SELF],home,0,0,RB_NO_INDEX)==RB_OK);
+    CHECK(rb_run(s,0,&value)==RB_OK && value==rb_fixnum(5));
+    CHECK(s->current->request.receiver==RB_NIL);
+    CHECK(rb_scope_close(&temporary)==RB_OK);
+    lookup_collect(s,&t);
+    CHECK(!cache->epoch);
+    for (h=s->gc.objects;h;h=h->alloc_next) CHECK((uintptr_t)h!=address);
+    lookup_close(&t,&scope);
+}
+#endif
+
+static void guard_tests(void) {
+    guard_semantics(); guard_lookup_keys(); guard_weak_ownership(); guard_failures();
+#if RB_CALL_CACHE_SIZE
+    guard_bytecode_sites();
+#endif
+}

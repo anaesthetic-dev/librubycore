@@ -1,0 +1,191 @@
+#include "rb_internal.h"
+
+/* A logical PC addresses the opcode, never an operand or the end marker. */
+static int entry(const rb_code *c, uint32_t pc) { return !(pc&3u) && pc<c->word_count; }
+
+/* Derive the same body entry when sealing and when unwinding into a live Proc.
+ * A caller paused in its header hasn't entered the body, even at the last skip. */
+uint32_t rb_code_redo_body(const rb_code *c) {
+    uint32_t pc=0,op,end,n=c->word_count;
+    if (!c->words || !n || (n&3u) || (c->flags & C_WORD_MASK)==C_WORD_MASK ||
+        (c->flags & (C_PROC|C_METHOD|C_CLASS|C_RAW_ARGS))!=C_PROC) return RB_NO_INDEX;
+    if (c->flags & C_DECOMPOSE) {
+        pc=rb_decompose_header(c); if (!pc) return RB_NO_INDEX;
+    } else if (c->flags & C_FOR) {
+        if (n<8 || rb_code_word(c,0)!=OP_SET) return RB_NO_INDEX;
+        pc=4;
+    }
+    if (rb_code_word(c,pc)==OP_AUTOSPLIT) {pc+=4; if (pc>=n) return RB_NO_INDEX;}
+    while ((op=rb_code_word(c,pc))==OP_DEFAULT || op==OP_KEY_DEFAULT || op==OP_PATTERN) {
+        end=rb_code_word(c,pc+2);
+        if ((c->flags & (C_FOR|C_DECOMPOSE)) || end<=pc || !entry(c,end)) return RB_NO_INDEX;
+        pc=end;
+    }
+    return op==OP_CONST || op==OP_ENTER ? pc : RB_NO_INDEX;
+}
+
+static int region_valid(const rb_code *c, uint32_t id) {
+    const rb_handler *h=c->handlers+id; const uint32_t *w=c->words;
+    uint32_t start=h->start_pc,body=h->end_pc,leave=h->entry_pc,resume=h->resume_pc;
+    if (h->value_slot<c->local_count || h->value_slot>=c->register_count || h->transfer_mask ||
+        (h->next!=RB_NO_INDEX && h->next>=id) || !entry(c,resume) || ((start|body|leave)&3u) ||
+        start>=resume || body>=resume || leave>=resume) return 0;
+    if (h->kind==RB_H_LOOP) {
+        return start>=4 && start<body && body<leave && resume-leave==4 &&
+            w[start-4]==OP_LOOP_ENTER && w[start-3]==id &&
+            (w[body-4]==OP_BRANCH_TRUE || w[body-4]==OP_BRANCH_FALSE) && w[body-2]==leave &&
+            w[leave-4]==OP_JUMP && w[leave-2]==start && w[leave]==OP_LOOP_LEAVE && w[leave+1]==id;
+    }
+    if ((h->kind & ~(RB_H_RESCUE|RB_H_ENSURE)) || w[start]!=OP_ENTER || w[start+1]!=id) return 0;
+    if (h->kind & RB_H_ENSURE) {
+        if (body<=start || w[resume-4]!=OP_END_ENSURE || w[resume-3]!=id) return 0;
+    } else if (body) return 0;
+    if (h->kind & RB_H_RESCUE) return leave>start && (!body || leave<body) && w[leave]==OP_CAUGHT && w[leave+2]==id;
+    return leave==body;
+}
+
+/* The image reader separately verifies its smaller instruction/constant
+ * language and lexical ancestors. Runtime handler activation and invocation
+ * ownership are checked against the actual frame when a transfer is taken. */
+rb_status rb_code_seal(rb_state *s, rb_code *c, enum rb_code_origin origin) {
+    uint32_t pc,i,line=0,redo=RB_NO_INDEX,n=c->word_count; const uint32_t *w=c->words;
+    rb_parameters params; rb_status status;
+    if (!w || !n || (n&3u) || (c->flags&C_WORD_MASK) || !c->register_count || c->local_count>c->register_count ||
+        (c->constant_count && !c->constants) || (c->local_count && !c->local_names) ||
+        c->unwind_reserve!=c->handler_count || (c->handler_count && !c->handlers) ||
+        (c->metadata_bytes && !c->metadata) || c->metadata_bytes%sizeof(rb_site) || c->argmap_offset%sizeof(rb_site) ||
+        w[n-4]!=OP_FINISH || w[n-3]>=c->register_count || w[n-2] || w[n-1]) goto invalid;
+    if (origin==RB_SEAL_ENUM_DRIVER || origin==RB_SEAL_ENUM_SINK) {
+        int sink=origin==RB_SEAL_ENUM_SINK;
+        if (n!=8 || c->flags!=(C_PROC|(sink ? C_RAW_ARGS : 0u)) || c->register_count!=1 ||
+            c->local_count || c->constant_count || c->metadata_bytes || c->handler_count ||
+            w[0]!=(unsigned)(sink ? OP_ENUM_YIELD : OP_ENUM_DRIVE) || (w[1]|w[2]|w[3])) goto invalid;
+    } else if (origin==RB_SEAL_UNITS) {
+        if (c->flags || c->register_count!=1 || c->local_count || c->handler_count || c->metadata_bytes ||
+            n==4 || n/4-1!=c->constant_count) goto invalid;
+        for (i=0;i<c->constant_count;++i) if (w[4*i]!=OP_UNIT || w[4*i+1] || w[4*i+2]!=i || w[4*i+3] ||
+            !rb_type(c->constants[i],RB_T_CODE) || rb_code_flags((rb_code *)rb_header_of(c->constants[i]))) goto invalid;
+    } else {
+        if (origin!=RB_SEAL_SOURCE || (c->flags&C_RAW_ARGS)) goto invalid;
+        status=rb_parameters_read(s,c,&params); if (status!=RB_OK) return status;
+        for (i=0;i<c->handler_count;++i) if (!region_valid(c,i)) goto invalid;
+        for (i=0;i<c->metadata_bytes;i+=sizeof(rb_site)) {
+            rb_site m; memcpy(&m,c->metadata+i,sizeof(m));
+            if ((m.flags & ~RB_LINE_FILE)==RB_META_LINE) {
+                uint32_t file=m.flags & RB_LINE_FILE;
+                if (!entry(c,m.selector) || (file && (file>c->constant_count || !rb_type(c->constants[file-1],RB_T_STRING)))) goto invalid;
+                if (!line) line=i+1;
+            }
+        }
+        for (pc=0;pc<n;pc+=4) {
+            uint32_t op=w[pc],a=w[pc+1],b=w[pc+2],d=w[pc+3];
+            if (op>=OP_COUNT || op==OP_ENUM_DRIVE || op==OP_ENUM_YIELD || op==OP_UNIT) goto invalid;
+            switch (op) {
+            case OP_PATTERN: case OP_KEY_DEFAULT: case OP_DEFAULT:
+                if (b<=pc || (op==OP_PATTERN ? a!=0 : a>=c->local_count) ||
+                    (op==OP_DEFAULT ? d>=params.optional : d!=0) || !entry(c,b)) goto invalid;
+                break;
+            case OP_JUMP: case OP_BRANCH_FALSE: case OP_BRANCH_TRUE:
+                if (!entry(c,b) || d || (op==OP_JUMP ? a!=0 : a>=c->register_count)) goto invalid;
+                break;
+            case OP_LOOP_ENTER: case OP_LOOP_LEAVE:
+                if (a>=c->handler_count || c->handlers[a].kind!=RB_H_LOOP || d || b>(uint32_t)(op==OP_LOOP_ENTER) ||
+                    (op==OP_LOOP_ENTER ? pc+4!=c->handlers[a].start_pc : pc!=c->handlers[a].entry_pc)) goto invalid;
+                break;
+            case OP_LOOP_CONTROL:
+                if (d==RB_X_REDO) {
+                    if (redo==RB_NO_INDEX) redo=rb_code_redo_body(c);
+                    if (b>pc || b!=redo || a) goto invalid;
+                } else if (b>=c->handler_count || c->handlers[b].kind!=RB_H_LOOP ||
+                    d<RB_X_LOOP_BREAK || d>RB_X_LOOP_REDO || (d==RB_X_LOOP_REDO ? a!=0 : a>=c->register_count) ||
+                    pc<c->handlers[b].start_pc || pc>=c->handlers[b].entry_pc) goto invalid;
+                break;
+            case OP_OUTER_REDO: if (a|b|d) goto invalid; break;
+            case OP_IVAR_GET: case OP_IVAR_SET:
+                if (a>=c->register_count || b>=c->constant_count || !rb_ivar_name(s,c->constants[b]) ||
+                    d>(uint32_t)(op==OP_IVAR_GET)) goto invalid;
+                break;
+            case OP_CAUGHT:
+                if (b>=c->handler_count || !(c->handlers[b].kind&RB_H_RESCUE) || a>=c->register_count || d) goto invalid;
+                break;
+            case OP_ENTER: case OP_LEAVE: case OP_END_ENSURE: case OP_RESCUE_ELSE: case OP_RESCUE_BODY: case OP_RERAISE: case OP_RETRY:
+                if (a>=c->handler_count || c->handlers[a].kind==RB_H_LOOP ||
+                    (op==OP_LEAVE ? b>=c->register_count || d>=c->register_count : (b|d)!=0)) goto invalid;
+                if (op==OP_ENTER && pc!=c->handlers[a].start_pc) goto invalid;
+                if (op==OP_END_ENSURE && !(c->handlers[a].kind&RB_H_ENSURE)) goto invalid;
+                if ((op==OP_RESCUE_ELSE || op==OP_RESCUE_BODY || op==OP_RERAISE || op==OP_RETRY) && !(c->handlers[a].kind&RB_H_RESCUE)) goto invalid;
+                break;
+            default: if (a>=c->register_count) goto invalid; break;
+            }
+        }
+    }
+    status=rb_code_pack(s,c);
+    if (status==RB_OK) c->linemap_offset=line;
+    return status;
+invalid:
+    return rb_fail(s,RB_CORE_RUNTIME_ERROR,"invalid bytecode control flow");
+}
+
+static unsigned pair_field(unsigned op) {return op==OP_GET || op==OP_SET ? 3u : 2u;}
+/* Full WIDE32 records are raw logical operands, including sentinels. All
+ * other forms use instruction and site ordinals, expanded only after fetch. */
+int rb_code_fetch_wide(const rb_code *c,uint32_t head,uint32_t w[4]) {
+    uint32_t op=head&255u,at=head>>8,extent; const uint32_t *tail;
+    if (!(c->flags&C_WIDE)) return 0;
+    tail=c->words+c->word_count/4; extent=*tail++;
+    if (at>=extent) return 0;
+    if (op<3*OP_COUNT) {
+        uint32_t p=tail[at]; w[0]=op-RB_I_PAIR; w[1]=p&UINT16_MAX; w[2]=w[3]=0; w[pair_field(w[0])]=p>>16;
+    } else if (op==RB_I_WIDE16 && extent-at>=2) {
+        uint32_t p=tail[at],q=tail[at+1]; w[0]=p&UINT16_MAX; if (w[0]>=OP_COUNT) return 0;
+        w[1]=p>>16; w[2]=q&UINT16_MAX; w[3]=q>>16;
+    } else if (op==RB_I_WIDE32 && extent-at>=4) {
+        memcpy(w,tail+at,4*sizeof(*w)); return w[0]<OP_COUNT;
+    } else return 0;
+    rb_insn_unscale(w); return 1;
+}
+uint32_t rb_code_word(const rb_code *c,uint32_t i) {
+    uint32_t w[4]; return rb_code_fetch(c,i&~3u,w) ? w[i&3u] : RB_NO_INDEX;
+}
+/* Count and emit with the same decision. The optional extent word keeps the
+ * allocation self-describing without growing every code header. */
+static uint32_t encode(const uint32_t w[4],uint32_t at,uint32_t *head,uint32_t *tail) {
+    uint32_t op=w[0],a=w[1],b=w[2],d=w[3],h,n; unsigned k=rb_b_shift(op,d);
+    if (!RB_CODE_FORCE_WIDE && !(b&((1u<<k)-1)) && !(op==OP_SEND && (d&15u))) {
+        b>>=k; if (op==OP_SEND) d>>=4;
+        if ((a|b|d)<=255) {h=op|a<<8|b<<16|d<<24; n=0;}
+        else if (a<=255 && b<=UINT16_MAX && !d) {h=(op+RB_I_AD)|a<<8|b<<16; n=0;}
+        else if ((a|b|d)<=UINT16_MAX) {
+            unsigned third=pair_field(op)==3;
+            if (!(third ? b : d)) {
+                h=(op+RB_I_PAIR)|at<<8; n=1; if (tail) tail[at]=a|(third ? d : b)<<16;
+            } else {
+                h=RB_I_WIDE16|at<<8; n=2; if (tail) {tail[at]=op|a<<16; tail[at+1]=b|d<<16;}
+            }
+        } else goto full;
+    } else {
+full:   h=RB_I_WIDE32|at<<8; n=4; if (tail) memcpy(tail+at,w,4*sizeof(*w));
+    }
+    if (head) *head=h;
+    return n;
+}
+/* Allocate and fill before exchanging owners. No state is published on denial. */
+rb_status rb_code_pack(rb_state *s, rb_code *code) {
+    uint32_t i,extra=0,at=0,slots=code->word_count/4,*packed,*tail=NULL,*old; size_t old_bytes;
+    if (code->flags & C_WORD_MASK) return RB_OK;
+    if (!slots || (code->word_count&3u) || !code->words) goto invalid;
+    for (i=0;i<slots;++i) {
+        if (code->words[4*i]>=OP_COUNT) goto invalid;
+        extra+=encode(code->words+4*i,extra,NULL,NULL); if (extra>(1u<<24)) return RB_LIMIT;
+    }
+    packed=rb_mem(s,NULL,0,((size_t)slots+(extra!=0)+extra)*sizeof(*packed));
+    if (!packed) return RB_OOM;
+    if (extra) {packed[slots]=extra; tail=packed+slots+1;}
+    for (i=0;i<slots;++i) at+=encode(code->words+4*i,at,packed+i,tail);
+    old=code->words; old_bytes=rb_code_bytes(code); code->words=packed;
+    code->flags=(code->flags&~C_SPARE_WORDS)|(extra ? C_WIDE : C_COMPACT);
+    rb_mem(s,old,old_bytes,0);
+    return RB_OK;
+invalid:
+    return rb_fail(s,RB_CORE_RUNTIME_ERROR,"invalid instruction buffer");
+}

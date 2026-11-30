@@ -51,13 +51,13 @@ static void tc_wide(rb_handle_scope *scope) {
     for (i=0;i<132;++i) at+=(size_t)snprintf(text+at,sizeof(text)-at,"%cz%u",i ? ',' : ';',i);
     AR(at<=sizeof(text)-sizeof("| a127}")); memcpy(text+at,"| a127}",sizeof("| a127}"));
     h=ar_eval(scope,text,NULL); proc=(rb_proc *)rb_header_of(ar_value(scope,h));
-    AR(rb_decompose_header(proc->code) && rb_code_width(proc->code)==2 && rb_code_word(proc->code,1)==260);
+    AR(rb_decompose_header(proc->code) && (proc->code->flags&C_WIDE) && rb_code_word(proc->code,1)==260);
     { rb_handle obj=ar_eval(scope,"class TcWide; def to_ary(); v=[]; i=0; while i<135; v<<i; i=i+1; end; v; end; end; TcWide.new",NULL),out;
       AR(rb_call(scope,h,"call",1,&obj,&out)==RB_OK && ar_value(scope,out)==rb_fixnum(127)); }
-    { rb_code *c=proc->code; unsigned char *w=(unsigned char *)c->words; rb_parameters p; unsigned char saved=w[2];
-      w[2]=0; AR(rb_parameters_read(s,c,&p)==RB_EXCEPTION); w[2]=saved;
+    { rb_code *c=proc->code; uint32_t *w=test_writable_words(s,c),saved=w[1]; rb_parameters p;
+      w[1]=0; AR(rb_parameters_read(s,c,&p)==RB_EXCEPTION); w[1]=saved;
       c->flags|=C_ARGMAP; AR(rb_parameters_read(s,c,&p)==RB_EXCEPTION); c->flags&=~C_ARGMAP;
-      for (i=4;i<8;++i) { w[i]=1; AR(rb_parameters_read(s,c,&p)==RB_EXCEPTION); w[i]=0; }
+      for (i=2;i<4;++i) { w[i]=1; AR(rb_parameters_read(s,c,&p)==RB_EXCEPTION); w[i]=256; AR(rb_parameters_read(s,c,&p)==RB_EXCEPTION); w[i]=0; }
       AR(rb_parameters_read(s,c,&p)==RB_OK && p.pre==128); }
 }
 static size_t tc_fault(size_t point,int transient) {

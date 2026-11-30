@@ -2,10 +2,10 @@
  * with the temporary API root closed before collecting the provisional frame. */
 static void wp_root_entry(rb_handle_scope *scope,ar_tracker *t,const char *src,uint32_t leading,uint32_t trailing) {
     rb_state *s=scope->state; rb_fiber *f=s->current; rb_handle_scope tmp; rb_handle h,o; rb_value receiver,result;
-    rb_proc *p; rb_code *c; rb_frame *frame; rb_parameters args; unsigned char *post;
+    rb_proc *p; rb_code *c; rb_frame *frame; rb_parameters args; uint32_t *post;
     h=ar_eval(scope,src,NULL); p=(rb_proc *)rb_header_of(ar_value(scope,h)); c=p->code;
     AR(rb_parameters_read(s,c,&args)==RB_OK && args.pre==leading && args.rest==leading && args.post==trailing && rb_code_word(c,3)==trailing);
-    post=(unsigned char *)c->words+3*rb_code_width(c); *post=0; AR(!rb_decompose_header(c)); *post=(unsigned char)(trailing+1); AR(!rb_decompose_header(c)); *post=(unsigned char)trailing;
+    post=test_writable_words(s,c)+3; *post=0; AR(!rb_decompose_header(c)); *post=trailing+1; AR(!rb_decompose_header(c)); *post=trailing;
     { unsigned char *map=c->metadata+c->argmap_offset; size_t i; for(i=0;i<(leading+1+trailing)*sizeof(rb_parameter);++i){map[i]^=1; AR(!rb_decompose_header(c)); map[i]^=1;} }
     AR(rb_scope_open(s,&tmp)==RB_OK); o=ar_eval(&tmp,"class RpOnly; private; def to_ary(); [40,2]; end; end; RpOnly.new",NULL);
     receiver=ar_value(&tmp,o); AR(rb_stack_reserve(s,64,8,8)==RB_OK); f->value_count=1; rb_root_store(s,&f->values[0],receiver);

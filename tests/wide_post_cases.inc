@@ -9,7 +9,7 @@ static void wp_limit(rb_handle_scope *scope) {
     AR(k+3<sizeof(code)); memcpy(code+k,"]}",3);
     p=ar_eval(scope,code,NULL); c=((rb_proc *)rb_header_of(ar_value(scope,p)))->code;
     AR(rb_parameters_read(s,c,&params)==RB_OK && params.pre==0 && params.rest==0 && params.post==127);
-    AR(rb_code_width(c)==2 && rb_code_word(c,1)==258 && rb_code_word(c,3)==127);
+    AR((c->flags&C_WIDE) && rb_code_word(c,1)==258 && rb_code_word(c,3)==127);
     {uint32_t flags=c->flags; c->flags=flags+1; AR(!rb_decompose_header(c)); c->flags=flags;}
     for(j=0;j<2;++j){uint32_t n=j ? 136 : 3,rest=j ? 9 : 0; rb_array *a,*r;
         o=ar_eval(scope,j ? "o={}; def o.to_ary(); a=[]; i=0; while i<136; a<<i; i=i+1; end; a; end; o" :

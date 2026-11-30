@@ -47,10 +47,12 @@ rb_value rb_local_get(rb_state *s, rb_index frame, rb_index local) {
     return u && u->state == RB_UV_CLOSED ? u->closed : s->current->values[f->base + local];
 }
 void rb_local_set(rb_state *s, rb_index frame, rb_index local, rb_value v) {
-    rb_frame *f = &s->current->frames[frame];
-    rb_upvalue *u = !(f->flags & RB_F_LAZY_ENV) && f->env && f->env->cells ? f->env->cells[local] : NULL;
-    if (u && u->state == RB_UV_CLOSED) rb_gc_store(s, &u->h, &u->closed, v);
-    else rb_root_store(s, &s->current->values[f->base + local], v);
+    rb_fiber *f = s->current;
+    rb_frame *r = &f->frames[frame];
+    rb_upvalue *u = !(r->flags & RB_F_LAZY_ENV) && r->env && r->env->cells ? r->env->cells[local] : NULL;
+    if (!u) rb_register_store(s, f, r->base + local, v);
+    else if (u->state == RB_UV_CLOSED) rb_gc_store(s, &u->h, &u->closed, v);
+    else rb_root_store(s, &f->values[r->base + local], v);
 }
 
 rb_status rb_frame_environment(rb_state *s, uint32_t frame) {
