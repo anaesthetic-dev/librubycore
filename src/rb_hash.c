@@ -503,21 +503,25 @@ rb_step rb_hash_step(rb_state *s, rb_index frame, unsigned id) {
     return id==B_HASH_SET ? hash_insert(s,frame) : hash_missing(s,frame,id);
 }
 rb_status rb_hash_init(rb_state *s) {
+    static const struct { unsigned root, builtin; } internal_methods[]={
+        {RB_CORE_HASH_STORE,B_HASH_SET}, {RB_CORE_HASH_PROBE,B_HASH_PROBE},
+        {RB_CORE_HASH_MERGE,B_HASH_MERGE}, {RB_CORE_HASH_PAIRS,B_HASH_EACH}
+    };
     rb_class *klass=(rb_class *)rb_header_of(s->core[RB_CORE_HASH]); rb_method *literal; size_t i;
     rb_status installed=rb_install_methods(s,RB_BOOT_HASH); if (installed!=RB_OK) return installed;
-    for (i=0;i<3;++i) {
-        if (i<2) {
+    for (i=0;i<2;++i) {
         const char *text=i ? "key" : "receiver";
         rb_value name=rb_intern(s,text,strlen(text)); rb_status status;
         if (name==RB_UNDEF) return RB_OOM;
         status=rb_define(s,(rb_class *)rb_header_of(s->core[RB_CORE_KEY_ERROR]),name,NULL,i ? B_KEY_ERROR_KEY : B_KEY_ERROR_RECEIVER);
         if (status!=RB_OK) return status;
-        }
+    }
+    for (i=0;i<sizeof(internal_methods)/sizeof(*internal_methods);++i) {
         literal=(rb_method *)rb_object_new(s,RB_T_METHOD,sizeof(*literal),RB_CORE_COUNT);
         if (!literal) return RB_OOM;
-        literal->selector=RB_NIL; literal->builtin_id=i==2 ? B_HASH_MERGE : i ? B_HASH_PROBE : B_HASH_SET;
+        literal->selector=RB_NIL; literal->builtin_id=internal_methods[i].builtin;
         rb_gc_link(s,&literal->h,&klass->h); literal->owner=klass;
-        rb_root_store(s,&s->core[i==2 ? RB_CORE_HASH_MERGE : i ? RB_CORE_HASH_PROBE : RB_CORE_HASH_STORE],rb_heap_value(literal));
+        rb_root_store(s,&s->core[internal_methods[i].root],rb_heap_value(literal));
     }
     return RB_OK;
 }

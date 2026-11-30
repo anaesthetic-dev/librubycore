@@ -14,6 +14,7 @@ typedef struct rb_upvalue rb_upvalue;
 typedef struct rb_cref rb_cref;
 typedef struct rb_method rb_method;
 typedef struct rb_table rb_table;
+typedef struct rb_shape rb_shape;
 typedef struct rb_ancestor rb_ancestor;
 
 typedef uint32_t rb_index;
@@ -24,7 +25,7 @@ typedef uint32_t rb_index;
 typedef struct rb_target { uint64_t fiber, invocation; } rb_target;
 
 typedef enum rb_step {
-    RB_STEP_DISPATCH, RB_STEP_CALL, RB_STEP_TRANSFER, RB_STEP_SWITCH, RB_STEP_EXIT
+    RB_STEP_DISPATCH, RB_STEP_CALL, RB_STEP_TRANSFER, RB_STEP_SWITCH, RB_STEP_EXIT, RB_STEP_SEND
 } rb_step;
 typedef enum rb_transfer_kind {
     RB_X_NONE, RB_X_RETURN, RB_X_BREAK, RB_X_NEXT, RB_X_REDO,
@@ -86,16 +87,31 @@ typedef struct rb_entry {
 typedef struct rb_name_pair { rb_value key, value; } rb_name_pair;
 /* Set at creation, before either buffer exists. A Hash can have entries but
  * no buckets after a failed reserve, so NULL buckets cannot identify pairs. */
-enum { RB_TABLE_HASH=0, RB_TABLE_PAIRS=4u }; /* private table header flag */
+enum { RB_TABLE_HASH=0, RB_TABLE_PAIRS=4u, RB_TABLE_SHAPED=8u }; /* private table header flags */
+enum { RB_SHAPE_FIELDS=4, RB_SHAPE_LIMIT=64 };
+struct rb_shape {
+    rb_shape *parent;
+    rb_value name;
+    uint64_t references; /* Owners and child shapes; zero means reusable. */
+    uint32_t slot;
+};
 struct rb_table {
     rb_header h;
     union {
-        rb_entry *entries;    /* Hash: append-order entries with cached hashes. */
-        rb_name_pair *pairs;  /* Names: RB_UNDEF key and value mark a vacancy. */
+        struct {
+            union {
+                rb_entry *entries;    /* Hash: append-order entries with cached hashes. */
+                rb_name_pair *pairs;  /* Names: RB_UNDEF key and value mark a vacancy. */
+            };
+            uint32_t *buckets; /* Last entry of each ordered ring, or RB_NO_INDEX. */
+            uint32_t used, capacity, bucket_count, live;
+            uint64_t mutation;
+        };
+        struct {
+            rb_shape *shape;
+            rb_value shaped_values[RB_SHAPE_FIELDS];
+        };
     };
-    uint32_t *buckets; /* Last entry of each ordered ring, or RB_NO_INDEX. */
-    uint32_t used, capacity, bucket_count, live;
-    uint64_t mutation;
 };
 typedef struct rb_hash {
     rb_header h;
@@ -250,7 +266,7 @@ typedef struct rb_request {
 /* Weak, state-local dispatch observations. No entry is read or populated during
  * sweep; all entries are cleared before the first object can be freed. */
 #ifndef RB_CALL_CACHE_SIZE
-#define RB_CALL_CACHE_SIZE 32
+#define RB_CALL_CACHE_SIZE 64
 #endif
 _Static_assert(RB_CALL_CACHE_SIZE==0 || (RB_CALL_CACHE_SIZE & (RB_CALL_CACHE_SIZE-1))==0,
                "call cache capacity must be zero or a power of two");
@@ -260,10 +276,11 @@ typedef struct rb_call_cache {
     rb_class *klass;
     rb_value selector;
     rb_cref *cref;
-    rb_ancestor *super_origin;
+    union { rb_ancestor *super_origin; const rb_code *code; };
     rb_method *entry, *body;
     rb_ancestor *origin;
-    uint32_t call_flags, kind;
+    uint32_t call_flags;
+    union { uint32_t kind, pc; };
 } rb_call_cache;
 
 enum rb_fiber_status { RB_FIBER_NEW, RB_FIBER_RUNNING, RB_FIBER_SUSPENDED, RB_FIBER_DEAD };
@@ -322,7 +339,8 @@ enum rb_core_id {
     RB_CORE_RUNTIME_ERROR, RB_CORE_ENCODING_ERROR, RB_CORE_INDEX_ERROR, RB_CORE_FLOAT_DOMAIN_ERROR,
     RB_CORE_ZERO_DIVISION_ERROR, RB_CORE_KEY_ERROR, RB_CORE_FROZEN_ERROR, RB_CORE_SCRIPT_ERROR,
     RB_CORE_RANGE, RB_CORE_TOP_SELF, RB_CORE_OOM, RB_CORE_HASH_STORE,
-     RB_CORE_ENUM_DRIVER, RB_CORE_ENUM_SINK, RB_CORE_ENUM_RESUME, RB_CORE_HASH_PROBE, RB_CORE_HASH_MERGE, RB_CORE_MISSING_DRIVER,
+     RB_CORE_ENUM_DRIVER, RB_CORE_ENUM_SINK, RB_CORE_ENUM_RESUME, RB_CORE_HASH_PROBE, RB_CORE_HASH_MERGE, RB_CORE_HASH_PAIRS, RB_CORE_MISSING_DRIVER,
+     RB_CORE_COMPARE_CODE, RB_CORE_RANGE_SIZE_CODE,
       RB_CORE_CHECK_SPLAT, RB_CORE_COUNT
 };
 struct rb_state {
@@ -341,6 +359,7 @@ struct rb_state {
     size_t heap_limit, peak_bytes;
     uint64_t collections, instructions, stack_growths;
     struct rb_native_entry *natives;
+    rb_shape *shapes;
     uint32_t native_count, native_capacity;
 #if RB_CALL_CACHE_SIZE
     rb_call_cache call_cache[RB_CALL_CACHE_SIZE];
@@ -397,6 +416,7 @@ _Static_assert(sizeof(rb_handler) == 32 && offsetof(rb_handler, value_slot) == 2
 _Static_assert(sizeof(rb_hash) == 72 && offsetof(rb_hash, iterators) == 64 &&
                sizeof(rb_table) == 80 && sizeof(rb_entry) == 32, "Hash table layout");
 _Static_assert(sizeof(rb_name_pair)==16 && !((unsigned)RB_TABLE_PAIRS & (RB_GC_QUEUED|RB_OBJ_FROZEN)), "name pair storage");
+_Static_assert(!((unsigned)RB_TABLE_SHAPED & ((RB_GC_QUEUED|RB_OBJ_FROZEN)|(unsigned)RB_TABLE_PAIRS)), "ivar shape flag");
 _Static_assert(!((unsigned)RB_FIBER_REMEMBERED & (RB_GC_QUEUED|RB_OBJ_FROZEN)), "fiber remembered flag");
 _Static_assert(sizeof(rb_fiber) == 272 && offsetof(rb_fiber, handled_exception) == 104, "fiber exception layout");
 

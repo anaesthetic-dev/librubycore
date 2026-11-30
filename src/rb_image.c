@@ -140,6 +140,9 @@ static int image_verify(rb_code *c, rb_code **ancestors, unsigned depth) {
         case OP_MOVE: if (b>=c->register_count || d) return 0; break;
         case OP_SELF: case OP_FINISH: case OP_RETURN: case OP_EXCEPTION: case OP_HASH: if (b || d) return 0; break;
         case OP_CONSTANT: if (d || !image_constant(c,b,RB_T_NAME)) return 0; break;
+        case OP_IVAR_GET: case OP_IVAR_SET:
+            if (d>(uint32_t)(op==OP_IVAR_GET) || !image_constant(c,b,RB_T_NAME)) return 0;
+            break;
         case OP_ARRAY: case OP_TEXT_JOIN: if (b>c->register_count || d>c->register_count-b) return 0; break;
         case OP_RANGE: case OP_RANGE_COMPARE: if (b>=c->register_count || c->register_count-b<2 || d>(unsigned)(op==OP_RANGE)) return 0; break;
         case OP_CASE_NEXT: if (c->register_count-a<3 || b>=c->register_count || d) return 0; break;
@@ -174,7 +177,7 @@ static int image_verify(rb_code *c, rb_code **ancestors, unsigned depth) {
             if (b>depth || d>=ancestors[depth-b]->local_count) return 0;
             break;
         case OP_PROC:
-            if (d || !image_constant(c,b,RB_T_CODE) ||
+            if ((d & ~RB_PROC_LAMBDA) || !image_constant(c,b,RB_T_CODE) ||
                 (((rb_code *)rb_header_of(c->constants[b]))->flags & (C_PROC|C_METHOD|C_CLASS))!=C_PROC) return 0;
             break;
         case OP_DEF:
@@ -189,12 +192,15 @@ static int image_verify(rb_code *c, rb_code **ancestors, unsigned depth) {
                     !image_constant(c,site.selector,RB_T_NAME) || !image_constant(c,site.args,RB_T_CODE) ||
                     rb_code_flags((rb_code *)rb_header_of(c->constants[site.args]))!=C_CLASS) return 0;
             } else {
-                static const unsigned counts[]={0,0,1,2,2,2,2};
+                static const unsigned counts[]={0,0,1,2,2,2,2,2,0,1,2,2,1,0,2,0,2,1,0,1,1,1,1,3};
+                _Static_assert(sizeof(counts)/sizeof(*counts)==P_COUNT,"prelude primitive arities");
                 uint32_t extra=(site.flags & 2u)!=0;
                 if (site.selector>=P_COUNT || (site.flags & ~(2u|RB_CALL_LITERAL))!=UINT32_C(0x04000000) ||
                     site.args>c->register_count || site.argc>c->register_count-site.args || site.argc<extra ||
-                    (site.selector==P_SEND ? site.argc-extra<2 : site.argc!=counts[site.selector]) ||
-                    (extra && site.selector!=P_SEND)) return 0;
+                    (!extra && (site.flags & RB_CALL_LITERAL)) ||
+                    ((site.selector==P_REGISTER_COMPARE || site.selector==P_REGISTER_RANGE_SIZE) && kind!=C_CLASS) ||
+                    (site.selector==P_SEND ? site.argc-extra<2 : site.argc-extra!=counts[site.selector]) ||
+                    (site.selector!=P_SEND && extra!=(unsigned)(site.selector==P_HASH_PAIRS))) return 0;
             }
             break;
         default: return 0;

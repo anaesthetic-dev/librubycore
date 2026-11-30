@@ -364,6 +364,17 @@ static rb_status array_space(rb_state *s, rb_array *a, uint32_t needed) {
     a->items=items; a->capacity=cap; return RB_OK;
 }
 
+rb_status rb_array_append(rb_state *s, rb_array *a, rb_value value) {
+    rb_status status;
+    if (a->length==UINT32_MAX) return RB_LIMIT;
+    status=array_space(s,a,a->length+1);
+    if (status!=RB_OK) return status;
+    rb_gc_store(s,&a->h,&a->items[a->length],value);
+    ++a->length;
+    ++a->mutation;
+    return RB_OK;
+}
+
 /* Each probe starts with the live lookup chain. Only non-default reflection
  * and missing hooks are Ruby callbacks. Reload all slot/owner indices on return. */
 static rb_method *probe_body(rb_class *klass, rb_value selector) {
@@ -373,7 +384,7 @@ static rb_method *probe_body(rb_class *klass, rb_value selector) {
 /* Shared checked zero-argument call. The owning builtin retains the receiver,
  * callback result and saved exception across suspension and vector relocation.
  * RB_UNDEF means absent; nil from an actual method is a result. */
-static rb_step checked_send(rb_state *s, rb_index frame, rb_value receiver, const char *name) {
+rb_step rb_checked_send(rb_state *s, rb_index frame, rb_value receiver, const char *name) {
     rb_fiber *f=s->current; rb_frame *r=&f->frames[frame]; rb_cont *c=&f->continuations[r->continuation];
     uint32_t slot=r->base+r->argc; unsigned argc=2; rb_value sel,key; rb_method *m;
     rb_class *klass=rb_lookup_class(s,receiver); rb_status status=rb_class_prepare(s,klass);
@@ -439,7 +450,7 @@ static rb_step array_index(rb_state *s, rb_index frame, int writing) {
         if (c->cursor==3 && index==RB_NIL) goto type;
         if (c->cursor==3 && (rb_is_fixnum(index) || rb_type(index,RB_T_BIGINT) ||
             rb_is_flonum(index) || rb_type(index,RB_T_FLOAT))) goto numeric;
-        step=checked_send(s,frame,index,probes[c->cursor]);
+        step=rb_checked_send(s,frame,index,probes[c->cursor]);
         if (step!=RB_STEP_DISPATCH) return step;
         value=RB_UNDEF;
     }
@@ -603,7 +614,7 @@ rb_step rb_core_step(rb_state *s, rb_index frame, unsigned id) {
     if (id==B_CHECK_SPLAT) {
         if (c->stage==RB_INDEX_RESULT || c->stage==RB_INDEX_SPECULATIVE)
             return rb_builtin_return(s,other==RB_UNDEF ? RB_NIL : other);
-        return checked_send(s,frame,self,r->call_flags & RB_CALL_TO_HASH ? "to_hash" :
+        return rb_checked_send(s,frame,self,r->call_flags & RB_CALL_TO_HASH ? "to_hash" :
             r->call_flags & RB_CALL_TO_ARY ? "to_ary" : "to_a");
     }
     if (id==B_NIL_TO_A) {
@@ -629,6 +640,10 @@ rb_step rb_core_step(rb_state *s, rb_index frame, unsigned id) {
         rb_array *a = (rb_array *)rb_header_of(self);
         if (id == B_ARRAY_SIZE) return rb_builtin_return(s, rb_fixnum(a->length));
         if (id == B_ARRAY_EMPTY) return rb_builtin_return(s, boolean(!a->length));
+        if (id == B_ARRAY_APPEND) {
+            rb_status status=rb_array_append(s,a,other);
+            return status==RB_OK ? rb_builtin_return(s,self) : core_fail(s,status);
+        }
         if (id == B_ARRAY_POP) {
             if (!a->length) return rb_builtin_return(s, RB_NIL);
             other = a->items[--a->length]; ++a->mutation;

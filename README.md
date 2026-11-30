@@ -85,9 +85,10 @@ use native [GitHub Actions jobs](.github/workflows/ci.yml).
 
 | CMake setting | Default | Meaning |
 |---|---:|---|
-| `RB_CALL_CACHE_SIZE` | `32` | Weak, direct-mapped entries; zero or a power of two |
+| `RB_CALL_CACHE_SIZE` | `64` | Weak entries shared by bytecode send sites and general dispatch. Zero or a power of two |
 | `RB_FAST_FIXNUM` | `1` | Enable guarded small-integer operations; `0` uses general dispatch |
 | `RB_CODE_FORCE_WIDE` | `OFF` | Exercise the full-width extension path on every target instruction |
+| `RB_IVAR_SHAPES` | `ON` | Share small instance-variable layouts. `OFF` uses name-pair dictionaries |
 | `RB_BUILD_TESTS` | top-level only | Register native CTest coverage |
 | `RB_BUILD_TOOLS` | `OFF` | Build measurement and diagnostic executables |
 | `RB_ENABLE_ASAN` | `OFF` | Instrument the selected toolchain |
@@ -101,7 +102,7 @@ compiled at `-O2`/`/O2`, without a prelude and with private compiler intrinsics.
 
 ### Prelude and cross compilation
 
-Native CMake builds compile `prelude/enumerable.rb` and `prelude/range.rb` to a logical image in
+Native CMake builds compile the Ruby sources in `prelude/` listed in `CMakeLists.txt` to a logical image in
 the **binary tree**. Neither ordinary builds nor CTest update tracked files.
 `prelude-check` compares the generator output with `src/rb_prelude_data.c`;
 `prelude-test` also runs compiler/image allocation-failure recovery sweeps. `prelude-units`

@@ -1,5 +1,236 @@
 # Measurements and evidence boundaries
 
+## Phase 2 prelude review follow-up
+
+The audit follow-up preserves the observed MRI 3.4.1 packet and Range edge cases. Comparable's comparison body is rooted outside method lookup. `Range#each` uses the original `Range#size` code by a size flag, replacing a size Proc and captured cells for each Enumerator.
+
+| MinGW GCC 16.2.0/UCRT Windows x64 | Submitted for review | After review |
+|---|---:|---:|
+| Prelude image | 13,176 B | 13,389 B |
+| CLI unstripped | 290,243 B | 291,853 B |
+| CLI stripped | 237,568 B | 239,104 B |
+| `.text` | 189,776 B | 190,544 B |
+| `.rdata` | 32,072 B | 32,360 B |
+| Boot published allocator-inclusive | 114,800 B | 114,800 B |
+| Boot requested at publication | 85,628 B | 85,586 B |
+
+An embedding probe retained 2,000 results of `(1..3).each` over one shared receiver. It checked the retained count and the endpoint Enumerators' sizes, then forced two GCs. Requested heap above the respective boot baselines fell from 1,892,352 to 244,352 bytes, a reduction of 824 bytes per Enumerator.
+
+The shared corpus passed 105 groups on MRI 3.4.1 with Prism and `parse.y`. The 198-case Integer/Float Range size differential also passed on the reviewed CLI. The expanded native prelude harness covers 506 transient and persistent allocation denials. Its retained cases park Hash traversal with the mutation guard active, suspend Range iteration and size, and resume the affected blocks after GC and native relocation.
+
+The review A/B ran four balanced pairs with the same release toolchain, cache and checked workloads. All CPU ranges overlap.
+
+| Workload | Submitted CPU ms | After review CPU ms |
+|---|---:|---:|
+| Numeric | 1171.9 [1078.1–1250.0] | 1218.8 [1062.5–1265.6] |
+| Calls | 398.4 [359.4–437.5] | 429.7 [390.6–437.5] |
+| Records | 906.3 [843.8–921.9] | 882.8 [859.4–921.9] |
+| Wide loop | 46.9 [31.3–62.5] | 54.7 [46.9–62.5] |
+| Instance variables | 109.4 [93.8–125.0] | 109.4 [109.4–109.4] |
+
+## Phase 2 prelude qualification
+
+The Step 5 image submitted for review contains 13,176 bytes. Its Windows x64 release CLI is 237,568 bytes stripped. Isolated allocator-inclusive published boot uses 114,800 bytes, with 85,628 requested at publication and a requested startup peak of 95,353 bytes. The Core-Minimal ceilings are 320,000 and 128,000 bytes.
+
+The submitted image and the review follow-up passed `prelude-check` and `prelude-test` under GCC, MSVC and Clang ASan. GCC passed `test` (13/13), `test-general` (12/12) and `test-wide` (12/12). MSVC passed 13/13 and Clang ASan passed 12/12. The four target layouts, all 41 examples with the C11 bootstrap, and the embedding fixture passed. At submission, the shared corpus matched MRI 3.4.1 with both parsers across 98 groups, and the separate Integer/Float Range size differential matched 198 cases.
+
+The closing library A/B compares the Range checkpoint against the final image with `Hash#any?`, restored C `Hash#to_a` and the exclusive Float Range rounding correction. Each workload ran four balanced subprocess pairs with the same compiler, cache size, checksum and exit checks.
+
+| Workload | Range checkpoint CPU ms | Final CPU ms |
+|---|---:|---:|
+| Numeric | 1109.4 [1031.3–1250.0] | 1140.6 [984.4–1203.1] |
+| Calls | 429.7 [359.4–453.1] | 453.1 [406.3–453.1] |
+| Records | 828.1 [812.5–843.8] | 875.0 [859.4–906.3] |
+| Wide loop | 46.9 [46.9–62.5] | 46.9 [46.9–62.5] |
+| Instance variables | 101.6 [78.1–125.0] | 109.4 [93.8–125.0] |
+
+Records used 5.7% more median CPU in this window. The other CPU ranges overlap. The existing workloads reflect process and VM behavior with the prelude installed. The targeted Hash pair-materialization trial below records the cost of moving the conversion itself.
+
+The phase-level A/B uses the preserved Windows x64 release binary from the first Phase 2 checkpoint, `46db6d5`, and the final release. Four balanced pairs per workload checked the same exit status and checksum. This window includes the bytecode, executor, GC, lookup and prelude changes since that checkpoint.
+
+| Workload | `46db6d5` CPU ms | Final CPU ms |
+|---|---:|---:|
+| Numeric | 2367.2 [2296.9–2390.6] | 1117.2 [984.4–1187.5] |
+| Calls | 781.3 [750.0–812.5] | 406.3 [390.6–421.9] |
+| Records | 1046.9 [1015.6–1062.5] | 859.4 [734.4–921.9] |
+| Wide loop | 93.8 [78.1–109.4] | 46.9 [15.6–62.5] |
+
+Median CPU fell by 52.8% for numeric, 48.0% for calls, 17.9% for records and 50.0% for wide. See the separate [LuaJIT comparison](#interpreter-comparison) for the cross-interpreter ratio.
+
+## Phase 2 Range iteration and size
+
+This window adds Range iteration with raw Integer stepping and Ruby successor dispatch, deferred Enumerator size, `Range#to_a`, and `Integer#succ`/`next`. Both arms used the same experimental `Hash#to_a` described below. MinGW GCC 16.2.0/UCRT release builds ran four balanced checked pairs on the same Windows x64 host with 64 cache entries.
+
+| Workload | Control CPU ms | Candidate CPU ms |
+|---|---:|---:|
+| Numeric | 1031.3 [1000.0–1234.4] | 1187.5 [1125.0–1265.6] |
+| Calls | 460.9 [421.9–484.4] | 453.1 [421.9–468.8] |
+| Records | 898.4 [859.4–906.3] | 835.9 [796.9–875.0] |
+| Wide loop | 54.7 [46.9–62.5] | 62.5 [62.5–62.5] |
+| Instance variables | 117.2 [93.8–125.0] | 125.0 [109.4–140.6] |
+
+All CPU ranges overlap or touch. The prelude grew from 9,367 to 12,803 bytes, the stripped CLI from 232,448 to 236,032 bytes, and allocator-inclusive boot from 106,608 to 114,800 bytes.
+
+## Phase 2 Hash pair materialization trial
+
+An experimental Ruby `Hash#to_a` used the internal ordered C iterator to invoke a prelude block once per pair. Four balanced pairs each converted a Hash of 128 entries 1,500 times and checked the checksum `192000`. Whole-process wall time rose from **75.2 [72.5–78.6] ms** with C materialization to **199.2 [161.8–247.2] ms** with the prelude loop on the same Windows x64 host. The release CLI stayed at 232,448 bytes stripped, while allocator-inclusive boot went from 102,512 to 106,608 bytes. Keep pair materialization in C. The prelude uses that ordered iterator for the pattern and block forms of `Hash#any?`, where the method already invokes a callback for each tested entry.
+
+## Phase 2 Array and Enumerable mapping
+
+The control includes `Comparable` and `Integer#times`. The candidate installs `map` and `collect` for Enumerable and Array. MinGW GCC 16.2.0/UCRT release builds ran four balanced checked pairs on Windows x64 with 64 cache entries. These workloads check changes in the existing corpus after installing the methods at boot.
+
+| Workload | Control CPU ms | Candidate CPU ms |
+|---|---:|---:|
+| Numeric | 1203.1 [1156.3–1250.0] | 1101.6 [1062.5–1109.4] |
+| Calls | 414.1 [375.0–421.9] | 437.5 [375.0–453.1] |
+| Records | 875.0 [796.9–921.9] | 812.5 [750.0–906.3] |
+| Wide loop | 54.7 [31.3–62.5] | 54.7 [31.3–62.5] |
+| Instance variables | 101.6 [93.8–125.0] | 125.0 [109.4–140.6] |
+
+Numeric used 8.4% less median CPU in this window. The other CPU ranges overlap. The prelude grew from 8,134 to 9,085 bytes, the stripped CLI from 231,424 to 232,448 bytes, and published allocator-inclusive boot from 98,416 to 102,512 bytes. Requested boot allocation was 77,335 bytes. The GCC default suite passed and 84 prelude groups matched MRI 3.4.1 with Prism and `parse.y`.
+
+## Phase 2 Comparable and Integer iteration
+
+The control includes `Enumerable#each_with_object`. The candidate installs `Comparable` and `Integer#times`. MinGW GCC 16.2.0/UCRT release builds ran four balanced checked pairs on Windows x64 with the same 64-entry cache. Results for the existing workloads include changes in dispatch and boot state. The workloads do not isolate the cost of the new methods.
+
+| Workload | Control CPU ms | Candidate CPU ms |
+|---|---:|---:|
+| Numeric | 1148.4 [1093.8–1234.4] | 1132.8 [1078.1–1218.8] |
+| Calls | 437.5 [390.6–453.1] | 414.1 [406.3–437.5] |
+| Records | 804.7 [703.1–843.8] | 882.8 [859.4–937.5] |
+| Wide loop | 54.7 [46.9–62.5] | 39.1 [15.6–62.5] |
+| Instance variables | 101.6 [62.5–140.6] | 109.4 [109.4–125.0] |
+
+Records used 9.7% more median CPU in this window. The other CPU ranges overlap. The prelude grew from 3,770 to 8,134 bytes, the stripped CLI from 225,280 to 231,424 bytes, and published allocator-inclusive boot from 86,128 to 98,416 bytes. Requested boot allocation was 74,659 bytes. The GCC default suite passed and 79 prelude groups matched MRI 3.4.1 with Prism and `parse.y`.
+
+## Phase 2 receiver-sized Enumerators
+
+The control includes `grep` and `grep_v`. The candidate adds `Enumerable#each_with_object`, a checked receiver `size` for its Enumerator, and unknown size for Enumerators derived by supplying extra arguments to `each`. Both builds use the 64-entry cache and MinGW GCC 16.2.0/UCRT release optimization on the same Windows x64 host. Four balanced subprocess pairs per workload checked their checksums and exit status.
+
+| Workload | Control CPU ms | Candidate CPU ms |
+|---|---:|---:|
+| Numeric | 1156.3 [1078.1–1171.9] | 1109.4 [1078.1–1109.4] |
+| Calls | 421.9 [421.9–437.5] | 382.8 [375.0–437.5] |
+| Records | 828.1 [812.5–828.1] | 820.3 [812.5–843.8] |
+| Wide loop | 62.5 [46.9–78.1] | 46.9 [46.9–62.5] |
+| Instance variables | 109.4 [109.4–109.4] | 101.6 [93.8–109.4] |
+
+The CPU ranges overlap or touch in every comparison. A separate probe constructed 1,500 Enumerators over a 64-element Array, consumed each with a fresh accumulator and queried its size. Ruby Core and MRI 3.4.1 returned `291000`. Three instrumented candidate runs counted 2,562 to 4,000 lookup collisions on that probe.
+
+The prelude image grew from 3,482 to 3,770 bytes. Both stripped CLIs measured 225,280 bytes. Allocator-inclusive boot increased from 82,032 to 86,128 bytes and requested boot allocation from 64,525 to 65,549 bytes. Both published budgets remain within Core-Minimal.
+
+## Phase 2 prelude pattern filters
+
+The first step 5 candidate adds `Enumerable#grep` and `grep_v` with a C append shared by `Array#<<`. The control is the end of step 4 with 64 cache entries. MinGW GCC 16.2.0/UCRT release builds on the same Windows x64 host ran four balanced pairs per workload. Each run checked the full checksum and status. The methods increase the prelude image from 2,502 to 3,482 bytes.
+
+| Workload | Control CPU ms | Candidate CPU ms |
+|---|---:|---:|
+| Numeric | 1085.9 [1078.1–1156.3] | 1101.6 [1078.1–1187.5] |
+| Calls | 414.1 [390.6–437.5] | 421.9 [406.3–437.5] |
+| Records | 828.1 [812.5–843.8] | 843.8 [812.5–875.0] |
+| Wide loop | 54.7 [31.3–62.5] | 46.9 [46.9–62.5] |
+| Instance variables | 109.4 [93.8–109.4] | 109.4 [93.8–109.4] |
+
+CPU ranges overlap in all five workloads. A dedicated probe called each filter 1,500 times on a 160-element Array with a Ruby `===` method. Ruby Core and MRI 3.4.1 returned `243000`. The three instrumented candidate runs on that probe counted 2,863 to 5,036 collisions. Instrumented runs of the existing `numeric` and `calls` workloads also varied by process. The cache still uses the 64-entry configuration from step 4.
+
+The stripped CLI grew from 223,744 to 225,280 bytes. Published allocator-inclusive heap rose from 77,936 to 82,032 bytes, and requested boot allocation rose from 62,040 to 64,525 bytes. Both published budgets remain within Core-Minimal.
+
+## Phase 2 guarded sends and object shapes
+
+The first step 4 implementation is the candidate in this historical window. Its shaped tables allocated a separate inline tail. The review follow-up uses the existing table payload and keeps the dictionary allocation size after conversion.
+
+The dispatch comparisons start with the safepoint checkpoint at `e976665`. The first candidate keys `OP_SEND` cache entries by code and logical PC while sharing the existing 32-entry budget. The second candidate adds same-frame public Fixnum sends and guarded multiplication and modulo. The full candidate also includes instance-variable bytecode and storage.
+
+The shape comparison uses the same full candidate with `RB_IVAR_SHAPES=OFF` as its dictionary control. The checked workload retains 30,000 four-field records through construction and a separate read pass. Each `compare-cli.ps1` window runs four balanced fresh-process pairs on Windows x64 with an Intel Celeron G1840, MinGW GCC 16.2.0/UCRT and release optimization. Each run checks stdout, stderr and the process exit status.
+
+The isolated dispatch windows measured median CPU milliseconds, with each comparison using its own control samples.
+
+| Workload | Safepoints to site cache | Site cache to guards |
+|---|---:|---:|
+| Numeric | 1710.9 → 1750.0 | 1773.4 → 1289.1 |
+| Calls | 562.5 → 593.8 | 570.3 → 460.9 |
+| Records | 984.4 → 921.9 | 945.3 → 875.0 |
+| Wide loop | 125.0 → 62.5 | 93.8 → 62.5 |
+
+The site-cache window was mixed. The guard window reduced median CPU by 27.3% for numeric, 19.2% for calls and 7.4% for records. The short wide loop is sensitive to the 15.625 ms CPU timer granularity.
+
+The full candidate versus `e976665` measured milliseconds as median [min–max].
+
+| Workload (checksum) | Control wall | Candidate wall | Control CPU | Candidate CPU |
+|---|---:|---:|---:|---:|
+| Numeric (245382) | 3108.8 [2528.9–3625.3] | 1846.7 [1724.9–1976.4] | 1750.0 [1656.3–1812.5] | 1304.7 [1265.6–1359.4] |
+| Calls (269037) | 826.6 [731.8–926.4] | 762.7 [590.8–1041.0] | 593.8 [578.1–609.4] | 476.6 [453.1–515.6] |
+| Records (165370) | 1435.1 [1325.2–2132.6] | 1276.9 [1043.3–1942.3] | 960.9 [921.9–1078.1] | 882.8 [828.1–921.9] |
+| Wide loop (935003) | 136.6 [99.5–151.5] | 90.3 [72.9–123.5] | 93.8 [78.1–93.8] | 62.5 [46.9–62.5] |
+
+For the instance-variable workload (450314970), the dictionary and shape arms recorded 2,190,074 instructions and 12 collections each. The whole-state requested peak fell from **5,848,118 to 4,890,198 bytes** (16.4%). Median CPU went from 132.8 [93.8–156.3] to 109.4 [78.1–125.0] ms with overlapping ranges. Median wall went from 228.1 [157.7–301.0] to 150.2 [114.5–302.8] ms.
+
+The stripped CLI grew from **218,624 to 223,232 bytes**. The full candidate is 275,660 bytes unstripped with `.text` at 186,736 and `.rdata` at 21,128. Published boot used **77,936 bytes allocator-inclusive**, with 59,736 requested and 63,990 at startup requested peak. The shape registry is allocated on demand during instance-variable writes. Both published budgets are within the Core-Minimal ceilings of 320,000 and 128,000 bytes.
+
+The GC pressure observer reported 81 completed cycles, 65,676 polls and a maximum of 256 work units per step in both arms. Requested peak rose by eight bytes in this fixture. Whole-poll p99 was 2.4 µs in the control and 2.2 µs in the candidate. Lookup instrumentation still reported 72 bytes per entry and a 32-entry capacity.
+
+In a separate six-pair window, the first step 4 candidate and MRI 4.0.9 x64/UCRT without YJIT both returned `450314970` for `ivars.rb`. Whole-process median wall time was 117.85 ms for Ruby Core and 268.52 ms for MRI. Median compile and evaluation time after initialization was 97.25 ms and 13.55 ms respectively. These windows used the same source and separately sampled their own boundaries.
+
+The Windows working set with 30,000 rooted records was 10.60 MiB for Ruby Core and 19.91 MiB for MRI. From the published-process startup snapshot, the median per-process increase was 5.71 MiB and 3.15 MiB respectively. The corresponding private commitment increases were 5.89 MiB and 4.85 MiB. The working set includes shared pages. `ObjectSpace.memsize_of` reported 80 bytes per MRI record and 302,712 bytes for the array. These figures describe their respective measurement boundaries and aggregate workload costs.
+
+```powershell
+cmake --preset release -B build/ivar-dictionary -DRB_IVAR_SHAPES=OFF
+cmake --build build/ivar-dictionary
+cmake --build --preset release
+./benchmarks/compare-cli.ps1 -Baseline build/ivar-dictionary/ruby-core.exe -Candidate build/release/ruby-core.exe -Workload ivars
+```
+
+### Step 4 review follow-up
+
+The same 30,000-record probe measured whole-state requested peak bytes. A second run added a fifth field with value zero and read it into the checksum, exercising conversion on each shaped record. Every arm returned `450314970`.
+
+| Fields per record | First step 4 candidate | Revised shapes | Revised dictionaries |
+|---|---:|---:|---:|
+| Four | 4,890,198 | 3,930,166 | 5,848,118 |
+| Five | 8,730,281 | 7,770,313 | 7,768,265 |
+
+Four-field shapes save 32 bytes per table against the first candidate and cover the first record too. The five-field delta between the revised shapes and dictionary builds is the 2,048-byte registry. Both arms in each revised workload match on instruction and collection counts. The revised stripped executable is 223,744 bytes and allocator-inclusive published boot is 77,936 bytes.
+
+Four balanced pairs against the first step 4 candidate produced these median CPU milliseconds. The ranges overlap or touch in all five workloads.
+
+| Workload | First step 4 | Review follow-up |
+|---|---:|---:|
+| Numeric | 1242.2 | 1226.6 |
+| Calls | 445.3 | 437.5 |
+| Records | 867.2 | 890.6 |
+| Wide loop | 54.7 | 54.7 |
+| Instance variables | 109.4 | 109.4 |
+
+The revised lookup observer counted complete workload executions with results checked and counters reset after boot.
+
+| Workload | Hits | Misses | Collisions | Sweep bypasses |
+|---|---:|---:|---:|---:|
+| Numeric | 4,918,785 | 3,350,182 | 3,341,949 | 31,029 |
+| Calls | 1,656,189 | 658,874 | 655,488 | 12,935 |
+| Instance variables | 380,699 | 58,911 | 58,836 | 10,395 |
+
+Collisions are a subset of misses. These counts describe the shared 32-entry cache in the revised build. Measuring the effect of the site key or cache capacity requires a separate A/B.
+
+The revised build and the portable MRI 3.4.1 x64/UCRT release were also checked in six balanced pairs with YJIT disabled on MRI. For `ivars.rb`, median compile and evaluation time after initialization was 92.79 [90.17–98.15] ms for Ruby Core and 23.09 [22.84–24.60] ms for MRI. Whole-process wall medians were 116.23 [109.64–155.29] ms and 1545.77 [1530.91–1585.80] ms respectively in this window. The separately measured whole-process boundary includes initialization and teardown of each specific executable.
+
+### Call-cache capacity
+
+The step 4 follow-up held the source, compiler, optimization flags and prelude constant and built with 32, 64, 128 and 256 entries. On the same Windows x64 host, each workload ran in eight fresh processes per capacity. The four capacities occupied each position twice in a balanced order. All 160 runs returned the expected checksum. Median process CPU time in milliseconds is shown below.
+
+| Workload | 32 | 64 | 128 | 256 |
+|---|---:|---:|---:|---:|
+| Numeric | 1289.1 | 1109.4 | 1125.0 | 1062.5 |
+| Calls | 437.5 | 406.3 | 421.9 | 414.1 |
+| Records | 875.0 | 812.5 | 820.3 | 828.1 |
+| Wide loop | 46.9 | 46.9 | 54.7 | 62.5 |
+| Instance variables | 109.4 | 109.4 | 117.2 | 109.4 |
+
+The 64-entry build reduced median CPU by 13.9% for numeric and 7.1% each for calls and records. The corresponding wall medians went from 1519.2 to 1259.7 ms, 503.8 to 478.3 ms, and 919.3 to 863.4 ms. CPU ranges overlapped in those three comparisons. The short wide and instance-variable cases are sensitive to the 15.625 ms CPU timer resolution.
+
+In three separate instrumented runs per capacity, median collisions as a share of non-bypassed lookups were 37.10%, 19.27%, 9.64% and 1.21% for numeric, and 28.82%, 10.31%, 1.03% and less than 0.01% for calls. For instance variables, counts varied across processes. The 32-entry build had 2 to 58,835 collisions and the 64-entry build had 58,832 to 117,666, with equal CPU medians in the timing window.
+
+The default is 64. It adds 2,304 requested bytes over 32 entries and published allocator-inclusive boot stayed at 77,936 bytes. The 128- and 256-entry builds measured 86,128 and 94,320 bytes at that boundary and gave mixed median CPU results relative to 64. All four stripped binaries measured 223,744 bytes. To reproduce a capacity in a separate optimized build, configure `cmake --preset tools -B build/cache-64 -DRB_CALL_CACHE_SIZE=64`. Existing CMake build directories retain their cached setting until reconfigured.
+
 ## Phase 2 VM safepoints
 
 The control is the Step 3a remembered-register build, freshly rebuilt and matched to its previous release `.text` hash. Both arms used the `tools` preset with release optimization on Windows x64, Intel Celeron G1840, MinGW GCC 16.2.0/UCRT. The runtime source delta was the polling schedule in `src/rb_vm.c`. The generated prelude matched byte for byte. The observer saw every scheduled poll through the existing collector linkage.
@@ -171,7 +402,33 @@ CTest supplies the complete example argument list without shell globbing. On Win
 
 The [paired corpus](../benchmarks/lua_compare/README.md) contains authored numeric, calls and records programs. LuaJIT must use `-joff`; each Lua program additionally checks disabled JIT status. Define `R = median Ruby Core wall / median LuaJIT -joff wall` within a workload: a value of 2 means Ruby Core took twice as long. Pin executable versions, work counts, checksums, CPU architecture, compiler/profile and commit. Time the actual CLI, not a package-manager shim. Keep deterministic counters in separate runs.
 
-The last comparable historical Windows x64 window was the **lazy-environment** revision, not the final migrated tree. Three balanced rounds per workload/arm; times are milliseconds, including process creation, parse, execution, output and teardown. No new speed claim follows from Phase 0.
+The review follow-up and the submitted Phase 2 release both used MinGW GCC 16.2.0/UCRT and 64 cache entries on Windows x64, against LuaJIT 2.1.1788460057 with `-joff`. Each window ran four balanced pairs per workload and checked the default checksums. Wall time in milliseconds includes process creation, compilation, execution, output and teardown. The review follow-up measured the following.
+
+| Workload | Ruby Core median [range] | LuaJIT `-joff` median [range] | R |
+|---|---:|---:|---:|
+| Numeric | 1285.6 [1233.7–1309.4] | 89.8 [86.0–96.5] | 14.32 |
+| Calls | 554.2 [470.5–1296.9] | 59.5 [40.3–138.8] | 9.32 |
+| Records | 1004.7 [979.7–1106.2] | 51.5 [49.5–56.6] | 19.50 |
+
+The submitted release ran in a separate window.
+
+| Workload | Ruby Core median [range] | LuaJIT `-joff` median [range] | R |
+|---|---:|---:|---:|
+| Numeric | 1290.8 [1228.0–1355.9] | 95.5 [87.9–117.1] | 13.52 |
+| Calls | 480.7 [474.5–541.1] | 45.0 [41.7–110.9] | 10.69 |
+| Records | 1025.7 [955.6–1117.3] | 62.3 [49.5–91.8] | 16.45 |
+
+The final ratios remain above the `2–4` hypothesis on all three workloads. The [same-engine A/B](#phase-2-prelude-qualification) quantifies the accumulated CPU improvements over `46db6d5` without using the LuaJIT denominator.
+
+The Phase 2 step 4 candidate ran in a separate Windows x64 window against LuaJIT 2.1.1788460057 with `-joff`. Four balanced pairs per workload checked the default checksums. Wall time in milliseconds includes process creation, compile, execution, output and teardown.
+
+| Workload | Ruby Core median [range] | LuaJIT `-joff` median [range] | R |
+|---|---:|---:|---:|
+| Numeric | 1609.1 [1296.7–2790.7] | 87.1 [82.3–216.5] | 18.47 |
+| Calls | 504.7 [460.2–554.4] | 49.3 [43.0–123.5] | 10.24 |
+| Records | 1399.2 [1271.8–1475.4] | 68.4 [49.5–165.9] | 20.46 |
+
+The historical Windows x64 window below used the **lazy-environment** revision and three balanced rounds per workload and arm. The windows used different binaries and run conditions.
 
 | Workload (default checksum) | Ruby Core median [range] | LuaJIT 2.1 `-joff` median [range] | R |
 |---|---:|---:|---:|

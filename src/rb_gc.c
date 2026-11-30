@@ -108,6 +108,11 @@ static rb_value edge(rb_header *h, uint64_t *cursor, int *done) {
         }
         case RB_T_TABLE: {
             rb_table *t = (rb_table *)h;
+            if (t->h.flags & RB_TABLE_SHAPED) {
+                if (n / 2 < rb_shape_count(t))
+                    return n&1 ? t->shaped_values[n/2] : rb_shape_key(t->shape,(uint32_t)(n/2));
+                *done = 1; break;
+            }
             if (n / 2 < t->used) {
                 if (t->h.flags & RB_TABLE_PAIRS) {
                     rb_name_pair *pair=&t->pairs[n/2]; return (n&1) ? pair->value : pair->key;
@@ -251,9 +256,13 @@ void rb_object_free(rb_state *s, rb_header *h) {
     case RB_T_ARRAY: { rb_array *v = (rb_array *)h;
         FREE(v->items, (size_t)v->capacity * sizeof(rb_value)); break; }
     case RB_T_TABLE: { rb_table *v = (rb_table *)h;
-        if (h->flags & RB_TABLE_PAIRS) { FREE(v->pairs, (size_t)v->capacity * sizeof(*v->pairs)); }
-        else { FREE(v->entries, (size_t)v->capacity * sizeof(*v->entries)); }
-        FREE(v->buckets, (size_t)v->bucket_count * 4); break; }
+        if (h->flags & RB_TABLE_SHAPED) rb_shape_release(v->shape);
+        else if (h->flags & RB_TABLE_PAIRS) { FREE(v->pairs, (size_t)v->capacity * sizeof(*v->pairs)); }
+        else {
+            FREE(v->entries, (size_t)v->capacity * sizeof(*v->entries));
+            FREE(v->buckets, (size_t)v->bucket_count * sizeof(*v->buckets));
+        }
+        break; }
     case RB_T_CODE: { rb_code *v = (rb_code *)h;
         FREE(v->words, rb_code_bytes(v));
         FREE(v->constants, rb_code_storage(v,v->constant_count,8,C_SPARE_CONSTANTS));

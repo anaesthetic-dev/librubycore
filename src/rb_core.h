@@ -42,6 +42,9 @@ rb_step rb_enumerator_drive(rb_state *s, rb_index frame);
 void rb_enumerator_complete(rb_state *s, rb_fiber *producer, rb_value result, rb_status status);
 void rb_enumerator_resumed(rb_fiber *producer);
 enum { RB_ENUM_ARRAY_SIZE = 1u, RB_ENUM_HAVE = 2u, RB_ENUM_FEED = 4u, RB_ENUM_DONE = 8u,
-       RB_ENUM_HASH_SIZE = 16u, RB_ENUM_KEYWORDS = 32u,
-       RB_ENUM_SIZE_MASK = RB_ENUM_ARRAY_SIZE | RB_ENUM_HASH_SIZE | RB_ENUM_KEYWORDS };
+       RB_ENUM_HASH_SIZE = 16u, RB_ENUM_KEYWORDS = 32u, RB_ENUM_RECEIVER_SIZE = 64u,
+       RB_ENUM_FIXED_SIZE = 128u, RB_ENUM_RANGE_SIZE = 256u,
+       RB_ENUM_SIZE_MASK = RB_ENUM_ARRAY_SIZE | RB_ENUM_HASH_SIZE | RB_ENUM_KEYWORDS |
+                           RB_ENUM_RECEIVER_SIZE | RB_ENUM_FIXED_SIZE | RB_ENUM_RANGE_SIZE };
+rb_step rb_checked_send(rb_state *s, rb_index frame, rb_value receiver, const char *name);
 #endif

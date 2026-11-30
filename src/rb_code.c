@@ -101,6 +101,10 @@ rb_status rb_code_seal(rb_state *s, rb_code *c, enum rb_code_origin origin) {
                     pc<c->handlers[b].start_pc || pc>=c->handlers[b].entry_pc) goto invalid;
                 break;
             case OP_OUTER_REDO: if (a|b|d) goto invalid; break;
+            case OP_IVAR_GET: case OP_IVAR_SET:
+                if (a>=c->register_count || b>=c->constant_count || !rb_ivar_name(s,c->constants[b]) ||
+                    d>(uint32_t)(op==OP_IVAR_GET)) goto invalid;
+                break;
             case OP_CAUGHT:
                 if (b>=c->handler_count || !(c->handlers[b].kind&RB_H_RESCUE) || a>=c->register_count || d) goto invalid;
                 break;

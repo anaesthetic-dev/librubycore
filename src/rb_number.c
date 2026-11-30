@@ -15,6 +15,21 @@ static int unpack(rb_value v, magnitude *m) {
     }
     return 0;
 }
+static int compare_magnitude(const magnitude *a, const magnitude *b) {
+    uint32_t i;
+    if (a->n!=b->n) return a->n>b->n ? 1 : -1;
+    for (i=a->n;i-- >0;) if (a->p[i]!=b->p[i]) return a->p[i]>b->p[i] ? 1 : -1;
+    return 0;
+}
+rb_value rb_integer_order(rb_value left, rb_value right) {
+    magnitude a,b;
+    if (rb_is_fixnum(left) && rb_is_fixnum(right)) {
+        int64_t x=rb_fixnum_get(left),y=rb_fixnum_get(right);
+        return rb_fixnum((x>y)-(x<y));
+    }
+    if (!unpack(left,&a) || !unpack(right,&b)) return RB_NIL;
+    return rb_fixnum(a.sign!=b.sign ? (a.sign>b.sign ? 1 : -1) : a.sign*compare_magnitude(&a,&b));
+}
 rb_value rb_integer_literal(rb_state *s, uint64_t n, int negative) {
     rb_bigint *b;
     if (n <= (uint64_t)RB_FIX_MAX + (negative != 0))
@@ -56,8 +71,7 @@ rb_value rb_integer_add(rb_state *s, rb_value left, rb_value right, int subtract
         }
         r->limbs[n] = (uint32_t)carry; r->length = n + (carry != 0); sign = a.sign;
     } else {
-        if (a.n != b.n) cmp = a.n > b.n ? 1 : -1;
-        else for (i = n; i-- > 0;) if (a.p[i] != b.p[i]) { cmp = a.p[i] > b.p[i] ? 1 : -1; break; }
+        cmp=compare_magnitude(&a,&b);
         sign = cmp >= 0 ? a.sign : b.sign;
         for (i = 0; i < n; ++i) {
             uint64_t x = i < a.n ? a.p[i] : 0, y = i < b.n ? b.p[i] : 0, d;

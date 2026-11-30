@@ -316,9 +316,134 @@ static size_t om_first_raise(size_t deny, int transient) {
     OM(klass->h.klass->attached==rb_heap_value(klass) && klass->h.klass->superclass==klass->superclass->h.klass);
     om_close(&t,&scope); return calls;
 }
+static void om_ivars(void) {
+    om_tracker t={0}; rb_handle_scope scope; rb_state *s=om_open(&t,&scope);
+    rb_array *a; rb_header *first,*second;
+    om_true(&scope,
+        "class IvarBox; def set(x); @x=x; end; def get(); @x; end; def present(); defined?(@x); end; "
+        "def update(); @x ||= 4; @x += 3; end; def copy_block(); proc {@x}; end; end; "
+        "a=IvarBox.new; b=IvarBox.new; absent=a.present; v=a.get; a.set(nil); p=a.present; "
+        "a.update==7 && a.copy_block.call==7 && b.get==nil && absent==nil && v==nil && p=='instance-variable'",NULL);
+    om_true(&scope,
+        "class IvarError<RuntimeError; def set(x); @x=x; end; def get(); @x; end; end; "
+        "e=IvarError.new('a'); e.set(4); copy=e.exception('b'); copy.set(9); copy.get==9 && e.get==4",NULL);
+    om_true(&scope,
+        "class Integer; def ivar_write(); @x=1; end; end; "
+        "begin; 1.ivar_write; false; rescue FrozenError; true; end",NULL);
+    om_true(&scope,
+        "a=defined?([@query_ivar]); b=defined?({k: @query_ivar}); @query_ivar=nil; "
+        "a==nil && b==nil && defined?([@query_ivar])=='expression' && defined?({k: @query_ivar})=='expression'",NULL);
+    a=(rb_array *)rb_header_of(om_value(&scope,om_eval(&scope,
+        "a=IvarBox.new; b=IvarBox.new; a.set([1]); b.set([2]); [a,b]",NULL)));
+    first=rb_header_of(a->items[0]); second=rb_header_of(a->items[1]);
+#if RB_IVAR_SHAPES
+    OM((first->ivars->h.flags & RB_TABLE_SHAPED) && first->ivars->shape==second->ivars->shape);
+#else
+    OM((first->ivars->h.flags & RB_TABLE_PAIRS) && (second->ivars->h.flags & RB_TABLE_PAIRS));
+#endif
+    om_collect(s,&t);
+    OM(rb_type(rb_ivar_get(a->items[0],rb_intern(s,"@x",2)),RB_T_ARRAY));
+    om_close(&t,&scope);
+}
+
+#if RB_IVAR_SHAPES
+static void om_shape_limits(void) {
+    om_tracker t={0}; rb_handle_scope scope, live; rb_state *s=om_open(&t,&scope);
+    rb_value name=rb_intern(s,"@field",6), object;
+    rb_header *owner; unsigned i;
+    (void)om_root(&scope,name);
+    OM(rb_scope_open(s,&live)==RB_OK);
+    owner=rb_object_new(s,RB_T_OBJECT,sizeof(*owner),RB_CORE_OBJECT); OM(owner);
+    object=rb_heap_value(owner); (void)om_root(&live,object);
+    t.transient=1; t.deny=t.calls+2; /* New table succeeds, optional registry fails. */
+    OM(rb_ivar_set(s,object,name,RB_TRUE)==RB_OK && !s->shapes && s->pending_error==RB_NIL);
+    for (i=0;i<RB_SHAPE_LIMIT+2;++i) {
+        char key[32]; int length=snprintf(key,sizeof(key),"@shape%u",i);
+        rb_value sym=rb_intern(s,key,(size_t)length);
+        OM(length>0 && rb_is_symbol(sym));
+        owner=rb_object_new(s,RB_T_OBJECT,sizeof(*owner),RB_CORE_OBJECT); OM(owner);
+        object=rb_heap_value(owner); (void)om_root(&live,object);
+        if (i==1) {
+            t.deny=t.calls+1;
+            OM(rb_ivar_set(s,object,sym,RB_TRUE)==RB_OOM && !owner->ivars);
+            rb_root_store(s,&s->pending_error,RB_NIL);
+        }
+        OM(rb_ivar_set(s,object,sym,RB_TRUE)==RB_OK && s->pending_error==RB_NIL);
+        OM(((owner->ivars->h.flags & RB_TABLE_SHAPED)!=0u)==(i<RB_SHAPE_LIMIT));
+        OM(owner->ivars->h.bytes==sizeof(rb_table));
+    }
+    owner=rb_object_new(s,RB_T_OBJECT,sizeof(*owner),RB_CORE_OBJECT); OM(owner);
+    object=rb_heap_value(owner); (void)om_root(&live,object);
+    OM(rb_ivar_set(s,object,name,RB_TRUE)==RB_OK && (owner->ivars->h.flags & RB_TABLE_PAIRS));
+    OM(rb_scope_close(&live)==RB_OK); om_collect(s,&t);
+    for (i=0;i<RB_SHAPE_LIMIT;++i) OM(!s->shapes[i].references);
+
+    owner=rb_object_new(s,RB_T_OBJECT,sizeof(*owner),RB_CORE_OBJECT); OM(owner);
+    object=rb_heap_value(owner); (void)om_root(&scope,object);
+    OM(rb_ivar_set(s,object,name,RB_TRUE)==RB_OK);
+    for (i=1;i<RB_SHAPE_FIELDS;++i) {
+        char key[]="@a"; key[1]=(char)('a'+i);
+        OM(rb_ivar_set(s,object,rb_intern(s,key,2),rb_fixnum(i))==RB_OK);
+    }
+    {
+        rb_value extra=rb_intern(s,"@extra",6);
+        t.deny=t.calls+1;
+        OM(rb_ivar_set(s,object,extra,RB_TRUE)==RB_OOM);
+        OM((owner->ivars->h.flags & RB_TABLE_SHAPED) && rb_shape_count(owner->ivars)==RB_SHAPE_FIELDS);
+        OM(rb_ivar_get(object,name)==RB_TRUE && rb_ivar_get(object,extra)==RB_UNDEF);
+        OM(rb_ivar_set(s,object,extra,RB_TRUE)==RB_OK);
+        OM((owner->ivars->h.flags & RB_TABLE_PAIRS) && rb_ivar_get(object,extra)==RB_TRUE);
+        OM(owner->ivars->h.bytes==sizeof(rb_table));
+    }
+    om_collect(s,&t); OM(rb_ivar_get(object,name)==RB_TRUE);
+    om_close(&t,&scope);
+}
+
+static void om_shape_active_conversion(void) {
+    om_tracker t={0}; rb_handle_scope scope; rb_state *s=om_open(&t,&scope);
+    rb_header *owner,*later,*incoming,*h;
+    rb_table *table;
+    rb_value object, tail=RB_UNDEF, extra, later_value, incoming_value;
+    unsigned i,steps=0;
+    om_collect(s,&t);
+    owner=rb_object_new(s,RB_T_OBJECT,sizeof(*owner),RB_CORE_OBJECT); OM(owner);
+    object=rb_heap_value(owner); (void)om_root(&scope,object);
+    later=rb_object_new(s,RB_T_OBJECT,sizeof(*later),RB_CORE_OBJECT); OM(later);
+    incoming=rb_object_new(s,RB_T_OBJECT,sizeof(*incoming),RB_CORE_OBJECT); OM(incoming);
+    later_value=rb_heap_value(later); incoming_value=rb_heap_value(incoming);
+    extra=rb_intern(s,"@new_edge",9); OM(rb_is_symbol(extra));
+    for (i=0;i<RB_SHAPE_FIELDS;++i) {
+        char name[]="@a"; name[1]=(char)('a'+i);
+        tail=rb_intern(s,name,2); OM(rb_is_symbol(tail));
+        OM(rb_ivar_set(s,object,tail,i==RB_SHAPE_FIELDS-1 ? later_value : RB_TRUE)==RB_OK);
+    }
+    table=owner->ivars;
+    OM((table->h.flags & RB_TABLE_SHAPED) && rb_shape_count(table)==RB_SHAPE_FIELDS);
+    s->gc.debt=4096;
+    do { OM(++steps<100000); rb_gc_step(s,1); } while (s->gc.active!=&table->h || s->gc.scan_cursor!=4);
+    OM(later->epoch!=s->gc.epoch && incoming->epoch!=s->gc.epoch);
+    OM(s->symbols[rb_symbol_index(extra)].name->epoch!=s->gc.epoch);
+    OM(rb_ivar_set(s,object,extra,incoming_value)==RB_OK);
+    OM(owner->ivars==table && table->h.bytes==sizeof(*table) && (table->h.flags & RB_TABLE_PAIRS));
+    OM(s->gc.active==&table->h && s->gc.scan_cursor==4);
+    OM(incoming->epoch==s->gc.epoch && s->symbols[rb_symbol_index(extra)].name->epoch==s->gc.epoch);
+    om_collect(s,&t);
+    for (h=s->gc.objects;h && rb_heap_value(h)!=later_value;h=h->alloc_next) {}
+    OM(h && rb_ivar_get(object,tail)==later_value);
+    for (h=s->gc.objects;h && rb_heap_value(h)!=incoming_value;h=h->alloc_next) {}
+    OM(h && rb_ivar_get(object,extra)==incoming_value);
+    om_close(&t,&scope);
+}
+#endif
+
 void rb_test_object_model(void) {
     size_t i,n,compiler,total=0; unsigned mode;
     om_semantics(); om_callbacks(); om_suspension(); om_malformed(); om_deep_and_sweep(); compiler=om_compiler_fault(0,0);
+    om_ivars();
+#if RB_IVAR_SHAPES
+    om_shape_limits();
+    om_shape_active_conversion();
+#endif
     for (i=1;i<=compiler;++i) { (void)om_compiler_fault(i,0); (void)om_compiler_fault(i,1); }
     for (mode=0;mode<4;++mode) { n=om_fault(mode,0); total+=n; for (i=1;i<=n;++i) (void)om_fault(mode,i); }
     printf("Modules/singletons, include/prepend/super, stable origins, hooks/Binding recovery, and %zu compiler + %zu execution failures: passed\n",2*compiler,total);

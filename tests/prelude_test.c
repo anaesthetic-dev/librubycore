@@ -65,6 +65,12 @@ static void pf_semantics(void) {
         PF_CHECK(((rb_array *)rb_header_of(e->arguments))->length==1);
         v=pf_value(&scope,pf_eval(&scope,"[1].find",NULL)); e=(rb_enumerator *)rb_header_of(v);
         PF_CHECK(e->method==rb_intern(s,"find",4) && e->arguments==RB_NIL && e->size_proc==RB_NIL);
+        v=pf_value(&scope,pf_eval(&scope,"[1].each_with_object(nil)",NULL)); e=(rb_enumerator *)rb_header_of(v);
+        PF_CHECK(e->method==rb_intern(s,"each_with_object",16) && (e->flags & RB_ENUM_RECEIVER_SIZE));
+        PF_CHECK(rb_type(e->arguments,RB_T_ARRAY) && ((rb_array *)rb_header_of(e->arguments))->length==1);
+        PF_CHECK(((rb_array *)rb_header_of(e->arguments))->items[0]==RB_NIL);
+        v=pf_value(&scope,pf_eval(&scope,"(1..3).each",NULL)); e=(rb_enumerator *)rb_header_of(v);
+        PF_CHECK((e->flags & RB_ENUM_RANGE_SIZE) && e->size_proc==RB_NIL && e->arguments==RB_NIL);
         pf_true(&scope,"def __core_pack__(x); 42; end; __core_pack__(1)==42",NULL);
         pf_close(&t,&scope);
     }
@@ -91,6 +97,35 @@ static void pf_retained(void) {
     pf_true(&scope,"e.feed(false); e.next==42",&binding);
     pf_true(&scope,"e.feed(true); begin; e.next; false; rescue StopIteration=>x; x.result==42; end",&binding);
     pf_true(&scope,"def outer(); n=41; [1].find {pf_bridge(binding); return 42}; end; outer==42",NULL);
+    binding=pf_eval(&scope,"f=Fiber.new {[1,2].grep(Integer) {|n| Fiber.yield(n); n+40}}; binding",NULL);
+    pf_true(&scope,"f.resume==1",&binding); rb_collect(s); rb_collect(s);
+    pf_true(&scope,"f.resume==2",&binding); rb_collect(s); rb_collect(s);
+    pf_true(&scope,"f.resume==[41,42]",&binding);
+    binding=pf_eval(&scope,"class Sized; include(Enumerable); def size(); Fiber.yield(:size); 42; end; def each(); yield(40,2); end; end; memo=[]; e=Sized.new.each_with_object(memo); f=Fiber.new {e.size}; binding",NULL);
+    pf_true(&scope,"f.resume==:size && e.next==[[40,2],[]]",&binding); rb_collect(s); rb_collect(s);
+    pf_true(&scope,"f.resume==42 && e.rewind.next==[[40,2],[]]",&binding);
+    binding=pf_eval(&scope,"h={a:41}; f=Fiber.new {h.any? {|k,v| n=v; Fiber.yield(binding); n==42}}; binding",NULL);
+    park=pf_eval(&scope,"f.resume",&binding); rb_collect(s); rb_collect(s);
+    pf_true(&scope,"begin; h[:b]=42; false; rescue RuntimeError; true; end",&binding);
+    pf_true(&scope,"pf_bridge(binding)",&park);
+    pf_true(&scope,"f.resume==true && (h[:b]=42)==42",&binding);
+    binding=pf_eval(&scope,"e=(1..2).each; f=Fiber.new {e.each {|n| Fiber.yield(n)}}; binding",NULL);
+    pf_true(&scope,"f.resume==1 && e.size==2",&binding); rb_collect(s); rb_collect(s);
+    pf_true(&scope,"f.resume==2 && f.resume==(1..2)",&binding);
+    binding=pf_eval(&scope,"class RangeStart; def <=>(x); 0; end; def respond_to?(name); Fiber.yield(:size); true; end; end; e=(RangeStart.new..RangeStart.new).each; f=Fiber.new {e.size}; binding",NULL);
+    pf_true(&scope,"f.resume==:size",&binding); rb_collect(s); rb_collect(s);
+    pf_true(&scope,"f.resume==nil",&binding);
+    binding=pf_eval(&scope,"class Range; def each(); n=41; Fiber.yield(binding); yield(n); end; end; r=(1..3); f=Fiber.new {r.to_a}; binding",NULL);
+    park=pf_eval(&scope,"f.resume",&binding); rb_collect(s); rb_collect(s);
+    pf_true(&scope,"pf_bridge(binding)",&park);
+    pf_true(&scope,"f.resume==[42]",&binding);
+    binding=pf_eval(&scope,"class C; include(Comparable); def <=>(other); n=41; Fiber.yield(binding); n-other; end; end; f=Fiber.new {C.new==42}; binding",NULL);
+    park=pf_eval(&scope,"f.resume",&binding); rb_collect(s); rb_collect(s);
+    pf_true(&scope,"pf_bridge(binding)",&park);
+    pf_true(&scope,"f.resume==true",&binding);
+    binding=pf_eval(&scope,"f=Fiber.new {[41].map {|x| answer=0; 1.times {|i| Fiber.yield(i); answer=x+1}; answer}}; binding",NULL);
+    pf_true(&scope,"f.resume==0",&binding); rb_collect(s); rb_collect(s);
+    pf_true(&scope,"f.resume==[42]",&binding);
     /* Native reentry retains the same no-Fiber-switch boundary. */
     pf_close(&t,&scope);
     puts("prelude retained Binding/Fiber/Enumerator/native relocation and unwind: passed");
@@ -135,7 +170,16 @@ static void pf_failures(void) {
     static const char *const setups[]={
         "proc {[1,2,42].find {|x| x==42}}",
         "proc {e=[1,2].detect(->(){42}); e.next; e.feed(false); e.next; e.feed(false); begin; e.next; rescue StopIteration=>x; x.result; end}",
-        "def pf_parts((a,*r), k:); n=a; pf_bridge(binding); s=\"#{n}:#{r[0]}\"; case s; when '40:2' then n+k; end; end; proc {pf_parts [39,2], k: 2}"
+        "def pf_parts((a,*r), k:); n=a; pf_bridge(binding); s=\"#{n}:#{r[0]}\"; case s; when '40:2' then n+k; end; end; proc {pf_parts [39,2], k: 2}",
+        "proc {[1,2,3,4,41].grep(Integer) {|n| n+1}[4]}",
+        "proc {a=[]; e=[40,2].each_with_object(a); e.each {|n,m| m<<n}; a[0]+a[1]+e.size-2}",
+        "proc {result=@pf_hash.any? {|k,v| v==40}; if result; 42; else; 0; end}",
+        "proc {e=(1..4611686018427387904).each; e.size; e.next+(40..41).to_a[1]}",
+        "proc {e=(4611686018427387903..4611686018427387904).each; e.next; e.next; (1..).each.size; 42}",
+        "proc {e=[19,21].collect; a=e.each {|n| n+1}; a[0]+a[1]}",
+        "class PFMap; include(Enumerable); def each(); yield(40,2); end; end; proc {PFMap.new.collect.each {|a,b| a+b}[0]}",
+        "proc {e=4611686018427387904.times; e.size; result=41; 1.times {|n| result=result+n+1}; result}",
+        "class PFCompare; include(Comparable); def initialize(n); @n=n; end; def value(); @n; end; def <=>(other); [@n,other.value][0]-other.value; end; end; proc {PFCompare.new(42).clamp(PFCompare.new(1),PFCompare.new(100)).value}"
     };
     size_t total=0; unsigned which,transient;
     for (which=0;which<sizeof(setups)/sizeof(*setups);++which) {
@@ -144,7 +188,7 @@ static void pf_failures(void) {
             pf_tracker t={0}; rb_handle_scope scope; rb_state *s=pf_open(&t,&scope); rb_handle proc,out,retained; rb_status status;
              size_t before;
              if (which==2) PF_CHECK(rb_define_native(s,"pf_bridge",pf_bridge,NULL)==RB_OK);
-            retained=pf_eval(&scope,"n=40; p=proc {n}; f=Fiber.new {Fiber.yield(2); n+2}; f.resume; e=[42].each; e.peek; binding",NULL);
+            retained=pf_eval(&scope,"n=40; p=proc {n}; f=Fiber.new {Fiber.yield(2); n+2}; f.resume; e=[42].each; e.peek; @pf_hash={a:40,b:2}; binding",NULL);
             proc=pf_eval(&scope,setups[which],NULL); rb_collect(s); rb_collect(s);
             before=t.calls;
             if (i) { t.deny=before+i; t.transient=(int)transient; }
@@ -153,7 +197,7 @@ static void pf_failures(void) {
             PF_CHECK(status==RB_OK || status==RB_OOM); t.deny=0;
             if (status==RB_OK) PF_CHECK(pf_value(&scope,out)==rb_fixnum(42));
             rb_collect(s); rb_collect(s);
-            pf_true(&scope,"p.call==40 && f.resume==42 && e.next==42",&retained);
+            pf_true(&scope,"p.call==40 && f.resume==42 && e.next==42 && (@pf_hash[:after]=42)==42",&retained);
             pf_true(&scope,"[42].find {true}==42",NULL);
             pf_close(&t,&scope); if (i) ++total;
         }

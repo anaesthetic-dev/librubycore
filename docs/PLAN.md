@@ -44,7 +44,19 @@ Gate: Core-Minimal footprint, semantic equivalence, published heap and measured 
 
 **Remembered registers checkpoint.** Plain active register writes remember a Fiber during roots or mark when a potentially white referent needs a rescan. Remark drains the list and uses eager shading for new register writes. The [barrier comparison](BENCHMARKS.md#phase-2-remembered-fiber-registers) isolates this change at the same per-step polling cadence.
 
-**Safepoints checkpoint.** Dispatch polls at published frame boundaries, after allocating handlers and taken backedges, and on a 64-instruction countdown. Stress mode retains per-step polling. The [safepoint comparison](BENCHMARKS.md#phase-2-vm-safepoints) measures this cadence over the remembered-register control. Next, qualify guarded primitives and per-site weak caches.
+**Safepoints checkpoint.** Dispatch polls at published frame boundaries, after allocating handlers and taken backedges, and on a 64-instruction countdown. Stress mode retains per-step polling. The [safepoint comparison](BENCHMARKS.md#phase-2-vm-safepoints) measures this cadence over the remembered-register control.
+
+**Dispatch and object storage checkpoint.** Bytecode sends use a bounded weak cache keyed by call site. A public Fixnum guard can finish arithmetic and comparisons inside the interpreter loop. Instance variables use bounded shared shapes with a name-pair dictionary fallback. The [dispatch and shape comparisons](BENCHMARKS.md#phase-2-guarded-sends-and-object-shapes) measure these changes separately.
+
+**First library expansion.** `Enumerable#grep` and `grep_v` run in the prelude through the receiver's `each` and the pattern's `===`. They share packed block invocation and the same C append as `Array#<<`. `each_with_object` keeps its accumulator in the normal argument packet and its Enumerator checks the receiver's live `size`. The [filter measurements](BENCHMARKS.md#phase-2-prelude-pattern-filters) and [Enumerator measurements](BENCHMARKS.md#phase-2-receiver-sized-enumerators) record the footprint and check dispatch on the existing corpus.
+
+**Comparison and Integer iteration.** The prelude implements `Comparable` relations, `between?`, `clamp` and `Integer#times`. Shared cases check recursive equality, private comparison callbacks, Range bounds and sized Integer Enumerators against MRI 3.4.1. The [isolated comparison](BENCHMARKS.md#phase-2-comparable-and-integer-iteration) records the boot and workload costs.
+
+**Mapping.** `Enumerable#map` uses the receiver's `each`. `Array#map` reads live storage and honors changes in length during iteration. Their independent `collect` aliases retain the selector in their sized Enumerators. Shared cases check packet arity, redefinitions, block exits, `feed` and `rewind`. The [isolated comparison](BENCHMARKS.md#phase-2-array-and-enumerable-mapping) records footprint and timing ranges.
+
+**Hash and Range.** `Hash#any?` combines ordered C traversal with Ruby pattern dispatch, block invocation and early exit. `Range#each` preserves the raw Integer path and supports Ruby successors. Its Enumerator defers size calculation, and `Range#to_a` collects packets from the current `each`. `Integer#succ` and `next` share the C increment used by the Integer Range path.
+
+**Step 5 qualification.** The prelude passed the native matrix and the shared MRI 3.4.1 corpus. The [review follow-up](BENCHMARKS.md#phase-2-prelude-review-follow-up) records the additional compatibility checks and allocation reductions. Published footprint remains within Core-Minimal. The [phase-level comparison](BENCHMARKS.md#phase-2-prelude-qualification) shows lower CPU time on all four checked loads since `46db6d5`. The [LuaJIT ratio](BENCHMARKS.md#interpreter-comparison) remains above the `2–4` hypothesis.
 
 ## Phase 3 — Assembly executor
 

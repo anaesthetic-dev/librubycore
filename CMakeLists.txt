@@ -5,9 +5,11 @@ include(cmake/runtime.cmake)
 option(RB_BUILD_TESTS "Build the native CTest suite" ${PROJECT_IS_TOP_LEVEL})
 option(RB_BUILD_TOOLS "Build the measurement tools and probes" OFF)
 option(RB_ENABLE_ASAN "Instrument runtime and native executables" OFF)
-set(RB_CALL_CACHE_SIZE 32 CACHE STRING "Weak call-cache capacity (zero or power of two)")
+set(rb_default_call_cache_size 64)
+set(RB_CALL_CACHE_SIZE ${rb_default_call_cache_size} CACHE STRING "Weak call-cache capacity (zero or power of two)")
 set(RB_FAST_FIXNUM 1 CACHE STRING "Guarded Fixnum operations (0 or 1)")
 option(RB_CODE_FORCE_WIDE "Exercise the full WIDE instruction decoder on every target instruction" OFF)
+option(RB_IVAR_SHAPES "Use shared shapes for small instance-variable layouts" ON)
 set(RB_PRELUDE_TOOL "" CACHE FILEPATH "Existing host prelude generator")
 set(HOST_CC "$ENV{HOST_CC}" CACHE STRING "Optional separate native C compiler for the generator")
 if(NOT RB_FAST_FIXNUM MATCHES "^[01]$" OR
@@ -20,7 +22,9 @@ if(rb_cache_remainder)
 endif()
 
 set(rb_input "${PROJECT_SOURCE_DIR}/prelude/enumerable.rb")
-set(rb_extra "${PROJECT_SOURCE_DIR}/prelude/range.rb")
+set(rb_extra "${PROJECT_SOURCE_DIR}/prelude/array.rb" "${PROJECT_SOURCE_DIR}/prelude/comparable.rb"
+             "${PROJECT_SOURCE_DIR}/prelude/hash.rb" "${PROJECT_SOURCE_DIR}/prelude/integer.rb"
+             "${PROJECT_SOURCE_DIR}/prelude/range.rb")
 set(rb_snapshot "${PROJECT_SOURCE_DIR}/src/rb_prelude_data.c")
 set(rb_generated "${PROJECT_BINARY_DIR}/generated")
 if(RB_PRELUDE_TOOL)
@@ -65,7 +69,8 @@ endif()
 function(rb_target target)
   rb_flags(${target})
   target_compile_definitions(${target} PRIVATE RB_CALL_CACHE_SIZE=${RB_CALL_CACHE_SIZE}
-    RB_FAST_FIXNUM=${RB_FAST_FIXNUM} RB_CODE_FORCE_WIDE=$<BOOL:${RB_CODE_FORCE_WIDE}>)
+    RB_FAST_FIXNUM=${RB_FAST_FIXNUM} RB_CODE_FORCE_WIDE=$<BOOL:${RB_CODE_FORCE_WIDE}>
+    RB_IVAR_SHAPES=$<BOOL:${RB_IVAR_SHAPES}>)
 endfunction()
 if(CMAKE_C_COMPILER_ID STREQUAL "MSVC" OR CMAKE_C_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
   set(rb_cold /O1)
@@ -149,7 +154,7 @@ if(RB_BUILD_TESTS)
         add_test(NAME posix-measure-modes COMMAND "${CMAKE_COMMAND}" "-DMEASURE=$<TARGET_FILE:ruby-measure-control>"
           -P "${PROJECT_SOURCE_DIR}/cmake/check_posix_modes.cmake")
       endif()
-      if(WIN32 AND NOT RB_ENABLE_ASAN AND RB_CALL_CACHE_SIZE STREQUAL "32" AND NOT RB_CODE_FORCE_WIDE)
+      if(WIN32 AND NOT RB_ENABLE_ASAN AND RB_CALL_CACHE_SIZE STREQUAL "${rb_default_call_cache_size}" AND NOT RB_CODE_FORCE_WIDE)
         add_test(NAME boot-winheap COMMAND "${CMAKE_COMMAND}" "-DMEASURE=$<TARGET_FILE:ruby-measure-control>"
           -P "${PROJECT_SOURCE_DIR}/cmake/check_boot.cmake")
       endif()

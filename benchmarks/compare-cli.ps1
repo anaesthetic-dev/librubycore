@@ -1,9 +1,9 @@
 # Windows full-process comparison. Use two release binaries and the same sources.
 param([Parameter(Mandatory)][string]$Baseline,[Parameter(Mandatory)][string]$Candidate,
-      [ValidateSet('numeric','calls','records','wide')][string[]]$Workload=@('numeric','calls','records','wide'))
+      [ValidateSet('numeric','calls','records','wide','ivars')][string[]]$Workload=@('numeric','calls','records','wide'))
 $ErrorActionPreference='Stop'
 $arms=@((Resolve-Path $Baseline).Path,(Resolve-Path $Candidate).Path)
-$expected=@{numeric=245382;calls=269037;records=165370;wide=935003}
+$expected=@{numeric=245382;calls=269037;records=165370;wide=935003;ivars=450314970}
 function Sample([string]$exe,[string]$source,[int]$want) {
     $p=New-Object System.Diagnostics.Process
     $p.StartInfo.FileName=$exe
@@ -24,8 +24,12 @@ function Sample([string]$exe,[string]$source,[int]$want) {
     } finally {$p.Dispose()}
 }
 foreach ($name in $Workload) {
-    $dir=if ($name -eq 'wide') {'bytecode'} else {'lua_compare'}
-    $src=Join-Path $PSScriptRoot "$dir/$name.rb"
+    $path=switch ($name) {
+        'wide'  { 'bytecode/wide.rb' }
+        'ivars' { 'ivars.rb' }
+        default { "lua_compare/$name.rb" }
+    }
+    $src=Join-Path $PSScriptRoot $path
     $samples=@(foreach ($arm in 0,1,1,0,1,0,0,1) { # four checked pairs: AB, BA, BA, AB
         $s=Sample $arms[$arm] $src $expected[$name]; $s | Add-Member -NotePropertyName Arm -NotePropertyValue $arm -PassThru
     })

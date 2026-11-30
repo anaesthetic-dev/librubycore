@@ -137,6 +137,20 @@ static void bc_seal(void) {
     BC(rb_code_seal(s,c,RB_SEAL_ENUM_SINK)==RB_EXCEPTION); rb_root_store(s,&s->pending_error,RB_NIL);
     BC(rb_code_seal(s,c,RB_SEAL_ENUM_DRIVER)==RB_EXCEPTION); rb_root_store(s,&s->pending_error,RB_NIL);
     owner[0]=OP_ENUM_YIELD; BC(rb_code_seal(s,c,RB_SEAL_ENUM_SINK)==RB_OK);
+    c=bc_code(s,&scope,8,1,1); owner=c->words; owner[0]=OP_IVAR_GET; owner[4]=OP_FINISH;
+    {
+        static const char *const names[]={"plain","@","@0x","@@x","@x!"};
+        rb_value symbol;
+        for (i=0;i<sizeof(names)/sizeof(*names);++i) {
+            symbol=rb_intern(s,names[i],strlen(names[i])); BC(rb_is_symbol(symbol));
+            rb_gc_store(s,&c->h,&c->constants[0],symbol);
+            BC(rb_code_seal(s,c,RB_SEAL_SOURCE)==RB_EXCEPTION);
+            rb_root_store(s,&s->pending_error,RB_NIL);
+        }
+        symbol=rb_intern(s,"@_x0",4); BC(rb_is_symbol(symbol));
+        rb_gc_store(s,&c->h,&c->constants[0],symbol);
+        BC(rb_code_seal(s,c,RB_SEAL_SOURCE)==RB_OK);
+    }
     bc_close(s,&t,&scope);
 }
 static void rb_test_bytecode(void) {

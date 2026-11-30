@@ -8,24 +8,31 @@ void rb_call_cache_clear(rb_state *s) {
 #endif
     RB_CACHE_EVENT(s,RB_CACHE_CLEAR);
 }
-rb_method *rb_call_lookup(rb_state *s, rb_class *klass, const rb_request *q,
-                         rb_method **entry, rb_ancestor **origin) {
+static rb_method *call_lookup(rb_state *s, rb_class *klass, const rb_request *q,
+                              rb_method **entry, rb_ancestor **origin, const rb_frame *caller) {
     rb_method *body;
 #if RB_CALL_CACHE_SIZE
     rb_fiber *f=s->current;
     rb_cref *cref=f->frame_count ? f->frames[f->frame_count-1].cref : NULL;
     rb_ancestor *from=(q->call_flags & RB_CALL_SUPER) ? q->lookup_origin : NULL;
     rb_call_cache *cache=NULL;
+    uint32_t flags=q->call_flags, pc=0;
     /* Crefs are immutable lexical contexts (including their outer refinement
      * chain). Protected eligibility is deliberately not part of this result. */
     if (s->gc.phase!=RB_GC_SWEEP) {
-        uint64_t hash=q->selector ^ ((uint64_t)(uintptr_t)klass>>3) ^
-            ((uint64_t)(uintptr_t)cref>>3) ^ ((uint64_t)(uintptr_t)from>>3) ^ q->call_flags;
-        hash^=hash>>32; hash^=hash>>16;
-        cache=&s->call_cache[hash & (RB_CALL_CACHE_SIZE-1)];
+        if (caller) {
+            pc=caller->pc-4;
+            flags|=RB_CACHE_SITE;
+            cache=rb_call_site_slot(s,caller->code,pc);
+        } else {
+            uint64_t hash=q->selector ^ ((uint64_t)(uintptr_t)klass>>3) ^
+                ((uint64_t)(uintptr_t)cref>>3) ^ ((uint64_t)(uintptr_t)from>>3) ^ flags;
+            hash^=hash>>32; hash^=hash>>16;
+            cache=&s->call_cache[hash & (RB_CALL_CACHE_SIZE-1)];
+        }
         if (cache->epoch && cache->epoch==s->lookup_epoch && cache->klass==klass &&
-            cache->selector==q->selector && cache->call_flags==q->call_flags &&
-            cache->cref==cref && cache->super_origin==from) {
+            cache->selector==q->selector && cache->call_flags==flags && cache->cref==cref &&
+            (caller ? cache->code==caller->code && cache->pc==pc : cache->super_origin==from)) {
             RB_CACHE_EVENT(s,RB_CACHE_HIT);
             *entry=cache->entry; *origin=cache->origin; return cache->body;
         }
@@ -34,6 +41,7 @@ rb_method *rb_call_lookup(rb_state *s, rb_class *klass, const rb_request *q,
     } else RB_CACHE_EVENT(s,RB_CACHE_BYPASS);
 #else
     (void)s;
+    (void)caller;
     RB_CACHE_EVENT(s,RB_CACHE_BYPASS);
 #endif
     *origin=(q->call_flags & RB_CALL_SUPER) ? rb_ancestor_next(q->lookup_origin) : klass->lookup_head;
@@ -41,15 +49,29 @@ rb_method *rb_call_lookup(rb_state *s, rb_class *klass, const rb_request *q,
     body=rb_method_body(*entry,origin);
 #if RB_CALL_CACHE_SIZE
     if (cache) {
-        cache->klass=klass; cache->selector=q->selector; cache->call_flags=q->call_flags;
-        cache->cref=cref; cache->super_origin=from;
+        cache->klass=klass; cache->selector=q->selector; cache->call_flags=flags;
+        cache->cref=cref;
         cache->entry=*entry; cache->body=body; cache->origin=*origin;
-        cache->kind=body ? RB_LOOKUP_FOUND : !*origin ? RB_LOOKUP_ABSENT :
-            rb_table_get((*origin)->module->methods,q->selector)==RB_NIL ? RB_LOOKUP_UNDEF : RB_LOOKUP_UNRESOLVED;
+        if (caller) { cache->code=caller->code; cache->pc=pc; }
+        else {
+            cache->super_origin=from;
+            cache->kind=body ? RB_LOOKUP_FOUND : !*origin ? RB_LOOKUP_ABSENT :
+                rb_table_get((*origin)->module->methods,q->selector)==RB_NIL ? RB_LOOKUP_UNDEF : RB_LOOKUP_UNRESOLVED;
+        }
         cache->epoch=s->lookup_epoch;
     }
 #endif
     return body;
+}
+
+rb_method *rb_call_lookup(rb_state *s, rb_class *klass, const rb_request *q,
+                         rb_method **entry, rb_ancestor **origin) {
+    return call_lookup(s,klass,q,entry,origin,NULL);
+}
+
+rb_method *rb_call_lookup_site(rb_state *s, rb_class *klass, const rb_request *q,
+                              rb_method **entry, rb_ancestor **origin, const rb_frame *caller) {
+    return call_lookup(s,klass,q,entry,origin,caller);
 }
 
 rb_step rb_builtin_return(rb_state *s, rb_value value) {

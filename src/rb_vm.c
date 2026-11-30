@@ -322,23 +322,43 @@ static rb_value constant_lookup(rb_state *s, rb_cref *cref, rb_value name) {
 }
 
 #if RB_FAST_FIXNUM
+static int fixnum_primitive(unsigned id) {
+    return id==B_ADD || id==B_SUB || id==B_INTEGER_MUL || id==B_MOD || id==B_MODULO ||
+        (id>=B_INTEGER_EQUAL && id<=B_GREATER_EQUAL);
+}
+
+static rb_value fixnum_result(unsigned id, rb_value left, rb_value right) {
+    int64_t x=rb_fixnum_get(left), y=rb_fixnum_get(right), z;
+    if (id==B_ADD || id==B_SUB) {
+        z=id==B_ADD ? x+y : x-y; /* Signed 63-bit operands cannot overflow int64_t. */
+    } else if (id==B_INTEGER_MUL) {
+        uint64_t u=x<0 ? (uint64_t)-x : (uint64_t)x, v=y<0 ? (uint64_t)-y : (uint64_t)y;
+        int negative=(x<0)!=(y<0);
+        if (v && u>((uint64_t)RB_FIX_MAX+(unsigned)negative)/v) return RB_UNDEF;
+        z=negative ? -(int64_t)(u*v) : (int64_t)(u*v);
+    } else if (id==B_MOD || id==B_MODULO) {
+        if (!y) return RB_UNDEF;
+        z=x%y;
+        if (z && ((x<0)!=(y<0))) z+=y;
+    } else {
+        return (id==B_INTEGER_EQUAL ? x==y : id==B_LESS ? x<y :
+            id==B_LESS_EQUAL ? x<=y : id==B_GREATER ? x>y : x>=y) ? RB_TRUE : RB_FALSE;
+    }
+    return rb_fix_fits(z) ? rb_fixnum(z) : RB_UNDEF;
+}
+
 /* Resolution and visibility have already selected this immutable builtin body.
  * Only allocation/callback-free results can bypass the ordinary invocation.
  * Misses leave the evaluated request and every frame/transfer untouched. */
 static int immediate_call(rb_state *s, rb_method *m, const rb_request *q) {
-    rb_fiber *f=s->current; unsigned id=m->builtin_id; int64_t x,y,z; rb_value result;
-    if (m->code || !(id==B_ADD || id==B_SUB || (id>=B_INTEGER_EQUAL && id<=B_GREATER_EQUAL))) return 0;
+    rb_fiber *f=s->current; unsigned id=m->builtin_id; rb_value result;
+    if (m->code || !fixnum_primitive(id)) return 0;
     if (!f->frame_count || q->destination>=f->value_count || q->argc!=1 ||
         q->args_base>=f->value_count || q->block!=RB_NIL || rb_keyword_count(q->keywords) ||
         !rb_is_fixnum(q->receiver) || !rb_is_fixnum(f->values[q->args_base]) ||
         s->next_identity==UINT64_MAX) goto fallback;
-    x=rb_fixnum_get(q->receiver); y=rb_fixnum_get(f->values[q->args_base]);
-    if (id==B_ADD || id==B_SUB) {
-        z=id==B_ADD ? x+y : x-y; /* Signed 63-bit operands cannot overflow int64_t. */
-        if (!rb_fix_fits(z)) goto fallback;
-        result=rb_fixnum(z);
-    } else result=(id==B_INTEGER_EQUAL ? x==y : id==B_LESS ? x<y :
-        id==B_LESS_EQUAL ? x<=y : id==B_GREATER ? x>y : x>=y) ? RB_TRUE : RB_FALSE;
+    result=fixnum_result(id,q->receiver,f->values[q->args_base]);
+    if (result==RB_UNDEF) goto fallback;
     ++s->next_identity; /* Even an unmaterialized invocation consumes its serial. */
     f->values[q->destination]=result; rb_request_clear(s); /* Fixnum or boolean. */
     RB_CACHE_EVENT(s,RB_FAST_HIT); return 1;
@@ -347,7 +367,36 @@ fallback:
 }
 #endif
 
-rb_status rb_start_call(rb_state *s) {
+#if RB_FAST_FIXNUM && RB_CALL_CACHE_SIZE
+static rb_value guarded_send(rb_state *s, const rb_frame *r, rb_value selector,
+                             uint32_t flags, rb_value left, rb_value right,
+                             const rb_call_cache **resolved) {
+    const rb_call_cache *cache;
+    uint32_t pc=r->pc-4;
+    rb_value result;
+    if (!rb_is_fixnum(left) || !rb_is_fixnum(right) || s->gc.phase==RB_GC_SWEEP ||
+        s->next_identity==UINT64_MAX) return RB_UNDEF;
+    cache=rb_call_site_slot(s,r->code,pc);
+    if (cache->epoch!=s->lookup_epoch || cache->call_flags!=(flags|RB_CACHE_SITE) ||
+        cache->code!=r->code || cache->pc!=pc || cache->selector!=selector || cache->cref!=r->cref ||
+        cache->klass!=(rb_class *)rb_header_of(s->core[RB_CORE_INTEGER]) ||
+        !cache->body || cache->entry->visibility || cache->body->code ||
+        !fixnum_primitive(cache->body->builtin_id)) return RB_UNDEF;
+    result=fixnum_result(cache->body->builtin_id,left,right);
+    RB_CACHE_EVENT(s,RB_CACHE_HIT);
+    if (result!=RB_UNDEF) {
+        ++s->next_identity;
+        rb_request_clear(s);
+        RB_CACHE_EVENT(s,RB_FAST_HIT);
+    } else {
+        *resolved=cache;
+        RB_CACHE_EVENT(s,RB_FAST_MISS);
+    }
+    return result;
+}
+#endif
+
+static rb_status prepare_call(rb_state *s, int site, const rb_call_cache *resolved) {
     rb_fiber *f = s->current;
     rb_request q = f->request;
     rb_method *entry, *m;
@@ -355,7 +404,9 @@ rb_status rb_start_call(rb_state *s) {
     rb_status status;
     rb_frame *r;
     uint32_t i, count=q.argc, slots; int missing=0;
-    if (q.call_flags & RB_CALL_HASH_STORE) {
+    if (resolved) {
+        entry=resolved->entry; m=resolved->body; origin=resolved->origin;
+    } else if (q.call_flags & RB_CALL_HASH_STORE) {
         if (!rb_type(q.receiver, RB_T_HASH) || q.argc != 2)
             return rb_fail(s, RB_CORE_RUNTIME_ERROR, "invalid literal Hash insertion");
         entry = m = (rb_method *)rb_header_of(s->core[RB_CORE_HASH_STORE]);
@@ -374,12 +425,17 @@ rb_status rb_start_call(rb_state *s) {
         if (!rb_type(q.receiver,RB_T_HASH) || q.argc!=1)
             return rb_fail(s,RB_CORE_RUNTIME_ERROR,"invalid Hash merge");
         entry=m=(rb_method *)rb_header_of(s->core[RB_CORE_HASH_MERGE]);
+    } else if (q.call_flags & RB_CALL_HASH_PAIRS) {
+        if (!rb_type(q.receiver,RB_T_HASH) || q.argc || !rb_type(q.block,RB_T_PROC))
+            return rb_fail(s,RB_CORE_RUNTIME_ERROR,"invalid Hash pair traversal");
+        entry=m=(rb_method *)rb_header_of(s->core[RB_CORE_HASH_PAIRS]);
     } else {
         rb_class *klass=rb_lookup_class(s,q.receiver);
         status=rb_class_prepare(s,klass); if (status!=RB_OK) return status;
         if ((q.call_flags & RB_CALL_SUPER) && !q.lookup_origin)
             return rb_fail(s,RB_CORE_NO_METHOD_ERROR,"super called outside of method");
-        m=rb_call_lookup(s,klass,&q,&entry,&origin);
+        m=site ? rb_call_lookup_site(s,klass,&q,&entry,&origin,&f->frames[f->frame_count-1]) :
+            rb_call_lookup(s,klass,&q,&entry,&origin);
     }
     if (m && !(q.call_flags & 4u)) {
         if ((q.call_flags & RB_CALL_PUBLIC) && entry->visibility) missing=1;
@@ -394,7 +450,7 @@ rb_status rb_start_call(rb_state *s) {
         m=(rb_method *)rb_header_of(s->core[RB_CORE_MISSING_DRIVER]); origin=NULL; missing=1;
     }
 #if RB_FAST_FIXNUM
-    if (immediate_call(s,m,&q)) return RB_OK;
+    if (!resolved && immediate_call(s,m,&q)) return RB_OK;
 #endif
     if (m->code) {
         status = rb_push_code_keywords(s,m->code,q.receiver,q.argc,q.args_base,q.destination,q.keywords);
@@ -445,6 +501,12 @@ rb_status rb_start_call(rb_state *s) {
     }
     rb_request_clear(s);
     return RB_OK;
+}
+
+static rb_status start_call(rb_state *s, int site, const rb_call_cache *resolved) {
+    rb_status status=prepare_call(s,site,resolved);
+    if (status!=RB_OK) rb_request_clear(s);
+    return status;
 }
 
 static rb_step construct(rb_state *s, rb_index frame, rb_value self) {
@@ -566,7 +628,8 @@ rb_step rb_builtin_step(rb_state *s, rb_index frame) {
             copy = (rb_exception *)rb_object_new(s, RB_T_EXCEPTION, sizeof(*copy), RB_CORE_COUNT);
             if (!copy) return failed(s, RB_OOM);
             rb_gc_link(s, &copy->h, &e->h.klass->h); copy->h.klass = e->h.klass;
-            rb_gc_link(s, &copy->h, (rb_header *)e->h.ivars); copy->h.ivars = e->h.ivars;
+            status=rb_ivars_copy(s,&copy->h,e->h.ivars);
+            if (status!=RB_OK) return failed(s,status);
             rb_gc_store(s, &copy->h, &copy->message, f->values[base]);
             rb_gc_store(s, &copy->h, &copy->cause, e->cause);
             rb_gc_store(s, &copy->h, &copy->backtrace, e->backtrace);
@@ -837,6 +900,10 @@ body_scope:
     return RB_STEP_DISPATCH;
 }
 
+rb_status rb_start_call(rb_state *s) {
+    return start_call(s,0,NULL);
+}
+
 static rb_step vm_exec(rb_state *s, int single) {
     rb_fiber *f = s->current;
     rb_frame *r = &f->frames[f->frame_count-1];
@@ -977,6 +1044,18 @@ dispatch:
     }
     case OP_MOVE: value = f->values[base+b]; break;
     case OP_SELF: value = r->self; break;
+    case OP_IVAR_GET: case OP_IVAR_SET:
+        if (a>=r->nslot || b>=code->constant_count || !rb_is_symbol(code->constants[b]) || c>(uint32_t)(op==OP_IVAR_GET))
+            return vm_error(s,RB_CORE_RUNTIME_ERROR,"invalid instance variable instruction");
+        if (op==OP_IVAR_GET) {
+            value=rb_ivar_get(r->self,code->constants[b]);
+            value=c ? (value==RB_UNDEF ? RB_FALSE : RB_TRUE) : (value==RB_UNDEF ? RB_NIL : value);
+            break;
+        }
+        status=rb_ivar_set(s,r->self,code->constants[b],f->values[base+a]);
+        if (status!=RB_OK) return failed(s,status);
+        countdown=1;
+        goto next;
     case OP_PRIMITIVE: return rb_primitive_step(s,f->frame_count-1,a,b);
     case OP_ENUM_DRIVE: return rb_enumerator_drive(s,f->frame_count-1);
     case OP_ENUM_YIELD:
@@ -1023,6 +1102,7 @@ dispatch:
     }
     case OP_SEND: {
         rb_site site; uint32_t args,count,extra; rb_value block,keywords;
+        const rb_call_cache *resolved=NULL;
         if (a>=r->nslot || b>=r->nslot || c>code->metadata_bytes || sizeof(site)>code->metadata_bytes-c)
             return vm_error(s,RB_CORE_RUNTIME_ERROR,"invalid call metadata");
         memcpy(&site,code->metadata+c,sizeof(site)); extra=((site.flags & 2u)!=0)+((site.flags & RB_ARGS_KEYWORDS)!=0);
@@ -1030,6 +1110,12 @@ dispatch:
             ((site.flags & RB_ARGS_PACKED) && site.argc!=extra+1))
             return vm_error(s,RB_CORE_RUNTIME_ERROR,"invalid call argument window");
         args=base+site.args; count=site.argc-extra;
+#if RB_FAST_FIXNUM && RB_CALL_CACHE_SIZE
+        if (!single && site.argc==1 && !(site.flags & ~1u)) {
+            value=guarded_send(s,r,code->constants[site.selector],site.flags,f->values[base+b],f->values[args],&resolved);
+            if (value!=RB_UNDEF) { f->values[base+a]=value; goto next; }
+        }
+#endif
         block=site.flags & 2u ? f->values[args+site.argc-1] : RB_NIL;
         keywords=site.flags & RB_ARGS_KEYWORDS ? f->values[args+count] : RB_UNDEF;
         if (site.flags & RB_ARGS_PACKED) {
@@ -1043,7 +1129,13 @@ dispatch:
         f->request.argc = count;
         f->request.args_base = args; f->request.destination = base+a;
         f->request.call_flags = site.flags & ~(RB_ARGS_PACKED | RB_ARGS_KEYWORDS);
-        return RB_STEP_CALL;
+        if (resolved) {
+            /* A numeric miss still resolved a public builtin. Request stores
+             * do not poll or run Ruby, so this weak slot is still valid. */
+            status=start_call(s,1,resolved);
+            return status==RB_OK ? RB_STEP_DISPATCH : failed(s,status);
+        }
+        return single ? RB_STEP_CALL : RB_STEP_SEND;
     }
     case OP_YIELD: {
         rb_site site;
@@ -1343,8 +1435,8 @@ rb_status rb_run(rb_state *s, uint32_t boundary, rb_value *out) {
             clear_transfer(f);
             return status;
         }
-        if (step == RB_STEP_CALL) {
-            rb_status status = rb_start_call(s);
+        if (step == RB_STEP_CALL || step == RB_STEP_SEND) {
+            rb_status status = start_call(s,step==RB_STEP_SEND,NULL);
             step = status == RB_OK ? RB_STEP_DISPATCH : failed(s, status);
         }
         if (step == RB_STEP_TRANSFER) {
@@ -1443,7 +1535,8 @@ rb_status rb_run(rb_state *s, uint32_t boundary, rb_value *out) {
             /* Only an unclaimed, speculative method_missing call can translate
              * NoMethodError to absence. Real methods and claimed sends unwind. */
             if (t.kind==RB_X_RAISE && (r.flags & RB_F_BUILTIN) &&
-                (r.method->builtin_id==B_ARRAY_STORE || r.method->builtin_id==B_ARRAY_AT || r.method->builtin_id==B_CHECK_SPLAT) &&
+                (r.method->builtin_id==B_ARRAY_STORE || r.method->builtin_id==B_ARRAY_AT ||
+                 r.method->builtin_id==B_CHECK_SPLAT || r.method->builtin_id==B_ENUM_SIZE) &&
                 f->continuations[r.continuation].stage==RB_INDEX_SPECULATIVE &&
                 rb_class_has(rb_class_of(s,t.value),(rb_class *)rb_header_of(s->core[RB_CORE_NO_METHOD_ERROR]))) {
                 rb_root_store(s,&s->pending_error,f->values[r.base+r.argc+3]);

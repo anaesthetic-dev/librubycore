@@ -183,14 +183,30 @@ rb_step rb_enumerator_step(rb_state *s, rb_index frame, unsigned id) {
         rb_root_store(s,&f->values[slot+2],arguments);
         if (r->block==RB_NIL) {
             if (!argc) return rb_builtin_return(s,r->self);
-            value=rb_enumerator_new(s,e->receiver,e->method,arguments,e->size_proc,flags);
+            value=rb_enumerator_new(s,e->receiver,e->method,arguments,RB_NIL,0);
             return value==RB_UNDEF ? rb_builtin_fail(s,RB_OOM) : rb_builtin_return(s,value);
         }
         return enum_send(s,frame,e->receiver,e->method,r->block,arguments,1,flags);
     }
     if (id==B_ENUM_SIZE) {
         uint32_t count=enum_argc(e->arguments),i; rb_value keywords=RB_UNDEF;
+        if (e->flags & RB_ENUM_FIXED_SIZE) return rb_builtin_return(s,e->size_proc);
+        if (e->flags & RB_ENUM_RECEIVER_SIZE) {
+            if (c->stage!=RB_INDEX_RESULT && c->stage!=RB_INDEX_SPECULATIVE) {
+                rb_step step=rb_checked_send(s,frame,e->receiver,"size");
+                if (step!=RB_STEP_DISPATCH) return step;
+            }
+            value=f->values[slot];
+            return rb_builtin_return(s,value==RB_UNDEF ? RB_NIL : value);
+        }
         if (c->stage) return rb_builtin_return(s,f->values[slot]);
+        if (e->flags & RB_ENUM_RANGE_SIZE) {
+            rb_target home={0,0};
+            c->stage=1;
+            status=rb_push_code(s,(rb_code *)rb_header_of(s->core[RB_CORE_RANGE_SIZE_CODE]),NULL,NULL,
+                                e->receiver,home,0,0,slot);
+            return status==RB_OK ? RB_STEP_DISPATCH : enum_fail(s,status);
+        }
         if (!rb_type(e->size_proc,RB_T_PROC)) {
             if (e->flags & RB_ENUM_HASH_SIZE) {
                 rb_table *t=((rb_hash *)rb_header_of(e->receiver))->table;
