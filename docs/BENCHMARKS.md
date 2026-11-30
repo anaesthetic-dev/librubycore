@@ -16,6 +16,26 @@ In these five separate processes, 2,277,012 additional instructions retired in A
 
 **Footprint (decimal bytes):** the Assembly routine grew from 390 to 848 bytes. Its PE unwind record describes five saved registers, with 16-byte body alignment checked natively. CLI `.text` grew from 192,064 to 192,512; `.rdata` remained 32,424. Both Assembly CLIs still occupied 240,640 bytes stripped and 293,602 unstripped. Same-revision C was 239,104 stripped, 291,853 unstripped (`.text` 190,672; `.rdata` 32,424). The trial's Windows heap probe measured 114,800 bytes allocator-inclusive and 85,586 requested at publication.
 
+**Full processes:** native Windows x64, Celeron G1840, GCC 16.2.0/UCRT Release, same prelude and 64-entry call cache. Run `benchmarks/compare-cli.ps1 -Baseline $six -Candidate $add -Reference $currentC,$phase2C -Workload numeric,calls,records,wide,ivars`. The SHA-256 prefixes in command order were `bcd7b4bdd721` (six handlers at `e36793a`, `.text`/`.rdata` identical to `54c6210`), `61afafaffc80` (addition at `03f59c7`), `9657dde99ddf` (current C), and `185d8436950c` (Phase 2 C, `44d9ccf`). The script checked the result line, exit code and stderr on all 160 launches. Each arm occupied each position twice. Medians [min–max] below are milliseconds; timing runs did not include the observer or the heap probe.
+
+| Elapsed | Phase 2 C | Current C | Six handlers | With addition |
+|---|---:|---:|---:|---:|
+| Numeric | 2029.4 [1933.6–3546.7] | 2088.2 [1985.7–2865.9] | 2118.2 [1965.1–2652.8] | 2114.3 [1982.6–2484.4] |
+| Calls | 757.6 [645.8–864.4] | 670.1 [589.7–1295.9] | 836.5 [747.1–1053.9] | 791.2 [557.7–1171.5] |
+| Records | 1052.6 [954.1–1412.7] | 1133.2 [968.0–5006.7] | 1190.0 [987.7–2424.9] | 1175.4 [974.6–2335.9] |
+| Wide loop | 64.9 [59.0–81.8] | 63.2 [61.1–66.9] | 56.2 [54.0–58.0] | 57.5 [54.5–66.5] |
+| Instance variables | 128.5 [125.0–298.2] | 134.6 [122.4–215.7] | 133.0 [128.0–200.2] | 134.7 [131.5–168.3] |
+
+| Child CPU | Phase 2 C | Current C | Six handlers | With addition |
+|---|---:|---:|---:|---:|
+| Numeric | 1265.6 [1062.5–1359.4] | 1265.6 [1218.8–1390.6] | 1328.1 [1234.4–1453.1] | 1296.9 [1171.9–1406.3] |
+| Calls | 500.0 [421.9–640.6] | 507.8 [406.3–531.3] | 500.0 [406.3–546.9] | 492.2 [390.6–593.8] |
+| Records | 906.3 [828.1–937.5] | 906.3 [781.3–953.1] | 898.4 [859.4–937.5] | 914.1 [828.1–984.4] |
+| Wide loop | 46.9 [31.3–62.5] | 62.5 [46.9–62.5] | 46.9 [46.9–62.5] | 46.9 [31.3–62.5] |
+| Instance variables | 109.4 [78.1–156.3] | 125.0 [93.8–156.3] | 125.0 [93.8–125.0] | 125.0 [109.4–140.6] |
+
+**Repeat and decision:** the largest apparent benefit over six handlers was calls (5.4% lower elapsed median); numeric changed by only −0.2%. A second window used six balanced triples per workload, 36 more checked launches. Numeric elapsed medians [min–max] were 1655.5 [1562.1–2560.4] / 1535.8 [1458.0–2140.6] / 1637.0 [1243.1–2901.8] ms for six / addition / current C. Calls were 602.4 [592.3–791.8] / 679.6 [558.5–762.2] / 656.1 [558.4–733.2] ms: the candidate was now **12.8% slower** than six. Child CPU medians in the same order were 1164.1 / 1187.5 / 1187.5 ms for numeric and 453.1 / 468.8 / 445.3 ms for calls. The ranges overlap; the WIDE workload executed no additions. Keep the handler available for native qualification, off by default. The additional retired sends are reproducible as a mechanism, but these runs do not establish a general elapsed-time improvement over either C baseline.
+
 ## Windows x64: compact SEND handoffs
 
 On the six-handler trial, **1,929,894 of 7,474,995** productive numeric runs ended at `+` (25.82%). Five fresh processes agreed on every selector total, checksum `245382`, 48,329,871 VM steps and zero empty calls. The table separates the first process's warm C guard hits from sends that needed lookup. The range is the warm-hit count over all five processes; the fixed cache hashes the code address, so slot collisions vary between launches.

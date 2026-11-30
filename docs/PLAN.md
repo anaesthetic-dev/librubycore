@@ -76,6 +76,8 @@ Windows x64 first, including PE unwind metadata and local ABI tests; System V x8
 
 **Guarded addition checkpoint:** `RB_WIN64_ADD=ON` allows a resolved builtin addition to continue an existing slice. The [counted comparison](BENCHMARKS.md#windows-x64-warm-fixnum-addition) moved 2,277,012 sends into Assembly across five workloads. The native differential checks exact poll state, mutation, aliases, overflow, allocation failure and sweep; Windows also checks the linked slice's stack alignment and PE unwind data.
 
+**Admission decision:** retain the six-handler Windows trial by default and keep addition separately selectable. The calls elapsed median changed from 5.4% faster to 12.8% slower than the six handlers on repeat; C remains the shipping engine. Next qualify the System V x86-64 ABI on a native Linux x64 runner: target-checked offsets, stack alignment, callee-saved registers, ELF unwind through a reentrant callback, relocation and partial reserve failure against C. Port the bounded instruction slice after that ABI check passes.
+
 ## Phase 4 — full interpreter profile
 
 Implement a modular project-owned Regexp engine and compact encodings/Unicode with C-generated, versioned data. Expand prelude iteration, Range/Struct and Object/Kernel helpers; complete IO/File, Rational/Complex, Method, freezing, refinements and pattern matching. Track grammar/core language, standard library and any extension ABI claims separately. Threads/Ractors, tracing, weak references and finalizers require explicit compatibility and ownership decisions. Gate on the Full-Interpreter budgets and covered MRI behavior.
