@@ -38,6 +38,8 @@ The implementation and evidence boundaries are recorded in [architecture](ARCHIT
 
 Gate: Core-Minimal footprint, semantic equivalence, published heap and measured movement toward the C interpreter ratio. Measure the effect of each change independently; speculative speed targets do not justify combining failures.
 
+**Progress on item 1:** compiler output, decoded image units, the installation wrapper and Enumerator shims now share a control-flow check before packing. The frontend probe round-trips a candidate 32-bit encoding and reports [instruction density](BENCHMARKS.md#phase-2-bytecode-experiment). The production executor still uses uniform-width packing. The next decision needs actual compiler high-water and execution measurements with the candidate, including large-register code, before replacing that packer.
+
 ## Phase 3 — Assembly executor
 
 Windows x64 first, including PE unwind metadata and local ABI tests; System V x86-64 next; AArch64 Linux and Apple ARM64 last. Cross-assemble locally and execute on native CI. Generate shared offsets from definitions and verify with target `_Static_assert`, never host layouts. Keep slow paths in C. Differentially test backtraces, native boundaries, saved registers/alignment, frame relocation, exceptions and GC against the C engine. Compare balanced full runs with correct results before admitting an executor. Optional Termux qualification is supplemental.

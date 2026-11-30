@@ -1,5 +1,28 @@
 # Measurements and evidence boundaries
 
+## Phase 2 bytecode experiment
+
+First Phase 2 checkpoint, Windows x64, MinGW GCC 16.2.0/UCRT, `test` preset (minimum word width one). `ruby-measure-control frontend crt` first compiles using the production packer. After recording the compile peak, it encodes the reachable code objects in tool-owned memory and decodes every instruction back to its original opcode and three operands. The unit of comparison below is **bytes of instruction storage**, including all extension words; headers, constants, metadata, temporary buffers and allocator backing are separate.
+
+| Inputs | Logical instructions | Current packer | 32-bit candidate |
+|---|---:|---:|---:|
+| All 41 examples | 2,134 | 9,848 | 8,536 |
+| Seven Ruby benchmark programs (`long/`, `lua_compare/`) | 2,404 | 15,236 | 9,616 |
+| 47 shared Phase 1 grammar cases | 2,308 | 13,260 | 9,312 |
+| Loaded two-file prelude, including installation wrapper | 260 | 1,364 | 1,040 |
+| `symbols4096`, `locals300`, `branch512` together | 6,759 | 54,072 | 53,800 |
+
+The candidate stores one 32-bit slot per instruction. Branch and metadata operands count instructions and 16-byte records respectively. Large operands use a `WIDE` slot pointing into a tail after the last addressable instruction. The first trial spent two tail words on every wide 16-bit triple and grew the synthetic group to **76,972 bytes**. In 5,793 of those instructions only two 16-bit fields were needed. Carrying the opcode in the slot and the pair in one tail word brought the group down to **53,800**. None of the 41 examples needed extensions. Repeat with the following commands from the repository root (expand the globs into file arguments on shells that don't do this automatically):
+
+```sh
+build/test/ruby-measure-control frontend crt examples/*.rb
+build/test/ruby-measure-control frontend crt benchmarks/long/*.rb benchmarks/lua_compare/*.rb
+```
+
+With the production packer the highest requested compile peak among the examples was **65,156 bytes** (`hash_defaults.rb`); `symbols4096` reached **701,096**, and loading the prelude reached **66,968**. These are whole-state high-water marks, including the source where applicable. The candidate has not yet run inside that allocation interval or executed a timed workload.
+
+The production release CLI with the shared sealing checks measured **216,064 bytes stripped**, 267,657 unstripped (`.text` 180,560 / `.rdata` 20,904), using the Phase 1 strip procedure. The isolated published boot heap was **77,936 bytes** (60,036 requested), as in Phase 1.
+
 ## Phase 1 Windows x64 measurement
 
 MinGW GCC 16.2.0/UCRT, Ninja release preset, same flags and boundaries as the Phase 0 table. The two-file v2 prelude image is **2,502 bytes** and is included in the CLI.

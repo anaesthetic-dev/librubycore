@@ -268,7 +268,7 @@ static void lp_streams(rb_handle_scope *scope) {
     static const unsigned wrong_region[]={OP_LOOP_LEAVE,OP_LEAVE,OP_END_ENSURE,OP_RETRY,OP_RESCUE_BODY};
     rb_state *s=scope->state; rb_code *c; unsigned i; rb_handler *h,saved;
     for (i=0;i<CT_COUNT(pcs);++i) {
-        c=lp_stream(scope,pcs[i],slots[i]); CT_CHECK(rb_code_pack(s,c)==RB_OK);
+        c=lp_stream(scope,pcs[i],slots[i]); CT_CHECK(rb_code_seal(s,c,RB_SEAL_SOURCE)==RB_OK);
         CT_CHECK(rb_code_width(c)==(i==0 ? RB_CODE_MIN_WIDTH : i==1 ? 2u : 4u));
         lp_stream_run(scope,c,1,rb_fixnum(42)); rb_gc_store(s,&c->h,&c->constants[0],RB_FALSE);
         lp_stream_run(scope,c,1,RB_NIL);
@@ -277,7 +277,7 @@ static void lp_streams(rb_handle_scope *scope) {
         c=lp_stream(scope,pcs[i],slots[i]); c->words[pcs[i]+2]=1;
         c->words[pcs[i]+12]=OP_CONST; c->words[pcs[i]+13]=c->words[pcs[i]+25]=c->register_count++;
         c->words[pcs[i]+14]=c->words[pcs[i]+15]=0;
-        rb_gc_store(s,&c->h,&c->constants[0],RB_FALSE); CT_CHECK(rb_code_pack(s,c)==RB_OK);
+        rb_gc_store(s,&c->h,&c->constants[0],RB_FALSE); CT_CHECK(rb_code_seal(s,c,RB_SEAL_SOURCE)==RB_OK);
         lp_stream_run(scope,c,1,RB_FALSE);
     }
     c=lp_stream(scope,4,1); h=c->handlers; saved=*h;
@@ -304,6 +304,7 @@ static void lp_streams(rb_handle_scope *scope) {
         case 7: h->resume_pc=c->word_count; break;
         default: c->unwind_reserve=0; break;
         }
+        CT_CHECK(rb_code_seal(s,c,RB_SEAL_SOURCE)==RB_EXCEPTION); rb_root_store(s,&s->pending_error,RB_NIL);
         lp_stream_run(scope,c,0,RB_UNDEF); *h=saved; c->unwind_reserve=1;
     }
     lp_stream_run(scope,c,1,rb_fixnum(42));

@@ -26,6 +26,8 @@ All ten scripts passed on Windows x64 with both MRI 3.4.1 parsers during Phase 0
 
 Phase 1 adds [47 shared grammar cases](../tests/grammar_cases.inc). Each runs in a fresh stress-GC state in `core-test` and can be replayed in a fresh MRI process by [the optional driver](../spec/phase1_grammar.rb). Both must produce the Integer `42`. The cases check callback order, lazy writes, closure cells, Fiber suspension in interpolation/parameter conversion, and a named eval backtrace. These are additional observations, not additions to the historical counts above.
 
+Phase 2's first checks concern the private machine. `core-test` rejects misaligned, end-of-code and wrapping targets during sealing, including in skipped instructions; it also checks rejected loop/redo records, Enumerator shim modes, and recovery after a denied pack on a moving allocator. The existing live-frame corruption tests still exercise runtime rejection. `frontend-crt` round-trips the measurement-only encoding against the production instructions. These checks add no Ruby language or speed claim.
+
 To run the surviving observations and shared cases, set `RUBY_BIN` to MRI 3.4.1 (or use `ruby` on PATH):
 
 ```sh

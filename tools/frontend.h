@@ -24,9 +24,10 @@ static const char *const front_metric_names[]={
     "stored8_codes","stored16_codes","stored32_codes"
 };
 _Static_assert(sizeof(front_metric_names)/sizeof(*front_metric_names)==FI_COUNT,"inventory metric names");
+#include "front_encoding.h"
 typedef struct front_inventory {
     uint64_t n[FI_COUNT],ops[FRONT_OP_COUNT],pairs[FRONT_OP_COUNT][FRONT_OP_COUNT];
-    uint64_t registers[4],operands[4],branches[4],constants[9];
+    uint64_t registers[4],operands[4],branches[4],constants[9],forms[FE_FORMS],encoded_bytes;
     uint32_t max_registers,max_branch,max_words,max_constants;
 } front_inventory;
 typedef struct front_graph { rb_code **codes; size_t count,capacity; } front_graph;
@@ -66,6 +67,7 @@ static void front_code(front_inventory *v, rb_code *c) {
     if (c->word_count>v->max_words) v->max_words=c->word_count;
     if (c->constant_count>v->max_constants) v->max_constants=c->constant_count;
     CHECK(c->word_count && !(c->word_count%4));
+    v->encoded_bytes+=fe_inventory(c,v->forms);
     for (i=0;i<c->word_count;++i) if (rb_code_word(c,i)>maximum) maximum=rb_code_word(c,i);
     j=front_width(maximum); ++v->n[j==1 ? FI_WIDTH8_CODES : j==2 ? FI_WIDTH16_CODES : FI_WIDTH32_CODES];
     v->n[FI_WIDTH_BYTES]+=(uint64_t)c->word_count*j+1;
@@ -117,6 +119,9 @@ static void front_report_inventory(const char *group, const front_inventory *v) 
     for (i=0;i<FI_COUNT;++i) printf(" %s=%" PRIu64,front_metric_names[i],v->n[i]);
     printf(" max_registers=%u max_word_count=%u max_constants=%u max_branch_distance=%u\n",
         v->max_registers,v->max_words,v->max_constants,v->max_branch);
+    printf("encoding32 group=%s abc=%" PRIu64 " ad=%" PRIu64 " wide_pair=%" PRIu64 " wide16=%" PRIu64 " wide32=%" PRIu64
+        " bytes=%" PRIu64 " without_pair_bytes=%" PRIu64 " packed_bytes=%" PRIu64 "\n",group,v->forms[FE_ABC],v->forms[FE_AD],
+        v->forms[FE_PAIR],v->forms[FE_WIDE16],v->forms[FE_WIDE32],v->encoded_bytes,v->encoded_bytes+4*v->forms[FE_PAIR],v->n[FI_CODE_BYTES]);
     for (i=0;i<4;++i) printf("width group=%s bin=%u register_counts=%" PRIu64 " raw_operands=%" PRIu64 " branch_magnitudes=%" PRIu64 "\n",
         group,i,v->registers[i],v->operands[i],v->branches[i]);
     for (i=0;i<9;++i) printf("constants group=%s kind=%u count=%" PRIu64 "\n",group,i,v->constants[i]);
@@ -185,9 +190,14 @@ static void frontend_run(int private_heap, int argc, char **paths) {
 #include "../tests/prelude_cases.inc"
 #undef PF
     };
+    static const char *const grammar[]={
+#define GRAMMAR(s) s,
+#include "../tests/grammar_cases.inc"
+#undef GRAMMAR
+    };
     static const uint32_t boundaries[]={0,255,256,65535,65536,UINT32_MAX};
     front_inventory v={0}; char label[64]; unsigned i,j; char *source; size_t used,capacity=262144;
-    clock_init(); front_roundtrip(boundaries,2,1); front_roundtrip(boundaries,4,2); front_roundtrip(boundaries,6,4);
+    clock_init(); front_roundtrip(boundaries,2,1); front_roundtrip(boundaries,4,2); front_roundtrip(boundaries,6,4); fe_boundaries();
     printf("frontend_profile=%s allocator_context_bytes=%zu inventory_bytes=%zu clock_frequency=%.0f\n",
         private_heap ? "isolated_heap_moving_walk_each" : "crt_realloc_no_heap_walk",sizeof(tracker),sizeof(v),frequency);
     puts("frontend_boundary=rb_compile_text_or_image_load source_copy_excluded_from_time_included_in_payload tool_scratch_and_native_stack_excluded");
@@ -205,6 +215,11 @@ static void frontend_run(int private_heap, int argc, char **paths) {
         front_measure(&v,label,prelude[i],strlen(prelude[i]),private_heap,0,0,0);
     }
     front_report_inventory("shared_fixtures",&v); memset(&v,0,sizeof(v));
+    for (i=0;i<sizeof(grammar)/sizeof(*grammar);++i) {
+        CHECK(snprintf(label,sizeof(label),"grammar-%u",i+1)>0);
+        front_measure(&v,label,grammar[i],strlen(grammar[i]),private_heap,0,0,0);
+    }
+    front_report_inventory("phase1_grammar",&v); memset(&v,0,sizeof(v));
     for (j=0;j<(unsigned)argc;++j) {
         FILE *file=fopen(paths[j],"rb"); CHECK(file); source=malloc(RB_SOURCE_LIMIT+1u); CHECK(source);
         used=fread(source,1,RB_SOURCE_LIMIT+1u,file); CHECK(!ferror(file) && used<=RB_SOURCE_LIMIT); CHECK(!fclose(file));

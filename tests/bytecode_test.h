@@ -67,7 +67,7 @@ static void bc_execute(void) {
         bc_tracker t={0}; rb_handle_scope scope; rb_state *s=bc_open(&t,&scope); rb_target home={0,0};
         uint32_t slot=slots[n]; rb_code *c=bc_code(s,&scope,8,slot+1,slot+1);
         c->words[0]=OP_CONST; c->words[1]=c->words[2]=slot; c->words[4]=OP_FINISH; c->words[5]=slot;
-        BC(rb_code_pack(s,c)==RB_OK && rb_code_width(c)==bc_width(slot)); bc_collect(s,&t);
+        BC(rb_code_seal(s,c,RB_SEAL_SOURCE)==RB_OK && rb_code_width(c)==bc_width(slot)); bc_collect(s,&t);
         BC(rb_push_code(s,c,NULL,NULL,s->core[RB_CORE_TOP_SELF],home,0,0,RB_NO_INDEX)==RB_OK);
         bc_result(s); bc_close(s,&t,&scope);
     }
@@ -76,11 +76,12 @@ static void bc_branches(void) {
     static const uint32_t targets[]={252,256,65532,65536}; size_t n;
     for (n=0;n<sizeof(targets)/sizeof(*targets);++n) {
         bc_tracker t={0}; rb_handle_scope scope; rb_state *s=bc_open(&t,&scope); rb_target home={0,0};
-        uint32_t target=targets[n]; rb_code *c=bc_code(s,&scope,target+4,1,1); rb_frame *r;
+        uint32_t target=targets[n]; rb_code *c=bc_code(s,&scope,target+8,1,1); rb_frame *r;
         c->words[0]=OP_JUMP; c->words[2]=target;
         c->words[4]=OP_CONST; c->words[8]=OP_FINISH;
         c->words[target]=OP_JUMP; c->words[target+2]=4;
-        BC(rb_code_pack(s,c)==RB_OK && rb_code_width(c)==bc_width(target));
+        c->words[target+4]=OP_FINISH;
+        BC(rb_code_seal(s,c,RB_SEAL_SOURCE)==RB_OK && rb_code_width(c)==bc_width(target));
         BC(rb_push_code(s,c,NULL,NULL,s->core[RB_CORE_TOP_SELF],home,0,0,RB_NO_INDEX)==RB_OK);
         BC(rb_vm_step(s)==RB_STEP_DISPATCH); r=&s->current->frames[0]; BC(r->pc==target);
         bc_collect(s,&t); BC(rb_vm_step(s)==RB_STEP_DISPATCH && s->current->frames[0].pc==4);
@@ -98,8 +99,36 @@ static void bc_branches(void) {
         bc_close(s,&t,&scope);
     }
 }
+static void bc_seal(void) {
+    /* The bad instruction is skipped by the first jump. Static rejection must
+     * precede any pack or execution, and the same owner must be repairable. */
+    static const uint32_t bad[][4]={
+        {OP_BRANCH_FALSE,0,1,0},{OP_BRANCH_TRUE,0,16,0},{OP_JUMP,0,UINT32_MAX-3,0},
+        {OP_PATTERN,0,4,0},{OP_LOOP_CONTROL,0,4,RB_X_REDO},{OP_ENTER,0,0,0},
+        {OP_UNIT,0,0,0},{OP_ENUM_DRIVE,0,0,0},{OP_ENUM_YIELD,0,0,0},{OP_COUNT,0,0,0}
+    };
+    bc_tracker t={0}; rb_handle_scope scope; rb_state *s=bc_open(&t,&scope); rb_target home={0,0};
+    rb_code *c=bc_code(s,&scope,16,1,1); uint32_t *owner=c->words,i; rb_site m={16,1,0,RB_META_LINE};
+    owner[0]=OP_JUMP; owner[2]=8; owner[8]=OP_CONST; owner[12]=OP_FINISH;
+    for (i=0;i<sizeof(bad)/sizeof(*bad);++i) {
+        memcpy(owner+4,bad[i],sizeof(bad[i])); BC(rb_code_seal(s,c,RB_SEAL_SOURCE)==RB_EXCEPTION);
+        BC(c->words==owner && !memcmp(owner+4,bad[i],sizeof(bad[i]))); rb_root_store(s,&s->pending_error,RB_NIL);
+    }
+    memset(owner+4,0,sizeof(bad[0])); c->metadata=rb_mem(s,NULL,0,sizeof(m)); BC(c->metadata);
+    c->metadata_bytes=sizeof(m); memcpy(c->metadata,&m,sizeof(m)); BC(rb_code_seal(s,c,RB_SEAL_SOURCE)==RB_EXCEPTION);
+    rb_root_store(s,&s->pending_error,RB_NIL); m.selector=8; memcpy(c->metadata,&m,sizeof(m));
+    t.deny=1; BC(rb_code_seal(s,c,RB_SEAL_SOURCE)==RB_OOM && s->pending_error==s->core[RB_CORE_OOM]);
+    BC(c->words==owner && !c->linemap_offset); rb_root_store(s,&s->pending_error,RB_NIL); bc_collect(s,&t);
+    BC(rb_code_seal(s,c,RB_SEAL_SOURCE)==RB_OK && c->linemap_offset==1);
+    BC(rb_push_code(s,c,NULL,NULL,s->core[RB_CORE_TOP_SELF],home,0,0,RB_NO_INDEX)==RB_OK); bc_result(s);
+    c=bc_code(s,&scope,8,1,0); owner=c->words; c->flags=C_PROC|C_RAW_ARGS; owner[0]=OP_ENUM_DRIVE; owner[4]=OP_FINISH;
+    BC(rb_code_seal(s,c,RB_SEAL_ENUM_SINK)==RB_EXCEPTION); rb_root_store(s,&s->pending_error,RB_NIL);
+    BC(rb_code_seal(s,c,RB_SEAL_ENUM_DRIVER)==RB_EXCEPTION); rb_root_store(s,&s->pending_error,RB_NIL);
+    owner[0]=OP_ENUM_YIELD; BC(rb_code_seal(s,c,RB_SEAL_ENUM_SINK)==RB_OK);
+    bc_close(s,&t,&scope);
+}
 static void rb_test_bytecode(void) {
-    bc_storage(); bc_execute(); bc_branches();
+    bc_storage(); bc_execute(); bc_branches(); bc_seal();
     puts("Bytecode: 7 lossless width boundaries, pack denial/recovery, wide registers/constants, forward/backward PCs, GC and 16 invalid-PC recoveries passed");
 }
 #undef BC

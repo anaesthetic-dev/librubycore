@@ -226,7 +226,7 @@ static rb_status enum_code(rb_state *s, unsigned core, unsigned op, unsigned fla
     rb_root_store(s,&s->core[core],rb_heap_value(code));
     code->words=rb_mem(s,NULL,0,sizeof(words)); if (!code->words) return RB_OOM;
     memcpy(code->words,words,sizeof(words)); code->word_count=8; code->register_count=1; code->flags=C_PROC|flags;
-    return rb_code_pack(s,code);
+    return rb_code_seal(s,code,core==RB_CORE_ENUM_DRIVER ? RB_SEAL_ENUM_DRIVER : RB_SEAL_ENUM_SINK);
 }
 rb_status rb_enumerators_init(rb_state *s) {
     rb_value selector; rb_method *resume; rb_status status=rb_install_methods(s,RB_BOOT_ENUM);

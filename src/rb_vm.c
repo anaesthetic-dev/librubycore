@@ -182,26 +182,6 @@ static rb_handler *exception_region(rb_fiber *f, rb_frame *r, uint32_t id) {
     rb_handler *h=frame_region(f,r,id);
     return h && !(h->kind & ~(RB_H_ENSURE|RB_H_RESCUE)) ? h : NULL;
 }
-/* Derive the unique body entry from checked forward default skips. A caller
- * paused in its header has not entered the body, even at the last skip. */
-static uint32_t redo_body(rb_code *code) {
-    uint32_t pc=0,op,end,n=code->word_count;
-    if (!code->words || !n || (n&3u) || (code->flags & C_WORD_MASK)==C_WORD_MASK ||
-        (code->flags & (C_PROC|C_METHOD|C_CLASS|C_RAW_ARGS))!=C_PROC) return RB_NO_INDEX;
-    if (code->flags & C_DECOMPOSE) {
-        pc=rb_decompose_header(code); if (!pc) return RB_NO_INDEX;
-    } else if (code->flags & C_FOR) {
-        if (n<8 || rb_code_word(code,0)!=OP_SET) return RB_NO_INDEX;
-        pc=4;
-    }
-    if (rb_code_word(code,pc)==OP_AUTOSPLIT) {pc+=4; if (pc>=n) return RB_NO_INDEX;}
-    while ((op=rb_code_word(code,pc))==OP_DEFAULT || op==OP_KEY_DEFAULT || op==OP_PATTERN) {
-        end=rb_code_word(code,pc+2);
-        if ((code->flags & (C_FOR|C_DECOMPOSE)) || (end&3u) || end<=pc || end>=n) return RB_NO_INDEX;
-        pc=end;
-    }
-    return op==OP_CONST || op==OP_ENTER ? pc : RB_NO_INDEX;
-}
 static rb_step restart(rb_state *s, rb_frame *r, uint32_t pc) {
     rb_target home={s->current->identity,r->invocation};
     (void)transfer(s,RB_X_REDO,home,RB_NIL); s->current->transfer.origin_pc=pc;
@@ -212,7 +192,7 @@ static rb_step outer_redo(rb_state *s, uint32_t operands) {
     rb_frame *r=&f->frames[i]; rb_code *code=r->code;
     if (operands || !(code->h.flags & RB_CODE_REDO_CATCH)) goto invalid;
     if ((code->flags & (C_PROC|C_CLASS|C_METHOD|C_RAW_ARGS))!=C_CLASS) {
-        pc=redo_body(code); if (pc==RB_NO_INDEX || r->pc>pc) goto invalid;
+        pc=rb_code_redo_body(code); if (pc==RB_NO_INDEX || r->pc>pc) goto invalid;
     }
     for (id=r->handler;id!=RB_NO_INDEX;) {
         rb_handler *h=exception_region(f,r,id); if (!h) goto invalid;
@@ -232,7 +212,7 @@ static rb_step outer_redo(rb_state *s, uint32_t operands) {
             id=h->next;
         }
         if ((code->flags & (C_PROC|C_RAW_ARGS))!=C_PROC) continue;
-        pc=redo_body(code); if (pc==RB_NO_INDEX) goto invalid;
+        pc=rb_code_redo_body(code); if (pc==RB_NO_INDEX) goto invalid;
         if (pc<r->pc) return restart(s,r,pc);
     }
     return vm_error(s,RB_CORE_LOCAL_JUMP_ERROR,"unexpected redo");
@@ -248,7 +228,7 @@ static rb_step loop_step(rb_state *s, unsigned op, uint32_t a, uint32_t b, uint3
     rb_handler *h;
     rb_target home={f->identity,r->invocation}; rb_value value;
     if (op==OP_LOOP_CONTROL && action==RB_X_REDO) {
-        if (a || b>=r->pc || b!=redo_body(code)) goto invalid;
+        if (a || b>=r->pc || b!=rb_code_redo_body(code)) goto invalid;
         id=RB_NO_INDEX; value=RB_NIL; goto route;
     }
     h=frame_region(f,r,id);

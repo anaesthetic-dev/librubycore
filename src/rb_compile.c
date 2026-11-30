@@ -422,25 +422,6 @@ static rb_code *new_code(parser *p) {
     if (status != RB_OK) { p->status = status; return NULL; }
     return code;
 }
-/* Allocate/copy before publishing the width. On denial the full-width owner
- * remains intact; collection and all public handles continue to see it. */
-rb_status rb_code_pack(rb_state *s, rb_code *code) {
-    uint32_t i,maximum=0; unsigned width,j; unsigned char *packed; uint32_t *old; size_t old_bytes;
-    if (code->flags & C_WORD_MASK) return RB_OK;
-    if (!code->word_count) return RB_OK;
-    for (i=0;i<code->word_count;++i) maximum|=code->words[i];
-    width=maximum<=UINT8_MAX && RB_CODE_MIN_WIDTH==1 ? 1u : maximum<=UINT16_MAX ? 2u : 4u;
-    if (width==4) return RB_OK;
-    packed=rb_mem(s,NULL,0,(size_t)code->word_count*width);
-    if (!packed) return RB_OOM;
-    for (i=0;i<code->word_count;++i)
-        for (j=0;j<width;++j) packed[(size_t)i*width+j]=(unsigned char)(code->words[i]>>(j*8));
-    old=code->words; old_bytes=rb_code_bytes(code); code->words=(uint32_t *)(void *)packed;
-    code->flags&=~C_SPARE_WORDS;
-    code->flags|=width==1 ? C_WORD8 : C_WORD16;
-    rb_mem(s,old,old_bytes,0);
-    return RB_OK;
-}
 /* A partial seal remains a valid owner if a later shrink is denied. */
 static void *seal_buffer(compiler *c, void *data, size_t count, size_t stride, unsigned flag) {
     size_t capacity=rb_code_capacity(count); void *p;
@@ -502,7 +483,7 @@ static void finish(compiler *c,uint32_t body_pc) {
         }
     }
     b->register_count = b->local_count + c->temps;
-    c->p->status=rb_code_pack(c->p->s,b);
+    c->p->status=rb_code_seal(c->p->s,b,RB_SEAL_SOURCE);
     if (b->flags & C_SPARE_WORDS) b->words=seal_buffer(c,b->words,b->word_count,4,C_SPARE_WORDS);
     b->constants=seal_buffer(c,b->constants,b->constant_count,8,C_SPARE_CONSTANTS);
     b->local_names=seal_buffer(c,b->local_names,b->local_count,8,C_SPARE_LOCALS);
@@ -554,7 +535,7 @@ static rb_status header_shadows(compiler *c,rb_code *b,uint32_t depth) {
         }
         b->words[pc+3]=slot;
     }
-    if (repack && (status=rb_code_pack(c->p->s,b))!=RB_OK) return status;
+    if (repack && (status=rb_code_seal(c->p->s,b,RB_SEAL_SOURCE))!=RB_OK) return status;
     for (i=0;i<b->constant_count;++i) if (rb_type(b->constants[i],RB_T_CODE)) {
         rb_code *child=(rb_code *)rb_header_of(b->constants[i]);
         if ((child->flags & C_PROC) && (status=header_shadows(c,child,depth+1))!=RB_OK) return status;

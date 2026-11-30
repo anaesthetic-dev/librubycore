@@ -72,7 +72,7 @@ if(CMAKE_C_COMPILER_ID STREQUAL "MSVC" OR CMAKE_C_COMPILER_FRONTEND_VARIANT STRE
 else()
   set(rb_cold -Os)
 endif()
-set_source_files_properties(src/rb_compile.c src/rb_image.c PROPERTIES COMPILE_OPTIONS "${rb_cold}")
+set_source_files_properties(src/rb_compile.c src/rb_code.c src/rb_image.c PROPERTIES COMPILE_OPTIONS "${rb_cold}")
 add_library(rubycore STATIC ${rb_sources} "${rb_image}")
 if(TARGET rb_image_data)
   add_dependencies(rubycore rb_image_data)

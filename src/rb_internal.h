@@ -67,7 +67,11 @@ static inline void rb_code_fetch(const rb_code *c, uint32_t pc, uint32_t out[4])
         for (i=0;i<4;++i) out[i]=(uint32_t)p[i*2] | (uint32_t)p[i*2+1]<<8;
     } else memcpy(out,c->words+pc,4*sizeof(*out));
 }
+/* Raw representation operation; production code producers go through seal. */
 rb_status rb_code_pack(rb_state *s, rb_code *code);
+enum rb_code_origin { RB_SEAL_SOURCE, RB_SEAL_UNITS, RB_SEAL_ENUM_DRIVER, RB_SEAL_ENUM_SINK };
+rb_status rb_code_seal(rb_state *s, rb_code *code, enum rb_code_origin origin);
+uint32_t rb_code_redo_body(const rb_code *code);
 rb_status rb_frame_environment(rb_state *s, uint32_t frame);
 rb_status rb_method_environment(rb_state *s, uint32_t frame, rb_env **out);
 enum { OP_CONST, OP_MOVE, OP_GET, OP_SET, OP_CELL_GET, OP_CELL_SET,
