@@ -50,17 +50,6 @@ rb_status rb_frame_environment(rb_state *s, uint32_t frame);
 rb_status rb_method_environment(rb_state *s, uint32_t frame, rb_env **out);
 #include "rb_insn.h"
 enum { RB_PROBE_CALL, RB_PROBE_IMPLICIT, RB_PROBE_CONST, RB_PROBE_AT, RB_PROBE_YIELD, RB_PROBE_SUPER };
-enum { B_ADD = 1, B_SUB, B_CALL, B_BINDING, B_EVAL, B_EACH, B_RAISE, B_GC, B_NEW,
-       B_NEG, B_INITIALIZE, B_PUBLIC, B_PRIVATE, B_PROTECTED,
-       B_FIBER_NEW, B_FIBER_RESUME, B_FIBER_YIELD, B_FIBER_CURRENT, B_FIBER_ALIVE,
-       B_METHOD_ADDED, B_MODULE_MATCH, B_EXCEPTION_INIT, B_EXCEPTION_MESSAGE,
-         B_EXCEPTION_COPY, B_EXCEPTION_CAUSE, B_EXCEPTION_TRACE, B_EXCEPTION_TEXT, B_EXCEPTION_BUILD,
-        B_INCLUDE, B_PREPEND, B_APPEND_FEATURES, B_PREPEND_FEATURES, B_INCLUDED, B_PREPENDED,
-         B_ANCESTORS, B_MODULE_INCLUDE_P, B_CLASS_OF, B_SINGLETON_CLASS, B_SUPERCLASS, B_MODULE_NAME,
-           B_LAMBDA, B_PROC_FROM_BLOCK, B_PROC_LAMBDA_P, B_PROC_ARITY, B_PROC_PARAMETERS, B_PROC_TO_PROC,
-          B_ALIAS_METHOD, B_REMOVE_METHOD, B_UNDEF_METHOD, B_SEND, B_PUBLIC_SEND,
-          B_RESPOND_TO, B_RESPOND_MISSING, B_METHOD_MISSING, B_MISSING_DRIVER,
-       B_NATIVE = 256 };
 #define RB_META_CLASS UINT32_C(0x80000000)
 #define RB_META_YIELD UINT32_C(0x40000000)
 #define RB_META_SUPER UINT32_C(0x20000000)
@@ -92,9 +81,6 @@ enum { RB_ANCESTOR_OWN = 1u, RB_ANCESTOR_SPLIT = 2u, M_VISIBILITY = 1u };
 #define RB_CALL_SUPER 64u
 #define RB_SUPER_FORWARD 128u
 #define RB_FIBER_ENUMERATOR 1u
-/* BREAK/NEXT: {op,value_register,0,0}. YIELD: {op,destination,site_offset,0};
- * its rb_site carries args/argc, RB_META_YIELD, and an ignored selector. */
-typedef struct rb_site { uint32_t selector, args, argc, flags; } rb_site;
 /* Four-word metadata record, distinguished from rb_site by flags. */
 typedef struct rb_class_site { uint32_t name, body, superclass, flags; } rb_class_site;
 enum { RB_PARAM_PRE, RB_PARAM_OPTIONAL, RB_PARAM_REST, RB_PARAM_POST,
@@ -158,10 +144,9 @@ rb_method *rb_call_lookup(rb_state *s, rb_class *klass, const rb_request *reques
 rb_method *rb_call_lookup_site(rb_state *s, rb_class *klass, const rb_request *request,
                               rb_method **entry, rb_ancestor **origin, const rb_frame *caller);
 #if RB_CALL_CACHE_SIZE
-#define RB_CACHE_SITE UINT32_C(0x80000000)
 static inline rb_call_cache *rb_call_site_slot(rb_state *s, const rb_code *code, uint32_t pc) {
-    uint64_t hash = ((uint64_t)(uintptr_t)code >> 3) ^ ((uint64_t)pc >> 2);
-    hash ^= hash >> 11;
+    uint64_t hash = ((uint64_t)(uintptr_t)code >> RB_SITE_CODE_SHIFT) ^ ((uint64_t)pc >> RB_SITE_PC_SHIFT);
+    hash ^= hash >> RB_SITE_FOLD;
     return &s->call_cache[hash & (RB_CALL_CACHE_SIZE-1)];
 }
 #endif

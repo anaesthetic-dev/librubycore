@@ -164,6 +164,9 @@ typedef struct rb_handler {
 } rb_handler;
 /* C_ARGMAP records, indexed by code.argmap_offset; four target-sized words. */
 typedef struct rb_parameter { uint32_t local, kind, default_pc, flags; } rb_parameter; /* PC only for decomposing defaults */
+/* SEND: {op,destination,receiver,site_offset}. YIELD uses operand B for
+ * site_offset; its rb_site carries RB_META_YIELD and an ignored selector. */
+typedef struct rb_site { uint32_t selector, args, argc, flags; } rb_site;
 _Static_assert(sizeof(rb_parameter)==16 && offsetof(rb_parameter,flags)==12,"parameter metadata layout");
 struct rb_code {
     rb_header h;
@@ -272,6 +275,8 @@ typedef struct rb_request {
 _Static_assert(RB_CALL_CACHE_SIZE==0 || (RB_CALL_CACHE_SIZE & (RB_CALL_CACHE_SIZE-1))==0,
                "call cache capacity must be zero or a power of two");
 enum { RB_LOOKUP_FOUND=1, RB_LOOKUP_ABSENT, RB_LOOKUP_UNDEF, RB_LOOKUP_UNRESOLVED };
+enum { RB_SITE_CODE_SHIFT=3, RB_SITE_PC_SHIFT=2, RB_SITE_FOLD=11, RB_SITE_FLAG_BIT=31 };
+#define RB_CACHE_SITE (UINT32_C(1)<<RB_SITE_FLAG_BIT)
 typedef struct rb_call_cache {
     uint64_t epoch;
     rb_class *klass;

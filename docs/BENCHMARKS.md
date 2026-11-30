@@ -1,5 +1,21 @@
 # Measurements and evidence boundaries
 
+## Windows x64: warm Fixnum addition
+
+`RB_WIN64_ADD=ON` enables a guarded builtin-addition handler **only after** the six-handler trial has already entered Assembly. The counted process measures retired additions by the change in invocation serial inside the call-free slice. Cold or colliding sites, sweep, method mutation, other operators and results requiring allocation go back to the same C handler. Cache-disabled and fast-Fixnum-disabled builds do not assemble the handler.
+
+| Workload | Checksum | VM steps | Additions in Assembly | Assembly instructions | Calls into Assembly | Remaining compact `+` handoffs |
+|---|---:|---:|---:|---:|---:|---:|
+| Numeric | 245382 | 48,329,871 | 1,472,147 | 31,502,024 | 11,228,763 | 457,747 |
+| Calls | 269037 | 14,003,982 | 405,140 | 8,733,121 | 3,132,273 | 110,859 |
+| Records | 165370 | 12,397,978 | 221,002 | 5,211,984 | 1,941,008 | 69,997 |
+| Wide loop | 935003 | 2,000,025 | 0 | 7 | 3 | 0 |
+| Instance variables | 450314970 | 2,190,034 | 178,723 | 1,198,736 | 570,011 | 1,277 |
+
+In these five separate processes, 2,277,012 additional instructions retired in Assembly, all of them sends. VM steps and checksums matched the six-handler trial on every workload; there were zero empty entries. Numeric coverage rose from 62.14% to 65.18% and mean instructions per entry from 2.50 to 2.81. The 1,472,147 hits plus 457,747 remaining `+` handoffs account for the original 1,929,894. Their split is process-dependent (see [the guard inventory](#windows-x64-compact-send-handoffs)).
+
+**Footprint (decimal bytes):** the Assembly routine grew from 390 to 848 bytes. Its PE unwind record describes five saved registers, with 16-byte body alignment checked natively. CLI `.text` grew from 192,064 to 192,512; `.rdata` remained 32,424. Both Assembly CLIs still occupied 240,640 bytes stripped and 293,602 unstripped. Same-revision C was 239,104 stripped, 291,853 unstripped (`.text` 190,672; `.rdata` 32,424). The trial's Windows heap probe measured 114,800 bytes allocator-inclusive and 85,586 requested at publication.
+
 ## Windows x64: compact SEND handoffs
 
 On the six-handler trial, **1,929,894 of 7,474,995** productive numeric runs ended at `+` (25.82%). Five fresh processes agreed on every selector total, checksum `245382`, 48,329,871 VM steps and zero empty calls. The table separates the first process's warm C guard hits from sends that needed lookup. The range is the warm-hit count over all five processes; the fixed cache hashes the code address, so slot collisions vary between launches.

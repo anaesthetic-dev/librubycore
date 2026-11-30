@@ -10,6 +10,7 @@
 #define CHECK(x) do { if (!(x)) { fprintf(stderr,"win64-abi:%d: %s\n",__LINE__,#x); exit(1); } } while (0)
 extern rb_value rb_win64_checked_call(rb_state *,uint32_t,uintptr_t *);
 extern const unsigned char rb_win64_after_visit[],rb_win64_after_bridge[];
+extern const unsigned char rb_win64_slice[];
 
 typedef struct probe {
     rb_handle_scope *active;
@@ -32,6 +33,32 @@ static void unwind_one(CONTEXT *c) {
     PRUNTIME_FUNCTION fn=RtlLookupFunctionEntry(c->Rip,&image,NULL);
     CHECK(fn);
     RtlVirtualUnwind(UNW_FLAG_NHANDLER,image,c->Rip,fn,c,&data,&frame,NULL);
+}
+
+/* The actual slice never calls out. Build its stack from the linked push-only
+ * prologue, independently of the PE unwind codes, then let Windows restore
+ * the caller. Entry RSP is 8 mod 16; body RSP must be 0 mod 16. */
+static void slice_unwind(void) {
+    DWORD64 image,stack[24],cookie=UINT64_C(0x51ce000000000000),ret=UINT64_C(0x12345678);
+    DWORD64 *caller=(DWORD64 *)((uintptr_t)(stack+20)&~(uintptr_t)15),*sp=caller;
+    const unsigned char *ip=rb_win64_slice,*end,*unwind; unsigned saved=0;
+    CONTEXT c={0}; PRUNTIME_FUNCTION fn=RtlLookupFunctionEntry((DWORD64)(uintptr_t)ip,&image,NULL);
+    CHECK(fn && image+fn->BeginAddress==(uintptr_t)ip);
+    unwind=(const unsigned char *)(uintptr_t)(image+fn->UnwindData); end=ip+unwind[1]; /* SizeOfProlog */
+    CHECK(end>ip && (uintptr_t)end<image+fn->EndAddress); *--sp=ret;
+    while (ip<end) {
+        unsigned reg=0;
+        if (*ip==0x41) {reg=8; ++ip;} /* REX.B followed by PUSH r64 */
+        CHECK(ip<end && *ip>=0x50 && *ip<=0x57); reg+=*ip++-0x50;
+        CHECK(((UINT32_C(0xf0e8)>>reg)&1u) && !(saved&(1u<<reg)));
+        saved|=1u<<reg; *--sp=cookie+reg;
+    }
+    CHECK(!((uintptr_t)sp&15u)); c.Rip=(DWORD64)(uintptr_t)end; c.Rsp=(DWORD64)(uintptr_t)sp;
+    unwind_one(&c); CHECK(c.Rsp==(uintptr_t)caller && c.Rip==ret);
+#define SAVED(field,n) CHECK(c.field==((saved&(1u<<(n))) ? cookie+(n) : 0))
+    SAVED(Rbx,3); SAVED(Rbp,5); SAVED(Rsi,6); SAVED(Rdi,7);
+    SAVED(R12,12); SAVED(R13,13); SAVED(R14,14); SAVED(R15,15);
+#undef SAVED
 }
 
 /* Invoked both by the Assembly bridge and by the C reference in a separate
@@ -83,6 +110,7 @@ static rb_status native_probe(rb_handle_scope *scope,rb_handle self,uint32_t arg
 int main(void) {
     static const char source[]="def abi_frame(anchor); abi_probe()+anchor-40; end; abi_frame(17)";
     unsigned arm;
+    slice_unwind();
     for (arm=0;arm<2;++arm) {
         probe p={0}; rb_config config={moving,&p,16u*1024u*1024u}; rb_state *s;
         rb_handle_scope scope; rb_handle result; int64_t n;

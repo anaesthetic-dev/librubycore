@@ -19,4 +19,4 @@ FAST_CASE("class KW; def to_hash(); guard_counter(1); {}; end; end; p=proc {|a,b
 FAST_CASE("p=proc {|a,b|a-b}; p.call(3,1); n=0; a=p.call(-4611686018427387904,n=n+1); a==-4611686018427387905 && n==1 && 1.send('===',1)")
 FAST_CASE("p=proc {|a,b|a*b}; a=p.call(3,2); b=p.call(3,2); edge=p.call(4611686018427387903,2); class Integer; def *(x); guard_counter(1); 31; end; end; a==6 && b==6 && edge==9223372036854775806 && p.call(3,2)==31 && guard_counter(0)==1")
 FAST_CASE("p=proc {|a,b|a%b}; a=p.call(-5,3); b=p.call(5,-3); n=0; zero=(begin; p.call(4,1-(n=n+1)); false; rescue ZeroDivisionError; true; end); a==1 && b==-1 && zero && n==1")
-FAST_CASE("p=proc {|a,b|a+b}; p.call(1,2); n=p.call(1,fast_replace()); n==31 && guard_counter(0)==0")
+FAST_CASE("p=proc {|a,b|a+b}; p.call(1,2); warm=p.call(1,2); n=p.call(1,fast_replace()); warm==3 && n==31 && guard_counter(0)==0")

@@ -1,5 +1,6 @@
 #include "../src/rb_machine.h"
 #include "../src/rb_opcode.h"
+#include "../src/rb_core.h"
 
 #ifdef RB_CHECK_ASM_OFFSETS
 #include "rb_asm_offsets.h"

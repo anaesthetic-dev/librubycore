@@ -5,14 +5,24 @@
 #define CHECK(x) do { if (!(x)) { fprintf(stderr,"slice:%d: %s\n",__LINE__,#x); exit(1); } } while (0)
 static unsigned watching,polls;
 static uint64_t initial;
+static struct {uint64_t serial; rb_value result; unsigned visits;} add_poll;
 #ifdef RB_COUNT_SLICE
 static unsigned admissions,retired,longest;
 static int profiling;
-static struct {uint64_t entries,empty,insns,send,get,set,wide;} profile;
+static struct {uint64_t entries,empty,insns,send,get,set,wide,adds;} profile;
 #include "send_profile.inc"
-unsigned rb_win64_slice(rb_fiber *,rb_frame *,unsigned);
-unsigned rb_observed_slice(rb_fiber *f,rb_frame *r,unsigned budget) {
-    uint32_t pc=r->pc; unsigned n=rb_win64_slice(f,r,budget);
+#include "../../src/rb_win64_slice.h"
+unsigned rb_win64_slice(rb_slice_owner *,rb_frame *,unsigned);
+unsigned rb_observed_slice(rb_slice_owner *owner,rb_frame *r,unsigned budget) {
+#ifdef RB_WIN64_ADD
+    uint64_t serial=owner->next_identity;
+#endif
+    uint32_t pc=r->pc; unsigned n=rb_win64_slice(owner,r,budget);
+#ifdef RB_WIN64_ADD
+    /* Only an accepted SEND consumes a serial inside the call-free slice. */
+    CHECK(owner->next_identity-serial<=n);
+    if (profiling) profile.adds+=owner->next_identity-serial;
+#endif
     CHECK(n<=budget && (n ? r->pc>pc : r->pc==pc));
     if (!profiling) {CHECK(n); ++admissions;}
     if (watching) {retired+=n; if (n>longest) longest=n;}
@@ -45,8 +55,8 @@ static void inventory(const char *path,int64_t expected,int detail) {
     CHECK(rb_eval_named(&scope,src,(size_t)len,path,1,NULL,&out)==RB_OK); profiling=0;
     CHECK(rb_get_integer(&scope,out,&result)==RB_OK && result==expected);
     printf("result=%" PRId64 " vm_steps=%" PRIu64 " slice_entries=%" PRIu64 " empty=%" PRIu64
-           " retired=%" PRIu64 " stop_send=%" PRIu64 " stop_get=%" PRIu64 " stop_set=%" PRIu64 " stop_wide=%" PRIu64 "\n",
-           result,s->instructions-start,profile.entries,profile.empty,profile.insns,profile.send,profile.get,profile.set,profile.wide);
+           " retired=%" PRIu64 " stop_send=%" PRIu64 " stop_get=%" PRIu64 " stop_set=%" PRIu64 " stop_wide=%" PRIu64 " asm_add=%" PRIu64 "\n",
+           result,s->instructions-start,profile.entries,profile.empty,profile.insns,profile.send,profile.get,profile.set,profile.wide,profile.adds);
     CHECK(!profile.empty);
     if (detail) send_finish(profile.send,1);
     CHECK(rb_scope_close(&scope)==RB_OK); rb_close(s); free(src);
@@ -59,6 +69,12 @@ uint64_t rb_measure_gc_begin(rb_state *s) {
     if (watching) {
         rb_fiber *f=s->current; rb_frame *r=&f->frames[f->frame_count-1];
         unsigned i; printf("poll %" PRIu64 " %u %u phase=%u",s->instructions-initial,f->frame_count,r->pc,s->gc.phase);
+        if (add_poll.serial && f->frame_count==1 && r->pc==256) {
+            rb_request *q=&f->request;
+            CHECK(s->instructions-initial==64 && s->next_identity==add_poll.serial+1 && f->values[r->base+2]==add_poll.result);
+            CHECK(q->receiver==RB_NIL && q->block==RB_NIL && q->selector==RB_NIL && q->keywords==RB_UNDEF && !q->lookup_origin && !q->argc);
+            ++add_poll.visits;
+        }
         for (i=0;i<r->nslot && i<4;++i) {
             rb_value v=f->values[r->base+i];
             if (rb_is_heap(v)) printf(" heap:%u",(unsigned)rb_header_of(v)->type);
@@ -251,6 +267,7 @@ static void invalid_handoffs(rb_handle_scope *scope) {
      CHECK(message->length==sizeof("invalid instruction position")-1 && !memcmp(message->bytes,"invalid instruction position",message->length));
      rb_request_clear(s); rb_root_store(s,&s->pending_error,RB_NIL);}
 }
+#include "send_edges.inc"
 /* Keep exactly one sealed SEND to + at PC 4. Execute it immediately after
  * each Ruby mutation, then clear the weak cache with a collection and replay
  * cold to warm. In particular a warm + can actually select subtraction. */
@@ -298,15 +315,18 @@ static void send_mutation(rb_handle_scope *scope) {
             }
             rb_request_clear(s);
 #ifdef RB_COUNT_SLICE
-            if (!i && phase[p].change && sends.used) CHECK(!sends.rows[0].guard[SG_INLINE]);
+            if (!i && phase[p].change) CHECK(!profile.adds && (!sends.used || !sends.rows[0].guard[SG_INLINE]));
 #endif
         }
 #ifdef RB_COUNT_SLICE
         profiling=0; send_finish(profile.send,0);
-        if (RB_CODE_FORCE_WIDE || (s->flags&RB_STRESS)) { CHECK(!profile.send); }
+        if (RB_CODE_FORCE_WIDE || (s->flags&RB_STRESS)) { CHECK(!profile.send && !profile.adds); }
         else {
             enum { GUARDED = RB_FAST_FIXNUM ? RB_CALL_CACHE_SIZE!=0 : 0 };
-            send_row *r=&sends.rows[0]; CHECK(!profile.empty && profile.send==5 && sends.used==1 && r->last_symbol==plus);
+            send_row *r=&sends.rows[0]; CHECK(!profile.empty && profile.send+profile.adds==5 && sends.used==1 && r->last_symbol==plus);
+#ifdef RB_WIN64_ADD
+            CHECK(profile.adds==(p==ADD || p==RESTORED ? 3u : 0u));
+#endif
             if (!GUARDED) CHECK(r->guard[SG_DISABLED]==5);
             if (p==REDEFINED) CHECK(r->route[SR_RUBY]==5);
             else if (p==PRIVATE) CHECK(r->route[SR_MISSING]==5);
@@ -316,7 +336,7 @@ static void send_mutation(rb_handle_scope *scope) {
                 if (GUARDED) CHECK(r->guard[SG_RESULT]>=3);
             } else if (GUARDED) {
                 unsigned j; for (j=0;j<NPRIM && primitives[j].id!=(unsigned)(p==ALIAS_SUB ? B_SUB : B_ADD);++j) {}
-                CHECK(j<NPRIM && r->body[j]==3 && r->route[SR_LOOKUP_IMMEDIATE]==2);
+                CHECK(j<NPRIM && r->body[j]+profile.adds==3 && r->route[SR_LOOKUP_IMMEDIATE]==2);
             } else CHECK(r->route[RB_FAST_FIXNUM ? SR_LOOKUP_IMMEDIATE : SR_BUILTIN]==5);
         }
 #endif
@@ -338,7 +358,9 @@ int main(int argc,char **argv) {
         rb_state *s; rb_handle_scope scope;
         CHECK(rb_open(NULL,&s)==RB_OK && rb_scope_open(s,&scope)==RB_OK);
         if (stress) s->flags|=RB_STRESS;
-        streams(&scope); raw_and_single(&scope); local_reads(&scope); exception_trace(&scope); invalid_handoffs(&scope); send_mutation(&scope);
+        streams(&scope); raw_and_single(&scope); local_reads(&scope); exception_trace(&scope); invalid_handoffs(&scope);
+        if (!stress) send_edges(&scope);
+        send_mutation(&scope);
         CHECK(rb_scope_close(&scope)==RB_OK); rb_close(s);
     }
     return 0;

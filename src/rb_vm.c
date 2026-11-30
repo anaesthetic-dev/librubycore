@@ -915,7 +915,8 @@ rb_status rb_start_call(rb_state *s) {
 }
 
 #ifdef RB_WIN64_SLICE
-unsigned RB_WIN64_SLICE(rb_fiber *, rb_frame *, unsigned);
+#include "rb_win64_slice.h"
+unsigned RB_WIN64_SLICE(rb_slice_owner *, rb_frame *, unsigned);
 /* Admission is read-only. Inspect the decoder's logical operands before
  * publishing the next PC; a rejected instruction is already decoded for C. */
 static inline int slice_accepts(const rb_fiber *f,const rb_frame *r,const uint32_t w[4]) {
@@ -968,7 +969,7 @@ dispatch:
     form=rb_code_fetch(code,r->pc,instruction);
 #ifdef RB_WIN64_SLICE
     if (!single && form==RB_FETCH_COMPACT && slice_accepts(f,r,instruction)) {
-        unsigned retired=RB_WIN64_SLICE(f,r,countdown);
+        unsigned retired=RB_WIN64_SLICE(RB_SLICE_OWNER(s,f),r,countdown);
         if (retired) {
             /* The entry instruction is already charged. On a short slice the
              * next instruction is a known miss: charge it and go straight to C. */

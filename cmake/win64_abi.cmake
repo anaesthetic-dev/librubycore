@@ -6,19 +6,23 @@ set(abi_src "${PROJECT_SOURCE_DIR}/tests/asm")
 set(layout_src "${PROJECT_SOURCE_DIR}/asm/offsets.c")
 set(abi_target -target x86_64-pc-windows-msvc)
 set(abi_cflags -ffreestanding -std=c11 -Wall -Wextra -Werror -pedantic "-DRB_CALL_CACHE_SIZE=${RB_CALL_CACHE_SIZE}")
+if(RB_WIN64_ADD AND RB_FAST_FIXNUM AND RB_CALL_CACHE_SIZE)
+  set(slice_define RB_WIN64_ADD)
+  set(slice_flag -DRB_WIN64_ADD)
+endif()
 if(RB_LAYOUT_CLANG)
   add_custom_command(OUTPUT "${abi_header}" BYPRODUCTS "${abi_dir}/offsets.ll"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${abi_dir}"
-    COMMAND "${RB_LAYOUT_CLANG}" ${abi_target} ${abi_cflags} -S -emit-llvm "${layout_src}" -o "${abi_dir}/offsets.ll"
+    COMMAND "${RB_LAYOUT_CLANG}" ${abi_target} ${abi_cflags} ${slice_flag} -S -emit-llvm "${layout_src}" -o "${abi_dir}/offsets.ll"
     COMMAND "${CMAKE_COMMAND}" "-DIR=${abi_dir}/offsets.ll" "-DOUTPUT=${abi_header}" -P "${PROJECT_SOURCE_DIR}/cmake/asm_offsets.cmake"
-    DEPENDS "${layout_src}" asm/offsets.def src/rb_machine.h src/rb_opcode.h src/rb_value.h include/ruby_core.h cmake/asm_offsets.cmake VERBATIM)
+    DEPENDS "${layout_src}" asm/offsets.def src/rb_machine.h src/rb_opcode.h src/rb_core.h src/rb_value.h include/ruby_core.h cmake/asm_offsets.cmake VERBATIM)
   add_custom_command(OUTPUT "${abi_obj}"
-    COMMAND "${RB_LAYOUT_CLANG}" ${abi_target} ${abi_cflags} -DRB_CHECK_ASM_OFFSETS "-I${abi_dir}" -fsyntax-only "${layout_src}"
+    COMMAND "${RB_LAYOUT_CLANG}" ${abi_target} ${abi_cflags} ${slice_flag} -DRB_CHECK_ASM_OFFSETS "-I${abi_dir}" -fsyntax-only "${layout_src}"
     COMMAND "${RB_LAYOUT_CLANG}" ${abi_target} "-I${abi_dir}" -c "${abi_src}/win64_probe.S" -o "${abi_obj}"
     DEPENDS "${abi_header}" "${abi_src}/win64_probe.S" "${abi_src}/cookies.h" VERBATIM)
   add_custom_command(OUTPUT "${slice_obj}"
-    COMMAND "${RB_LAYOUT_CLANG}" ${abi_target} "-I${abi_dir}" -c "${PROJECT_SOURCE_DIR}/asm/win64_slice.S" -o "${slice_obj}"
-    DEPENDS "${abi_header}" asm/win64_slice.S VERBATIM)
+    COMMAND "${RB_LAYOUT_CLANG}" ${abi_target} ${slice_flag} "-I${abi_dir}" -c "${PROJECT_SOURCE_DIR}/asm/win64_slice.S" -o "${slice_obj}"
+    DEPENDS "${abi_header}" asm/win64_slice.S asm/win64_add.inc VERBATIM)
   add_custom_target(check-win64-asm DEPENDS "${abi_obj}" "${slice_obj}")
 endif()
 if(RB_CHECK_WIN64_ABI)
@@ -29,8 +33,8 @@ if(RB_CHECK_WIN64_ABI)
   add_library(rb_win64_layout OBJECT "${layout_src}" "${abi_header}")
   rb_target(rb_win64_layout)
   target_include_directories(rb_win64_layout PRIVATE "${abi_dir}")
-  target_compile_definitions(rb_win64_layout PRIVATE RB_CHECK_ASM_OFFSETS)
-  rb_program(win64-abi "${abi_src}/win64_abi.c" "${abi_obj}" $<TARGET_OBJECTS:rb_win64_layout>)
+  target_compile_definitions(rb_win64_layout PRIVATE RB_CHECK_ASM_OFFSETS ${slice_define})
+  rb_program(win64-abi "${abi_src}/win64_abi.c" "${abi_obj}" "${slice_obj}" $<TARGET_OBJECTS:rb_win64_layout>)
   add_test(NAME win64-abi COMMAND win64-abi)
 
   # Substitute only the VM translation unit; the reference and trial link
@@ -39,7 +43,7 @@ if(RB_CHECK_WIN64_ABI)
     add_library(${entry}_vm OBJECT src/rb_vm.c)
     add_dependencies(${entry}_vm rb_win64_layout)
     rb_target(${entry}_vm)
-    target_compile_definitions(${entry}_vm PRIVATE RB_WIN64_SLICE=${entry})
+    target_compile_definitions(${entry}_vm PRIVATE RB_WIN64_SLICE=${entry} ${slice_define})
   endforeach()
   target_compile_definitions(rb_observed_slice_vm PRIVATE RB_COUNT_SLICE)
   set(trial $<TARGET_OBJECTS:rb_win64_slice_vm> "${slice_obj}")
@@ -58,7 +62,7 @@ if(RB_CHECK_WIN64_ABI)
   set(boundaries "${abi_src}/slice_boundaries.c" $<TARGET_OBJECTS:rb_gc_observer>)
   rb_program(slice-reference ${boundaries})
   rb_program(slice-observed ${boundaries} $<TARGET_OBJECTS:rb_observed_slice_vm> "${slice_obj}")
-  target_compile_definitions(slice-observed PRIVATE RB_COUNT_SLICE)
+  target_compile_definitions(slice-observed PRIVATE RB_COUNT_SLICE ${slice_define})
   add_test(NAME win64-slice-diff COMMAND "${CMAKE_COMMAND}" "-DREFERENCE=$<TARGET_FILE:slice-reference>"
     "-DTRIAL=$<TARGET_FILE:slice-observed>" -P "${PROJECT_SOURCE_DIR}/cmake/compare_slice.cmake")
 endif()

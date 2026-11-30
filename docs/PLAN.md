@@ -72,7 +72,9 @@ Windows x64 first, including PE unwind metadata and local ABI tests; System V x8
 
 **Depth-zero `GET` checkpoint:** the sixth handler reads uncaptured immediate locals; lexical outers, open/closed cells and traced stores go through C. The [native differential and full runs](BENCHMARKS.md#windows-x64-register-backed-local-reads) raised the mean numeric run from 1.60 to 2.50 instructions per entry. C remains the shipping executor.
 
-**`SEND` selection checkpoint:** the [selector and guard inventory](BENCHMARKS.md#windows-x64-compact-send-handoffs) accounts for every one of the 7,474,995 numeric handoffs. Warm public Fixnum addition is the first candidate. Test the resolved builtin, including mutation and aliasing, before comparing to the six-handler trial and both C baselines.
+**`SEND` selection checkpoint:** the [selector and guard inventory](BENCHMARKS.md#windows-x64-compact-send-handoffs) accounts for every one of the 7,474,995 numeric handoffs. It selected warm public Fixnum addition for a trial.
+
+**Guarded addition checkpoint:** `RB_WIN64_ADD=ON` allows a resolved builtin addition to continue an existing slice. The [counted comparison](BENCHMARKS.md#windows-x64-warm-fixnum-addition) moved 2,277,012 sends into Assembly across five workloads. The native differential checks exact poll state, mutation, aliases, overflow, allocation failure and sweep; Windows also checks the linked slice's stack alignment and PE unwind data.
 
 ## Phase 4 — full interpreter profile
 

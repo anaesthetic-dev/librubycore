@@ -38,6 +38,7 @@ jobs:
       - if: matrix.runner == 'ubuntu-latest' && matrix.preset == 'test'
         name: Layouts, direct bootstrap, embedding, host generator, cross snapshot and no-op build
         run: |
+          cmake --preset test -DRB_WIN64_ADD=ON
           cmake --build build/test --target check-layouts check-win64-asm
           cc -std=c11 -O2 src/*.c tools/ruby_core.c -o build/direct-cli
           cmake -DRUBY_CORE="$PWD/build/direct-cli" -DSOURCE_DIR="$PWD" -P cmake/run_examples.cmake
@@ -80,10 +81,13 @@ jobs:
           set -eu
           test "$RUNNER_ARCH" = X64
           gcc --version
-          cmake --preset test -DCMAKE_C_COMPILER=gcc -DRB_CHECK_WIN64_ABI=ON
+          cmake --preset test -DCMAKE_C_COMPILER=gcc -DRB_CHECK_WIN64_ABI=ON -DRB_WIN64_ADD=ON
           cmake --build --preset test --parallel 4
           ctest --preset test
-          cmake --preset test-wide -DCMAKE_C_COMPILER=gcc -DRB_CHECK_WIN64_ABI=ON
+          cmake --preset test -DRB_WIN64_ADD=OFF
+          cmake --build --preset test --target win64-abi slice-observed --parallel 4
+          ctest --preset test -R '^win64-(abi|slice-diff)$'
+          cmake --preset test-wide -DCMAKE_C_COMPILER=gcc -DRB_CHECK_WIN64_ABI=ON -DRB_WIN64_ADD=ON
           cmake --build --preset test-wide --target slice-reference slice-observed --parallel 4
           ctest --preset test-wide -R '^win64-slice-diff$'
       - if: matrix.cc != 'gcc'
@@ -94,7 +98,7 @@ jobs:
         shell: cmd
         run: |
           if not "%RUNNER_ARCH%"=="X64" exit /b 1
-          cmake --preset ${{ matrix.preset }} -DCMAKE_C_COMPILER=${{ matrix.cc }} -DRB_CHECK_WIN64_ABI=ON || exit /b 1
+          cmake --preset ${{ matrix.preset }} -DCMAKE_C_COMPILER=${{ matrix.cc }} -DRB_CHECK_WIN64_ABI=ON -DRB_WIN64_ADD=ON || exit /b 1
           cmake --build --preset ${{ matrix.preset }} --parallel 4 || exit /b 1
           ctest --preset ${{ matrix.preset }} || exit /b 1
 

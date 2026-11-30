@@ -1,7 +1,7 @@
 #include "rb_asm_offsets.h"
 .text
 .intel_syntax noprefix
-/* unsigned slice(fiber, frame, budget). No calls, polls or allocation. Return
+/* unsigned slice(owner, frame, budget). No calls, polls or allocation. Return
  * retired instructions and publish the first unconsumed PC. For a sealed
  * directory the logical word PC is also the byte offset of its physical slot. */
 .globl rb_win64_slice
@@ -13,7 +13,17 @@ rb_win64_slice:
     .seh_pushreg rsi
     push rdi
     .seh_pushreg rdi
+#ifdef RB_WIN64_ADD
+    push r12
+    .seh_pushreg r12
+    push r14
+    .seh_pushreg r14
+#endif
     .seh_endprologue
+#ifdef RB_WIN64_ADD
+    mov r12, rcx                        /* state, needed for guarded SEND */
+    mov rcx, [r12 + RB_ASM_STATE_CURRENT]
+#endif
     mov rdi, rdx                        /* frame */
     mov rsi, [rdi + RB_ASM_FRAME_CODE]  /* code */
     mov r10d, [rdi + RB_ASM_FRAME_PC]
@@ -50,10 +60,18 @@ rb_win64_slice:
     sub ecx, RB_ASM_AD                  /* WIDE and reserved tags still miss */
     cmp ecx, RB_ASM_GET
     je .Lget_ad                         /* implicit local zero, D = depth */
+#ifdef RB_WIN64_ADD
+    cmp ecx, RB_ASM_SEND
+    je .Lsend_ad
+#endif
     jmp .Ldecode
 .Labc:
     cmp ecx, RB_ASM_GET
     je .Lget_abc                        /* B = depth, C = local */
+#ifdef RB_WIN64_ADD
+    cmp ecx, RB_ASM_SEND
+    je .Lsend_abc
+#endif
     cmp eax, 255                        /* selected ABC forms have C=0 */
     ja .Lexit
 .Ldecode:
@@ -144,8 +162,15 @@ rb_win64_slice:
 .Lexit:
     mov [rdi + RB_ASM_FRAME_PC], r10d
     mov eax, r11d
+#ifdef RB_WIN64_ADD
+    pop r14
+    pop r12
+#endif
     pop rdi
     pop rsi
     pop rbx
     ret
+#ifdef RB_WIN64_ADD
+#include "win64_add.inc"
+#endif
 .seh_endproc

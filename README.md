@@ -77,6 +77,9 @@ On Windows x64, configure `test` with `-DRB_CHECK_WIN64_ABI=ON`, build the prese
 then run `ctest --preset test -R win64` for the Phase 3 ABI, core suite, examples
 and GC/backtrace differential. `ruby-core-win64` runs the experimental Assembly
 handlers; `ruby-core` is the C reference. Both use the same `rubycore` archive.
+Add `-DRB_WIN64_ADD=ON` to test warm Fixnum addition inside an existing slice.
+`slice-observed --sends benchmarks/lua_compare/numeric.rb 245382` reports which
+compact sends hand back to C, the guard decision and the resulting call path.
 On any host with Clang, `cmake --build build/test --target check-win64-asm`
 cross-assembles the COFF objects and checks the offsets without a Windows SDK or emulator.
 
@@ -101,6 +104,7 @@ use native [GitHub Actions jobs](.github/workflows/ci.yml).
 | `RB_BUILD_TOOLS` | `OFF` | Build measurement and diagnostic executables |
 | `RB_ENABLE_ASAN` | `OFF` | Instrument the selected toolchain |
 | `RB_CHECK_WIN64_ABI` | `OFF` | Build the Windows x64 Assembly trial and its native tests (requires Clang's assembler) |
+| `RB_WIN64_ADD` | `OFF` | Include guarded Fixnum addition in that trial (requires fast Fixnums and a nonzero call cache) |
 | `HOST_CC` | native compiler | Explicit distinct host compiler; also accepted from the environment |
 | `RB_PRELUDE_TOOL` | unset | Use this existing host generator (takes precedence over `HOST_CC`) |
 
