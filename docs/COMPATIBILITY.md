@@ -18,7 +18,7 @@ Target: MRI Ruby 3.4.x core language; pinned observations below use **3.4.1**. T
 
 ## Evidence and provenance
 
-`win64-slice-diff` compares the C and partial Assembly executors at each GC poll on sealed streams: instruction count, frame depth, logical PC, register values or heap types, GC phase, budget and work. It also checks exact named exception frames, invalid operand rejection, and handoff across WIDE instructions and traced stores. The counted build checks that Assembly actually executed the expected instructions. `core-test-win64` runs the existing C suite against the trial, including relocation, allocation denial and suspended Fiber graphs.
+`win64-slice-diff` compares the C and partial Assembly executors at each GC poll on sealed streams: instruction count, frame depth, logical PC, register values or heap types, GC phase, budget and work. It also checks exact named exception frames, invalid operand rejection, and handoff across WIDE instructions and traced stores. The counted build checks both completed instructions and the number of calls into Assembly, including zero calls for raw builders, C single steps and forced-WIDE code. A malformed stream ending after a compact load must charge the failed fetch once in normal and stress modes. `core-test-win64` runs the existing C suite against the trial, including relocation, allocation denial and suspended Fiber graphs.
 
 The step 4 review replayed instance-variable queries against MRI 3.4.1 with Prism. Both `defined?([@unset])` and `defined?({k: @unset})` return `nil` before assignment and `"expression"` after `@unset = nil`. The C suite pins both cases. Source and image sealing require an ASCII instance-variable name for each instance-variable opcode.
 

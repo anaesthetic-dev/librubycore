@@ -17,15 +17,18 @@ static inline void rb_insn_unscale(uint32_t w[4]) {
     else if (w[0]>=OP_CLASS_EXT) w[2]<<=rb_b_shift(w[0],w[3]);
 }
 int rb_code_fetch_wide(const rb_code *c,uint32_t head,uint32_t w[4]);
+/* Both nonzero results are successful fetches. Only ABC/AD slots can start
+ * a native slice; a logical CONST can also come from a builder or WIDE tail. */
+enum { RB_FETCH_INVALID, RB_FETCH_GENERAL, RB_FETCH_COMPACT };
 static inline int rb_code_fetch(const rb_code *c,uint32_t pc,uint32_t w[4]) {
     uint32_t h,op;
-    if (!c->words || ((pc|c->word_count)&3u) || pc>=c->word_count || (c->flags&C_WORD_MASK)==C_WORD_MASK) return 0;
-    if (!(c->flags&C_WORD_MASK)) {memcpy(w,c->words+pc,4*sizeof(*w)); return 1;}
+    if (!c->words || ((pc|c->word_count)&3u) || pc>=c->word_count || (c->flags&C_WORD_MASK)==C_WORD_MASK) return RB_FETCH_INVALID;
+    if (!(c->flags&C_WORD_MASK)) {memcpy(w,c->words+pc,4*sizeof(*w)); return RB_FETCH_GENERAL;}
     h=c->words[pc/4]; op=h&255u;
-    if (op>=RB_I_PAIR) return rb_code_fetch_wide(c,h,w);
+    if (op>=RB_I_PAIR) return rb_code_fetch_wide(c,h,w) ? RB_FETCH_GENERAL : RB_FETCH_INVALID;
     w[1]=(h>>8)&255u;
     if (op<RB_I_AD) {w[0]=op; w[2]=(h>>16)&255u; w[3]=h>>24;}
     else {w[0]=op-RB_I_AD; w[2]=h>>16; w[3]=0;}
-    rb_insn_unscale(w); return 1;
+    rb_insn_unscale(w); return RB_FETCH_COMPACT;
 }
 uint32_t rb_code_word(const rb_code *c,uint32_t i);

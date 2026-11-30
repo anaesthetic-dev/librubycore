@@ -906,6 +906,25 @@ rb_status rb_start_call(rb_state *s) {
 
 #ifdef RB_WIN64_SLICE
 unsigned RB_WIN64_SLICE(rb_fiber *, rb_frame *, unsigned);
+/* Admission is read-only. Inspect the decoder's logical operands before
+ * publishing the next PC; a rejected instruction is already decoded for C. */
+static inline int slice_accepts(const rb_fiber *f,const rb_frame *r,const uint32_t w[4]) {
+    uint32_t a=w[1],b=w[2]; rb_value v;
+    if (w[3]) return 0;
+    switch (w[0]) {
+    case OP_CONST:
+        if (a>=r->nslot || b>=r->code->constant_count) return 0;
+        v=r->code->constants[b]; break;
+    case OP_MOVE:
+        if (a>=r->nslot || b>=r->nslot) return 0;
+        v=f->values[r->base+b]; break;
+    case OP_JUMP: case OP_BRANCH_FALSE: case OP_BRANCH_TRUE:
+        /* Compact branch fields were expanded from instruction ordinals. */
+        return b>r->pc && b<r->code->word_count && (w[0]==OP_JUMP || a<r->nslot);
+    default: return 0;
+    }
+    return rb_is_fixnum(v) || v==RB_NIL || v==RB_FALSE || v==RB_TRUE;
+}
 #endif
 static rb_step vm_exec(rb_state *s, int single) {
     rb_fiber *f = s->current;
@@ -913,6 +932,7 @@ static rb_step vm_exec(rb_state *s, int single) {
     rb_code *code = r->code;
     uint32_t op, a, b, c, instruction[4], base = r->base;
     unsigned countdown = 1;
+    int form;
     rb_value value;
     rb_status status;
     if (r->flags & RB_F_BUILTIN) {
@@ -927,19 +947,23 @@ dispatch:
             rb_gc_poll(s);
             countdown = s->flags & RB_STRESS ? 1u : 64u;
         }
-#ifdef RB_WIN64_SLICE
-        /* countdown includes the current instruction. A short slice leaves
-         * its first miss for this very dispatch, without charging a second poll. */
-        unsigned retired=RB_WIN64_SLICE(f,r,countdown);
-        s->instructions+=retired;
-        countdown-=retired;
-        if (!countdown) {countdown=1; goto dispatch;}
-#endif
         ++s->instructions;
     }
-    if (!rb_code_fetch(code,r->pc,instruction)) {
-        return vm_error(s,RB_CORE_RUNTIME_ERROR, "invalid instruction position");
+    form=rb_code_fetch(code,r->pc,instruction);
+#ifdef RB_WIN64_SLICE
+    if (!single && form==RB_FETCH_COMPACT && slice_accepts(f,r,instruction)) {
+        unsigned retired=RB_WIN64_SLICE(f,r,countdown);
+        if (retired) {
+            /* The entry instruction is already charged. On a short slice the
+             * next instruction is a known miss: charge it and go straight to C. */
+            if (retired==countdown) {s->instructions+=retired-1; countdown=1; goto dispatch;}
+            s->instructions+=retired;
+            countdown-=retired;
+            form=rb_code_fetch(code,r->pc,instruction);
+        }
     }
+#endif
+    if (!form) return vm_error(s,RB_CORE_RUNTIME_ERROR,"invalid instruction position");
     op=instruction[0]; a=instruction[1]; b=instruction[2]; c=instruction[3];
     r->pc += 4;
     value = RB_NIL;

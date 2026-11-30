@@ -66,7 +66,9 @@ Windows x64 first, including PE unwind metadata and local ABI tests; System V x8
 
 **Windows x64 ABI checkpoint:** `win64-abi` exercises a native callback through an Assembly frame with PE unwind metadata. It checks the published Ruby PC, stack alignment, nonvolatile registers, relocation and reentry against the C path.
 
-**First instruction checkpoint:** the Windows trial executes compact loads, moves and forward branches. `win64-slice-diff` compares register contents and the published PC at GC polls, error handoffs and named backtraces against C. The [five-workload comparison](BENCHMARKS.md#phase-3-windows-x64-instruction-trial) found no elapsed-time win. C remains the default. Next, measure skipping entries that cannot execute an instruction; qualify depth-zero local access separately, especially when a Binding or closure owns the cell.
+**First instruction checkpoint:** the Windows trial executes compact loads, moves and forward branches. `win64-slice-diff` compares register contents and the published PC at GC polls, error handoffs and named backtraces against C. The [five-workload comparison](BENCHMARKS.md#phase-3-windows-x64-instruction-trial) found no elapsed-time win.
+
+**Guarded entry checkpoint:** a read-only C check eliminated every empty Assembly call in the five workloads while preserving instruction coverage and poll traces. The [comparison with both C builds and the previous trial](BENCHMARKS.md#windows-x64-skipping-empty-assembly-calls) found no repeatable wall-time advantage. C remains the default. Next, qualify a register-backed depth-zero `GET`: test lazy and materialized environments, a closed cell owned by a Binding or closure, and a value requiring a GC barrier. Measure the change in run length as well as the full-process timings.
 
 ## Phase 4 — full interpreter profile
 

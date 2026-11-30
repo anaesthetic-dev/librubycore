@@ -1,5 +1,41 @@
 # Measurements and evidence boundaries
 
+## Windows x64: skipping empty Assembly calls
+
+The five handlers at `bf644c5` are unchanged. The new dispatcher first decodes the instruction in C and enters Assembly only for a compact load, move or forward branch it can execute. In separate counted runs this removed **21,950,992 empty calls** across the five workloads. Every workload retired exactly as many instructions in Assembly as before.
+
+| Workload | Calls before → after | Instructions executed in Assembly |
+|---|---:|---:|
+| Numeric | 25,274,983 → 14,124,996 | 22,654,886 |
+| Calls | 7,679,987 → 3,875,996 | 6,035,991 |
+| Records | 6,577,984 → 2,390,996 | 3,578,991 |
+| Wide loop | 2,000,017 → 3 | 7 |
+| Instance variables | 1,320,021 → 510,009 | 720,010 |
+
+**Full-process comparison.** On the same Windows x64 host and release toolchain as the [first trial](#phase-3-windows-x64-instruction-trial), four executables ran in one timing window: merged Phase 2 C (`44d9ccf`, rebuilt from its Git archive), current C, the original always-call trial (`bf644c5`), and the guarded trial. SHA-256 prefixes in that order: `185d8436950c`, `f8759c3600a6`, `6789737ef11b`, `44dbcd2fc281`. The [comparison script](../benchmarks/compare-cli.ps1) checked the exit status, single exact result line and empty stderr on all 160 launches. Each arm occupied each position twice across eight quartets per workload. Numbers are medians [min–max], in milliseconds; compare arms within this window.
+
+| Elapsed | Phase 2 C | Current C | Always call | Guarded |
+|---|---:|---:|---:|---:|
+| Numeric | 3718.2 [1888.3–5882.9] | 2905.3 [2022.5–5806.9] | 4475.4 [3361.6–9812.7] | 3198.7 [2061.4–5770.9] |
+| Calls | 1446.6 [1000.3–1817.0] | 1339.6 [770.3–1632.4] | 1269.5 [1115.0–2152.3] | 1468.6 [1111.4–2575.9] |
+| Records | 2627.1 [2031.0–3918.9] | 2817.7 [2173.3–4041.5] | 2697.5 [2269.1–4494.3] | 2645.3 [2002.4–4256.9] |
+| Wide loop | 168.4 [127.7–459.8] | 181.0 [131.2–247.0] | 261.4 [215.1–882.8] | 147.3 [111.2–174.0] |
+| Instance variables | 348.0 [265.4–824.1] | 334.4 [297.8–742.0] | 394.9 [284.6–520.1] | 331.6 [298.4–638.1] |
+
+| Child CPU | Phase 2 C | Current C | Always call | Guarded |
+|---|---:|---:|---:|---:|
+| Numeric | 1132.8 [1000.0–1281.3] | 1226.6 [1062.5–1265.6] | 1257.8 [1109.4–1375.0] | 1343.8 [1281.3–1468.8] |
+| Calls | 445.3 [359.4–593.8] | 492.2 [421.9–578.1] | 515.6 [437.5–546.9] | 484.4 [375.0–578.1] |
+| Records | 1007.8 [937.5–1062.5] | 921.9 [828.1–984.4] | 921.9 [828.1–1109.4] | 1000.0 [921.9–1093.8] |
+| Wide loop | 54.7 [31.3–93.8] | 46.9 [31.3–78.1] | 78.1 [46.9–109.4] | 46.9 [15.6–93.8] |
+| Instance variables | 109.4 [46.9–171.9] | 117.2 [78.1–203.1] | 148.4 [78.1–171.9] | 125.0 [78.1–156.3] |
+
+The wide loop appeared 43.6% faster than always-call by median elapsed time, but this did **not** repeat. A second window ran six balanced triples per workload. Wide elapsed medians (always-call / guarded / current C) were 212.6 / 231.5 / 170.4 ms; numeric medians were 2356.6 / 2727.5 / 2450.3 ms. Both comparisons reversed direction and their ranges overlapped. Child CPU medians in the same order were 62.5 / 54.7 / 78.1 ms (wide) and 1179.7 / 1148.4 / 1218.8 ms (numeric).
+
+**Decision:** retain the guard in the experimental executable and keep C as the shipping executor. The eliminated calls are reproducible; an elapsed-time advantage is not. The guarded CLI is 240,128 bytes stripped (+512 over always-call), versus 239,104 for current C. Published boot heap remains 114,800 bytes allocator-inclusive (85,586 requested). The numeric loop still returned to C on a `GET` 4,125,000 times after a productive Assembly run. A depth-zero local read is the next candidate for lengthening those runs.
+
+To repeat the four-arm window in PowerShell, use `benchmarks/compare-cli.ps1 -Baseline $always -Candidate $guarded -Reference $currentC,$phase2C -Workload numeric,calls,records,wide,ivars`. Use the native Release settings below for all builds and keep instruction counters and heap probes out of timed runs.
+
 ## Phase 3 Windows x64 instruction trial
 
 The first five handlers are `CONST`, `MOVE`, `JUMP`, `BRANCH_FALSE` and `BRANCH_TRUE`. The experimental CLI uses an Assembly VM object in front of the same C archive as the reference CLI. Both have the same runtime operand checks, prelude, 64-entry cache and poll cadence. Windows x64, Intel Celeron G1840, MinGW GCC 16.2.0/UCRT, CMake Release, ordinary mixed optimization; Clang cross-assembles Windows COFF. The 300-byte Assembly routine has a PE unwind record describing its three nonvolatile pushes.
@@ -35,7 +71,7 @@ The numeric run handed 9,899,992 compact `GET`s and 8,299,994 compact `SEND`s ba
 | Wide loop (935003) | 68.5 [67.4–147.5] | 86.2 [82.1–90.0] | 62.5 [46.9–62.5] | 39.1 [31.3–62.5] |
 | Instance variables (450314970) | 134.9 [131.1–150.2] | 141.8 [139.2–149.1] | 117.2 [109.4–125.0] | 140.6 [125.0–140.6] |
 
-**Decision:** keep the five-handler path experimental. All five elapsed medians were higher, all elapsed ranges overlap, and none of the programs averaged one completed Assembly instruction per entry. The experiment establishes the handoff and safepoint contract; it does not establish a speedup. Next compare a cheaper entry policy on the same five loads before expanding the handler set.
+**Decision at `bf644c5`:** keep the five-handler path experimental. All five elapsed medians were higher, all elapsed ranges overlap, and none of the programs averaged one completed Assembly instruction per entry. The experiment establishes the handoff and safepoint contract; it does not establish a speedup. The [next trial](#windows-x64-skipping-empty-assembly-calls) changes the entry policy on the same five loads.
 
 To reproduce, configure a native GCC build with `-DCMAKE_BUILD_TYPE=Release -DRB_BUILD_TESTS=ON -DRB_CHECK_WIN64_ABI=ON`, build `ruby-core` and `ruby-core-win64`, and pass the executables to `benchmarks/compare-cli.ps1 -Baseline ... -Candidate ... -Workload numeric,calls,records,wide,ivars`. Run the inventory and `memory winheap` probes separately from the timing window.
 

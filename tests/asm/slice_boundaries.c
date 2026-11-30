@@ -6,13 +6,14 @@
 static unsigned watching,polls;
 static uint64_t initial;
 #ifdef RB_COUNT_SLICE
-static unsigned retired,longest;
+static unsigned admissions,retired,longest;
 static int profiling;
 static struct {uint64_t entries,empty,insns,send,get,set,wide;} profile;
 unsigned rb_win64_slice(rb_fiber *,rb_frame *,unsigned);
 unsigned rb_observed_slice(rb_fiber *f,rb_frame *r,unsigned budget) {
     uint32_t pc=r->pc; unsigned n=rb_win64_slice(f,r,budget);
     CHECK(n<=budget && (n ? r->pc>pc : r->pc==pc));
+    if (!profiling) {CHECK(n); ++admissions;}
     if (watching) {retired+=n; if (n>longest) longest=n;}
     if (profiling) {
         ++profile.entries; profile.insns+=n; profile.empty+=!n;
@@ -42,6 +43,7 @@ static void inventory(const char *path,int64_t expected) {
     printf("result=%" PRId64 " vm_steps=%" PRIu64 " slice_entries=%" PRIu64 " empty=%" PRIu64
            " retired=%" PRIu64 " stop_send=%" PRIu64 " stop_get=%" PRIu64 " stop_set=%" PRIu64 " stop_wide=%" PRIu64 "\n",
            result,s->instructions-start,profile.entries,profile.empty,profile.insns,profile.send,profile.get,profile.set,profile.wide);
+    CHECK(!profile.empty);
     CHECK(rb_scope_close(&scope)==RB_OK); rb_close(s); free(src);
 }
 #endif
@@ -81,7 +83,7 @@ static rb_code *stream(rb_handle_scope *scope,unsigned count,unsigned slots,unsi
 static void emit(rb_code *c,unsigned i,unsigned op,unsigned a,unsigned b) {
     uint32_t *w=c->words+4*i; w[0]=op; w[1]=a; w[2]=b;
 }
-static void run(rb_handle_scope *scope,rb_code *c,unsigned insns,unsigned normal_polls,unsigned fast,unsigned max) {
+static void run(rb_handle_scope *scope,rb_code *c,unsigned insns,unsigned normal_polls,unsigned fast,unsigned max,unsigned batches) {
     rb_state *s=scope->state; rb_target home={0,0}; rb_value result;
     unsigned stress=!!(s->flags&RB_STRESS);
     CHECK(rb_code_seal(s,c,RB_SEAL_SOURCE)==RB_OK);
@@ -89,15 +91,16 @@ static void run(rb_handle_scope *scope,rb_code *c,unsigned insns,unsigned normal
     rb_collect(s); s->gc.debt=s->gc.allocated_bytes; /* Start real marking at entry. */
     initial=s->instructions; polls=0; watching=1;
 #ifdef RB_COUNT_SLICE
-    retired=longest=0;
+    admissions=retired=longest=0;
 #endif
     CHECK(rb_run(s,0,&result)==RB_OK && result==rb_fixnum(42)); watching=0;
     CHECK(s->instructions-initial==insns && polls==(stress ? insns : normal_polls));
 #ifdef RB_COUNT_SLICE
     CHECK(retired==(RB_CODE_FORCE_WIDE ? 0u : fast));
     CHECK(longest==(RB_CODE_FORCE_WIDE ? 0u : stress ? 1u : max));
+    CHECK(admissions==(RB_CODE_FORCE_WIDE ? 0u : stress ? fast : batches));
 #else
-    (void)fast; (void)max;
+    (void)fast; (void)max; (void)batches;
 #endif
     printf("result=42 instructions=%u polls=%u\n",insns,polls); rb_request_clear(s);
 }
@@ -111,13 +114,37 @@ static void streams(rb_handle_scope *scope) {
     emit(c,263,OP_JUMP,0,265*4); emit(c,265,OP_MOVE,3,2);
     emit(c,266,OP_ARRAY,0,0); emit(c,267,OP_MOVE,256,3); /* WIDE */
     emit(c,268,OP_MOVE,0,0); emit(c,269,OP_CONST,1,1); /* heap and Symbol stores */
-    emit(c,270,OP_FINISH,256,0); run(scope,c,75,3,70,64);
+    emit(c,270,OP_FINISH,256,0); run(scope,c,75,3,70,64,2);
 
     c=stream(scope,8,2,3); c->constants[0]=RB_TRUE; c->constants[1]=RB_FALSE; c->constants[2]=rb_fixnum(42);
     emit(c,0,OP_CONST,0,0); emit(c,1,OP_CONST,1,1);
     emit(c,2,OP_BRANCH_FALSE,0,24); emit(c,3,OP_BRANCH_TRUE,1,24);
     emit(c,4,OP_MOVE,0,1); emit(c,5,OP_JUMP,0,8); /* taken backedge: only C schedules the poll */
-    emit(c,6,OP_CONST,0,2); emit(c,7,OP_FINISH,0,0); run(scope,c,9,2,7,5);
+    emit(c,6,OP_CONST,0,2); emit(c,7,OP_FINISH,0,0); run(scope,c,9,2,7,5,2);
+}
+/* A builder may still run in private fixtures, and single-step must stay C
+ * even on sealed code. Both see the same logical words as a compact run. */
+static void raw_and_single(rb_handle_scope *scope) {
+    rb_state *s=scope->state; rb_target home={0,0}; rb_value result; unsigned sealed;
+    rb_code *c=stream(scope,3,2,1); c->constants[0]=rb_fixnum(42);
+    emit(c,0,OP_CONST,0,0); emit(c,1,OP_MOVE,1,0); emit(c,2,OP_FINISH,1,0);
+    for (sealed=0;sealed<2;++sealed) {
+        uint64_t before=s->instructions;
+        if (sealed) CHECK(rb_code_seal(s,c,RB_SEAL_SOURCE)==RB_OK);
+        CHECK(rb_push_code(s,c,NULL,NULL,s->core[RB_CORE_TOP_SELF],home,0,0,RB_NO_INDEX)==RB_OK);
+#ifdef RB_COUNT_SLICE
+        admissions=0;
+#endif
+        CHECK(rb_vm_step(s)==RB_STEP_DISPATCH && s->current->frames[0].pc==4 && s->instructions==before);
+#ifdef RB_COUNT_SLICE
+        CHECK(!admissions);
+#endif
+        CHECK(rb_run(s,0,&result)==RB_OK && result==rb_fixnum(42) && s->instructions-before==2);
+#ifdef RB_COUNT_SLICE
+        CHECK(admissions==(sealed && !RB_CODE_FORCE_WIDE ? 1u : 0u));
+#endif
+        rb_request_clear(s);
+    }
 }
 static void exception_trace(rb_handle_scope *scope) {
     static const char source[]="def slice_leaf(flag)\n if flag\n  40\n else\n  9\n end\n SliceMissing\nend\nslice_leaf(true)";
@@ -153,6 +180,16 @@ static void invalid_handoffs(rb_handle_scope *scope) {
         CHECK(m->length==strlen(bad[i].message) && !memcmp(m->bytes,bad[i].message,m->length));
         rb_request_clear(s); rb_root_store(s,&s->pending_error,RB_NIL);
     }
+    /* A short slice can end exactly at word_count in deliberately unsealed
+     * malformed input packed for this test. Charge the failed fetch once. */
+    {rb_code *c=stream(scope,1,1,1); rb_value result; uint64_t before; rb_string *message;
+     emit(c,0,OP_CONST,0,0);
+     CHECK(rb_code_pack(s,c)==RB_OK && rb_push_code(s,c,NULL,NULL,s->core[RB_CORE_TOP_SELF],home,0,0,RB_NO_INDEX)==RB_OK);
+     before=s->instructions; CHECK(rb_run(s,0,&result)==RB_EXCEPTION && s->instructions-before==2);
+     CHECK(rb_type(s->pending_error,RB_T_EXCEPTION));
+     message=(rb_string *)rb_header_of(((rb_exception *)rb_header_of(s->pending_error))->message);
+     CHECK(message->length==sizeof("invalid instruction position")-1 && !memcmp(message->bytes,"invalid instruction position",message->length));
+     rb_request_clear(s); rb_root_store(s,&s->pending_error,RB_NIL);}
 }
 int main(int argc,char **argv) {
     unsigned stress;
@@ -166,7 +203,7 @@ int main(int argc,char **argv) {
         rb_state *s; rb_handle_scope scope;
         CHECK(rb_open(NULL,&s)==RB_OK && rb_scope_open(s,&scope)==RB_OK);
         if (stress) s->flags|=RB_STRESS;
-        streams(&scope); exception_trace(&scope); invalid_handoffs(&scope);
+        streams(&scope); raw_and_single(&scope); exception_trace(&scope); invalid_handoffs(&scope);
         CHECK(rb_scope_close(&scope)==RB_OK); rb_close(s);
     }
     return 0;
