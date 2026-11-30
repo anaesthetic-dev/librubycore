@@ -1,0 +1,7 @@
+/* Only values consumed by Assembly belong here. Both passes use target C. */
+RB_OFFSET(STATE_CURRENT, offsetof(rb_state,current))
+RB_OFFSET(FIBER_FRAMES, offsetof(rb_fiber,frames))
+RB_OFFSET(FIBER_VALUES, offsetof(rb_fiber,values))
+RB_OFFSET(FRAME_SIZE, sizeof(rb_frame))
+RB_OFFSET(FRAME_PC, offsetof(rb_frame,pc))
+RB_OFFSET(FRAME_BASE, offsetof(rb_frame,base))

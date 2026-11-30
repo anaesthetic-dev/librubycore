@@ -72,6 +72,12 @@ or `asan` to run that profile. `check-layouts` requires Clang; it compiles the
 machine assertions for four targets without an SDK or a target emulator.
 These checks complement the native CI jobs; they do not execute target code.
 
+For the Phase 3 Windows x64 ABI test, configure `test` with `-DRB_CHECK_WIN64_ABI=ON`,
+build `win64-abi`, then run `ctest --preset test -R win64-abi`. It uses Clang's
+integrated assembler and the selected C compiler. On any host with Clang,
+`cmake --build build/test --target check-win64-asm` cross-assembles the same COFF
+object and verifies its offsets without a Windows SDK or emulator.
+
 On Windows, configure the ordinary presets with `-DCMAKE_C_COMPILER=gcc` for
 MinGW, or `-DCMAKE_C_COMPILER=cl` in an x64 developer shell for Microsoft C11.
 With localized MSVC diagnostics, run `chcp 65001` in that shell before configuring

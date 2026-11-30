@@ -1,0 +1,13 @@
+# Clang emits target-evaluated integer constants. No target executable is run.
+file(STRINGS "${IR}" constants REGEX "^@rb_layout_")
+if(NOT constants)
+  message(FATAL_ERROR "No Ruby Core layout constants in ${IR}")
+endif()
+set(header "/* Generated from the target C layout. */\n")
+foreach(line IN LISTS constants)
+  if(NOT line MATCHES "^@rb_layout_([A-Z0-9_]+) = .*constant i32 ([0-9]+),")
+    message(FATAL_ERROR "Unrecognized layout initializer: ${line}")
+  endif()
+  string(APPEND header "#define RB_ASM_${CMAKE_MATCH_1} ${CMAKE_MATCH_2}\n")
+endforeach()
+file(WRITE "${OUTPUT}" "${header}")

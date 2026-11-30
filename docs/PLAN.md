@@ -62,6 +62,10 @@ Gate: Core-Minimal footprint, semantic equivalence, published heap and measured 
 
 Windows x64 first, including PE unwind metadata and local ABI tests; System V x86-64 next; AArch64 Linux and Apple ARM64 last. Cross-assemble locally and execute on native CI. Generate shared offsets from definitions and verify with target `_Static_assert`, never host layouts. Keep slow paths in C. Differentially test backtraces, native boundaries, saved registers/alignment, frame relocation, exceptions and GC against the C engine. Compare balanced full runs with correct results before admitting an executor. Optional Termux qualification is supplemental.
 
+**Start point:** Phase 2 landed on `main` at `44d9ccf` via [PR #2](https://github.com/anaesthetic-dev/librubycore/pull/2), with [nine native jobs green](https://github.com/anaesthetic-dev/librubycore/actions/runs/46515073890). Use that C executor and its [measured workload ratios](BENCHMARKS.md#interpreter-comparison) as the baseline.
+
+**Windows x64 ABI checkpoint:** `win64-abi` exercises a native callback through an Assembly frame with PE unwind metadata. It checks the published Ruby PC, stack alignment, nonvolatile registers, relocation and reentry against the C path. The shipping executor is still C. Next, execute a small group of same-frame instructions in Assembly, hand off at a precise logical PC, and compare results, exceptions/backtraces and GC boundaries with C before timing the full workloads.
+
 ## Phase 4 — full interpreter profile
 
 Implement a modular project-owned Regexp engine and compact encodings/Unicode with C-generated, versioned data. Expand prelude iteration, Range/Struct and Object/Kernel helpers; complete IO/File, Rational/Complex, Method, freezing, refinements and pattern matching. Track grammar/core language, standard library and any extension ABI claims separately. Threads/Ractors, tracing, weak references and finalizers require explicit compatibility and ownership decisions. Gate on the Full-Interpreter budgets and covered MRI behavior.
