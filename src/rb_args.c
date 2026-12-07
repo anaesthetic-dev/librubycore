@@ -43,6 +43,7 @@ rb_parameter rb_parameter_at(rb_code *code, uint32_t index) {
 }
 rb_status rb_parameters_read(rb_state *s, rb_code *code, rb_parameters *out) {
     uint32_t count=code->flags & 0xffffu,i,previous=0;
+    RB_PROFILE(RB_PROF_PARAMETERS,(code->flags & C_ARGMAP)!=0);
     memset(out,0,sizeof(*out)); out->rest=out->block=out->keyrest=RB_NO_INDEX;
     if (code->flags & C_DECOMPOSE) {
         uint32_t body=rb_decompose_header(code); if (!body) goto invalid;
@@ -63,6 +64,7 @@ rb_status rb_parameters_read(rb_state *s, rb_code *code, rb_parameters *out) {
         uint32_t j;
         if (p.flags!=RB_META_PARAMETER || p.default_pc || p.kind<previous ||
             (p.kind==RB_PARAM_NOKEY ? p.local!=RB_NO_INDEX : p.local>=code->local_count)) goto invalid;
+        RB_PROFILE(RB_PROF_PARAMETER_PAIRS,i);
         for (j=0;j<i;++j) if (rb_parameter_at(code,j).local==p.local) goto invalid;
         previous=p.kind;
         switch (p.kind) {

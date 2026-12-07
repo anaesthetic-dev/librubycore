@@ -22,14 +22,18 @@ static uint64_t identity_code(rb_value key) {
     key^=key>>33; key*=UINT64_C(0xff51afd7ed558ccd);
     key^=key>>33; return key;
 }
-rb_step rb_hash_callback(rb_state *s, rb_index frame, rb_value receiver, const char *name,
-                         rb_value argument, unsigned argc, unsigned stage) {
+static rb_step hash_request(rb_state *s, rb_index frame, rb_value receiver, rb_value selector,
+                            rb_value argument, unsigned argc, unsigned stage) {
     rb_fiber *f=s->current; rb_frame *r=&f->frames[frame]; uint32_t slot=r->base+r->argc;
-    rb_value selector=rb_intern(s,name,strlen(name));
-    if (selector==RB_UNDEF) return rb_builtin_fail(s,RB_OOM);
     rb_root_store(s,&f->values[slot+1],argument);
     f->continuations[r->continuation].stage=(uint16_t)stage;
     return rb_private_request(s,receiver,selector,slot+1,argc,slot);
+}
+rb_step rb_hash_callback(rb_state *s, rb_index frame, rb_value receiver, const char *name,
+                         rb_value argument, unsigned argc, unsigned stage) {
+    rb_value selector=rb_intern(s,name,strlen(name));
+    if (selector==RB_UNDEF) return rb_builtin_fail(s,RB_OOM);
+    return hash_request(s,frame,receiver,selector,argument,argc,stage);
 }
 rb_value rb_hash_new(rb_state *s) {
     rb_hash *h=(rb_hash *)rb_object_new(s,RB_T_HASH,sizeof(*h),RB_CORE_HASH);
@@ -312,7 +316,8 @@ static rb_step hash_rebuild(rb_state *s, rb_index frame, unsigned id) {
             rb_entry *e=&source->entries[c->cursor++];
             if (!e->state) continue;
             rb_root_store(s,&f->values[slot+4],e->key); rb_root_store(s,&f->values[slot+5],e->value);
-            if (!(c->flags & RB_HASH_IDENTITY) && !rb_is_symbol(e->key)) return rb_hash_callback(s,frame,e->key,"hash",RB_NIL,0,13);
+            if (!(c->flags & RB_HASH_IDENTITY) && !rb_is_symbol(e->key))
+                return hash_request(s,frame,e->key,s->core[RB_CORE_HASH_SELECTOR],RB_NIL,0,13);
             c->limit=c->flags & RB_HASH_IDENTITY ? identity_code(e->key) : rb_hash_symbol_code(e->key); c->stage=15; break;
         }
         if (c->stage==12) {
@@ -347,7 +352,8 @@ static rb_step hash_rebuild(rb_state *s, rb_index frame, unsigned id) {
         rb_entry *e=&dest->entries[c->child_destination];
         if (e->hash==c->limit) {
             if (e->key==key) c->stage=17;
-            else if (!(c->flags & RB_HASH_IDENTITY) && !rb_is_symbol(key)) return rb_hash_callback(s,frame,key,"eql?",e->key,1,16);
+            else if (!(c->flags & RB_HASH_IDENTITY) && !rb_is_symbol(key))
+                return hash_request(s,frame,key,s->core[RB_CORE_EQL_SELECTOR],e->key,1,16);
         }
         if (c->stage!=17) { c->child_destination=bucket_next(dest,c->child_destination); return RB_STEP_DISPATCH; }
     }
@@ -462,7 +468,8 @@ rb_step rb_hash_step(rb_state *s, rb_index frame, unsigned id) {
     }
     if (!c->stage) {
         if (id!=B_HASH_SET && (!t || !t->live)) return hash_missing(s,frame,id);
-        if (!(c->flags & RB_HASH_IDENTITY) && !rb_is_symbol(key)) return rb_hash_callback(s,frame,key,"hash",RB_NIL,0,1);
+        if (!(c->flags & RB_HASH_IDENTITY) && !rb_is_symbol(key))
+            return hash_request(s,frame,key,s->core[RB_CORE_HASH_SELECTOR],RB_NIL,0,1);
         c->limit=c->flags & RB_HASH_IDENTITY ? identity_code(key) : rb_hash_symbol_code(key); c->stage=5;
     }
     if (c->stage==1 || c->stage==2) {
@@ -495,7 +502,7 @@ rb_step rb_hash_step(rb_state *s, rb_index frame, unsigned id) {
             if (!(c->flags & RB_HASH_IDENTITY) && !rb_is_symbol(key)) {
                 rb_root_store(s,&f->values[slot+3],rb_heap_value(t));
                 rb_root_store(s,&f->values[slot+4],e->key); c->cursor=t->mutation;
-                return rb_hash_callback(s,frame,key,"eql?",e->key,1,3);
+                return hash_request(s,frame,key,s->core[RB_CORE_EQL_SELECTOR],e->key,1,3);
             }
         }
         c->child_destination=bucket_next(t,c->child_destination); return RB_STEP_DISPATCH;
@@ -507,8 +514,14 @@ rb_status rb_hash_init(rb_state *s) {
         {RB_CORE_HASH_STORE,B_HASH_SET}, {RB_CORE_HASH_PROBE,B_HASH_PROBE},
         {RB_CORE_HASH_MERGE,B_HASH_MERGE}, {RB_CORE_HASH_PAIRS,B_HASH_EACH}
     };
-    rb_class *klass=(rb_class *)rb_header_of(s->core[RB_CORE_HASH]); rb_method *literal; size_t i;
+    rb_class *klass=(rb_class *)rb_header_of(s->core[RB_CORE_HASH]); rb_method *literal; rb_value selector; size_t i;
     rb_status installed=rb_install_methods(s,RB_BOOT_HASH); if (installed!=RB_OK) return installed;
+    selector=rb_intern(s,"hash",4);
+    if (selector==RB_UNDEF) return RB_OOM;
+    rb_root_store(s,&s->core[RB_CORE_HASH_SELECTOR],selector);
+    selector=rb_intern(s,"eql?",4);
+    if (selector==RB_UNDEF) return RB_OOM;
+    rb_root_store(s,&s->core[RB_CORE_EQL_SELECTOR],selector);
     for (i=0;i<2;++i) {
         const char *text=i ? "key" : "receiver";
         rb_value name=rb_intern(s,text,strlen(text)); rb_status status;

@@ -755,9 +755,11 @@ static uint32_t invocation(compiler *c, uint32_t receiver, uint32_t selector, ui
         return invocation(c,receiver,selector,packed,2+((flags & 2u)!=0),
             (flags & ~RB_SUPER_FORWARD)|RB_ARGS_PACKED|RB_ARGS_KEYWORDS);
     }
-    base=temporaries(c,argc); result=temp(c);
-    /* Arguments are copied after evaluation into a contiguous call window. */
-    for (i = 0; i < argc; ++i) emit(c, OP_MOVE, base + i, args[i], 0);
+    /* One evaluated temporary is already a contiguous argument window.
+     * defined? still uses the argument MOVEs to find operand dependencies. */
+    bool direct = argc==1 && !(flags & ~1u) && !c->query && (args[0] & TEMP);
+    base=direct ? args[0] : temporaries(c,argc); result=temp(c);
+    if (!direct) for (i = 0; i < argc; ++i) emit(c, OP_MOVE, base + i, args[i], 0);
     site.selector = selector; site.args = base; site.argc = argc; site.flags = flags;
     offset = metadata(c, &site);
     if (flags & META_PRIMITIVE) emit(c, OP_PRIMITIVE, result, offset, 0);

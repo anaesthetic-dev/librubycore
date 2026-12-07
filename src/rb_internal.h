@@ -6,6 +6,16 @@
 #include <stdlib.h>
 #include <assert.h>
 
+#ifdef RB_PROFILE_VM
+enum { RB_PROF_OPCODE, RB_PROF_FRAME, RB_PROF_BUILTIN, RB_PROF_PARAMETERS,
+       RB_PROF_PARAMETER_PAIRS, RB_PROF_INTERN, RB_PROF_INTERN_HASH, RB_PROF_INTERN_EQL,
+       RB_PROF_SEND_SUCCESSOR, RB_PROF_FAST_FRAME, RB_PROF_ALLOC, RB_PROF_EVENTS };
+void rb_profile_vm(unsigned event,unsigned detail);
+#define RB_PROFILE(event,detail) rb_profile_vm(event,detail)
+#else
+#define RB_PROFILE(event,detail) ((void)0)
+#endif
+
 #ifndef RB_IVAR_SHAPES
 #define RB_IVAR_SHAPES 1
 #endif
@@ -25,6 +35,9 @@ enum { C_SPARE_WORDS=1u<<25, C_SPARE_CONSTANTS=1u<<26, C_SPARE_LOCALS=1u<<27,
 #define RB_PARAMETER_LIMIT 128u
 /* RB_T_CODE header bit, derived from the code tree; never an image field. */
 #define RB_CODE_REDO_CATCH 4u
+#define RB_CODE_SIMPLE_PARAMETERS 16u
+_Static_assert(!(RB_CODE_SIMPLE_PARAMETERS & (RB_GC_QUEUED | RB_OBJ_FROZEN | RB_CODE_REDO_CATCH)),
+               "simple parameter flag");
 static inline size_t rb_code_capacity(size_t count) {
     size_t capacity=8;
     if (!count) return 0;
@@ -194,6 +207,8 @@ rb_status rb_push_proc_keywords(rb_state *s, rb_proc *proc, uint32_t argc, uint3
     uint32_t destination, rb_value keywords);
 uint32_t rb_keyword_count(rb_value keywords);
 rb_status rb_keyword_bind(rb_state *s, uint32_t frame, const rb_parameters *params);
+int rb_push_cached_method(rb_state *s, rb_fiber *f, const rb_frame *caller, rb_site site,
+                          rb_value receiver, rb_value selector, uint32_t destination);
 rb_status rb_parameters_read(rb_state *s, rb_code *code, rb_parameters *out);
 uint32_t rb_decompose_header(const rb_code *code); /* checked body PC, or zero */
 static inline uint32_t rb_local_index(const rb_code *c,rb_value name,uint32_t start) {

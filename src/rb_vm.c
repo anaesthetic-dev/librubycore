@@ -324,7 +324,7 @@ static rb_value constant_lookup(rb_state *s, rb_cref *cref, rb_value name) {
 
 #if RB_FAST_FIXNUM
 static int fixnum_primitive(unsigned id) {
-    return id==B_ADD || id==B_SUB || id==B_INTEGER_MUL || id==B_MOD || id==B_MODULO ||
+    return id==B_ADD || id==B_SUB || id==B_INTEGER_MUL || id==B_INTEGER_DIVIDE || id==B_MOD || id==B_MODULO ||
         (id>=B_INTEGER_EQUAL && id<=B_GREATER_EQUAL);
 }
 
@@ -333,10 +333,25 @@ static rb_value fixnum_result(unsigned id, rb_value left, rb_value right) {
     if (id==B_ADD || id==B_SUB) {
         z=id==B_ADD ? x+y : x-y; /* Signed 63-bit operands cannot overflow int64_t. */
     } else if (id==B_INTEGER_MUL) {
-        uint64_t u=x<0 ? (uint64_t)-x : (uint64_t)x, v=y<0 ? (uint64_t)-y : (uint64_t)y;
-        int negative=(x<0)!=(y<0);
-        if (v && u>((uint64_t)RB_FIX_MAX+(unsigned)negative)/v) return RB_UNDEF;
-        z=negative ? -(int64_t)(u*v) : (int64_t)(u*v);
+#if defined(__GNUC__) || defined(__clang__)
+        if (__builtin_mul_overflow(x,y,&z)) return RB_UNDEF;
+#else
+        bool negative=(x<0)!=(y<0);
+        uint64_t u=(uint64_t)(x<0 ? -x : x), v=(uint64_t)(y<0 ? -y : y);
+        uint64_t limit=(uint64_t)RB_FIX_MAX+(unsigned)negative;
+        uint64_t u_high=u>>32, v_high=v>>32;
+        uint64_t low=(uint64_t)(uint32_t)u*(uint32_t)v, middle, magnitude;
+        /* Two nonzero high words imply a product of at least 2^64. */
+        if (u_high && v_high) return RB_UNDEF;
+        middle=u_high*(uint32_t)v+v_high*(uint32_t)u;
+        if (low>limit || middle>((limit-low)>>32)) return RB_UNDEF;
+        magnitude=low+(middle<<32);
+        z=negative ? -(int64_t)magnitude : (int64_t)magnitude;
+#endif
+    } else if (id==B_INTEGER_DIVIDE) {
+        if (!y) return RB_UNDEF;
+        z=x/y; /* Fixnum operands exclude INT64_MIN. */
+        if ((x<0)!=(y<0) && x%y) --z;
     } else if (id==B_MOD || id==B_MODULO) {
         if (!y) return RB_UNDEF;
         z=x%y;
@@ -401,6 +416,32 @@ static rb_value guarded_send(rb_state *s, const rb_frame *r, rb_value selector,
 }
 #undef DECLINE
 #endif
+
+#if RB_FAST_FIXNUM && RB_CALL_CACHE_SIZE && defined(RB_PROFILE_VM)
+/* Count compact successors eligible for dispatch fusion. A poll due before
+ * the successor or a captured local requires the ordinary dispatch path. */
+static unsigned send_successor(const rb_frame *r, uint32_t destination, rb_value value) {
+    uint32_t head, op, field;
+    if (r->pc>=r->code->word_count) return OP_COUNT;
+    head=r->code->words[r->pc/4];
+    if (((head>>8)&255u)!=destination) return OP_COUNT;
+    op=head&255u;
+    field=head>>16;
+    if (op>=RB_I_AD && op<RB_I_PAIR) {
+        op-=RB_I_AD;
+    } else if (op==OP_SET) {
+        if ((field&255u) || !rb_is_fixnum(value) ||
+            (!(r->flags & RB_F_LAZY_ENV) && r->env && r->env->cells)) return OP_COUNT;
+        return (field>>8)<r->code->local_count ? OP_SET : OP_COUNT;
+    } else {
+        if (field>255u) return OP_COUNT;
+    }
+    if ((op==OP_BRANCH_FALSE || op==OP_BRANCH_TRUE) && (value==RB_TRUE || value==RB_FALSE) &&
+        (field<<2)<r->code->word_count) return op;
+    return OP_COUNT;
+}
+#endif
+
 
 static rb_status prepare_call(rb_state *s, int site, const rb_call_cache *resolved) {
     rb_fiber *f = s->current;
@@ -483,6 +524,7 @@ static rb_status prepare_call(rb_state *s, int site, const rb_call_cache *resolv
         memset(&f->continuations[f->cont_count], 0, sizeof(rb_cont));
         f->continuations[f->cont_count].pending.value = RB_NIL;
         ++f->cont_count; ++f->frame_count; f->value_count += slots;
+        RB_PROFILE(RB_PROF_BUILTIN,id);
         for (i=0;i<count;++i) rb_root_store(s,&f->values[r->base+i],i==q.argc ? q.keywords : f->values[q.args_base+i]);
         if (missing) rb_root_store(s,&f->values[r->base+count+2],q.selector);
     }
@@ -943,19 +985,22 @@ static inline int slice_accepts(const rb_fiber *f,const rb_frame *r,const uint32
     return rb_is_fixnum(v) || v==RB_NIL || v==RB_FALSE || v==RB_TRUE;
 }
 #endif
-static rb_step vm_exec(rb_state *s, int single) {
+static rb_step vm_exec(rb_state *s, int single, uint32_t limit) {
     rb_fiber *f = s->current;
-    rb_frame *r = &f->frames[f->frame_count-1];
-    rb_code *code = r->code;
-    uint32_t op, a, b, c, instruction[4], base = r->base;
-    unsigned countdown = 1;
+    rb_frame *r;
+    rb_code *code;
+    uint32_t op, a, b, c, instruction[4], base;
+    unsigned countdown;
     int form;
     rb_value value;
     rb_status status;
+reload_frame:
+    r = &f->frames[f->frame_count-1];
     if (r->flags & RB_F_BUILTIN) {
         if (!single) { rb_gc_poll(s); ++s->instructions; }
         return rb_builtin_step(s, f->frame_count-1);
     }
+    code = r->code; base = r->base; countdown = 1;
 dispatch:
     if (!single) {
         if (!--countdown) {
@@ -982,6 +1027,7 @@ dispatch:
 #endif
     if (!form) return vm_error(s,RB_CORE_RUNTIME_ERROR,"invalid instruction position");
     op=instruction[0]; a=instruction[1]; b=instruction[2]; c=instruction[3];
+    RB_PROFILE(RB_PROF_OPCODE,op);
     r->pc += 4;
     value = RB_NIL;
     switch (op) {
@@ -1176,10 +1222,26 @@ dispatch:
 #if RB_FAST_FIXNUM && RB_CALL_CACHE_SIZE
         if (!single && site.argc==1 && !(site.flags & ~1u)) {
             value=guarded_send(s,r,code->constants[site.selector],site.flags,f->values[base+b],f->values[args],&resolved);
-            if (value!=RB_UNDEF) { f->values[base+a]=value; goto next; }
+            if (value!=RB_UNDEF) {
+                f->values[base+a]=value;
+#ifdef RB_PROFILE_VM
+                if (form==RB_FETCH_COMPACT && countdown>1) {
+                    unsigned successor=send_successor(r,a,value);
+                    if (successor!=OP_COUNT) RB_PROFILE(RB_PROF_SEND_SUCCESSOR,successor);
+                }
+#endif
+                goto next;
+            }
         } else RB_SEND_GUARD(s,r,code->constants[site.selector],SG_PACKET);
 #else
         RB_SEND_GUARD(s,r,code->constants[site.selector],SG_DISABLED);
+#endif
+#if RB_CALL_CACHE_SIZE
+        if (!single && !resolved && s->gc.phase==RB_GC_IDLE && !(site.flags & ~3u) &&
+            rb_push_cached_method(s,f,r,site,f->values[base+b],code->constants[site.selector],base+a)) {
+            RB_SEND_SETUP(s,f->frame_count-1,RB_OK);
+            goto reload_frame;
+        }
 #endif
         block=site.flags & 2u ? f->values[args+site.argc-1] : RB_NIL;
         keywords=site.flags & RB_ARGS_KEYWORDS ? f->values[args+count] : RB_UNDEF;
@@ -1292,7 +1354,16 @@ dispatch:
         rb_gc_store(s, &p->h, &p->block, r->block);
         value = rb_heap_value(p); goto store_and_poll;
     }
-    case OP_FINISH: return returned(s, f->values[base+a]);
+    case OP_FINISH:
+        value = f->values[base+a];
+        if (single || f->frame_count-1<=limit || r->handler!=RB_NO_INDEX || r->destination>=base ||
+            (r->flags & ~(unsigned)RB_F_LAMBDA)!=(RB_F_BYTECODE|RB_F_LAZY_ENV) || f->transfer.kind!=RB_X_NONE)
+            return returned(s, value);
+        /* A lazy frame has no open cells of its own. Publish into the caller
+         * before shrinking the roots and polling at its next instruction. */
+        rb_root_store(s, &f->values[r->destination], value);
+        f->value_count=base; f->cont_count=r->unwind_base; --f->frame_count;
+        goto reload_frame;
     case OP_RETURN: {
         unsigned kind=RB_X_RETURN;
         if (code->flags & C_METHOD) {
@@ -1472,7 +1543,7 @@ bad_region:
 }
 
 rb_step rb_vm_step(rb_state *s) {
-    return vm_exec(s, 1);
+    return vm_exec(s, 1, 0);
 }
 
 #include "rb_trace.inc"
@@ -1642,7 +1713,7 @@ rb_status rb_run(rb_state *s, uint32_t boundary, rb_value *out) {
             }
             continue;
         }
-        step = vm_exec(s, 0);
+        step = vm_exec(s, 0, limit);
         if (step == RB_STEP_SWITCH) {
             f = s->current;
             step = f->transfer.kind == RB_X_NONE ? RB_STEP_DISPATCH : RB_STEP_TRANSFER;

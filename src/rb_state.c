@@ -80,6 +80,15 @@ rb_status rb_fail(rb_state *s, unsigned error, const char *message) {
     rb_root_store(s, &s->pending_error, rb_heap_value(e));
     return RB_EXCEPTION;
 }
+#ifdef RB_PROFILE_VM
+static void profile_intern(const char *bytes, size_t size, uint32_t probes) {
+    RB_PROFILE(RB_PROF_INTERN,probes);
+    if (size==4 && memcmp(bytes,"hash",4)==0) RB_PROFILE(RB_PROF_INTERN_HASH,probes);
+    if (size==4 && memcmp(bytes,"eql?",4)==0) RB_PROFILE(RB_PROF_INTERN_EQL,probes);
+}
+#else
+#define profile_intern(bytes,size,probes) ((void)0)
+#endif
 rb_value rb_intern(rb_state *s, const char *bytes, size_t size) {
     uint32_t i;
     rb_name *name;
@@ -92,9 +101,11 @@ rb_value rb_intern(rb_state *s, const char *bytes, size_t size) {
             if (s->gc.phase == RB_GC_SWEEP) {
                 name->h.epoch = s->gc.epoch; name->h.color = RB_BLACK;
             } else rb_publish(s, &name->h);
+            profile_intern(bytes,size,i+1);
             return rb_symbol(i, s->symbols[i].generation);
         }
     }
+    profile_intern(bytes,size,i);
     if (s->free_symbol != RB_NO_INDEX) i = s->free_symbol;
     else {
         if (s->symbol_count == s->symbol_capacity) {

@@ -64,6 +64,22 @@ static void bc_storage(void) {
 static void bc_result(rb_state *s) {
     rb_value value; BC(rb_run(s,0,&value)==RB_OK && value==rb_fixnum(42)); rb_request_clear(s);
 }
+static void bc_single_argument(void) {
+    bc_tracker t={0}; rb_handle_scope scope; rb_state *s=bc_open(&t,&scope);
+    rb_value source=rb_string_new(s,"35 + 7",6); rb_code *c;
+    rb_target home={0,0}; rb_handle keep;
+    uint32_t argument, instruction[4]; rb_site site;
+    BC(source!=RB_UNDEF && rb_compile_text(s,source,NULL,&c)==RB_OK);
+    BC(rb_handle_push(&scope,rb_heap_value(c),&keep)==RB_OK);
+    BC(c->word_count>=12);
+    BC(rb_code_fetch(c,c->word_count-12,instruction) && instruction[0]==OP_CONST);
+    argument=instruction[1];
+    BC(rb_code_fetch(c,c->word_count-8,instruction) && instruction[0]==OP_SEND);
+    memcpy(&site,c->metadata+instruction[3],sizeof(site));
+    BC(site.argc==1 && site.args==argument);
+    BC(rb_push_code(s,c,NULL,NULL,s->core[RB_CORE_TOP_SELF],home,0,0,RB_NO_INDEX)==RB_OK);
+    bc_result(s); bc_close(s,&t,&scope);
+}
 static void bc_execute(void) {
     static const uint32_t slots[]={255,256,65535,65536}; size_t n;
     for (n=0;n<sizeof(slots)/sizeof(*slots);++n) {
@@ -153,8 +169,33 @@ static void bc_seal(void) {
     }
     bc_close(s,&t,&scope);
 }
+static void bc_parameters(void) {
+    bc_tracker t={0}; rb_handle_scope scope; rb_state *s=bc_open(&t,&scope);
+    rb_code *c=bc_code(s,&scope,4,2,0);
+    rb_parameter formals[2]={{0,RB_PARAM_PRE,0,RB_META_PARAMETER},{0,RB_PARAM_PRE,0,RB_META_PARAMETER}};
+    rb_parameters signature;
+    c->flags=C_METHOD|C_ARGMAP|2u;
+    c->local_count=2;
+    c->local_names=rb_mem(s,NULL,0,2*sizeof(*c->local_names));
+    c->metadata=rb_mem(s,NULL,0,sizeof(formals));
+    BC(c->local_names && c->metadata);
+    c->local_names[0]=c->local_names[1]=RB_NIL;
+    c->metadata_bytes=sizeof(formals);
+    memcpy(c->metadata,formals,sizeof(formals));
+    c->words[0]=OP_FINISH;
+    BC(rb_code_seal(s,c,RB_SEAL_SOURCE)==RB_EXCEPTION);
+    BC(!(c->h.flags&RB_CODE_SIMPLE_PARAMETERS));
+    rb_root_store(s,&s->pending_error,RB_NIL);
+    formals[1].local=1;
+    formals[1].kind=RB_PARAM_BLOCK;
+    memcpy(c->metadata,formals,sizeof(formals));
+    BC(rb_code_seal(s,c,RB_SEAL_SOURCE)==RB_OK);
+    BC(c->h.flags&RB_CODE_SIMPLE_PARAMETERS);
+    BC(rb_parameters_read(s,c,&signature)==RB_OK && signature.pre==1 && signature.block==1);
+    bc_close(s,&t,&scope);
+}
 static void rb_test_bytecode(void) {
-    bc_storage(); bc_execute(); bc_branches(); bc_seal();
+    bc_storage(); bc_single_argument(); bc_execute(); bc_branches(); bc_seal(); bc_parameters();
     puts("Bytecode: ABC/AD and three WIDE forms, pack denial/recovery, wide registers/constants, forward/backward PCs, malformed extensions and invalid-PC recovery passed");
 }
 #undef BC

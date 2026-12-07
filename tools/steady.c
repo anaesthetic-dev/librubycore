@@ -1,0 +1,209 @@
+/* Windows steady-state driver. All timed calls reuse one compiled Ruby Proc. */
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0600
+#endif
+#define WIN32_LEAN_AND_MEAN
+#ifndef _CRT_SECURE_NO_WARNINGS
+#define _CRT_SECURE_NO_WARNINGS
+#endif
+#include <windows.h>
+#include "../src/rb_internal.h"
+#include <errno.h>
+#include <inttypes.h>
+#include <stdio.h>
+
+#define CHECK(c) do { if (!(c)) { fprintf(stderr,"steady: %s\n",#c); exit(1); } } while (0)
+
+#ifdef RB_PROFILE_VM
+static int profiling;
+static uint64_t events[RB_PROF_EVENTS],opcodes[OP_COUNT],builtins[B_NATIVE+1],lookup[RB_CACHE_EVENTS];
+static uint64_t methods,blocks,mapped,parameter_pairs,intern_slots,hash_slots,eql_slots;
+static uint64_t send_successors[OP_COUNT];
+
+void rb_profile_vm(unsigned event,unsigned detail) {
+    if (!profiling) return;
+    ++events[event];
+    switch (event) {
+    case RB_PROF_OPCODE: if (detail<OP_COUNT) ++opcodes[detail]; break;
+    case RB_PROF_BUILTIN: ++builtins[detail<B_NATIVE ? detail : B_NATIVE]; break;
+    case RB_PROF_FRAME: methods+=detail==C_METHOD; blocks+=detail==C_PROC; break;
+    case RB_PROF_PARAMETERS: mapped+=detail; break;
+    case RB_PROF_PARAMETER_PAIRS: parameter_pairs+=detail; break;
+    case RB_PROF_INTERN: intern_slots+=detail; break;
+    case RB_PROF_INTERN_HASH: hash_slots+=detail; break;
+    case RB_PROF_INTERN_EQL: eql_slots+=detail; break;
+    case RB_PROF_SEND_SUCCESSOR: ++send_successors[detail]; break;
+    case RB_PROF_ALLOC: if (!detail) --events[event]; break;
+    default: break;
+    }
+}
+
+void rb_measure_lookup(rb_state *s,unsigned event) {
+    (void)s;
+    if (profiling) ++lookup[event];
+}
+
+static void report_profile(void) {
+    printf("profile method_frames=%" PRIu64 " proc_frames=%" PRIu64 " builtin_frames=%" PRIu64
+           " parameter_reads=%" PRIu64 " mapped_reads=%" PRIu64 " parameter_pairs=%" PRIu64
+           " intern_calls=%" PRIu64 " intern_slots=%" PRIu64 " allocator_positive=%" PRIu64 "\n",
+           methods,blocks,events[RB_PROF_BUILTIN],events[RB_PROF_PARAMETERS],mapped,parameter_pairs,
+           events[RB_PROF_INTERN],intern_slots,events[RB_PROF_ALLOC]);
+    printf("intern hash_calls=%" PRIu64 " hash_probes=%" PRIu64
+           " eql_calls=%" PRIu64 " eql_probes=%" PRIu64 "\n",
+           events[RB_PROF_INTERN_HASH],hash_slots,events[RB_PROF_INTERN_EQL],eql_slots);
+    printf("direct_ruby_calls=%" PRIu64 "\n",events[RB_PROF_FAST_FRAME]);
+    printf("lookup hits=%" PRIu64 " misses=%" PRIu64 " collisions=%" PRIu64
+           " fast_hits=%" PRIu64 " fast_misses=%" PRIu64 "\n",
+           lookup[RB_CACHE_HIT],lookup[RB_CACHE_MISS],lookup[RB_CACHE_COLLISION],
+           lookup[RB_FAST_HIT],lookup[RB_FAST_MISS]);
+    for (unsigned i=0;i<OP_COUNT;++i)
+        if (opcodes[i]) printf("opcode id=%u count=%" PRIu64 "\n",i,opcodes[i]);
+    for (unsigned i=0;i<OP_COUNT;++i)
+        if (send_successors[i])
+            printf("send_successor id=%u count=%" PRIu64 "\n",i,send_successors[i]);
+    for (unsigned i=0;i<=B_NATIVE;++i)
+        if (builtins[i]) printf("builtin id=%u count=%" PRIu64 "\n",i,builtins[i]);
+}
+#endif
+
+static uint64_t ticks(void) {
+    LARGE_INTEGER value;
+    CHECK(QueryPerformanceCounter(&value));
+    return (uint64_t)value.QuadPart;
+}
+
+static uint64_t file_ticks(FILETIME time) {
+    return ((uint64_t)time.dwHighDateTime << 32) | time.dwLowDateTime;
+}
+
+static uint64_t cpu_ticks(HANDLE thread) {
+    FILETIME created, ended, kernel, user;
+    CHECK(GetThreadTimes(thread,&created,&ended,&kernel,&user));
+    return file_ticks(kernel)+file_ticks(user);
+}
+
+static int64_t integer(const char *text) {
+    char *end;
+    int64_t value;
+    errno=0;
+    value=strtoll(text,&end,10);
+    CHECK(!errno && end!=text && !*end);
+    return value;
+}
+
+/* Method/class definitions above this unique line run once. The body retains
+ * setup locals lexically and gets fresh invocation locals on each call. */
+static char *prepare_source(const char *path,const char *marker,size_t *length) {
+    FILE *file=fopen(path,"rb");
+    char *source,*line,*split=NULL;
+    size_t size,prefix,marker_size=strlen(marker);
+    long extent;
+    const char open[]="\nproc do\n",close[]="\nend\n";
+    CHECK(file && marker_size && fseek(file,0,SEEK_END)==0);
+    extent=ftell(file);
+    CHECK(extent>0 && (unsigned long)extent<RB_SOURCE_LIMIT-sizeof(open)-sizeof(close));
+    CHECK(fseek(file,0,SEEK_SET)==0);
+    size=(size_t)extent;
+    source=malloc(size+sizeof(open)+sizeof(close));
+    CHECK(source && fread(source,1,size,file)==size && fclose(file)==0);
+    source[size]=0;
+    CHECK(strlen(source)==size);
+    for (line=source;line && *line;) {
+        if (!strncmp(line,marker,marker_size)) { CHECK(!split); split=line; }
+        line=strchr(line,'\n');
+        if (line) ++line;
+    }
+    CHECK(split);
+    prefix=(size_t)(split-source);
+    memmove(split+sizeof(open)-1,split,size-prefix);
+    memcpy(split,open,sizeof(open)-1);
+    memcpy(source+size+sizeof(open)-1,close,sizeof(close));
+    *length=size+sizeof(open)+sizeof(close)-2;
+    return source;
+}
+
+static void run(rb_state *s,rb_handle proc,int64_t expected,unsigned count) {
+    for (unsigned i=0;i<count;++i) {
+        rb_handle_scope iteration;
+        rb_handle result;
+        int64_t value;
+        CHECK(rb_scope_open(s,&iteration)==RB_OK);
+        CHECK(rb_call(&iteration,proc,"call",0,NULL,&result)==RB_OK);
+        CHECK(rb_get_integer(&iteration,result,&value)==RB_OK && value==expected);
+        CHECK(rb_scope_close(&iteration)==RB_OK);
+    }
+}
+
+int main(int argc,char **argv) {
+    LARGE_INTEGER frequency;
+    HANDLE thread=GetCurrentThread();
+    ULONG64 cycle_start,cycle_end;
+    rb_state *s;
+    rb_handle_scope scope,setup;
+    rb_handle proc,compiled,result;
+    rb_code *code;
+    rb_target home={0,0};
+    rb_value source,file,value;
+    rb_gc_metrics before;
+    rb_status status;
+    size_t length;
+    uint64_t start,compile,setup_ticks,cpu,wall,instructions,collections;
+    int64_t expected,iterations;
+    char *text;
+    if (argc!=5) {
+        fputs("usage: ruby-steady source.rb body-line-prefix checksum iterations\n",stderr);
+        return 2;
+    }
+    expected=integer(argv[3]); iterations=integer(argv[4]);
+    CHECK(iterations>0 && iterations<=UINT_MAX);
+    text=prepare_source(argv[1],argv[2],&length);
+    CHECK(QueryPerformanceFrequency(&frequency));
+    CHECK(rb_open(NULL,&s)==RB_OK && rb_scope_open(s,&scope)==RB_OK);
+    CHECK(rb_handle_push(&scope,RB_NIL,&proc)==RB_OK && rb_scope_open(s,&setup)==RB_OK);
+    source=rb_string_new(s,text,length); free(text);
+    file=rb_string_new(s,argv[1],strlen(argv[1]));
+    CHECK(source!=RB_UNDEF && file!=RB_UNDEF);
+    start=ticks();
+    status=rb_compile_named(s,source,NULL,file,1,&code);
+    compile=ticks()-start;
+    CHECK(status==RB_OK);
+    CHECK(rb_handle_push(&setup,rb_heap_value(code),&compiled)==RB_OK);
+    start=ticks();
+    CHECK(rb_push_code(s,code,NULL,NULL,s->core[RB_CORE_TOP_SELF],home,0,0,RB_NO_INDEX)==RB_OK);
+    CHECK(rb_api_drive(s,&result)==RB_OK && rb_handle_get(&setup,result,&value)==RB_OK);
+    CHECK(rb_type(value,RB_T_PROC));
+    setup_ticks=ticks()-start;
+    rb_root_store(s,&s->roots[proc.index].value,value);
+    CHECK(rb_scope_close(&setup)==RB_OK);
+    rb_collect(s);
+    run(s,proc,expected,2);
+    instructions=s->instructions;
+    collections=s->collections;
+    before=s->gc.metrics;
+    cpu=cpu_ticks(thread);
+    CHECK(QueryThreadCycleTime(thread,&cycle_start));
+#ifdef RB_PROFILE_VM
+    profiling=1;
+#endif
+    start=ticks();
+    run(s,proc,expected,(unsigned)iterations);
+    wall=ticks()-start;
+    CHECK(QueryThreadCycleTime(thread,&cycle_end));
+    cpu=cpu_ticks(thread)-cpu;
+#ifdef RB_PROFILE_VM
+    profiling=0;
+    puts("instrumented=1");
+    report_profile();
+#endif
+    printf("checksum=%" PRId64 " iterations=%" PRId64 " warmups=2 compile_ms=%.6f setup_ms=%.6f"
+           " wall_ms=%.6f cpu_ms=%.6f thread_cycles=%" PRIu64 " vm_steps=%" PRIu64
+           " collections=%" PRIu64 " gc_units=%" PRIu64 "\n",
+           expected,iterations,1000.0*(double)compile/(double)frequency.QuadPart,
+           1000.0*(double)setup_ticks/(double)frequency.QuadPart,1000.0*(double)wall/(double)frequency.QuadPart,
+           (double)cpu/10000.0,(uint64_t)(cycle_end-cycle_start),s->instructions-instructions,
+           s->collections-collections,s->gc.metrics.units-before.units);
+    CHECK(rb_scope_close(&scope)==RB_OK);
+    rb_close(s);
+    return 0;
+}

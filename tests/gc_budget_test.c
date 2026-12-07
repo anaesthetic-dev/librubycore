@@ -176,6 +176,23 @@ static void gb_vm_safepoints(void) {
     GB(rb_run(s,0,&result) == RB_OK && rb_type(result,RB_T_ARRAY));
     GB(s->instructions-before == 2 && s->gc.metrics.steps-steps == 2);
     s->flags &= ~RB_STRESS; gb_finish(s,&t);
+
+    /* A local return publishes the result before polling in its caller.
+     * A return at the entry boundary leaves that caller for the next run. */
+    code->flags = C_METHOD;
+    code->words[0] = OP_FINISH;
+    for (i=0; i<2; ++i) {
+        rb_fiber *f = s->current;
+        GB(rb_push_code(s,code,NULL,NULL,s->core[RB_CORE_TOP_SELF],home,0,0,RB_NO_INDEX) == RB_OK);
+        GB(rb_push_code(s,code,NULL,NULL,s->core[RB_CORE_TOP_SELF],home,0,0,0) == RB_OK);
+        f->values[f->frames[1].base] = rb_fixnum(42);
+        s->gc.debt = 4096; gb_step(s,&t,1);
+        before = s->instructions; steps = s->gc.metrics.steps;
+        GB(rb_run(s,i,&result) == RB_OK && result == rb_fixnum(42) && f->frame_count == i);
+        GB(s->instructions-before == 2-i && s->gc.metrics.steps-steps == 2-i);
+        if (i) GB(rb_run(s,0,&result) == RB_OK && result == rb_fixnum(42));
+        gb_finish(s,&t);
+    }
     GB(rb_scope_close(&scope) == RB_OK); rb_close(s); GB(!t.bytes);
 }
 

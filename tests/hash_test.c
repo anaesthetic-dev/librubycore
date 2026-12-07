@@ -76,6 +76,12 @@ static void ht_semantics(void) {
         "class HTReplace; def hash(); 7; end; def eql?(other); true; end; end; "
           "a=HTReplace.new; b=HTReplace.new; h={a=>42}; p=proc {h[b]}; first=p.call; "
           "class HTReplace; def eql?(other); false; end; end; first==42 && p.call==nil",
+        "class HTCallbackOrder; def initialize(trace); @trace=trace; end; "
+          "def hash(); @trace<<:hash; 17; end; def eql?(other); @trace<<:eql; true; end; end; "
+          "a=HTCallbackOrder.new([]); h={a=>42}; trace=[]; b=HTCallbackOrder.new(trace); "
+          "first=h[b]==42 && trace==[:hash,:eql]; "
+          "class HTCallbackOrder; def hash(); @trace<<:replacement; 19; end; end; "
+          "trace=[]; b=HTCallbackOrder.new(trace); first && h[b]==nil && trace==[:replacement]",
         "begin; class HTBad; def hash(); 'bad'; end; end; h={HTBad.new=>1}; false; rescue TypeError; true; end",
         "begin; class HTBadInt; def to_int(); 'bad'; end; end; class HTBad2; def hash(); HTBadInt.new; end; end; "
           "h={HTBad2.new=>1}; false; rescue TypeError; true; end",

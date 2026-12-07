@@ -102,6 +102,15 @@ if(RB_BUILD_TOOLS)
   rb_program(value-probe tools/value_probe.c)
   rb_program(storage-probe tools/storage_probe.c)
   rb_program(ruby-measure-control tools/measure.c)
+  if(WIN32)
+    rb_program(ruby-steady tools/steady.c)
+    add_library(rb_vm_profile OBJECT src/rb_args.c src/rb_dispatch.c src/rb_frame.c
+      src/rb_gc.c src/rb_object.c src/rb_state.c src/rb_vm.c)
+    rb_target(rb_vm_profile)
+    target_compile_definitions(rb_vm_profile PRIVATE RB_PROFILE_VM RB_MEASURE_LOOKUP)
+    rb_program(ruby-steady-profile tools/steady.c $<TARGET_OBJECTS:rb_vm_profile>)
+    target_compile_definitions(ruby-steady-profile PRIVATE RB_PROFILE_VM RB_MEASURE_LOOKUP)
+  endif()
   # Recompile only objects containing observer hooks. Explicit objects satisfy
   # these symbols before the linker extracts members of the production archive.
   rb_program(ruby-measure tools/measure.c $<TARGET_OBJECTS:rb_gc_observer>)

@@ -290,11 +290,72 @@ static rb_status push_code(rb_state *s, rb_code *code, rb_env *outer, rb_binding
             /* Argument binding runs without callbacks: no cells can escape a
              * failed preparation, including direct public rb_call entry. */
             f->value_count=r->base; f->cont_count=r->unwind_base; --f->frame_count;
-        }
+        } else RB_PROFILE(RB_PROF_FRAME,kind);
         return status;
     }
+    RB_PROFILE(RB_PROF_FRAME,kind);
     return RB_OK;
 }
+
+#if RB_CALL_CACHE_SIZE
+int rb_push_cached_method(rb_state *s, rb_fiber *f, const rb_frame *caller, rb_site site,
+                            rb_value receiver, rb_value selector, uint32_t destination) {
+    uint32_t pc=caller->pc-4, base=f->value_count, slot, positional;
+    const rb_call_cache *cache=rb_call_site_slot(s,caller->code,pc);
+    rb_code *code;
+    rb_frame *frame;
+    rb_value block=RB_NIL;
+    if (cache->epoch!=s->lookup_epoch || cache->code!=caller->code || cache->pc!=pc ||
+        cache->call_flags!=(site.flags|RB_CACHE_SITE) || cache->selector!=selector || cache->cref!=caller->cref ||
+        !cache->body || !(code=cache->body->code) || !(code->h.flags&RB_CODE_SIMPLE_PARAMETERS) ||
+        (cache->entry->visibility && !(cache->entry->visibility==1 && (site.flags&1u)))) return 0;
+    if (cache->klass!=rb_lookup_class(s,receiver) || s->next_identity==UINT64_MAX ||
+        f->frame_count==f->frame_capacity || code->register_count>f->value_capacity-base) return 0;
+    positional=(code->flags&0xffffu)-((code->flags&C_ARGMAP)!=0);
+    if (site.argc!=positional+((site.flags&2u)!=0)) return 0;
+    if (site.flags&2u) {
+        block=f->values[caller->base+site.args+positional];
+        if (rb_type(block,RB_T_PROC)) {
+            rb_proc *proc=(rb_proc *)rb_header_of(block);
+            if ((proc->code->flags&C_BLOCK) && !proc->break_home.invocation) return 0;
+        }
+    }
+    /* The caller window precedes the reserved callee window. GC is idle
+     * here and the next fetch polls after the new frame is published. */
+    frame=&f->frames[f->frame_count];
+    memset(frame,0,sizeof(*frame));
+    frame->code=code;
+    frame->cref=code->cref;
+    frame->method=cache->body;
+    frame->lookup_origin=cache->origin;
+    frame->invocation=++s->next_identity;
+    frame->previous=f->frame_count-1;
+    frame->base=frame->arg_base=base;
+    frame->nslot=code->register_count;
+    frame->argc=positional;
+    frame->destination=destination;
+    frame->unwind_base=f->cont_count;
+    frame->handler=frame->continuation=RB_NO_INDEX;
+    frame->flags=RB_F_BYTECODE|RB_F_LAZY_ENV;
+    frame->call_flags=site.flags;
+    frame->self=receiver;
+    frame->block=block;
+    frame->keywords=RB_UNDEF;
+    frame->return_home.fiber=f->identity;
+    frame->return_home.invocation=frame->invocation;
+    for (slot=0;slot<positional;++slot)
+        f->values[base+slot]=f->values[caller->base+site.args+slot];
+    if (code->flags&C_ARGMAP) f->values[base+slot++]=block;
+    for (;slot<code->register_count;++slot) f->values[base+slot]=RB_NIL;
+    f->value_count+=code->register_count;
+    ++f->frame_count;
+    rb_request_clear(s);
+    RB_CACHE_EVENT(s,RB_CACHE_HIT);
+    RB_PROFILE(RB_PROF_FRAME,C_METHOD);
+    RB_PROFILE(RB_PROF_FAST_FRAME,0);
+    return 1;
+}
+#endif
 
 rb_status rb_push_code(rb_state *s, rb_code *code, rb_env *outer, rb_binding *binding,
                        rb_value self, rb_target home, uint32_t argc, uint32_t args,

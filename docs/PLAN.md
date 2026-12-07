@@ -60,7 +60,7 @@ Gate: Core-Minimal footprint, semantic equivalence, published heap and measured 
 
 ## Phase 3 — Assembly executor
 
-Windows x64 first, including PE unwind metadata and local ABI tests; System V x86-64 next; AArch64 Linux and Apple ARM64 last. Cross-assemble locally and execute on native CI. Generate shared offsets from definitions and verify with target `_Static_assert`, never host layouts. Keep slow paths in C. Differentially test backtraces, native boundaries, saved registers/alignment, frame relocation, exceptions and GC against the C engine. Compare balanced full runs with correct results before admitting an executor. Optional Termux qualification is supplemental.
+Use Windows x64 to qualify a materially faster interpreter without JIT before porting the full executor. Start with PE unwind metadata and local ABI tests. Once the design shows a repeatable improvement against C11 on representative workloads, port it to System V x86-64, then AArch64 Linux and Apple ARM64. Cross-assemble locally and execute on native CI. Generate shared offsets from definitions and verify them with target `_Static_assert`. Keep slow paths in C. Differentially test backtraces, native boundaries, saved registers and stack alignment, frame relocation, exceptions and GC against the C engine. Optional Termux qualification is supplemental.
 
 **Start point:** Phase 2 landed on `main` at `44d9ccf` via [PR #2](https://github.com/anaesthetic-dev/librubycore/pull/2), with [nine native jobs green](https://github.com/anaesthetic-dev/librubycore/actions/runs/46515073890). Use that C executor and its [measured workload ratios](BENCHMARKS.md#interpreter-comparison) as the baseline.
 
@@ -76,7 +76,19 @@ Windows x64 first, including PE unwind metadata and local ABI tests; System V x8
 
 **Guarded addition checkpoint:** `RB_WIN64_ADD=ON` allows a resolved builtin addition to continue an existing slice. The [counted comparison](BENCHMARKS.md#windows-x64-warm-fixnum-addition) moved 2,277,012 sends into Assembly across five workloads. The native differential checks exact poll state, mutation, aliases, overflow, allocation failure and sweep; Windows also checks the linked slice's stack alignment and PE unwind data.
 
-**Admission decision:** retain the six-handler Windows trial by default and keep addition separately selectable. The calls elapsed median changed from 5.4% faster to 12.8% slower than the six handlers on repeat; C remains the shipping engine. Next qualify the System V x86-64 ABI on a native Linux x64 runner: target-checked offsets, stack alignment, callee-saved registers, ELF unwind through a reentrant callback, relocation and partial reserve failure against C. Port the bounded instruction slice after that ABI check passes.
+**Admission decision.** Retain the six-handler Windows trial by default for the experimental executable and keep addition separately selectable. The `calls` elapsed median changed from 5.4% faster to 12.8% slower than the six handlers on repeat. C remains the shipping engine.
+
+**Next performance checkpoint.** Measure steady-state execution of precompiled workloads and keep balanced full-process runs as a separate comparison. Profile slice entry and exit, sends, calls and returns, allocations and GC. Use the results to choose the next structural change. Test whether the hot path can keep sends, calls and returns in longer runs and amortize the C boundary. If profiling identifies calls, allocation or GC as the larger cost, prioritize reducing that work. Require a material, repeatable gain over same-revision C11 on representative, checksum-checked workloads before starting the full ports. Report CPU and elapsed time separately, including ranges and repeated timing windows.
+
+**Steady-state baseline.** The [Windows driver and diagnostic counts](BENCHMARKS.md#windows-x64-steady-state-checkpoint) separate compile and setup costs from repeated execution. The repeated A/B leaves the C executor as the reference. The recorded division frames and symbol scans give two separate candidates for measuring the cost of runtime work.
+
+**C11 arithmetic checkpoint.** The compiler reuses evaluated argument slots for simple sends and the guarded Fixnum product checks overflow without division. The [isolated and combined comparisons](BENCHMARKS.md#phase-3-single-argument-sends-and-fixnum-multiplication) show lower thread cycles for each change in the allocation-free numeric loop.
+
+**C11 call and return checkpoint.** Guarded Fixnum division avoids a builtin frame when the quotient fits. An ordinary return from a lazy frame can resume the caller within the executor. The [separate comparisons](BENCHMARKS.md#phase-3-fixnum-division-and-local-frame-returns) show fewer builtin activations for division and separated cycle ranges in `calls` for the local return.
+
+**C11 runtime cost checkpoint.** Hash lookup and insertion reuse the boot-rooted `hash` and `eql?` selectors. The direct-entry trial lets fixed-arity Ruby methods enter a reserved frame from a warm send. The [runtime cost experiments](BENCHMARKS.md#phase-3-runtime-cost-experiments) qualify the Hash change and record the direct-entry tradeoff across workloads. Direct entry remains experimental after out-of-line frame preparation retained the slowdown on `wide` and `numeric_while`.
+
+**System V ABI fixture.** A small native Linux x64 fixture can proceed when it enables useful profiling or resolves a question about the C/Assembly boundary. Check target offsets, stack alignment, callee-saved registers, ELF unwind through a reentrant callback, relocation and partial reserve failure against C. Passing this fixture qualifies the ABI boundary. The full executor ports follow the performance checkpoint.
 
 ## Phase 4 — full interpreter profile
 

@@ -5,6 +5,7 @@ void *rb_mem(rb_state *s, void *old, size_t before, size_t after) {
     if (after > before && (after - before > s->heap_limit ||
         s->gc.allocated_bytes > s->heap_limit - (after - before))) goto oom;
     s->flags |= RB_IN_ALLOCATOR;
+    RB_PROFILE(RB_PROF_ALLOC,after!=0);
     p = s->allocator(s->allocator_context, old, before, after);
     s->flags &= ~RB_IN_ALLOCATOR;
     if (!p && after) goto oom;

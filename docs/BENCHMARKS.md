@@ -1,5 +1,180 @@
 # Measurements and evidence boundaries
 
+## Windows x64 steady-state checkpoint
+
+`ruby-steady` splits an existing workload at a unique line prefix. It compiles the setup and a reusable Proc once, measures setup separately, and runs two checked warmups. Each timed invocation gets fresh locals and shares the setup and warmed runtime. The checksum is checked after every invocation. The timed batch uses QPC for wall time, `GetThreadTimes` for thread CPU time, and `QueryThreadCycleTime` for thread cycles. It reports VM steps, collections and GC work units in the same window. This window describes the wrapped workload. Compare unchanged source files with `compare-cli.ps1` for a separate full-process measurement.
+
+```powershell
+cmake --preset tools -DRB_BUILD_TESTS=ON -DRB_CHECK_WIN64_ABI=ON -DRB_WIN64_ADD=OFF
+cmake --build --preset tools --target ruby-steady ruby-steady-win64 ruby-steady-profile
+./benchmarks/compare-steady.ps1 -Baseline build/tools/ruby-steady.exe -Candidate build/tools/ruby-steady-win64.exe
+./build/tools/ruby-steady-profile.exe benchmarks/lua_compare/numeric.rb 'checksum = 0' 245382 1
+```
+
+`compare-steady.ps1` calibrates one iteration count per workload for both arms and runs eight balanced pairs by default. Every child compiles and warms up before its batch. The script retains all samples and flags a batch with a wall/CPU ratio above 1.15 or CPU time under 1.5 seconds. Treat repeated windows with substantial contention or variable cycle medians as inconclusive. Use wall and cycles alongside CPU time.
+
+The diagnostic executable substitutes instrumented objects from the same revision. It reports opcode and builtin frame counts by their internal enum IDs, method and Proc activations, parameter reads and duplicate-slot comparisons, intern-table slots examined, allocator requests and lookup outcomes. Use its counts for attribution hypotheses. Use the uninstrumented executables for timing. Counts establish frequency. A sampled profile or an isolated A/B estimates the cost.
+
+The first diagnostic pass used one checked iteration after two warmups per workload. Lookup outcomes are sensitive to the process-specific addresses of code objects.
+
+| Workload | VM steps | Method + Proc frames | Builtin frames | Mapped parameter reads | Intern slots examined | Positive allocator requests | GC units |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Numeric | 48,329,869 | 1,250,000 | 400,001 | 824,999 | 138 | 150,015 | 2,242,336 |
+| Calls | 14,003,974 | 696,000 | 192,001 | 203,999 | 138 | 72,015 | 1,017,790 |
+| Records | 12,397,974 | 217,000 | 1,498,001 | 142,999 | 98,262,138 | 538,015 | 4,395,767 |
+| Instance variables | 2,190,029 | 60,001 | 120,002 | 0 | 1,680,041 | 60,015 | 994,620 |
+| Wide loop | 2,000,025 | 2 | 1 | 0 | 41 | 3 | 0 |
+
+Numeric and calls recorded 399,999 and 95,999 builtin Integer division frames respectively. Numeric also recorded 2,474,997 parameter slot pairs checked. Records made 707,002 intern calls. These counts motivate independent experiments on division and symbol lookup as well as the call path.
+
+The first steady timing window compared current C and the six Windows handlers with addition disabled. Eight balanced pairs per workload checked the checksum on each invocation. Values are per batch, with the same batch length for both arms of each workload.
+
+| Workload | C wall ms [min–max] | Windows trial wall ms [min–max] | C thread cycles, billions [min–max] | Trial thread cycles, billions [min–max] |
+|---|---:|---:|---:|---:|
+| Numeric | 2866 [2310–4180] | 2687 [2416–4659] | 6.387 [6.064–6.764] | 6.506 [6.188–6.724] |
+| Calls | 2231 [1967–2652] | 2192 [2044–2359] | 5.688 [5.383–6.050] | 5.765 [5.543–5.931] |
+| Records | 2583 [2511–3402] | 2661 [2574–2922] | 6.986 [6.858–7.581] | 7.135 [7.026–7.322] |
+| Wide loop | 1979 [1941–2074] | 1720 [1675–1813] | 5.327 [5.315–5.347] | 4.680 [4.597–4.704] |
+| Instance variables | 1743 [1685–1837] | 1804 [1769–1971] | 4.644 [4.598–4.917] | 4.821 [4.790–4.918] |
+
+The numeric and calls cycle medians increased slightly despite lower wall medians. Ranges overlap on both metrics. The WIDE difference warrants a control for code layout and the C fallback path before attributing it to the tiny Assembly coverage measured in the process-level trial.
+
+Using the 1.15 wall/CPU flag, numeric had five of eight flagged samples in C and six of eight in the trial. The sample coefficient of variation for thread cycles was 3.70% and 2.69% respectively. This window did not meet the proposed 2% cycle stability check for numeric.
+
+The repeat used four balanced pairs. Numeric moved from 2374 ms and 6.257 billion cycles in C to 2463 ms and 6.513 billion cycles in the trial. Calls moved from 2137 ms and 5.669 billion cycles to 2115 ms and 5.646 billion cycles. Both workloads still had overlapping ranges for wall time and cycles.
+
+The four-pair `numeric_while` window recorded 20,604,911 VM steps per iteration versus 48,329,869 for recursive numeric, with the same leaf checksum. On batches of eight, C took 2086 [2075–2120] ms and 5.701 [5.694–5.725] billion cycles. The trial took 1925 [1876–2168] ms and 5.168 [5.151–5.232] billion cycles. The cycle ranges separated in this window. The wall ranges overlapped.
+
+```powershell
+ruby --disable-yjit benchmarks/steady-reference.rb benchmarks/lua_compare/numeric.rb 'checksum = 0' 245382 16
+luajit -joff benchmarks/steady-reference.lua benchmarks/lua_compare/numeric.lua 'local checksum = 0' 245382 32
+```
+
+The reference drivers also compile and run setup once and check two warmups. Match workloads and compare elapsed time per invocation at adequate batch lengths. The optional `numeric_while` pair performs the same numeric leaf work and checksum with `while` loops, which lets a separate comparison probe the cost of the recursive traversal.
+
+An exploratory window used four checked batches per arm and workload, with batch lengths calibrated separately per runtime. The following are wall milliseconds per invocation, median [min–max]. Some batches were shorter than the 1.5 second target. MRI 4.0.9 ran with YJIT disabled and LuaJIT 2.1.1788460057 with `-joff`.
+
+| Workload | Ruby Core C | MRI | LuaJIT | Core / LuaJIT |
+|---|---:|---:|---:|---:|
+| Numeric | 1172.8 [1141.2–1495.2] | 151.7 [151.5–157.5] | 63.8 [61.1–76.9] | 18.38 |
+| Numeric while | 265.5 [261.7–283.7] | 40.8 [39.6–41.0] | 20.7 [20.5–20.8] | 12.86 |
+| Calls | 410.7 [407.3–483.0] | 48.7 [47.9–49.0] | 19.6 [19.4–22.4] | 21.00 |
+| Records | 856.4 [851.4–889.7] | 113.5 [112.7–115.1] | 25.2 [25.1–25.2] | 34.00 |
+
+The numeric while variant makes traversal cheaper for all three runtimes. A substantial steady execution gap remains after the traversal change. Keep these wrapped workloads separate from the original command-line corpus ratios.
+
+An independent four-pair run of the instance-variable workload took 95.76 [93.51–97.30] ms per invocation in Ruby Core and 8.82 [8.74–9.00] ms in MRI, a ratio of 10.86. The batches used 18 and 120 invocations respectively. The timings exclude compilation and setup. WPR returned `0xc5585011` when asked to enable system performance profiling, so this checkpoint has deterministic counts and whole-thread timing. CPU shares by function remain to be measured.
+
+## Phase 3 single-argument sends and Fixnum multiplication
+
+The compiler lets an ordinary single-argument `SEND` reuse its evaluated temporary, saving one argument-window `MOVE`. For `defined?`, the compiler uses argument copies to recover operand dependencies. Fixnum multiplication uses a checked signed product on GCC and Clang and 32-bit partial products on MSVC. The Windows GCC object implements the overflow check with `imul` and `jo`, eliminating the division. Results outside the Fixnum range go through the general Integer operation.
+
+The control and three candidate arms use the same Windows x64 GCC 16.2.0/UCRT Release build, 64-entry call cache and C executor. The control and multiplication-only arms have identical prelude images. The compiler change shrinks the generated image from 13,389 to 13,300 bytes, and the two arms with that change have identical images. Timing uses the uninstrumented `ruby-steady`. Each invocation checks checksum `245382`.
+
+The compiler change removes 4,650,001 steps per invocation of `numeric_while` (20,604,911 to 15,954,910) and 7,474,995 of `numeric` (48,329,869 to 40,854,874). The checked product changes the cost of the multiplication handler. Its instruction count matches the control.
+
+Each isolated change ran in eight balanced pairs. The combined candidate ran in four balanced pairs. Values are per batch, with elapsed milliseconds and billions of thread cycles as median [min–max]. Each comparison has its own control window.
+
+| Change | Workload | Batch | Control → candidate wall ms | Control → candidate thread cycles | Median cycles change |
+|---|---|---:|---:|---:|---:|
+| Argument slot | `numeric_while` | 9 | 2516.3 [2497.1–2689.7] → 2214.1 [2176.2–2533.3] | 6.480 [6.465–6.525] → 5.689 [5.670–5.904] | −12.2% |
+| Argument slot | `numeric` | 2 | 2553.6 [2432.1–2870.1] → 2309.5 [2279.5–2832.6] | 6.288 [6.208–6.815] → 5.941 [5.834–6.644] | −5.5% |
+| Checked product | `numeric_while` | 8 | 2257.2 [2217.1–2700.6] → 2179.9 [2109.8–2670.9] | 5.774 [5.742–5.812] → 5.502 [5.486–5.564] | −4.7% |
+| Checked product | `numeric` | 2 | 2653.5 [2394.1–2913.2] → 2442.7 [2382.6–2650.2] | 6.671 [6.150–6.812] → 6.232 [5.997–6.798] | −6.6% |
+| Both | `numeric_while` | 9 | 2590.3 [2495.5–2640.9] → 2103.7 [2081.1–2455.1] | 6.523 [6.471–6.798] → 5.356 [5.346–5.434] | −17.9% |
+| Both | `numeric` | 2 | 10694.7 [5919.3–76295.8] → 9106.4 [4782.9–18189.4] | 7.007 [6.477–7.191] → 6.083 [5.801–6.668] | −13.2% |
+| Both, repeat | `numeric` | 2 | 2572.4 [2372.1–4679.2] → 2400.0 [2329.3–3155.2] | 6.304 [6.129–6.405] → 5.893 [5.683–6.029] | −6.5% |
+
+The combined `numeric_while` run separated on both elapsed time and thread cycles. Both isolated changes separated on thread cycles. All eight recursive samples in the first combined window exceeded the wall-to-CPU contention threshold, with wall time reaching 76.3 seconds for two invocations. Those samples remain in the record. The four-pair repeat flagged three of eight samples. Its thread cycle ranges separated and elapsed ranges overlapped.
+
+All four release CLIs measured 239,104 bytes stripped and 291,853 unstripped. The combined CLI changed `.text` from 190,672 to 190,592 bytes and `.rdata` from 32,424 to 32,328. The isolated WinHeap probe measured 114,800 bytes allocator-inclusive at publication in all four arms. The compiler change reduced requested bytes at publication from 85,586 to 85,526.
+
+The GCC Release build passed `core-test`, `prelude-check`, `examples` and the four target layout checks. MSVC compiled `rb_vm.c` with `/W4 /WX` and passed an independent oracle over 832 signed products using the production portable handler. The extended build matrix was interrupted during sustained host contention.
+
+## Phase 3 Fixnum division and local frame returns
+
+The resolved builtin `Integer#/` uses the guarded arithmetic path for two Fixnums and an in-range quotient. The quotient rounds toward negative infinity. Zero divisors and results that need a BigInt go through the builtin frame. The diagnostic counted 399,999 fewer builtin frames in `numeric` and 95,999 fewer in `calls`, with both workloads executing the same number of Ruby and Proc activations.
+
+The local return experiment continues within `vm_exec` when `OP_FINISH` can retire a lazy frame inside the current `rb_run` boundary. It publishes the result into the surviving registers and reloads the caller by index. The caller's first dispatch polls after publication. Active handlers, materialized environments, single-step execution and returns at the entry boundary use the transfer path.
+
+The division A/B starts from the previous argument-slot and multiplication checkpoint. The local return A/B uses the division binary as its control. All three GCC/UCRT Release binaries use the same prelude image. Each workload ran in four balanced pairs with the uninstrumented steady-state driver and checked its checksum on every invocation.
+
+| Change | Workload | Batch | Control → candidate wall ms [min–max] | Control → candidate thread cycles in billions [min–max] | Median cycles change |
+|---|---|---:|---:|---:|---:|
+| Division | `numeric` | 2 | 2295.3 [2082.0–2410.4] → 2246.6 [1933.3–2441.2] | 5.873 [5.388–6.107] → 5.450 [5.122–5.876] | −7.2% |
+| Division | `calls` | 5 | 2101.2 [1970.4–2385.4] → 1971.3 [1862.1–2199.5] | 5.466 [5.237–5.653] → 5.200 [4.914–5.283] | −4.9% |
+| Local return | `numeric` | 3 | 3075.7 [2942.8–3475.5] → 3005.2 [2936.7–3088.0] | 7.903 [7.753–8.633] → 7.749 [7.680–8.146] | −2.0% |
+| Local return | `calls` | 6 | 2619.1 [2372.5–3061.4] → 2234.0 [2158.8–3860.2] | 6.279 [6.267–6.666] → 5.748 [5.696–6.110] | −8.4% |
+
+The local return cycles separated in `calls` with the same instruction count. Each elapsed comparison had overlapping ranges. The recorded samples include the flagged periods of host contention.
+
+The division CLI measured 239,104 bytes stripped and 291,853 unstripped. The local return candidate measured 239,616 stripped and 292,365 unstripped, with `.text` at 191,040 bytes and `.rdata` at 32,328. Both arms published 114,800 bytes allocator-inclusive on WinHeap. The GCC Release checks covered the core suite, the prelude snapshot, examples, all four layouts and the four Win64 ABI and execution tests. MSVC compiled the executor and safepoint test under `/W4 /WX`. GCC syntax-checked both with the cache and guarded Fixnums disabled and WIDE forced.
+
+## Phase 3 runtime cost experiments
+
+The control includes guarded division and local frame returns. Its frozen and rebuilt `ruby-steady` binaries have identical `.text`. Timings use the uninstrumented Windows x64 GCC 16.2.0/UCRT Release build, one compilation, two checked warmups and eight balanced pairs per candidate. Diagnostic counts come from separate binaries.
+
+In `numeric_while`, a compact comparison followed by a conditional branch retired 850,000 pairs in one fused dispatch each. The independent arithmetic-and-local-store trial retired 1,250,000 pairs in one fused dispatch each. Both maintained 15,954,910 logical VM steps and the expected checksum. Both trials increased cycles and were removed. This result measures fusion with a look-ahead decode in the existing interpreter.
+
+| Candidate | Workload | Iterations per batch | Wall ms, control → candidate | Thread cycles in billions, control → candidate | Median cycles change |
+|---|---|---:|---:|---:|---:|
+| Comparison and branch | `numeric_while` | 10 | 2373.9 [2307.4–2822.9] → 2401.9 [2315.3–3207.5] | 6.059 [6.051–6.123] → 6.244 [6.207–6.551] | +3.1% |
+| Arithmetic and local store | `numeric_while` | 11 | 2651.0 [2464.9–3219.1] → 2894.2 [2677.5–4610.9] | 6.688 [6.648–6.816] → 6.796 [6.752–6.870] | +1.6% |
+
+The Hash trial reuses the two boot-rooted Symbol selectors while dispatching the same callbacks. In `records`, intern calls fell from 707,002 to 100,002 and examined slots fell from 98,262,138 to 11,820,138. The 607,000 String callback frames and the 10,763,980 logical VM steps per invocation matched the control.
+
+The parameter-only trial skipped duplicate-slot validation in previously sealed methods. It removed 2,474,997 comparisons per `numeric` invocation, while median cycles rose 0.8% in `numeric` and 3.8% in `calls`. The standalone change was removed. The direct-entry trial started from that parameter arm. It created 378,896 frames directly in one profiled invocation of `numeric` and 443,811 in `calls`. The logical step and activation totals matched. The production candidate places the fixed-arity eligibility bit on the sealed method and uses the general parameter validation for ordinary calls.
+
+| Candidate | Workload | Iterations per batch | Wall ms, control → candidate | Thread cycles in billions, control → candidate | Median cycles change |
+|---|---|---:|---:|---:|---:|
+| Boot-rooted selectors, first window | `records` | 3 | 2515.7 [2481.2–3101.2] → 2199.8 [2174.1–2332.4] | 6.726 [6.685–6.978] → 5.888 [5.816–6.008] | −12.5% |
+| Boot-rooted selectors, repeat | `records` | 3 | 2959.8 [2771.9–3381.1] → 2678.1 [2481.1–3134.6] | 6.869 [6.809–7.024] → 6.083 [5.964–6.244] | −11.4% |
+| Checked parameter metadata | `numeric` | 3 | 2952.5 [2774.1–3106.7] → 2882.8 [2729.2–3227.9] | 7.635 [7.461–8.256] → 7.699 [7.308–8.407] | +0.8% |
+| Checked parameter metadata | `calls` | 7 | 2681.6 [2360.1–3156.7] → 2747.6 [2451.3–3143.0] | 6.815 [6.430–7.296] → 7.074 [6.655–7.243] | +3.8% |
+| Direct Ruby entry on parameter arm | `numeric` | 3 | 3427.0 [2815.9–4169.9] → 3149.9 [2547.7–3721.7] | 7.827 [7.591–8.429] → 7.293 [6.484–7.899] | −6.8% |
+| Direct Ruby entry on parameter arm | `calls` | 6 | 3043.5 [2433.9–4724.8] → 2443.3 [1970.0–4380.2] | 6.241 [5.975–6.647] → 5.207 [4.831–5.994] | −16.6% |
+| Direct Ruby entry on Hash arm | `numeric` | 3 | 2929.7 [2708.6–3727.7] → 2517.7 [2255.0–5765.8] | 7.707 [7.343–8.409] → 6.777 [6.151–7.394] | −12.1% |
+| Direct Ruby entry on Hash arm | `calls` | 8 | 2964.2 [2798.1–3087.4] → 2493.2 [2222.4–2953.2] | 7.986 [7.478–8.434] → 6.700 [6.064–8.051] | −16.1% |
+
+The direct-entry repeat uses ordinary parameter validation and compares against the Hash candidate. Most samples in the first direct-entry window were flagged for contention. The repeat recorded lower medians in wall time and thread cycles on both workloads, with overlapping ranges. All samples remain in the logs.
+
+The first combined build reduced `records` cycles by 16.1%. Its `numeric_while` and `wide` cycles rose 1.3% and 2.8% in separated ranges. GCC inlined frame preparation into `vm_exec`. The follow-up puts that preparation in the frame module and keeps the send and first callee dispatch in the same VM loop.
+
+The first combined CLI measured 241,664 bytes stripped and 294,462 unstripped, with 193,408 bytes of `.text` and 32,328 of `.rdata`. The published WinHeap total was 114,800 bytes allocator-inclusive, including 85,542 requested bytes. The prelude snapshot and generated image matched.
+
+The first combined build ran in the same warmed reference window as Ruby 4.0.7 with `--disable-yjit` and LuaJIT 2.1.1788460057 with `-joff`. Median elapsed milliseconds per invocation follow, with all checksums verified. The full-process window for that build measured Ruby Core against its own control separately.
+
+| Workload | Core control | First combined build | MRI | LuaJIT | Core / MRI | Core / LuaJIT |
+|---|---:|---:|---:|---:|---:|---:|
+| `numeric` | 964.41 | 835.69 | 141.70 | 61.26 | 5.90× | 13.64× |
+| `numeric_while` | 222.07 | 225.38 | 39.47 | 20.63 | 5.71× | 10.92× |
+| `calls` | 350.83 | 328.78 | 45.57 | 19.47 | 7.22× | 16.89× |
+| `records` | 811.94 | 697.87 | 95.02 | 24.84 | 7.34× | 28.10× |
+| `ivars` | 90.32 | 88.90 | 8.91 | — | 9.98× | — |
+
+The full-process wall medians for the first combined build were 858.2 ms on `numeric`, 337.5 ms on `calls`, 801.1 ms on `records`, 48.7 ms on `wide` and 109.1 ms on `ivars`. The respective control values were 983.2, 371.1, 842.4, 48.7 and 111.1 ms. Raw samples are under `out/p3-cost` in the local validation workspace.
+
+### Out-of-line frame preparation
+
+An additional Windows x64 GCC/UCRT Release comparison tests the combined build that calls `rb_push_cached_method` from the frame module. Each row uses eight balanced pairs of checksum-checked, uninstrumented batches. The Hash baseline includes the rooted selectors and the general method-entry path. The original control predates both changes.
+
+| Baseline | Workload | Wall ms, baseline → candidate | Thread cycles in billions, baseline → candidate | Median cycles change | Contended batches |
+|---|---|---:|---:|---:|---:|
+| Original | `numeric_while` | 2751.1 [2565.6–3806.0] → 2915.0 [2650.6–3342.5] | 6.150 [6.126–6.540] → 6.344 [6.311–6.469] | +3.2% | 14/16 |
+| Original | `wide` | 2352.7 [2296.9–2599.5] → 2442.5 [2404.3–2663.2] | 5.463 [5.390–5.755] → 5.722 [5.695–5.739] | +4.7% | 12/16 |
+| Original | `numeric` | 3722.4 [3411.7–4274.8] → 3295.8 [2777.0–3808.6] | 8.069 [7.701–8.494] → 7.162 [6.543–8.163] | −11.2% | 16/16 |
+| Original | `calls` | 3000.7 [2907.9–3713.3] → 2621.7 [2475.6–2997.2] | 6.980 [6.816–7.430] → 6.049 [5.828–6.638] | −13.3% | 12/16 |
+| Original | `records` | 3130.9 [2917.7–3309.8] → 2856.4 [2561.2–3621.3] | 7.043 [6.885–7.227] → 6.090 [6.026–6.221] | −13.5% | 12/16 |
+| Original | `ivars` | 3184.7 [2301.6–6190.6] → 2988.0 [2503.0–8279.8] | 6.201 [5.951–6.692] → 6.047 [5.976–6.710] | −2.5% | 15/16 |
+| Hash | `numeric` | 3791.2 [3058.4–4627.6] → 3865.5 [2820.7–5675.9] | 8.019 [7.565–8.536] → 7.011 [6.536–8.178] | −12.6% | 13/16 |
+| Hash | `calls` | 2973.4 [2669.8–4126.1] → 2768.3 [2258.8–10846.0] | 7.169 [6.641–7.485] → 6.273 [5.518–7.162] | −12.5% | 8/16 |
+| Hash | `numeric_while` | 2638.3 [2475.2–3839.4] → 2575.3 [2512.3–3934.5] | 6.147 [6.129–6.390] → 6.319 [6.304–6.386] | +2.8% | 7/16 |
+| Hash | `wide` | 2426.3 [2172.4–3576.6] → 2451.5 [2254.7–3209.2] | 5.452 [5.441–5.497] → 5.696 [5.686–5.715] | +4.5% | 11/16 |
+
+Host contention affected 120 of 160 timed batches by the wall/CPU threshold. All timed batches reached 1.5 s of thread CPU time. The `wide` cycle ranges separated against the Hash baseline, with a higher cost in the combined build. Separate diagnostic runs recorded zero direct Ruby entries in `wide` and `numeric_while`. Moving frame preparation preserved the cycle gains on call-heavy workloads and retained the cross-workload slowdowns. The rooted Hash selectors qualify independently. Direct entry remains an experiment for a subsequent version of the send path.
+
+The out-of-line build passed the GCC normal, general and forced-WIDE profiles, MSVC, Clang ASan and the four layout checks. Logs for these comparisons are `steady-control.txt`, `steady-hash.txt` and `steady-hash-cross.txt` under `out/p3-cost/outlined`.
+
 ## Windows x64: warm Fixnum addition
 
 `RB_WIN64_ADD=ON` enables a guarded builtin-addition handler **only after** the six-handler trial has already entered Assembly. The counted process measures retired additions by the change in invocation serial inside the call-free slice. Cold or colliding sites, sweep, method mutation, other operators and results requiring allocation go back to the same C handler. Cache-disabled and fast-Fixnum-disabled builds do not assemble the handler.

@@ -50,6 +50,7 @@ static int region_valid(const rb_code *c, uint32_t id) {
 rb_status rb_code_seal(rb_state *s, rb_code *c, enum rb_code_origin origin) {
     uint32_t pc,i,line=0,redo=RB_NO_INDEX,n=c->word_count; const uint32_t *w=c->words;
     rb_parameters params; rb_status status;
+    int simple_parameters=0;
     if (!w || !n || (n&3u) || (c->flags&C_WORD_MASK) || !c->register_count || c->local_count>c->register_count ||
         (c->constant_count && !c->constants) || (c->local_count && !c->local_names) ||
         c->unwind_reserve!=c->handler_count || (c->handler_count && !c->handlers) ||
@@ -67,7 +68,17 @@ rb_status rb_code_seal(rb_state *s, rb_code *c, enum rb_code_origin origin) {
             !rb_type(c->constants[i],RB_T_CODE) || rb_code_flags((rb_code *)rb_header_of(c->constants[i]))) goto invalid;
     } else {
         if (origin!=RB_SEAL_SOURCE || (c->flags&C_RAW_ARGS)) goto invalid;
+        c->h.flags &= (uint8_t)(UINT8_MAX ^ RB_CODE_SIMPLE_PARAMETERS);
         status=rb_parameters_read(s,c,&params); if (status!=RB_OK) return status;
+        if ((c->flags & (C_METHOD|C_PROC|C_CLASS|C_DECOMPOSE))==C_METHOD && !c->unwind_reserve) {
+            /* A mapped signature needs contiguous positional slots
+             * followed by a single block parameter. */
+            if (!(c->flags&C_ARGMAP)) simple_parameters=1;
+            else if (params.pre+1==(c->flags&0xffffu) && params.block==params.pre) {
+                for (i=0;i<params.pre;++i) if (rb_parameter_at(c,i).local!=i) break;
+                simple_parameters=i==params.pre;
+            }
+        }
         for (i=0;i<c->handler_count;++i) if (!region_valid(c,i)) goto invalid;
         for (i=0;i<c->metadata_bytes;i+=sizeof(rb_site)) {
             rb_site m; memcpy(&m,c->metadata+i,sizeof(m));
@@ -120,7 +131,10 @@ rb_status rb_code_seal(rb_state *s, rb_code *c, enum rb_code_origin origin) {
         }
     }
     status=rb_code_pack(s,c);
-    if (status==RB_OK) c->linemap_offset=line;
+    if (status==RB_OK) {
+        c->linemap_offset=line;
+        if (simple_parameters) c->h.flags |= RB_CODE_SIMPLE_PARAMETERS;
+    }
     return status;
 invalid:
     return rb_fail(s,RB_CORE_RUNTIME_ERROR,"invalid bytecode control flow");

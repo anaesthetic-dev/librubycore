@@ -4,7 +4,7 @@
 #include "../../src/rb_send_probe.h"
 enum { SR_LOOKUP_IMMEDIATE, SR_RUBY, SR_BUILTIN, SR_MISSING, SR_ERROR, SR_COUNT };
 static const struct {unsigned id; const char *name;} primitives[]={
-    {B_ADD,"add"},{B_SUB,"sub"},{B_INTEGER_MUL,"mul"},{B_MOD,"mod"},{B_MODULO,"modulo"},
+    {B_ADD,"add"},{B_SUB,"sub"},{B_INTEGER_MUL,"mul"},{B_INTEGER_DIVIDE,"div"},{B_MOD,"mod"},{B_MODULO,"modulo"},
     {B_INTEGER_EQUAL,"eq"},{B_LESS,"lt"},{B_LESS_EQUAL,"le"},{B_GREATER,"gt"},{B_GREATER_EQUAL,"ge"}
 };
 #define NPRIM (sizeof(primitives)/sizeof(*primitives))
