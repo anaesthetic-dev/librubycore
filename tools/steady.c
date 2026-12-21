@@ -1,4 +1,5 @@
-/* Windows steady-state driver. All timed calls reuse one compiled Ruby Proc. */
+/* All timed calls reuse one compiled Ruby Proc. */
+#ifdef _WIN32
 #ifndef _WIN32_WINNT
 #define _WIN32_WINNT 0x0600
 #endif
@@ -7,12 +8,23 @@
 #define _CRT_SECURE_NO_WARNINGS
 #endif
 #include <windows.h>
+#else
+#define _POSIX_C_SOURCE 200809L
+#include <sys/resource.h>
+#include <time.h>
+#endif
 #include "../src/rb_internal.h"
 #include <errno.h>
 #include <inttypes.h>
 #include <stdio.h>
 
 #define CHECK(c) do { if (!(c)) { fprintf(stderr,"steady: %s\n",#c); exit(1); } } while (0)
+
+#ifdef RB_SAMPLE_CPU
+void rb_sample_begin(void);
+void rb_sample_end(void);
+void rb_sample_report(void);
+#endif
 
 #ifdef RB_PROFILE_VM
 static int profiling;
@@ -67,6 +79,7 @@ static void report_profile(void) {
 }
 #endif
 
+#ifdef _WIN32
 static uint64_t ticks(void) {
     LARGE_INTEGER value;
     CHECK(QueryPerformanceCounter(&value));
@@ -77,11 +90,30 @@ static uint64_t file_ticks(FILETIME time) {
     return ((uint64_t)time.dwHighDateTime << 32) | time.dwLowDateTime;
 }
 
-static uint64_t cpu_ticks(HANDLE thread) {
+static uint64_t cpu_ticks(void) {
     FILETIME created, ended, kernel, user;
-    CHECK(GetThreadTimes(thread,&created,&ended,&kernel,&user));
+    CHECK(GetThreadTimes(GetCurrentThread(),&created,&ended,&kernel,&user));
     return file_ticks(kernel)+file_ticks(user);
 }
+#else
+static uint64_t clock_ticks(clockid_t clock) {
+    struct timespec value;
+    CHECK(clock_gettime(clock,&value)==0);
+    return (uint64_t)value.tv_sec*UINT64_C(1000000000)+(uint64_t)value.tv_nsec;
+}
+
+static uint64_t ticks(void) {
+    return clock_ticks(CLOCK_MONOTONIC);
+}
+
+static uint64_t cpu_ticks(void) {
+    return clock_ticks(CLOCK_THREAD_CPUTIME_ID);
+}
+
+static double timeval_ms(struct timeval value) {
+    return (double)value.tv_sec*1000.0+(double)value.tv_usec/1000.0;
+}
+#endif
 
 static int64_t integer(const char *text) {
     char *end;
@@ -136,9 +168,13 @@ static void run(rb_state *s,rb_handle proc,int64_t expected,unsigned count) {
 }
 
 int main(int argc,char **argv) {
-    LARGE_INTEGER frequency;
-    HANDLE thread=GetCurrentThread();
+    double wall_frequency=1e9,cpu_frequency=1e9;
+#ifdef _WIN32
+    LARGE_INTEGER qpc_frequency;
     ULONG64 cycle_start,cycle_end;
+#else
+    struct rusage usage_before,usage_after;
+#endif
     rb_state *s;
     rb_handle_scope scope,setup;
     rb_handle proc,compiled,result;
@@ -158,7 +194,11 @@ int main(int argc,char **argv) {
     expected=integer(argv[3]); iterations=integer(argv[4]);
     CHECK(iterations>0 && iterations<=UINT_MAX);
     text=prepare_source(argv[1],argv[2],&length);
-    CHECK(QueryPerformanceFrequency(&frequency));
+#ifdef _WIN32
+    CHECK(QueryPerformanceFrequency(&qpc_frequency));
+    wall_frequency=(double)qpc_frequency.QuadPart;
+    cpu_frequency=1e7;
+#endif
     CHECK(rb_open(NULL,&s)==RB_OK && rb_scope_open(s,&scope)==RB_OK);
     CHECK(rb_handle_push(&scope,RB_NIL,&proc)==RB_OK && rb_scope_open(s,&setup)==RB_OK);
     source=rb_string_new(s,text,length); free(text);
@@ -181,28 +221,58 @@ int main(int argc,char **argv) {
     instructions=s->instructions;
     collections=s->collections;
     before=s->gc.metrics;
-    cpu=cpu_ticks(thread);
-    CHECK(QueryThreadCycleTime(thread,&cycle_start));
+#ifdef _WIN32
+    CHECK(QueryThreadCycleTime(GetCurrentThread(),&cycle_start));
+#else
+    CHECK(getrusage(RUSAGE_SELF,&usage_before)==0);
+#endif
+    cpu=cpu_ticks();
 #ifdef RB_PROFILE_VM
     profiling=1;
+#endif
+#ifdef RB_SAMPLE_CPU
+    rb_sample_begin();
 #endif
     start=ticks();
     run(s,proc,expected,(unsigned)iterations);
     wall=ticks()-start;
-    CHECK(QueryThreadCycleTime(thread,&cycle_end));
-    cpu=cpu_ticks(thread)-cpu;
+#ifdef RB_SAMPLE_CPU
+    rb_sample_end();
+#endif
+    cpu=cpu_ticks()-cpu;
+#ifdef _WIN32
+    CHECK(QueryThreadCycleTime(GetCurrentThread(),&cycle_end));
+#else
+    CHECK(getrusage(RUSAGE_SELF,&usage_after)==0);
+#endif
 #ifdef RB_PROFILE_VM
     profiling=0;
     puts("instrumented=1");
     report_profile();
 #endif
     printf("checksum=%" PRId64 " iterations=%" PRId64 " warmups=2 compile_ms=%.6f setup_ms=%.6f"
-           " wall_ms=%.6f cpu_ms=%.6f thread_cycles=%" PRIu64 " vm_steps=%" PRIu64
-           " collections=%" PRIu64 " gc_units=%" PRIu64 "\n",
-           expected,iterations,1000.0*(double)compile/(double)frequency.QuadPart,
-           1000.0*(double)setup_ticks/(double)frequency.QuadPart,1000.0*(double)wall/(double)frequency.QuadPart,
-           (double)cpu/10000.0,(uint64_t)(cycle_end-cycle_start),s->instructions-instructions,
+           " wall_ms=%.6f cpu_ms=%.6f",
+           expected,iterations,1000.0*(double)compile/wall_frequency,
+           1000.0*(double)setup_ticks/wall_frequency,1000.0*(double)wall/wall_frequency,
+           1000.0*(double)cpu/cpu_frequency);
+#ifdef _WIN32
+    printf(" thread_cycles=%" PRIu64,(uint64_t)(cycle_end-cycle_start));
+#endif
+    printf(" vm_steps=%" PRIu64 " collections=%" PRIu64 " gc_units=%" PRIu64,
+           s->instructions-instructions,
            s->collections-collections,s->gc.metrics.units-before.units);
+#ifndef _WIN32
+    printf(" user_ms=%.6f sys_ms=%.6f ru_nivcsw=%ld ru_minflt=%ld ru_majflt=%ld",
+           timeval_ms(usage_after.ru_utime)-timeval_ms(usage_before.ru_utime),
+           timeval_ms(usage_after.ru_stime)-timeval_ms(usage_before.ru_stime),
+           usage_after.ru_nivcsw-usage_before.ru_nivcsw,
+           usage_after.ru_minflt-usage_before.ru_minflt,
+           usage_after.ru_majflt-usage_before.ru_majflt);
+#endif
+    putchar('\n');
+#ifdef RB_SAMPLE_CPU
+    rb_sample_report();
+#endif
     CHECK(rb_scope_close(&scope)==RB_OK);
     rb_close(s);
     return 0;

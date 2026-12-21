@@ -48,6 +48,7 @@ static void bc_storage(void) {
         bc_tracker t={0}; rb_handle_scope scope; rb_state *s=bc_open(&t,&scope);
         rb_code *c=bc_code(s,&scope,8,1,0); uint32_t *before=c->words,i,decoded[4],extra=RB_CODE_FORCE_WIDE ? 4 : cases[n].extra; size_t calls;
         memcpy(before,cases[n].w,sizeof(decoded)); memcpy(before+4,cases[n].w,sizeof(decoded));
+        BC(rb_code_fetch(c,4,decoded)==RB_FETCH_GENERAL && !memcmp(decoded,cases[n].w,sizeof(decoded)));
         t.deny=1; BC(rb_code_pack(s,c)==RB_OOM);
         BC(c->words==before && !(c->flags&C_WORD_MASK) && !memcmp(c->words,cases[n].w,sizeof(decoded)));
         rb_root_store(s,&s->pending_error,RB_NIL); bc_collect(s,&t);
@@ -56,8 +57,40 @@ static void bc_storage(void) {
         if (extra) BC(c->words[2]==2*extra && c->words[1]>>8==extra);
         calls=t.calls; BC(rb_code_pack(s,c)==RB_OK && t.calls==calls); bc_collect(s,&t);
         for (i=0;i<8;++i) BC(rb_code_word(c,i)==cases[n].w[i%4]);
-        for (i=0;i<8;i+=4) BC(rb_code_fetch(c,i,decoded) && !memcmp(decoded,cases[n].w,sizeof(decoded)));
+        for (i=0;i<8;i+=4) BC(rb_code_fetch(c,i,decoded)==(extra ? RB_FETCH_GENERAL : RB_FETCH_COMPACT) &&
+                                !memcmp(decoded,cases[n].w,sizeof(decoded)));
         BC(!rb_code_fetch(c,1,decoded) && !rb_code_fetch(c,8,decoded) && !rb_code_fetch(c,12,decoded));
+        bc_close(s,&t,&scope);
+    }
+}
+static void bc_invalid_buffers(int single) {
+    static const struct { int has_words; uint32_t count,flags; } cases[]={
+        {0,8,0}, {1,7,0}, {1,8,C_WORD_MASK}
+    };
+    static const char message[]="invalid instruction position";
+    size_t i;
+    for (i=0;i<sizeof(cases)/sizeof(*cases);++i) {
+        bc_tracker t={0}; rb_handle_scope scope; rb_state *s=bc_open(&t,&scope);
+        rb_code *c=bc_code(s,&scope,8,1,0); uint32_t *words=c->words,decoded[4];
+        rb_target home={0,0}; rb_value out; rb_exception *error; rb_string *text;
+        uint64_t before,steps;
+        words[0]=OP_FINISH;
+        BC(rb_push_code(s,c,NULL,NULL,s->core[RB_CORE_TOP_SELF],home,0,0,RB_NO_INDEX)==RB_OK);
+        c->words=cases[i].has_words ? words : NULL; c->word_count=cases[i].count; c->flags=cases[i].flags;
+        BC(rb_code_fetch(c,0,decoded)==RB_FETCH_INVALID && rb_code_word(c,0)==RB_NO_INDEX);
+        s->flags|=RB_STRESS; before=s->instructions; steps=s->gc.metrics.steps;
+        if (single) {
+            BC(rb_vm_step(s)==RB_STEP_TRANSFER && s->current->frames[0].pc==0);
+            BC(s->instructions==before && s->gc.metrics.steps==steps);
+        } else {
+            BC(rb_run(s,0,&out)==RB_EXCEPTION);
+            BC(s->instructions==before+1 && s->gc.metrics.steps==steps+1);
+        }
+        BC(rb_type(s->pending_error,RB_T_EXCEPTION)); error=(rb_exception *)rb_header_of(s->pending_error);
+        BC(error->h.klass==(rb_class *)rb_header_of(s->core[RB_CORE_RUNTIME_ERROR]) && rb_type(error->message,RB_T_STRING));
+        text=(rb_string *)rb_header_of(error->message);
+        BC(text->length==sizeof(message)-1 && !memcmp(text->bytes,message,text->length));
+        c->words=words; c->word_count=8; c->flags=0;
         bc_close(s,&t,&scope);
     }
 }
@@ -195,7 +228,8 @@ static void bc_parameters(void) {
     bc_close(s,&t,&scope);
 }
 static void rb_test_bytecode(void) {
-    bc_storage(); bc_single_argument(); bc_execute(); bc_branches(); bc_seal(); bc_parameters();
+    bc_storage(); bc_invalid_buffers(0); bc_invalid_buffers(1);
+    bc_single_argument(); bc_execute(); bc_branches(); bc_seal(); bc_parameters();
     puts("Bytecode: ABC/AD and three WIDE forms, pack denial/recovery, wide registers/constants, forward/backward PCs, malformed extensions and invalid-PC recovery passed");
 }
 #undef BC

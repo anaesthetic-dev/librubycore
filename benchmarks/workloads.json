@@ -1,0 +1,83 @@
+{
+  "schema": 1,
+  "warmups": 2,
+  "primary": [
+    "numeric_while",
+    "numeric",
+    "calls",
+    "records"
+  ],
+  "windows_default": {
+    "cli": [
+      "numeric",
+      "calls",
+      "records",
+      "wide"
+    ],
+    "steady": [
+      "numeric",
+      "calls",
+      "records",
+      "wide",
+      "ivars"
+    ]
+  },
+  "linux_cli": [
+    "numeric",
+    "numeric_while",
+    "calls",
+    "records",
+    "pipeline",
+    "sort"
+  ],
+  "workloads": {
+    "numeric": {
+      "source": "lua_compare/numeric.rb",
+      "checksum": 245382,
+      "marker": "checksum = 0",
+      "lua_source": "lua_compare/numeric.lua",
+      "lua_marker": "local checksum = 0"
+    },
+    "numeric_while": {
+      "source": "lua_compare/numeric_while.rb",
+      "checksum": 245382,
+      "marker": "checksum = 0",
+      "lua_source": "lua_compare/numeric_while.lua",
+      "lua_marker": "local checksum = 0"
+    },
+    "calls": {
+      "source": "lua_compare/calls.rb",
+      "checksum": 269037,
+      "marker": "checksum = 0",
+      "lua_source": "lua_compare/calls.lua",
+      "lua_marker": "local checksum = 0"
+    },
+    "records": {
+      "source": "lua_compare/records.rb",
+      "checksum": 165370,
+      "marker": "checksum = 0",
+      "lua_source": "lua_compare/records.lua",
+      "lua_marker": "local checksum = 0"
+    },
+    "ivars": {
+      "source": "ivars.rb",
+      "checksum": 450314970,
+      "marker": "records = []"
+    },
+    "wide": {
+      "source": "bytecode/wide.rb",
+      "checksum": 935003,
+      "marker": "wide_sum("
+    },
+    "pipeline": {
+      "source": "long/pipeline.rb",
+      "checksum": 261690,
+      "marker": null
+    },
+    "sort": {
+      "source": "long/sort.rb",
+      "checksum": 425495,
+      "marker": null
+    }
+  }
+}

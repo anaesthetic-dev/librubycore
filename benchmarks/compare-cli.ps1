@@ -1,6 +1,6 @@
 # Windows full-process comparison. Additional reference binaries share the timing window.
 param([Parameter(Mandatory)][string]$Baseline,[Parameter(Mandatory)][string]$Candidate,
-      [ValidateSet('numeric','calls','records','wide','ivars')][string[]]$Workload=@('numeric','calls','records','wide'),
+      [string[]]$Workload,
       [ValidateCount(1,2)][string[]]$Reference)
 $ErrorActionPreference='Stop'
 $arms=@((Resolve-Path $Baseline).Path,(Resolve-Path $Candidate).Path)
@@ -12,8 +12,9 @@ switch ($arms.Count) {
     # Repeat the four quartets in reverse order for eight samples per arm.
     4 { $order=0,1,3,2, 1,2,0,3, 2,3,1,0, 3,0,2,1, 3,0,2,1, 2,3,1,0, 1,2,0,3, 0,1,3,2 }
 }
-$expected=@{numeric=245382;calls=269037;records=165370;wide=935003;ivars=450314970}
-function Sample([string]$exe,[string]$source,[int]$want) {
+. (Join-Path $PSScriptRoot 'workload-manifest.ps1')
+$cases=@(Get-BenchmarkCases -Mode 'cli' -Names $Workload)
+function Sample([string]$exe,[string]$source,[long]$want) {
     $p=New-Object System.Diagnostics.Process
     $p.StartInfo.FileName=$exe
     $p.StartInfo.Arguments='"'+$source+'"'
@@ -32,15 +33,11 @@ function Sample([string]$exe,[string]$source,[int]$want) {
         [pscustomobject]@{Wall=$watch.Elapsed.TotalMilliseconds; CPU=$p.TotalProcessorTime.TotalMilliseconds}
     } finally {$p.Dispose()}
 }
-foreach ($name in $Workload) {
-    $path=switch ($name) {
-        'wide'  { 'bytecode/wide.rb' }
-        'ivars' { 'ivars.rb' }
-        default { "lua_compare/$name.rb" }
-    }
-    $src=Join-Path $PSScriptRoot $path
+foreach ($case in $cases) {
+    $name=$case.Name
+    $src=$case.Source
     $samples=@(foreach ($arm in $order) {
-        $s=Sample $arms[$arm] $src $expected[$name]; $s | Add-Member -NotePropertyName Arm -NotePropertyValue $arm -PassThru
+        $s=Sample $arms[$arm] $src $case.Checksum; $s | Add-Member -NotePropertyName Arm -NotePropertyValue $arm -PassThru
     })
     $samples | ForEach-Object {"sample workload=$name arm=$($_.Arm) wall_ms=$($_.Wall) cpu_ms=$($_.CPU)"}
     for ($arm=0;$arm -lt $arms.Count;++$arm) {

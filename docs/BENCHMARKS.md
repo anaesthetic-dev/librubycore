@@ -1,5 +1,78 @@
 # Measurements and evidence boundaries
 
+## Linux x64 measurements
+
+Build the Release CLI and the tools in separate directories. The Python runner
+uses CPUs 0 and 1 by default. Use `--runner-cpu` and `--child-cpu` to choose
+two available CPUs when affinity is restricted.
+
+```sh
+cmake --preset release -B build/linux-release
+cmake --build build/linux-release --target ruby-core
+cmake --preset tools -B build/linux-tools
+cmake --build build/linux-tools --target ruby-steady ruby-steady-profile ruby-steady-sample
+python3 benchmarks/linux-perf.py cli --tools build/linux-tools --cli build/linux-release/ruby-core --out out/linux-aa
+python3 benchmarks/linux-perf.py steady --tools build/linux-tools --out out/linux-aa
+python3 benchmarks/linux-perf.py profile --tools build/linux-tools --out out/linux-profile
+```
+
+The `cli` window includes launch, compilation, execution and exit. The
+`steady` window measures repeated calls in a warmed VM. Both retain raw
+samples and paired summaries, including contention flags. For A/B timing,
+pass `--candidate` and the matching A/A `--baseline-summary` JSON in a new
+output directory. Repeat an inconclusive or biased A/A window before using
+it as a reference. Use `--workloads` to select individual workloads.
+
+The `profile` run records deterministic event counts and takes two independent
+SIGPROF samples of each workload. It uses GNU `readelf` and `addr2line` to
+resolve sampled instruction pointers to source lines and inline frames.
+Compare candidate timings with the uninstrumented drivers.
+
+### Frame-reload fetch validation (Linux x86-64)
+
+**The candidate did not qualify; the default runtime keeps the per-fetch checks.** Warmed `numeric_while` used less median CPU in both windows. The first met the 1.14% improvement and 7-of-8-pairs rule; the repeat met only the CPU threshold. Each invocation returned `245382` and retired 15,954,910 VM steps on both arms. The historical A/A median was 226.73 ms.
+
+| Warmed `numeric_while` | Baseline CPU ms | Candidate CPU ms | Paired CPU change | Pairs favoring candidate |
+| --- | ---: | ---: | ---: | ---: |
+| Window 1 | 230.41 | 224.59 | −2.88% | 7/8 |
+| Window 2 | 230.10 | 224.58 | −2.36% | 6/8 |
+
+Times are arm medians per invocation; changes are medians of the within-pair percentages. Both primary windows had eight valid pairs in eight attempts. `benchmarks/linux-perf.py` alternated arms in AB/BA/BA/AB order, recalibrating batches below 1.5 CPU seconds and excluding pairs with either arm above 1.15 wall/CPU. It checked every workload checksum. The uninstrumented runs used the frozen Release CLI and warmed driver from the `179138ab` baseline, with the corresponding `accepted-cli-summary.json` and `accepted-steady-summary.json` thresholds. Host: Celeron G1840, Linux `6.12.118+deb13-amd64`, GCC 14.2.0, `schedutil`, ASLR 2, runner on CPU 0 and child on CPU 1. The workload hashes matched the baseline, as did the CLI and warmed-driver build commands after normalizing build paths.
+
+The candidate computed a logical PC limit at each bytecode frame reload. The compiler (including child-scope repacking), image loader and Enumerator builders finish setting the word storage, length and encoding before execution. An active frame keeps the code live through GC; cached method entry and local return reload the frame, and other frame changes return to the trampoline. An invalid buffer supplied a zero limit, so its fetch failed at the usual instruction position, after the normal GC poll and instruction charge. Both C fetch sites still checked PC alignment and bounds and used the same unpacked, compact and WIDE decoders. `rb_code_fetch`, including its use by `rb_code_word`, retained the full checks.
+
+| Regression window | Workload | Baseline CPU ms | Candidate CPU ms | Paired CPU change | Pairs favoring candidate |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Warmed | `numeric` | 812.45 | 798.88 | −1.63% | 6/8 |
+| Warmed | `calls` | 336.51 | 327.13 | −1.38% | 5/8 |
+| Warmed | `records` | 712.77 | 709.75 | −0.27% | 6/8 |
+| Warmed | `ivars` | 91.17 | 89.87 | −1.49% | 7/8 |
+| Warmed | `wide` | 27.33 | 26.59 | −2.77% | 8/8 |
+| CLI | `numeric_while` | 235.31 | 228.90 | −2.69% | 8/8 |
+| CLI | `calls` | 337.65 | 341.81 | +0.36% | 4/8 |
+| CLI | `records` | 697.21 | 703.51 | +1.28% | 3/8 |
+
+Warmed `numeric` first had only 7 valid pairs in 16 attempts; the table uses the complete repeat. `ivars` and `wide` met their first-window thresholds. VM steps per invocation matched across arms for all six warmed workloads.
+
+CLI `numeric_while` met its first-window threshold. CLI `records` was slower in its complete window; its repeat had 0 valid pairs in 16 attempts. Contention also prevented an eight-pair regression comparison for either long CLI workload. `pipeline` produced checksum `261690` with 5 valid pairs in the first window and 0 in the repeat; `sort` produced `425495` with 0 and 3 valid pairs respectively. Each window used all 16 attempts. Regressions on these workloads could not be ruled out.
+
+CLI `numeric` remained unqualified. Two fresh A/A windows using the frozen CLI produced 2 and 0 valid pairs in 16 attempts each; no CLI `numeric` A/B claim follows from the warmed result.
+
+| Release footprint (bytes) | Baseline | Candidate |
+| --- | ---: | ---: |
+| CLI | 260,696 | 260,696 |
+| Stripped CLI | 244,096 | 244,096 |
+| `.text` | 183,748 | 183,627 |
+| `.rodata` | 27,620 | 27,620 |
+| Requested at boot publication | 85,542 | 85,542 |
+| Allocator-usable at boot publication | 90,216 | 90,216 |
+
+CTest passed 13/13 in each of `test`, `test-general` and `test-wide`, including `prelude-check`. Malformed word storage, length and flag combinations raised the same `RuntimeError` in single-step and normal dispatch; the tests check the failed instruction charge and GC step count in both modes. The generated prelude matched the frozen image. Only `rb_vm.c.o` and `rb_code.c.o` differed among the 21 Release runtime objects.
+
+As an additional Linux check, `tests/asm/slice_boundaries.c` produced the same 318-line trace for C and each Win64 slice variant (addition off/on), using the layout-checked COFF `.text` via a Microsoft x64 calling-convention bridge. The restored default runtime passed the same 39 CTest checks with the new regression cases in `tests/bytecode_test.h`. Its rebuilt CLI and warmed driver matched the frozen binaries byte for byte.
+
+The frozen inputs are in `out/linux-perf-baseline/`. `out/linux-perf-fetch/` contains the measured `candidate.patch`, copies of the timed candidate binaries in `candidate/`, their hashes, raw samples and batches (including discarded attempts), per-window JSON metadata and summaries, CTest logs, section sizes and the startup memory probe output.
+
 ## Windows x64 steady-state checkpoint
 
 `ruby-steady` splits an existing workload at a unique line prefix. It compiles the setup and a reusable Proc once, measures setup separately, and runs two checked warmups. Each timed invocation gets fresh locals and shares the setup and warmed runtime. The checksum is checked after every invocation. The timed batch uses QPC for wall time, `GetThreadTimes` for thread CPU time, and `QueryThreadCycleTime` for thread cycles. It reports VM steps, collections and GC work units in the same window. This window describes the wrapped workload. Compare unchanged source files with `compare-cli.ps1` for a separate full-process measurement.
