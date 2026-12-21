@@ -28,6 +28,60 @@ SIGPROF samples of each workload. It uses GNU `readelf` and `addr2line` to
 resolve sampled instruction pointers to source lines and inline frames.
 Compare candidate timings with the uninstrumented drivers.
 
+### Depth-zero local fast path (Linux x86-64)
+
+**Qualified and retained in the default C executor.** In `vm_exec`, depth-zero `OP_GET` and `OP_SET` now read or write `f->values[base + c]` directly when `RB_F_LAZY_ENV` is set or the materialized frame has no `env->cells`, avoiding the cross-translation-unit call into `rb_local_get`/`rb_local_set`. `OP_SET` reuses the shared `store:` tail (`rb_register_store`), keeping remembered-Fiber marking and eager remark barriers unchanged. Captured frames, closed cells, and outer lexical depths continue through `env_get`/`env_set`.
+
+All guarded A/A and A/B windows ran through `benchmarks/verified_linux.py` against frozen Release binaries from `f22d91b` (identical `.text` and SHA-256 to `179138ab`), on the same host (Celeron G1840, Linux `6.12.118+deb13-amd64`, GCC 14.2.0, `schedutil`, ASLR 2, runner on CPU 0, child on CPU 1). Every primary workload met its A/A-derived threshold and 7-of-8-pairs rule in two independent eight-pair windows, with identical `vm_steps` and checksums on both arms.
+
+| Warmed primary / repeat | Window | Baseline CPU ms | Candidate CPU ms | Paired CPU change | Pairs favoring candidate |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `numeric_while` | Window 1 | 226.15 | 220.20 | −3.00% | 7/8 |
+| `numeric_while` | Window 2 | 225.92 | 220.45 | −2.18% | 8/8 |
+| `wide` | Window 1 | 27.00 | 25.48 | −5.59% | 8/8 |
+| `wide` | Window 2 | 27.00 | 25.48 | −5.66% | 8/8 |
+| `numeric` | Window 1 | 772.03 | 748.10 | −3.28% | 7/8 |
+| `numeric` | Window 2 | 823.73 | 756.30 | −2.25% | 7/8 |
+
+All six primary windows had 8/8 valid pairs in 8 attempts. Certified A/A baselines measured +0.07% median / 0.30% MAD (`numeric_while`), −0.28% / 0.34% (`wide`), and −0.13% / 2.47% (`numeric`).
+
+| Regression window | Workload | Baseline CPU ms | Candidate CPU ms | Paired CPU change | Pairs favoring candidate |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Warmed | `records` | 666.78 | 653.47 | −1.93% | 8/8 |
+| Warmed | `ivars` | 85.78 | 84.45 | −1.29% | 8/8 |
+| CLI | `numeric_while` | 231.43 | 224.46 | −2.82% | 8/8 |
+| CLI | `records` | 657.99 | 653.66 | −0.59% | 8/8 |
+
+Warmed `calls` A/A exceeded the ±1% bias gate in repeated attempts due to process-level cache/ASLR variance (an exploratory four-pair window measured −7.23% CPU, 318.64 → 297.23 ms, 3/4 pairs, `max wall/CPU` 1.00).
+
+| Release footprint (bytes) | Baseline (`f22d91b`) | Candidate |
+| --- | ---: | ---: |
+| CLI | 260,696 | 260,696 |
+| Stripped CLI | 244,096 | 244,096 |
+| `.text` | 183,748 | 183,428 |
+| `.rodata` | 27,620 | 27,620 |
+| Requested at boot publication | 85,542 | 85,542 |
+| Allocator-usable at boot publication | 90,216 | 90,216 |
+
+CTest passed 13/13 in each of `test`, `test-general`, and `test-wide` (39/39 total), including the new `le_depth0_opcodes` coverage in `tests/lazy_env_test.h` for lazy frames with captured outer environments, GC mark/remark barriers, materialized cell-less frames, and handoff after Binding materialization. Direct `cc -std=c11 -O2` passed all 41 examples, and `benchmarks/benchmark_contract.py` passed on all four primary workloads. Raw JSON receipts and CSV batches are kept in `out/p3-local-fast/`.
+
+### Linux x64 comparison against mruby 3.3.0
+
+`benchmarks/steady-reference-mruby.rb` applies the same setup/body Proc split and two checked warmups as `ruby-steady` and `steady-reference.rb`, isolating `eval` in a dedicated method so mruby does not alias driver loop variables with benchmark locals. `benchmarks/compare-mruby.py` calibrates batch sizes independently per runtime to target 1.5 s per batch and alternates arms in AB/BA/BA/AB order on CPU 1 (runner on CPU 0).
+
+Four balanced pairs per workload on Linux `6.12.118+deb13-amd64` (Celeron G1840), comparing the depth-zero-local Ruby Core Release `ruby-steady` build against system `mruby 3.3.0 (2024-02-14)`. Values are wall milliseconds per invocation, median [min–max]; `max wall/CPU` stayed within 1.00–1.05 across all batches.
+
+| Workload | Batch (Core / mruby) | Ruby Core wall ms [min–max] | mruby 3.3.0 wall ms [min–max] | Core / mruby | Ruby Core CPU ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `numeric_while` | 7 / 8 | 224.27 [218.97–228.89] | 186.29 [186.04–215.00] | 1.20× | 224.27 |
+| `numeric` | 2 / 4 | 753.20 [748.12–764.56] | 424.90 [418.24–454.43] | 1.77× | 752.91 |
+| `wide` | 59 / 121 | 25.49 [25.47–26.26] | 12.52 [12.50–12.57] | 2.04× | 25.49 |
+| `ivars` | 18 / 45 | 84.68 [84.47–85.22] | 36.04 [35.90–36.13] | 2.35× | 84.68 |
+| `calls` | 5 / 14 | 301.54 [287.68–315.52] | 114.67 [113.89–118.67] | 2.63× | 300.72 |
+| `records` | 3 / 12 | 654.12 [648.18–657.40] | 131.59 [131.32–132.76] | 4.97× | 654.11 |
+
+`benchmarks/long/pipeline.rb` fails on `mruby 3.3.0` with `ArgumentError` in `BenchStream#each` on Enumerator keyword forwarding and is excluded from the mruby comparison. Raw records are in `out/p3-local-fast/mruby-compare.json`.
+
 ### Frame-reload fetch validation (Linux x86-64)
 
 **The candidate did not qualify; the default runtime keeps the per-fetch checks.** Warmed `numeric_while` used less median CPU in both windows. The first met the 1.14% improvement and 7-of-8-pairs rule; the repeat met only the CPU threshold. Each invocation returned `245382` and retired 15,954,910 VM steps on both arms. The historical A/A median was 226.73 ms.

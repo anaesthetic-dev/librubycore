@@ -88,6 +88,8 @@ Use Windows x64 to qualify a materially faster interpreter without JIT before po
 
 **C11 runtime cost checkpoint.** Hash lookup and insertion reuse the boot-rooted `hash` and `eql?` selectors. The direct-entry trial lets fixed-arity Ruby methods enter a reserved frame from a warm send. The [runtime cost experiments](BENCHMARKS.md#phase-3-runtime-cost-experiments) qualify the Hash change and record the direct-entry tradeoff across workloads. Direct entry remains experimental after out-of-line frame preparation retained the slowdown on `wide` and `numeric_while`.
 
+**C11 depth-zero local checkpoint.** Uncaptured depth-zero `OP_GET` and `OP_SET` access `f->values[base + c]` directly in `vm_exec` and share the existing `rb_register_store` tail, keeping captured cells and outer scopes in `env_get`/`env_set`. The [Linux x86-64 validation](BENCHMARKS.md#depth-zero-local-fast-path-linux-x86-64) qualified repeatable CPU reductions across `numeric_while`, `numeric`, `wide`, `records`, `ivars`, and full-process CLI `numeric_while` while shrinking `.text` by 320 bytes.
+
 **System V ABI fixture.** A small native Linux x64 fixture can proceed when it enables useful profiling or resolves a question about the C/Assembly boundary. Check target offsets, stack alignment, callee-saved registers, ELF unwind through a reentrant callback, relocation and partial reserve failure against C. Passing this fixture qualifies the ABI boundary. The full executor ports follow the performance checkpoint.
 
 ## Phase 4 — full interpreter profile

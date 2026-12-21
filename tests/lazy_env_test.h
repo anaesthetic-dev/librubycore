@@ -153,6 +153,73 @@ static size_t le_denials(void) {
     printf("Lazy environments: %zu ENV/cell/Binding transient/persistent denial and retry points passed\n",total);
     return total;
 }
+static void le_depth0_opcodes(void) {
+    gf_tracker t={0}; rb_state *s=gf_open(&t); rb_handle_scope scope;
+    rb_code *outer_code,*block,*plain; rb_env *outer; rb_handle binding,keep;
+    rb_header *white_mark,*white_remark; rb_value out; uintptr_t mark_addr,remark_addr;
+    static const uint32_t words[]={
+        OP_SET,2,0,0, OP_GET,3,0,0, OP_SET,2,0,1, OP_GET,3,0,1, OP_FINISH,3,0,0
+    };
+    GF_CHECK(rb_scope_open(s,&scope)==RB_OK);
+    outer_code=gf_code(&scope,"le_d0_outer",1,4,0); gf_push(s,outer_code,NULL);
+    rb_local_set(s,0,0,rb_fixnum(71)); GF_CHECK(rb_materialize_binding(s,0,&binding)==RB_OK);
+    outer=s->current->frames[0].env;
+    block=gf_code(&scope,"le_d0_lazy",2,4,0); block->flags=C_PROC;
+    block->words=rb_mem(s,NULL,0,sizeof(words)); GF_CHECK(block->words);
+    memcpy(block->words,words,sizeof(words)); block->word_count=20;
+    GF_CHECK(rb_code_pack(s,block)==RB_OK);
+    /* Lazy frame with a captured outer env: depth-0 OP_SET/OP_GET stay on own slot
+     * and still honor remembered-Fiber (mark) and eager (remark) barriers. */
+    gf_push(s,block,outer);
+    GF_CHECK((s->current->frames[1].flags & RB_F_LAZY_ENV) && s->current->frames[1].env==outer);
+    white_mark=gf_object(s); mark_addr=(uintptr_t)white_mark; keep=gf_root(&scope,rb_heap_value(white_mark));
+    white_remark=gf_object(s); remark_addr=(uintptr_t)white_remark;
+    gf_begin(s,&t); GF_UNTIL(s,&t,s->gc.phase==RB_GC_MARK && s->current->h.color==RB_BLACK && s->current->h.epoch==s->gc.epoch);
+    white_mark->epoch=(uint8_t)(s->gc.epoch-1); white_mark->color=0;
+    white_remark->epoch=(uint8_t)(s->gc.epoch-1); white_remark->color=0;
+    s->roots[keep.index].value=RB_NIL;
+    s->current->values[s->current->frames[1].base+2]=rb_heap_value(white_mark);
+    GF_CHECK(rb_vm_step(s)==RB_STEP_DISPATCH);
+    GF_CHECK((s->current->h.flags & RB_FIBER_REMEMBERED) && outer->cells[0]->closed==rb_fixnum(71));
+    GF_CHECK(rb_vm_step(s)==RB_STEP_DISPATCH && s->current->values[s->current->frames[1].base+3]==rb_heap_value(white_mark));
+    GF_UNTIL(s,&t,s->gc.phase==RB_GC_REMARK);
+    s->current->values[s->current->frames[1].base+2]=rb_heap_value(white_remark);
+    GF_CHECK(rb_vm_step(s)==RB_STEP_DISPATCH && white_remark->epoch==s->gc.epoch);
+    GF_CHECK(rb_vm_step(s)==RB_STEP_DISPATCH && s->current->values[s->current->frames[1].base+3]==rb_heap_value(white_remark));
+    s->current->values[s->current->frames[1].base+2]=RB_NIL;
+    gf_finish(s,&t);
+    GF_CHECK(gf_live(s,mark_addr) && gf_live(s,remark_addr));
+    /* Materialized frame with cells == NULL, then transitioning to closed cells. */
+    GF_CHECK(rb_frame_environment(s,1)==RB_OK);
+    GF_CHECK(!(s->current->frames[1].flags & RB_F_LAZY_ENV) && s->current->frames[1].env && !s->current->frames[1].env->cells);
+    s->current->frames[1].pc=0;
+    s->current->values[s->current->frames[1].base+2]=rb_fixnum(55);
+    GF_CHECK(rb_run(s,1,&out)==RB_OK && out==rb_fixnum(55) && outer->cells[0]->closed==rb_fixnum(71));
+    plain=gf_code(&scope,"le_d0_plain",2,4,0);
+    plain->words=rb_mem(s,NULL,0,sizeof(words)); GF_CHECK(plain->words);
+    memcpy(plain->words,words,sizeof(words)); plain->word_count=20;
+    GF_CHECK(rb_code_pack(s,plain)==RB_OK);
+    gf_push(s,plain,NULL);
+    GF_CHECK(!(s->current->frames[1].flags & RB_F_LAZY_ENV) && s->current->frames[1].env && !s->current->frames[1].env->cells);
+    s->current->values[s->current->frames[1].base+2]=rb_fixnum(66);
+    GF_CHECK(rb_vm_step(s)==RB_STEP_DISPATCH && rb_vm_step(s)==RB_STEP_DISPATCH);
+    GF_CHECK(s->current->values[s->current->frames[1].base+3]==rb_fixnum(66));
+    GF_CHECK(rb_materialize_binding(s,1,&binding)==RB_OK);
+    GF_CHECK(s->current->frames[1].env->cells[0]->state==RB_UV_CLOSED);
+    GF_CHECK(s->current->values[s->current->frames[1].base]==RB_NIL);
+    s->current->frames[1].env->cells[0]->closed=rb_fixnum(88);
+    s->current->frames[1].pc=4;
+    GF_CHECK(rb_vm_step(s)==RB_STEP_DISPATCH && s->current->values[s->current->frames[1].base+3]==rb_fixnum(88));
+    s->current->values[s->current->frames[1].base+2]=rb_fixnum(99);
+    s->current->frames[1].pc=0;
+    GF_CHECK(rb_vm_step(s)==RB_STEP_DISPATCH);
+    GF_CHECK(s->current->frames[1].env->cells[0]->closed==rb_fixnum(99) &&
+             s->current->values[s->current->frames[1].base]==RB_NIL);
+    GF_CHECK(rb_run(s,1,&out)==RB_OK && out==rb_fixnum(99));
+    gf_pop(s);
+    GF_CHECK(rb_scope_close(&scope)==RB_OK); gf_close(s,&t);
+    puts("Lazy environments: depth-0 OP_GET/OP_SET fast path, GC barriers and cell handoff passed");
+}
 static void le_test(void) {
-    le_entries_and_depths(); le_source_contexts(); le_foreign_owner(); (void)le_denials();
+    le_entries_and_depths(); le_depth0_opcodes(); le_source_contexts(); le_foreign_owner(); (void)le_denials();
 }

@@ -282,6 +282,9 @@ static rb_step builtin_call(rb_state *s, rb_index frame, rb_value self, const ch
     f->continuations[f->frames[frame].continuation].stage = 1;
     return rb_private_request(s,self,name,args,argc,destination);
 }
+static inline int direct_local(const rb_frame *r) {
+    return (r->flags & RB_F_LAZY_ENV) || !r->env || !r->env->cells;
+}
 static rb_value env_get(rb_state *s, rb_frame *r, uint32_t depth, uint32_t slot) {
     rb_env *e = r->env;
     rb_upvalue *u;
@@ -1182,8 +1185,11 @@ dispatch:
     case OP_GET:
         if (a>=r->nslot || (!b && (c>=code->local_count || c>=r->nslot)))
             return vm_error(s,RB_CORE_RUNTIME_ERROR,"invalid local read operand");
+        if (!b && direct_local(r)) { value = f->values[base+c]; break; }
         value = env_get(s, r, b, c); break;
-    case OP_SET: env_set(s, r, b, c, f->values[base+a]); goto next;
+    case OP_SET:
+        if (!b && direct_local(r)) { value = f->values[base+a]; a = c; break; }
+        env_set(s, r, b, c, f->values[base+a]); goto next;
     case OP_CELL_GET: value = ((rb_upvalue *)rb_header_of(code->constants[b]))->closed; break;
     case OP_CELL_SET: {
         rb_upvalue *u = (rb_upvalue *)rb_header_of(code->constants[b]);
