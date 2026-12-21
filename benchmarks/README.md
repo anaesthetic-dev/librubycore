@@ -46,7 +46,16 @@ A different clock or missing optional metric is not grounds for comparing
 values across systems. Do not run timing gates in shared CI.
 
 The older reference drivers and Windows assembly probes remain independent.
-There is no LuaJIT or CRuby download and no Lua timing result in this check.
+There is no LuaJIT, CRuby, or mruby download and no peer timing result in this
+check. When an external `mruby` executable is installed locally,
+[steady-reference-mruby.rb](steady-reference-mruby.rb) and
+[compare-mruby.py](compare-mruby.py) run an optional steady-state comparison
+against `ruby-steady` using the same [workloads.json](workloads.json) manifest
+and `reference-wall` record check:
+
+```sh
+python3 -B benchmarks/compare-mruby.py --steady build/tools/ruby-steady --out out/mruby-compare.json
+```
 
 ## Linux: validate A/A before comparing versions
 
