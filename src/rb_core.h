@@ -36,15 +36,22 @@ enum { B_CORE_FIRST = 64, B_IDENTITY = B_CORE_FIRST, B_NOT_EQUAL,
 rb_value rb_object_text(rb_state *s,rb_value object);
 enum { RB_INDEX_PROBE, RB_INDEX_RESPONDED, RB_INDEX_CLAIMED, RB_INDEX_RESULT,
        RB_INDEX_SPECULATIVE, RB_STORE_FILL };
+int rb_fast_builtin_call(rb_state *s, unsigned id, rb_value receiver, uint32_t args,
+                         uint32_t argc, rb_value *out, int *allocated);
 rb_step rb_core_step(rb_state *s, rb_index frame, unsigned id);
 rb_step rb_key_step(rb_state *s, rb_index frame, unsigned id);
 uint64_t rb_hash_integer_code(rb_value value);
+uint64_t rb_hash_fixnum_code(rb_value value);
 uint64_t rb_hash_symbol_code(rb_value value);
+uint64_t rb_hash_string_code(const rb_string *value);
+int rb_eql_string(const rb_string *left, const rb_string *right);
 rb_status rb_hash_init(rb_state *s);
 rb_value rb_hash_new(rb_state *s);
 rb_value rb_hash_copy(rb_state *s, rb_value value);
 rb_status rb_hash_symbol_set(rb_state *s, rb_hash *hash, rb_value key, rb_value value);
 void rb_hash_symbol_delete(rb_hash *hash, rb_value key);
+int rb_hash_fast_get(rb_state *s, rb_value hash, rb_value key, rb_value *out);
+rb_status rb_hash_fast_set(rb_state *s, rb_value hash, rb_value key, rb_value value, int *allocated);
 rb_step rb_hash_step(rb_state *s, rb_index frame, unsigned id);
 rb_status rb_enumerators_init(rb_state *s);
 rb_step rb_enumerator_step(rb_state *s, rb_index frame, unsigned id);

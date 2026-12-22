@@ -15,6 +15,37 @@ static rb_step hash_result(rb_state *s, uint64_t hash) {
 uint64_t rb_hash_symbol_code(rb_value value) {
     uint64_t hash=mix(7,value); return (hash ^ (hash>>32)) & (uint64_t)RB_FIX_MAX;
 }
+uint64_t rb_hash_string_code(const rb_string *a) {
+    uint64_t hash=mix(13,a->length); unsigned high=0; uint32_t i;
+    for (i=0;i<a->length;++i) {
+        unsigned char byte=a->bytes[i];
+        if (byte>=128) high=1;
+        hash=mix(hash,byte);
+    }
+    hash=mix(hash,high ? a->encoding : 0);
+    return (hash ^ (hash>>32)) & (uint64_t)RB_FIX_MAX;
+}
+int rb_eql_string(const rb_string *a, const rb_string *b) {
+    unsigned high=0; uint32_t i;
+    if (a->length!=b->length) return 0;
+    for (i=0;i<a->length;++i) {
+        unsigned char byte=a->bytes[i];
+        if (byte>=128) high=1;
+        if (byte!=b->bytes[i]) return 0;
+    }
+    return !high || a->encoding==b->encoding;
+}
+uint64_t rb_hash_fixnum_code(rb_value value) {
+    int64_t n=rb_fixnum_get(value);
+    uint64_t u=n<0 ? (uint64_t)(-(n+1))+1 : (uint64_t)n;
+    uint32_t lo=(uint32_t)u, hi=(uint32_t)(u>>32);
+    int sign=n<0 ? -1 : (n!=0);
+    uint32_t an=hi ? 2u : (u!=0);
+    uint64_t hash=mix(mix(11,(uint64_t)sign),an);
+    if (an>=1) hash=mix(hash,lo);
+    if (an==2) hash=mix(hash,hi);
+    return (hash ^ (hash>>32)) & (uint64_t)RB_FIX_MAX;
+}
 uint64_t rb_hash_integer_code(rb_value value) {
     rb_bigint *b; uint64_t n;
     if (rb_is_fixnum(value)) return (uint64_t)rb_fixnum_get(value);

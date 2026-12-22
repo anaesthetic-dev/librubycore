@@ -164,6 +164,9 @@ static inline rb_call_cache *rb_call_site_slot(rb_state *s, const rb_code *code,
 }
 #endif
 void rb_call_cache_clear(rb_state *s);
+enum { RB_FAST_STR_KEY = 1u, RB_FAST_INT_KEY = 2u, RB_FAST_HASH_DEFAULT = 4u,
+       RB_FAST_NIL_EQ = 8u, RB_FAST_INT_EQ = 16u };
+uint32_t rb_fast_flags(rb_state *s);
 enum { RB_CACHE_HIT, RB_CACHE_MISS, RB_CACHE_BYPASS, RB_CACHE_COLLISION,
        RB_CACHE_INVALIDATE, RB_CACHE_CLEAR, RB_CACHE_WRAP, RB_FAST_HIT, RB_FAST_MISS, RB_CACHE_EVENTS };
 #ifndef RB_FAST_FIXNUM
@@ -207,8 +210,8 @@ rb_status rb_push_proc_keywords(rb_state *s, rb_proc *proc, uint32_t argc, uint3
     uint32_t destination, rb_value keywords);
 uint32_t rb_keyword_count(rb_value keywords);
 rb_status rb_keyword_bind(rb_state *s, uint32_t frame, const rb_parameters *params);
-int rb_push_cached_method(rb_state *s, rb_fiber *f, const rb_frame *caller, rb_site site,
-                          rb_value receiver, rb_value selector, uint32_t destination);
+int rb_fast_send_site(rb_state *s, rb_fiber *f, const rb_frame *caller, rb_site site,
+                      rb_value receiver, uint32_t args, rb_value selector, uint32_t destination);
 rb_status rb_parameters_read(rb_state *s, rb_code *code, rb_parameters *out);
 uint32_t rb_decompose_header(const rb_code *code); /* checked body PC, or zero */
 static inline uint32_t rb_local_index(const rb_code *c,rb_value name,uint32_t start) {

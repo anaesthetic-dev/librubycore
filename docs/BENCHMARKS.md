@@ -28,6 +28,37 @@ SIGPROF samples of each workload. It uses GNU `readelf` and `addr2line` to
 resolve sampled instruction pointers to source lines and inline frames.
 Compare candidate timings with the uninstrumented drivers.
 
+### Guarded Hash keys and direct leaf builtins (Linux x86-64)
+
+**Qualified and retained in the default C executor.** Two structural runtime changes work together under `RB_FAST_FIXNUM`:
+
+1. **Epoch-guarded Hash key and default fast paths (`src/rb_keys.c`, `src/rb_dispatch.c`, `src/rb_hash.c`):** `rb_fast_flags` caches public builtin verification against `s->lookup_epoch` (cleared on `rb_call_cache_clear` and invalidated by `rb_lookup_changed`). For Symbol, exact-class short String (`<= 256` bytes), and Fixnum keys on non-identity Hashes, `rb_hash_fast_get`, `rb_hash_fast_set`, and `rb_hash_step` hash and compare keys directly in C without pushing `String#hash`/`eql?` or `Integer#hash`/`eql?` frames. Missing keys on exact-class Hashes with `default_proc == nil` return `default_value` directly when `Hash#default` is unmodified; `default`, `==`, and `initialize` selectors are boot-rooted in `s->core`.
+2. **Unified out-of-line site dispatch for leaf builtins (`src/rb_frame.c`, `src/rb_core.c`, `src/rb_vm.c`):** `rb_fast_send_site` replaces `rb_push_cached_method` so `vm_exec` keeps a single out-of-line send call without taking `&value`. Warm sites and `RB_CALL_HASH_STORE` literals (plus resolved `prepare_call` misses) execute non-suspending builtins (`Hash#[]`, `Hash#[]=`, `Array#[]`, `Array#<<`, `Array#push`, `Array#length`, `String#bytesize`, `String#+` for matching-encoding short strings, `==`, Fixnum `== nil`, and guarded `nil`/`Fixnum` `!=`) without pushing a `rb_frame` or `rb_cont`. Any allocating hit sets `countdown = 1` so GC polls at the next instruction; OOM, frozen receivers, mutations, and slow paths preserve full semantics.
+
+In `ruby-steady-profile`, `records` builtin frames dropped from **1,428,002 to 1** (the outer `Proc#call`) and intern-table probes from **11,820,138 to 41**; `ivars` builtin frames dropped from **120,002 to 31,562** and `intern_calls` from **30,001 to 1**.
+
+Guarded A/B windows ran via `benchmarks/verified_linux.py` against the frozen `f22d91b` baseline and certified A/A receipts in `out/p3-local-fast/` on Linux `6.12.118+deb13-amd64` (Celeron G1840, GCC 14.2.0, `schedutil`, ASLR 2, runner CPU 0, child CPU 1).
+
+| Warmed primary / repeat | Window | Baseline CPU ms | Candidate CPU ms | Paired CPU change | Pairs favoring candidate |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `records` | Window 1 | 680.76 | 309.27 | −53.82% | 8/8 |
+| `records` | Window 2 | 735.72 | 339.91 | −52.98% | 8/8 |
+| `ivars` | Window 1 | 86.30 | 69.02 | −20.67% | 8/8 |
+| `ivars` | Window 2 | 87.07 | 69.69 | −19.89% | 8/8 |
+
+All four primary/repeat windows qualified (`meets_first_window`, 8/8 valid pairs). Host desktop contention began during the trailing regression windows: `numeric_while` had 7/8 valid pairs before contention (`227.92 → 221.72 ms`, −2.81%, 7/7 favoring candidate), while `wide`, CLI `records`, and the re-run `compare-mruby.py` window exceeded the 1.15 wall/CPU threshold (`wall/CPU` 2.39–3.10) and are excluded from clean ratio claims. Earlier uncontended (`wall/CPU` 1.00–1.01) single-pair dev checks measured `records` 297.12 ms (−55.23%), `ivars` 67.67 ms (−22.95%), `numeric_while` 218.72 ms (−3.86%), `wide` 25.68 ms (−5.06%), and `numeric` 754.41 ms (−1.69%).
+
+| Release footprint (bytes) | Baseline (`f22d91b`) | Depth-zero locals (`87b42f7`) | Guarded Hash + leaf builtins |
+| --- | ---: | ---: | ---: |
+| CLI | 260,696 | 260,696 | 269,312 |
+| Stripped CLI | 244,096 | 244,096 | 252,288 |
+| `.text` | 183,748 | 183,428 | 188,996 |
+| `.rodata` | 27,620 | 27,620 | 27,780 |
+| Requested at boot publication | 85,542 | 85,542 | 85,582 |
+| Allocator-usable at boot publication | 90,216 | 90,216 | 90,264 |
+
+CTest passed 13/13 in each of `test`, `test-general`, and `test-wide` (39/39 total), including six new mutation/invalidation cases in `tests/fast_cases.inc` covering `String#hash`/`eql?`, singleton key `hash`, `Hash#default`, `Hash` subclasses, `default_proc`, `Integer#hash`/`eql?`, `NilClass#==`/`Integer#==`, `Array#[]`/`<<`/`push`/`length`, `String#+`/`bytesize`, `to_int`/`to_str` fallbacks, and insertion during `Hash#each`. Direct `cc -std=c11 -O2` passed all 41 examples, and `benchmarks/benchmark_contract.py` passed on all four primary workloads. Raw receipts are in `out/p3-fast-builtins/`.
+
 ### Depth-zero local fast path (Linux x86-64)
 
 **Qualified and retained in the default C executor.** In `vm_exec`, depth-zero `OP_GET` and `OP_SET` now read or write `f->values[base + c]` directly when `RB_F_LAZY_ENV` is set or the materialized frame has no `env->cells`, avoiding the cross-translation-unit call into `rb_local_get`/`rb_local_set`. `OP_SET` reuses the shared `store:` tail (`rb_register_store`), keeping remembered-Fiber marking and eager remark barriers unchanged. Captured frames, closed cells, and outer lexical depths continue through `env_get`/`env_set`.

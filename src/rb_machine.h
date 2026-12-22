@@ -347,7 +347,8 @@ enum rb_core_id {
     RB_CORE_RANGE, RB_CORE_TOP_SELF, RB_CORE_OOM, RB_CORE_HASH_STORE,
      RB_CORE_ENUM_DRIVER, RB_CORE_ENUM_SINK, RB_CORE_ENUM_RESUME, RB_CORE_HASH_PROBE, RB_CORE_HASH_MERGE, RB_CORE_HASH_PAIRS, RB_CORE_MISSING_DRIVER,
      RB_CORE_COMPARE_CODE, RB_CORE_RANGE_SIZE_CODE,
-      RB_CORE_CHECK_SPLAT, RB_CORE_HASH_SELECTOR, RB_CORE_EQL_SELECTOR, RB_CORE_COUNT
+      RB_CORE_CHECK_SPLAT, RB_CORE_HASH_SELECTOR, RB_CORE_EQL_SELECTOR,
+      RB_CORE_DEFAULT_SELECTOR, RB_CORE_EQ_SELECTOR, RB_CORE_INITIALIZE_SELECTOR, RB_CORE_COUNT
 };
 struct rb_state {
     rb_alloc_fn allocator;
@@ -370,6 +371,8 @@ struct rb_state {
 #if RB_CALL_CACHE_SIZE
     rb_call_cache call_cache[RB_CALL_CACHE_SIZE];
 #endif
+    uint64_t fast_epoch;
+    uint32_t fast_flags, fast_reserved;
 };
 
 /* Must never allocate, collect, execute Ruby, or invoke an allocator callback. */

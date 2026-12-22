@@ -549,6 +549,106 @@ static rb_value basic_text(rb_state *s,rb_value v) {
     } else return rb_object_text(s,v);
     return n<0 ? RB_UNDEF : rb_string_new(s,buf,(size_t)n);
 }
+#if RB_FAST_FIXNUM
+int rb_fast_builtin_call(rb_state *s, unsigned id, rb_value receiver, uint32_t args,
+                         uint32_t argc, rb_value *out, int *allocated) {
+    rb_fiber *f=s->current;
+    switch (id) {
+    case B_HASH_GET:
+        if (argc!=1 || !rb_hash_fast_get(s,receiver,f->values[args],out)) return 0;
+        return 1;
+    case B_HASH_SET: {
+        rb_status status;
+        if (argc!=2) return 0;
+        status=rb_hash_fast_set(s,receiver,f->values[args],f->values[args+1],allocated);
+        if (status==RB_BUSY) return 0;
+        if (status!=RB_OK) return -1;
+        *out=f->values[args+1];
+        return 1;
+    }
+    case B_ARRAY_AT: {
+        rb_array *a; rb_value index; int64_t n;
+        if (argc!=1 || !rb_type(receiver,RB_T_ARRAY)) return 0;
+        index=f->values[args];
+        if (!rb_is_fixnum(index)) return 0;
+        n=rb_fixnum_get(index);
+        if (n<LONG_MIN/2 || n>LONG_MAX/2) return 0;
+        a=(rb_array *)rb_header_of(receiver);
+        if (n<0) n+=a->length;
+        *out=(uint64_t)n<a->length ? a->items[n] : RB_NIL;
+        return 1;
+    }
+    case B_ARRAY_APPEND:
+    case B_ARRAY_PUSH: {
+        rb_array *a; uint32_t cap; rb_status status;
+        if (argc!=1 || !rb_type(receiver,RB_T_ARRAY)) return 0;
+        a=(rb_array *)rb_header_of(receiver);
+        if ((a->h.flags & RB_OBJ_FROZEN) || a->length==UINT32_MAX) return 0;
+        cap=a->capacity;
+        status=rb_array_append(s,a,f->values[args]);
+        if (status==RB_LIMIT) return 0;
+        if (status!=RB_OK) return -1;
+        if (a->capacity!=cap) *allocated=1;
+        *out=receiver;
+        return 1;
+    }
+    case B_ARRAY_SIZE:
+        if (argc || !rb_type(receiver,RB_T_ARRAY)) return 0;
+        *out=rb_fixnum(((rb_array *)rb_header_of(receiver))->length);
+        return 1;
+    case B_BYTESIZE:
+        if (argc || !rb_type(receiver,RB_T_STRING)) return 0;
+        *out=rb_fixnum(((rb_string *)rb_header_of(receiver))->length);
+        return 1;
+    case B_STRING_ADD: {
+        rb_string *left, *right, *result; uint32_t total;
+        if (argc!=1 || !rb_type(receiver,RB_T_STRING) || !rb_type(f->values[args],RB_T_STRING)) return 0;
+        left=(rb_string *)rb_header_of(receiver);
+        right=(rb_string *)rb_header_of(f->values[args]);
+        if (left->encoding!=right->encoding || left->length>256 || right->length>256) return 0;
+        result=(rb_string *)rb_object_new(s,RB_T_STRING,sizeof(*result),RB_CORE_STRING);
+        if (!result) return -1;
+        *allocated=1;
+        result->encoding=left->encoding;
+        total=left->length+right->length;
+        if (total) {
+            result->bytes=rb_mem(s,NULL,0,total);
+            if (!result->bytes) return -1;
+            if (left->length) memcpy(result->bytes,left->bytes,left->length);
+            if (right->length) memcpy(result->bytes+left->length,right->bytes,right->length);
+            result->length=result->capacity=total;
+        }
+        *out=rb_heap_value(result);
+        return 1;
+    }
+    case B_IDENTITY:
+        if (argc!=1) return 0;
+        *out=receiver==f->values[args] ? RB_TRUE : RB_FALSE;
+        return 1;
+    case B_INTEGER_EQUAL:
+        if (argc!=1 || !rb_is_fixnum(receiver) || f->values[args]!=RB_NIL) return 0;
+        *out=RB_FALSE;
+        return 1;
+    case B_NOT_EQUAL: {
+        rb_value other;
+        if (argc!=1) return 0;
+        other=f->values[args];
+        if (receiver==RB_NIL && (rb_fast_flags(s) & RB_FAST_NIL_EQ)) {
+            *out=other!=RB_NIL ? RB_TRUE : RB_FALSE;
+            return 1;
+        }
+        if (rb_is_fixnum(receiver) && (rb_is_fixnum(other) || other==RB_NIL) &&
+            (rb_fast_flags(s) & RB_FAST_INT_EQ)) {
+            *out=receiver!=other ? RB_TRUE : RB_FALSE;
+            return 1;
+        }
+        return 0;
+    }
+    default: return 0;
+    }
+}
+#endif
+
 rb_step rb_core_step(rb_state *s, rb_index frame, unsigned id) {
     rb_fiber *f = s->current; rb_frame *r = &f->frames[frame];
     rb_cont *c = &f->continuations[r->continuation];

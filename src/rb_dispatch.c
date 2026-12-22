@@ -6,7 +6,44 @@ void rb_call_cache_clear(rb_state *s) {
 #else
     (void)s;
 #endif
+    s->fast_epoch=0;
     RB_CACHE_EVENT(s,RB_CACHE_CLEAR);
+}
+#if RB_FAST_FIXNUM
+static int builtin_public(const rb_state *s, unsigned core_class, unsigned core_sel, unsigned builtin_id) {
+    rb_value cv=s->core[core_class], sv=s->core[core_sel];
+    rb_class *klass; rb_ancestor *origin; rb_method *entry, *body;
+    if (!rb_type(cv,RB_T_CLASS) || !rb_is_symbol(sv)) return 0;
+    klass=(rb_class *)rb_header_of(cv);
+    origin=klass->lookup_head;
+    entry=rb_lookup_chain(&origin,sv);
+    body=rb_method_body(entry,&origin);
+    return body && !entry->visibility && !body->code && body->builtin_id==builtin_id;
+}
+#endif
+uint32_t rb_fast_flags(rb_state *s) {
+#if RB_FAST_FIXNUM
+    uint32_t flags=0;
+    if (s->fast_epoch && s->fast_epoch==s->lookup_epoch) return s->fast_flags;
+    if (builtin_public(s,RB_CORE_STRING,RB_CORE_HASH_SELECTOR,B_HASH_STRING) &&
+        builtin_public(s,RB_CORE_STRING,RB_CORE_EQL_SELECTOR,B_EQL_STRING))
+        flags|=RB_FAST_STR_KEY;
+    if (builtin_public(s,RB_CORE_INTEGER,RB_CORE_HASH_SELECTOR,B_HASH_INTEGER) &&
+        builtin_public(s,RB_CORE_INTEGER,RB_CORE_EQL_SELECTOR,B_EQL_INTEGER))
+        flags|=RB_FAST_INT_KEY;
+    if (builtin_public(s,RB_CORE_HASH,RB_CORE_DEFAULT_SELECTOR,B_HASH_DEFAULT))
+        flags|=RB_FAST_HASH_DEFAULT;
+    if (builtin_public(s,RB_CORE_NIL_CLASS,RB_CORE_EQ_SELECTOR,B_IDENTITY))
+        flags|=RB_FAST_NIL_EQ;
+    if (builtin_public(s,RB_CORE_INTEGER,RB_CORE_EQ_SELECTOR,B_INTEGER_EQUAL))
+        flags|=RB_FAST_INT_EQ;
+    s->fast_flags=flags;
+    s->fast_epoch=s->lookup_epoch;
+    return flags;
+#else
+    (void)s;
+    return 0;
+#endif
 }
 static rb_method *call_lookup(rb_state *s, rb_class *klass, const rb_request *q,
                               rb_method **entry, rb_ancestor **origin, const rb_frame *caller) {

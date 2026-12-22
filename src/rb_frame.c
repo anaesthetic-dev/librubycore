@@ -298,18 +298,49 @@ static rb_status push_code(rb_state *s, rb_code *code, rb_env *outer, rb_binding
 }
 
 #if RB_CALL_CACHE_SIZE
-int rb_push_cached_method(rb_state *s, rb_fiber *f, const rb_frame *caller, rb_site site,
-                            rb_value receiver, rb_value selector, uint32_t destination) {
+int rb_fast_send_site(rb_state *s, rb_fiber *f, const rb_frame *caller, rb_site site,
+                      rb_value receiver, uint32_t args, rb_value selector, uint32_t destination) {
     uint32_t pc=caller->pc-4, base=f->value_count, slot, positional;
-    const rb_call_cache *cache=rb_call_site_slot(s,caller->code,pc);
+    const rb_call_cache *cache;
     rb_code *code;
     rb_frame *frame;
     rb_value block=RB_NIL;
+    if (s->next_identity==UINT64_MAX) return 0;
+#if RB_FAST_FIXNUM
+    if (site.flags==RB_CALL_HASH_STORE) {
+        rb_value out; int alloc=0, fast;
+        if (site.argc!=2) return 0;
+        fast=rb_fast_builtin_call(s,B_HASH_SET,receiver,args,2,&out,&alloc);
+        if (fast<=0) return fast;
+        ++s->next_identity;
+        rb_request_clear(s);
+        rb_register_store(s,f,destination,out);
+        return alloc ? 3 : 2;
+    }
+#endif
+    if (s->gc.phase==RB_GC_SWEEP || (site.flags & ~3u)) return 0;
+    cache=rb_call_site_slot(s,caller->code,pc);
     if (cache->epoch!=s->lookup_epoch || cache->code!=caller->code || cache->pc!=pc ||
         cache->call_flags!=(site.flags|RB_CACHE_SITE) || cache->selector!=selector || cache->cref!=caller->cref ||
-        !cache->body || !(code=cache->body->code) || !(code->h.flags&RB_CODE_SIMPLE_PARAMETERS) ||
-        (cache->entry->visibility && !(cache->entry->visibility==1 && (site.flags&1u)))) return 0;
-    if (cache->klass!=rb_lookup_class(s,receiver) || s->next_identity==UINT64_MAX ||
+        !cache->body || (cache->entry->visibility && !(cache->entry->visibility==1 && (site.flags&1u))) ||
+        cache->klass!=rb_lookup_class(s,receiver)) return 0;
+    code=cache->body->code;
+    if (!code) {
+#if RB_FAST_FIXNUM
+        rb_value out; int alloc=0, fast;
+        if ((site.flags & ~1u) || site.argc>2) return 0;
+        fast=rb_fast_builtin_call(s,cache->body->builtin_id,receiver,args,site.argc,&out,&alloc);
+        if (fast<=0) return fast;
+        ++s->next_identity;
+        rb_request_clear(s);
+        RB_CACHE_EVENT(s,RB_CACHE_HIT);
+        rb_register_store(s,f,destination,out);
+        return alloc ? 3 : 2;
+#else
+        return 0;
+#endif
+    }
+    if (s->gc.phase!=RB_GC_IDLE || !(code->h.flags&RB_CODE_SIMPLE_PARAMETERS) ||
         f->frame_count==f->frame_capacity || code->register_count>f->value_capacity-base) return 0;
     positional=(code->flags&0xffffu)-((code->flags&C_ARGMAP)!=0);
     if (site.argc!=positional+((site.flags&2u)!=0)) return 0;

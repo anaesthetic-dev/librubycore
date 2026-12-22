@@ -501,6 +501,19 @@ static rb_status prepare_call(rb_state *s, int site, const rb_call_cache *resolv
     }
 #if RB_FAST_FIXNUM
     if (!resolved && immediate_call(s,m,&q)) return RB_OK;
+    if (!m->code && f->frame_count && q.destination<f->value_count && q.block==RB_NIL &&
+        !rb_keyword_count(q.keywords) && s->next_identity<UINT64_MAX &&
+        (!q.argc || (q.args_base<f->value_count && q.argc<=f->value_count-q.args_base))) {
+        rb_value result; int alloc=0;
+        int fast=rb_fast_builtin_call(s,m->builtin_id,q.receiver,q.args_base,q.argc,&result,&alloc);
+        if (fast<0) return RB_OOM;
+        if (fast>0) {
+            ++s->next_identity;
+            rb_root_store(s,&f->values[q.destination],result);
+            rb_request_clear(s);
+            return RB_OK;
+        }
+    }
 #endif
     if (m->code) {
         status = rb_push_code_keywords(s,m->code,q.receiver,q.argc,q.args_base,q.destination,q.keywords);
@@ -600,7 +613,8 @@ static rb_step construct(rb_state *s, rb_index frame, rb_value self) {
     }
     rb_gc_link(s, o, rb_header_of(self)); o->klass = (rb_class *)rb_header_of(self);
     rb_root_store(s, &f->values[base+argc], rb_heap_value(o));
-    initialize = rb_intern(s, "initialize", 10);
+    initialize = rb_is_symbol(s->core[RB_CORE_INITIALIZE_SELECTOR]) ?
+        s->core[RB_CORE_INITIALIZE_SELECTOR] : rb_intern(s, "initialize", 10);
     if (initialize == RB_UNDEF) return failed(s, RB_OOM);
     rb_root_store(s, &f->request.receiver, rb_heap_value(o));
     rb_root_store(s, &f->request.selector, initialize);
@@ -1243,10 +1257,15 @@ dispatch:
         RB_SEND_GUARD(s,r,code->constants[site.selector],SG_DISABLED);
 #endif
 #if RB_CALL_CACHE_SIZE
-        if (!single && !resolved && s->gc.phase==RB_GC_IDLE && !(site.flags & ~3u) &&
-            rb_push_cached_method(s,f,r,site,f->values[base+b],code->constants[site.selector],base+a)) {
-            RB_SEND_SETUP(s,f->frame_count-1,RB_OK);
-            goto reload_frame;
+        if (!single && !resolved) {
+            int fast=rb_fast_send_site(s,f,r,site,f->values[base+b],args,code->constants[site.selector],base+a);
+            if (fast) {
+                if (fast==1) { RB_SEND_SETUP(s,f->frame_count-1,RB_OK); goto reload_frame; }
+                RB_SEND_SETUP(s,f->frame_count,fast>0 ? RB_OK : RB_OOM);
+                if (fast<0) return failed(s,RB_OOM);
+                if (fast==3) countdown=1;
+                goto next;
+            }
         }
 #endif
         block=site.flags & 2u ? f->values[args+site.argc-1] : RB_NIL;
