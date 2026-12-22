@@ -1,0 +1,114 @@
+name: Compare speed
+
+on:
+  workflow_dispatch:
+    inputs:
+      baseline:
+        description: Baseline branch, tag or commit (ignored for mruby)
+        type: string
+        default: '9b858f1'
+      candidate:
+        description: Candidate branch, tag or commit (blank uses the selected revision)
+        type: string
+      mode:
+        description: Measurement mode (verified runs start with A/A)
+        type: choice
+        options: [steady, cli, steady-verified, cli-verified, mruby]
+        default: steady
+      workloads:
+        description: Space-separated workload names, primary or all
+        type: string
+        default: all
+  # Opt in from a feature branch before this file reaches the default branch.
+  push:
+    branches: ['bench/**']
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CC: gcc
+      MODE: ${{ inputs.mode || 'steady' }}
+      BASELINE: ${{ inputs.baseline || '9b858f1' }}
+      CANDIDATE: ${{ inputs.candidate || github.sha }}
+      WORKLOADS: ${{ inputs.workloads || 'all' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check out mruby 3.3.0
+        if: env.MODE == 'mruby'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: mruby/mruby
+          ref: 32279e4128527bab4c961854b9cce727a060abea
+          path: reference-mruby
+          persist-credentials: false
+
+      - name: Build the optional reference interpreter
+        if: env.MODE == 'mruby'
+        working-directory: reference-mruby
+        run: |
+          ruby ./minirake
+          ./bin/mruby --version
+          echo "$PWD/bin" >> "$GITHUB_PATH"
+
+      - name: Build Release binaries on the same host
+        shell: bash
+        run: |
+          set -eu -o pipefail
+          mkdir results
+          git rev-parse HEAD > results/harness.sha
+          { uname -a; lscpu; gcc --version; cmake --version; } > results/host.txt
+          build_revision() {
+            local arm="$1" ref="$2" sha src="$RUNNER_TEMP/source-$1" build="$RUNNER_TEMP/build-$1"
+            sha=$(git rev-parse --verify --quiet --end-of-options "refs/remotes/origin/$ref^{commit}" ||
+                  git rev-parse --verify --end-of-options "$ref^{commit}")
+            echo "$sha" > "results/$arm.sha"
+            git worktree add --detach "$src" "$sha"
+            cmake -S "$src" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+              -DRB_BUILD_TOOLS=ON -DRB_BUILD_TESTS=OFF -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+            cp "$build/compile_commands.json" "results/$arm-commands.json"
+            local targets=(ruby-core)
+            if [[ "$MODE" != cli* ]]; then
+              if ! ninja -C "$build" -t query ruby-steady > /dev/null 2>&1; then
+                echo "::error::$sha has no Linux ruby-steady target. Select cli or a newer revision."
+                exit 1
+              fi
+              targets+=(ruby-steady)
+            fi
+            cmake --build "$build" --parallel 2 --target "${targets[@]}"
+            strip -o "$build/stripped" "$build/ruby-core"
+          }
+          if [[ "$MODE" == mruby ]]; then
+            git -C reference-mruby rev-parse HEAD > results/mruby.sha
+          else
+            build_revision A "$BASELINE"
+          fi
+          build_revision B "$CANDIDATE"
+
+      - name: Compare checksum-checked workloads sequentially
+        run: |
+          python3 -B -m unittest discover -s benchmarks
+          python3 -B benchmarks/compare_ci.py --mode "$MODE" --workloads "$WORKLOADS" \
+            --build-root "$RUNNER_TEMP" --out results
+
+      - name: Show results
+        if: always()
+        run: |
+          if test -f results/summary.md; then cat results/summary.md >> "$GITHUB_STEP_SUMMARY"; fi
+
+      - name: Save measurements and build metadata
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: benchmark-${{ github.run_id }}-${{ github.run_attempt }}
+          path: results/
+          if-no-files-found: warn
+          retention-days: 14

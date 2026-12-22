@@ -7,6 +7,40 @@ language semantics, standard library/gem coverage, and C API and binary ABI
 compatibility separately. Similarly, benchmarks against LuaJIT with JIT off
 do not predict performance against its native compilation mode.
 
+## Compare speed on GitHub Actions
+
+Open **Actions → Compare speed → Run workflow** after
+[the workflow](../.github/workflows/benchmark.yml) reaches the default branch.
+Select a revision containing the workflow and its benchmark scripts. That
+revision supplies the same workloads and checksums to both builds. Before
+merging, a push to a branch such as `bench/phase-3` runs the defaults.
+Ordinary pushes and pull requests keep the existing Native CI workflow.
+
+The default run compares `9b858f1` (A) with the selected commit (B). The
+baseline and candidate fields also accept branch names, tags and commit IDs
+available in the repository. Leave candidate blank to use the selected commit.
+Both builds use GCC Release on one Ubuntu x86-64 runner. Measurements run
+sequentially on one CPU.
+
+| Mode | What it measures |
+| --- | --- |
+| `steady` (default) | Warm VM after two warmups. Both revisions need the Linux `ruby-steady` target. |
+| `cli` | Entire process including startup, compilation and exit. Use this to compare with `main` at `44d9ccf`. |
+| `steady-verified`, `cli-verified` | Run the [guarded protocol](#linux-validate-aa-before-comparing-versions) per workload. A rejected A/A skips A/B. A first passing A/B triggers a second window. |
+| `mruby` | Candidate against [mruby 3.3.0](https://github.com/mruby/mruby/tree/32279e4128527bab4c961854b9cce727a060abea) using warm elapsed time. This ignores the baseline input. |
+
+Choose `all` for the mode's supported workloads, `primary` for the four above,
+or a space-separated list such as `numeric_while calls`. For a first look at
+the block optimizations, run `steady` with `numeric calls`. Use
+`steady-verified` for a targeted follow-up.
+
+The job summary reports medians per invocation. Quick comparisons use four
+pairs in AB, BA, BA, AB order. Negative paired changes favor B. A maximum
+wall/CPU ratio above 1.15 suggests contention. The downloadable artifact keeps
+the summary, raw samples, revision IDs, compiler commands and host details
+for 14 days. Build failures, bad checksums and malformed measurements fail
+the job. Timing differences and inconclusive windows are informational.
+
 ## Shared inputs and portable smoke test
 
 [workloads.json](workloads.json) is the input contract: filenames, checksums,
