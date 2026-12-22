@@ -322,3 +322,13 @@ FAST_CASE("def when_true(x); if x; 7; end; end; def run(x); yield(x); end; "
           "a=when_true(true); b=when_true(false); i=0; "
           "c=run(4) {|v| i=i+1; n=if i==1; v; end; redo if i==1; n}; "
           "a==7 && b==nil && i==2 && c==nil")
+FAST_CASE("def take(x,fail); dst=1; view=binding; "
+          "cb=proc {|v| view.eval('x=91; dst=71'); gc; raise('stop') if fail; v+3}; "
+          "begin; dst=cb.call(x); 0; rescue RuntimeError; 0; end; [dst,x]; end; "
+          "take(4,false); take(7,false)==[10,91] && take(8,true)==[71,91]")
+FAST_CASE("def put(x); view=binding; h=Hash.new {|t,k| view.eval('x=29'); Fiber.yield(k); k+1}; "
+          "x=h[x]; x; end; f=Fiber.new {put(8)}; a=f.resume; gc; a==8 && f.resume==9")
+FAST_CASE("def combine(a,b); view=binding; a=a+':'+b; b=a+b; [a,b]; end; "
+          "combine('a','b'); combine('c','d'); combine('e','f')==['e:f','e:ff']")
+FAST_CASE("def work(x,y); view=binding; i=0; while i<4; x=x+y; y=y+x; i=i+1; end; "
+          "[x,y,view.eval('x'),view.eval('y')]; end; work(1,1)==[34,55,34,55]")

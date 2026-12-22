@@ -166,7 +166,9 @@ static int image_verify(rb_code *c, rb_code **ancestors, unsigned depth) {
             if ((op==OP_SEND ? b>=c->register_count : d!=0) || offset%16 || offset>c->metadata_bytes || sizeof(site)>c->metadata_bytes-offset) return 0;
             memcpy(&site,c->metadata+offset,sizeof(site)); flags=site.flags;
             if (op==OP_YIELD) {if (!(flags & RB_META_YIELD) || site.selector) return 0; flags^=RB_META_YIELD;}
-            else if (!image_constant(c,site.selector,RB_T_NAME)) return 0;
+            /* v2 has no proof that the leading nil temporary is dead. */
+            else if (!image_constant(c,site.selector,RB_T_NAME) ||
+                     (site.argc && site.args<c->local_count && a<c->local_count)) return 0;
             extra=(unsigned)((flags & 2u)!=0)+(unsigned)((flags & RB_ARGS_KEYWORDS)!=0);
             if ((flags & ~(3u|RB_CALL_LITERAL|RB_ARGS_PACKED|RB_ARGS_KEYWORDS|RB_CALL_HASH_STORE)) || site.args>c->register_count ||
                 site.argc>c->register_count-site.args || site.argc<extra || ((flags & RB_ARGS_PACKED) && site.argc!=1+extra) ||

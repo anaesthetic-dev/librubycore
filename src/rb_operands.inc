@@ -33,6 +33,7 @@ static rb_status fold_operands(compiler *c) {
     rb_state *s=c->p->s; rb_code *b=c->code;
     uint32_t i,j,n=b->word_count,slots=b->register_count,*w=b->words,*map,*refs;
     uint32_t used=0;
+    int scratch;
     int fresh=(b->flags&C_METHOD) && !b->handler_count;
     prologue p;
     p.count=0;
@@ -70,6 +71,10 @@ static rb_status fold_operands(compiler *c) {
         if (site.args>slots || site.argc>slots-site.args) goto invalid;
         for (j=0;j<site.argc;++j) ++refs[site.args+j];
     }
+    /* The leading nil has no reader in a nonempty sequence. Retain it
+     * at the redo entry and borrow its register only when proven unused. */
+    scratch=!(s->flags&RB_COMPILE_PRELUDE) && w[1]==b->local_count &&
+        b->constants[w[2]]==RB_NIL && refs[b->local_count]==1;
     /* A short-circuit value used only by a final test needs no copies.
      * Redirect the taken edge to its known outcome and test the RHS on
      * fallthrough. Put the branch at the first MOVE so a preceding && or
@@ -147,10 +152,10 @@ static rb_status fold_operands(compiler *c) {
                 if (c->p->status!=RB_OK) { rb_mem(s,map,bytes,0); return c->p->status; }
             }
             memcpy(b->metadata+ins[3],&site,sizeof(site));
-            /* A borrowed local argument may need the result register as a
-             * snapshot when a Binding has closed the operand's cell. */
+            /* A local argument needs a snapshot if its cell has closed.
+             * A direct local destination then needs a separate temporary. */
             if (i+4<n && !map[i/4+1] && w[i+4]==OP_SET && w[i+5]==a && !w[i+6] &&
-                refs[a]==2 && (!site.argc || site.args>=b->local_count)) {
+                refs[a]==2 && (!site.argc || site.args>=b->local_count || scratch)) {
                 ins[1]=w[i+7]; refs[a]=RB_NO_INDEX; w[i+4]=OP_COUNT;
             }
         }

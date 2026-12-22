@@ -120,6 +120,8 @@ Use Windows x64 to qualify a materially faster interpreter without JIT before po
 
 **Request lifetime.** The [request cleanup trial](BENCHMARKS.md#request-cleanup-at-dispatch-boundaries-linux-x86-64) clears stale roots at VM entry and releases each published request after call setup. Keep the packet rooted through lookup, including single-step execution. C and the Win64 addition trial can then leave the empty packet untouched on a hit.
 
+**Local send results.** The [single-local argument trial](BENCHMARKS.md#single-local-arguments-and-results-linux-x86-64) folds a following assignment into the send when a dead temporary is available to preserve a captured argument. Verify exceptions, callbacks, suspension and writes through a live Binding. Keep the RBCP v2 operand restrictions.
+
 **System V ABI fixture.** A small native Linux x64 fixture can proceed when it enables useful profiling or resolves a question about the C/Assembly boundary. Check target offsets, stack alignment, callee-saved registers, ELF unwind through a reentrant callback, relocation and partial reserve failure against C. Passing this fixture qualifies the ABI boundary. The full executor ports follow the performance checkpoint.
 
 ## Phase 4 — full interpreter profile

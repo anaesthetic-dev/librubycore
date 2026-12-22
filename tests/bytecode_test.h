@@ -244,6 +244,44 @@ static void bc_forwarding(void) {
     }
     bc_close(s,&t,&scope);
 }
+static void bc_local_result(void) {
+    const char program[]="x=2; y=3; b=binding; z=x+y; x=z*y; y=x+z; x+y+7";
+    bc_tracker t={0}; rb_handle_scope scope; rb_state *s=bc_open(&t,&scope);
+    rb_value source=rb_string_new(s,program,sizeof(program)-1);
+    rb_target home={0,0}; rb_handle keep; rb_code *c; uint32_t pc,w[4],direct=0;
+    rb_site site={1,0,1,0};
+    BC(source!=RB_UNDEF && rb_compile_text(s,source,NULL,&c)==RB_OK);
+    BC(rb_handle_push(&scope,rb_heap_value(c),&keep)==RB_OK);
+    BC(rb_code_fetch(c,0,w) && w[0]==OP_CONST && w[1]==c->local_count && c->constants[w[2]]==RB_NIL);
+    for (pc=4;pc<c->word_count;pc+=4) {
+        rb_site m;
+        BC(rb_code_fetch(c,pc,w));
+        if (w[0]!=OP_SEND || w[1]>=c->local_count) continue;
+        memcpy(&m,c->metadata+w[3],sizeof(m));
+        if (m.argc==1 && m.args<c->local_count) { BC(w[2]!=c->local_count); ++direct; }
+    }
+    BC(direct==3);
+    BC(rb_push_code(s,c,NULL,NULL,s->core[RB_CORE_TOP_SELF],home,0,0,RB_NO_INDEX)==RB_OK);
+    bc_result(s);
+    /* A borrowed local with a local result cannot overwrite the receiver
+     * or borrow a temporary whose initial value is significant. */
+    c=bc_code(s,&scope,12,2,2);
+    rb_gc_store(s,&c->h,c->constants+1,rb_intern(s,"+",1));
+    BC(rb_is_symbol(c->constants[1]));
+    c->local_names=rb_mem(s,NULL,0,sizeof(rb_value)); c->metadata=rb_mem(s,NULL,0,sizeof(site));
+    BC(c->local_names && c->metadata);
+    c->local_count=1; c->local_names[0]=RB_NIL; c->metadata_bytes=sizeof(site);
+    memcpy(c->metadata,&site,sizeof(site));
+    c->words[0]=OP_CONST; c->words[1]=1; c->words[2]=1; c->words[4]=OP_SEND; c->words[8]=OP_FINISH;
+    BC(rb_code_seal(s,c,RB_SEAL_SOURCE)==RB_EXCEPTION);
+    rb_root_store(s,&s->pending_error,RB_NIL);
+    c->words[2]=0; c->words[6]=1;
+    BC(rb_code_seal(s,c,RB_SEAL_SOURCE)==RB_EXCEPTION);
+    rb_root_store(s,&s->pending_error,RB_NIL);
+    c->words[6]=0;
+    BC(rb_code_seal(s,c,RB_SEAL_SOURCE)==RB_OK);
+    bc_close(s,&t,&scope);
+}
 static void bc_operands(void) {
     const char loop[]="i=0; x=0; while i<7; x=x+3; i=i+1; end; x+x";
     bc_tracker t={0}; rb_handle_scope scope; rb_state *s=bc_open(&t,&scope);
@@ -439,7 +477,7 @@ static void bc_parameters(void) {
 static void rb_test_bytecode(void) {
     bc_storage(); bc_mixed_fetch(); bc_invalid_buffers(0); bc_invalid_buffers(1);
     bc_single_argument(); bc_argument_windows(); bc_text_chain(); bc_local_yield();
-    bc_forwarding(); bc_operands(); bc_simple_prefix();
+    bc_forwarding(); bc_local_result(); bc_operands(); bc_simple_prefix();
     bc_execute(); bc_branches(); bc_seal(); bc_parameters();
     puts("Bytecode: ABC/AD and three WIDE forms, pack denial/recovery, wide registers/constants, forward/backward PCs, malformed extensions and invalid-PC recovery passed");
 }

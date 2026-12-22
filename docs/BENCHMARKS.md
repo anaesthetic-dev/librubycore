@@ -28,6 +28,22 @@ SIGPROF samples of each workload. It uses GNU `readelf` and `addr2line` to
 resolve sampled instruction pointers to source lines and inline frames.
 Compare candidate timings with the uninstrumented drivers.
 
+### Single local arguments and results (Linux x86-64)
+
+The [four hosted pairs for `8c04102`](https://github.com/anaesthetic-dev/librubycore/actions/runs/51163945005) illustrate the limits of counting stores. Despite 99.27% fewer request clears in `calls`, median paired CPU time increased 1.19% there and 0.98% on `records` against `d3b689f`. All four pairs were slower on both. The other CPU deltas were −4.04% on `wide`, −3.37% on `leaves`, −0.61% on `numeric_while`, −0.22% on `ivars` and +2.55% on `numeric`.
+
+The next change removes a separate `OP_SET` for a plain send whose argument and destination are both locals. A captured argument survives callbacks and Fiber suspension in an unused temporary. The GCC 14.2.0 Release profiles below compare a warmed invocation against `8c04102` (profile SHA-256 prefixes `f5a71ef0b9ac` and `69fb2b75eded`). All seven checksums match.
+
+| Workload | VM steps before | VM steps after | Fewer `OP_SET` |
+|---|---:|---:|---:|
+| `numeric` | 19,478,418 | 18,653,195 | 824,999 |
+| `numeric_while` | 7,054,920 | 6,654,920 | 400,000 |
+| `calls` | 5,580,561 | 5,376,562 | 203,999 |
+| `records` | 4,384,348 | 4,176,955 | 206,999 |
+| `leaves` | 1,380,027 | 1,350,027 | 30,000 |
+
+`ivars` and `wide` keep the same step counts. The CLI occupies 282,856 bytes before stripping and 264,576 after stripping. Text grew by 19 bytes to 203,374. Published boot memory remains 95,932 requested and 99,904 usable bytes. The prelude image is unchanged.
+
 ### Request cleanup at dispatch boundaries (Linux x86-64)
 
 The [four hosted pairs for `d3b689f`](https://github.com/anaesthetic-dev/librubycore/actions/runs/51162778669) measured −10.63% CPU on `numeric`, −10.42% on `calls`, −6.76% on `records`, −6.68% on `ivars`, −5.39% on `numeric_while`, −3.71% on `leaves` and −1.59% on `wide` against `44b95b7`. Only `wide` had a slower pair. Median elapsed time on Core, mruby 3.3.0 and CRuby 3.4.1 without JIT was 67.85, 50.52 and 24.01 ms for `calls` and 82.93, 60.67 and 40.53 ms for `records`.

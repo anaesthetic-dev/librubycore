@@ -127,10 +127,14 @@ rb_status rb_code_seal(rb_state *s, rb_code *c, enum rb_code_origin origin) {
                 }
                 if ((site.flags&RB_ARGS_TEXT) && (site.flags!=RB_ARGS_TEXT || !site.argc || site.argc>2 ||
                     site.args<c->local_count)) goto invalid;
-                /* A local argument borrows the fresh result slot if its
-                 * frame has cells. Other packets own a temporary window. */
-                if (site.argc && site.args<c->local_count &&
-                    (site.argc!=1 || (site.flags&~1u) || a<c->local_count)) goto invalid;
+                /* A local argument borrows the result slot or, for a
+                 * local destination, the reserved leading nil temporary. */
+                if (site.argc && site.args<c->local_count) {
+                    if (site.argc!=1 || (site.flags&~1u)) goto invalid;
+                    if (a<c->local_count && (b==c->local_count || c->local_count>=c->register_count ||
+                        w[0]!=OP_CONST || w[1]!=c->local_count || w[2]>=c->constant_count ||
+                        c->constants[w[2]]!=RB_NIL)) goto invalid;
+                }
                 break;
             }
             case OP_PATTERN: case OP_KEY_DEFAULT: case OP_DEFAULT:

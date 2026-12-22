@@ -1259,11 +1259,13 @@ dispatch:
         if (!direct_local(r)) {
             if (b<code->local_count) receiver=rb_local_get(s,f->frame_count-1,b);
             if (site.argc && site.args<code->local_count) {
-                /* The fresh result slot is free until the callee consumes
-                 * this single argument, even if a conversion suspends. */
-                if (site.argc!=1 || (site.flags&~(1u|RB_TEXT_CHAIN)) || a<code->local_count)
+                /* With a local result, use the reserved first temporary.
+                 * The argument must survive conversions and suspension. */
+                uint32_t tmp=a<code->local_count ? code->local_count : a;
+                if (site.argc!=1 || (site.flags&~(1u|RB_TEXT_CHAIN)) || tmp>=r->nslot ||
+                    (a<code->local_count && tmp==b))
                     return vm_error(s,RB_CORE_RUNTIME_ERROR,"invalid local argument");
-                args=base+a;
+                args=base+tmp;
                 rb_register_store(s,f,args,rb_local_get(s,f->frame_count-1,site.args));
             }
         }
