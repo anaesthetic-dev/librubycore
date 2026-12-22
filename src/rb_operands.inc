@@ -31,7 +31,7 @@ static rb_status fold_operands(rb_state *s, rb_code *b) {
         unsigned mask=register_mask(w[i],w[i+3]);
         if (pc_operand(w+i)) {
             if (w[i+2]>=n || (w[i+2]&3u)) goto invalid;
-            map[w[i+2]/4]=1;
+            ++map[w[i+2]/4];
         }
         for (j=0;j<3;++j) if (mask&(1u<<j)) {
             if (w[i+1+j]>slots) goto invalid;
@@ -42,7 +42,7 @@ static rb_status fold_operands(rb_state *s, rb_code *b) {
     for (i=0;i<b->handler_count;++i) {
         rb_handler *h=b->handlers+i;
         if (h->resume_pc>=n || h->entry_pc>=n || h->start_pc>=n || h->end_pc>=n) goto invalid;
-        map[h->resume_pc/4]=map[h->entry_pc/4]=map[h->start_pc/4]=map[h->end_pc/4]=1;
+        ++map[h->resume_pc/4]; ++map[h->entry_pc/4]; ++map[h->start_pc/4]; ++map[h->end_pc/4];
     }
     for (i=0;i<b->metadata_bytes;i+=sizeof(rb_site)) {
         rb_site site; memcpy(&site,b->metadata+i,sizeof(site));
@@ -54,6 +54,23 @@ static rb_status fold_operands(rb_state *s, rb_code *b) {
         if (site.flags & RB_META_SINGLE_DEF) { ++refs[site.args]; continue; }
         if (site.args>slots || site.argc>slots-site.args) goto invalid;
         for (j=0;j<site.argc;++j) ++refs[site.args+j];
+    }
+    /* A short-circuit value used only by a final test needs no copies.
+     * Redirect the taken edge to its known outcome and test the RHS on
+     * fallthrough. Put the branch at the first MOVE so a preceding && or
+     * || can feed it on the next backwards iteration. */
+    for (i=n-8;i>=8;i-=4) {
+        uint32_t op=w[i],end=w[i+2],result=w[i-3],target;
+        if ((op!=OP_BRANCH_TRUE && op!=OP_BRANCH_FALSE) || w[i-4]!=OP_MOVE ||
+            w[i-2]!=w[i+1] || map[i/4] || end<i+8 || end+4>=n || map[end/4]!=1 ||
+            w[end-4]!=OP_MOVE || w[end-3]!=result || w[end+1]!=result ||
+            (w[end]!=OP_BRANCH_TRUE && w[end]!=OP_BRANCH_FALSE) || refs[result]!=(TEMP|1u)) continue;
+        target=w[end]==op ? w[end+2] : end+4;
+        ++map[target/4]; --map[end/4];
+        w[i-4]=op; w[i-3]=w[i+1]; w[i-2]=target;
+        --refs[w[i+1]]; refs[result]=RB_NO_INDEX;
+        w[end+1]=w[end-2];
+        w[i]=w[end-4]=OP_COUNT;
     }
     /* A statement list or conditional can discard its result. Its nil
      * initialization and MOVE destinations then have no reader. Keep every

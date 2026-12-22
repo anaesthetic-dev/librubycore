@@ -202,4 +202,7 @@ FAST_CASE("def choose(x); if x<0; 9; elsif x>0; if x==1; guard_counter(1); x; el
 FAST_CASE("class OuterText; class Inner; end; end; a='ab'; i=0; while i<8; a=a+a; i=i+1; end; "
           "b=a+'!'; h={a=>17,b=>25}; gc; OuterText::Inner.name=='OuterText::Inner' && "
           "a.bytesize==512 && b.bytesize==513 && h[a]+h[b]==42 && h.keys[0].frozen? && h.keys[1].frozen?")
+FAST_CASE("def take(a,close); x=nil; if close; b=binding; end; x=a.pop; "
+          "if close; b.eval('x'); else; x; end; end; "
+          "a=['old','new']; take(a,false)=='new' && take(a,true)=='old' && a.empty?")
 FAST_CASE("p=proc {|a,b|a+b}; p.call(1,2); warm=p.call(1,2); n=p.call(1,fast_replace()); warm==3 && n==31 && guard_counter(0)==0")

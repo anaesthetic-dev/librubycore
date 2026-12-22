@@ -28,6 +28,14 @@ SIGPROF samples of each workload. It uses GNU `readelf` and `addr2line` to
 resolve sampled instruction pointers to source lines and inline frames.
 Compare candidate timings with the uninstrumented drivers.
 
+### Short-circuit tests and leaf returns (Linux x86-64)
+
+The [four pairs against `c902391`](https://github.com/anaesthetic-dev/librubycore/actions/runs/51008322550) measured median paired CPU changes of −13.91% for `numeric`, −10.42% for `calls` and −6.40% for `records`. The same run found a +4.87% regression on `leaves` in `6cda3e7`. All four pairs slowed down there. The event counters for that workload were unchanged.
+
+Using `6cda3e7` as the new baseline, the compiler now eliminates the result copies in the chained condition. The runtime also shortens ordinary heap class lookup and synchronous result publication. After two warmups, one profiled `leaves` invocation dropped from 330,003 to 150,003 moves and from 1,710,030 to 1,530,030 VM steps (−10.53%). Both versions executed 810,002 sends, made seven positive allocator calls and returned 9,701,606. This measures work separately from the timing comparison.
+
+The local GCC 14.2.0 Release CLI still occupies 260,480 bytes stripped. The prelude image occupies 10,856 bytes. Published boot memory is 96,186 requested and 100,144 usable bytes.
+
 ### Argument windows and short strings (Linux x86-64)
 
 Compare `c902391` with consecutive argument windows, direct exits from terminal conditional arms, checked block forwarding and embedded short strings. GCC 14.2.0 Release produced `ruby-steady-profile` binaries with SHA-256 prefixes `e60c458eaeca` and `634f0181a0f0`. Each row covers one checked invocation after two warmups. These are work counters. The [GitHub workflow](../benchmarks/README.md#compare-speed-on-github-actions) measures elapsed and CPU time in separate uninstrumented binaries.

@@ -503,7 +503,11 @@ static int finish_leaf(rb_state *s, rb_fiber *f, unsigned id, rb_value receiver,
     if (fast<=0) return fast;
     ++s->next_identity;
     rb_request_clear(s);
-    rb_call_store(s,f,destination,out);
+    /* Leaf handlers cannot reenter Ruby. A lazy caller still owns every
+     * local register, even if its outer environment has captured cells. */
+    if (s->gc.phase==RB_GC_IDLE && (f->frames[f->frame_count-1].flags&RB_F_LAZY_ENV))
+        f->values[destination]=out;
+    else rb_call_store(s,f,destination,out);
     return effects & RB_E_ALLOCATE ? 3 : 2;
 }
 #endif
@@ -518,7 +522,10 @@ int rb_fast_send_site(rb_state *s, rb_fiber *f, const rb_frame *caller, rb_site 
         return finish_leaf(s,f,B_HASH_SET,receiver,args,site.argc,destination);
 #endif
     if (s->gc.phase==RB_GC_SWEEP || (site.flags & ~(3u|RB_CALL_LITERAL))) return 0;
-    klass=rb_lookup_class(s,receiver);
+    /* Ordinary heap receivers already carry the lookup class, including
+     * singletons. Class receivers may inherit a singleton lookup host. */
+    klass=rb_is_heap(receiver) && rb_header_of(receiver)->type!=RB_T_CLASS ?
+        rb_header_of(receiver)->klass : rb_lookup_class(s,receiver);
     cache=rb_call_site_slot(s,caller,offset,klass,site.flags,caller->code->constants[site.selector]);
     if (!cache || !cache->body || (cache->entry->visibility &&
         !(cache->entry->visibility==1 && (site.flags&1u)))) return 0;

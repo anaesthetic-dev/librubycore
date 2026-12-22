@@ -209,6 +209,13 @@ static void bf_metadata(void) {
         BF_CHECK(rb_code_word(child,i+2) == 1 && rb_code_word(child,i+3) == 0); ++captures;
     }
     BF_CHECK(captures == 2);
+    {
+        const char *chain="a=1; b=nil; c=0; d=false; if ((a && b) || c) && d; 0; else; 42; end";
+        code=bf_compile(&f,chain);
+        BF_CHECK(bf_validate(f.s,code)==4);
+        for (i=0;i<code->word_count;i+=4) BF_CHECK(rb_code_word(code,i)!=OP_MOVE);
+        bf_number(&f,chain,NULL,42);
+    }
     code = bf_compile(&f,
         "x=1; y=2; z=3; a=if x==y || x!=y && x<y then x<=y else x>y end; "
         "b=unless x>=y then target << x+y else target.[](x) end; target[y]; tail=9");
@@ -235,6 +242,9 @@ static void bf_expressions(void) {
         {"def take(x); x; end; take(if true then 42 else 1 end)", 42},
         {"if (unless true then false else true end) then 42 else 1 end", 42},
         {"false && true || 42", 42}, {"nil || false || 42", 42},
+        {"i=0; p=proc {i=i+1; i==2}; if ((p.call && p.call) || p.call) && 0; i+40; else; 0; end", 42},
+        {"x=0; if (v=(nil || 40) && 42); x=v; end; x",42},
+        {"n=0; while n<4 && n!=2 && true; n=n+1; end; n+40",42},
         {"v=nil || 1+1<3 == true && 42; v", 42},
         {"0 && 42", 42}, {"'' && 42", 42}, {"[] && 42", 42},
         {"true &&\n# continuation\n42", 42}, {"false ||\n42", 42},
