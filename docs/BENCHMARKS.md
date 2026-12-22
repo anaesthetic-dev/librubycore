@@ -28,6 +28,14 @@ SIGPROF samples of each workload. It uses GNU `readelf` and `addr2line` to
 resolve sampled instruction pointers to source lines and inline frames.
 Compare candidate timings with the uninstrumented drivers.
 
+### Shared compact and WIDE decoder (Linux x86-64)
+
+The [four hosted pairs for `3a9c8e8`](https://github.com/anaesthetic-dev/librubycore/actions/runs/51105095421) measured −6.80% CPU on `numeric_while`, −4.31% on `ivars`, −3.39% on `numeric`, −0.84% on `records`, −0.67% on `calls` and −0.37% on `leaves` against `8136e02`. **`wide` regressed 12.61%**, with all four pairs slower. The maximum wall/CPU ratio was 1.00 after rounding. In the six balanced interpreter rounds, `records` took 108.63 ms on Core, 73.94 ms on mruby 3.3.0 and 49.87 ms on CRuby 3.4.1 without JIT. The corresponding `calls` times were 83.32, 62.06 and 27.68 ms.
+
+Four of the six hot slots in `wide` went through the out-of-line decoder and its new scratch buffer every iteration. Three are WIDE16 sends and one is a paired branch. The shared decoder handles these directly and still executes all 600,021 VM steps. A second trial combined this with a table of operand shifts and the immutable directory bound at frame reload. Both preserved the five physical forms, logical offsets and v2 snapshot. The local trials ran with contention and serve only to select a candidate.
+
+The GCC 14.2.0 Release profiles (`796fadc98659` and `1f485145f67c` SHA-256 prefixes) have identical event counts and checksums in all seven workloads. The local CLI occupies 282,936 bytes before stripping and 264,576 after stripping. Its text section occupies 201,511 bytes and read-only data 25,093. Published boot memory remains 95,996 requested and 99,952 usable bytes.
+
 ### Direct argument placement and compact fetch (Linux x86-64)
 
 The [four hosted pairs for `8136e02`](https://github.com/anaesthetic-dev/librubycore/actions/runs/51099865754) measured −6.71% CPU for `records`, +1.89% for `calls` and −2.26% for `numeric_while` against `a77b200`. The next trial targets copies in `records` and the common fetch path in `calls`.
@@ -418,7 +426,7 @@ Four balanced pairs per workload on Linux `6.12.118+deb13-amd64` (Celeron G1840)
 
 ### Frame-reload fetch validation (Linux x86-64)
 
-**The candidate did not qualify; the default runtime keeps the per-fetch checks.** Warmed `numeric_while` used less median CPU in both windows. The first met the 1.14% improvement and 7-of-8-pairs rule; the repeat met only the CPU threshold. Each invocation returned `245382` and retired 15,954,910 VM steps on both arms. The historical A/A median was 226.73 ms.
+**The original standalone candidate did not qualify.** This historical comparison predates the [combined decoder](#shared-compact-and-wide-decoder-linux-x86-64). Warmed `numeric_while` used less median CPU in both windows. The first met the 1.14% improvement and 7-of-8-pairs rule; the repeat met only the CPU threshold. Each invocation returned `245382` and retired 15,954,910 VM steps on both arms. The historical A/A median was 226.73 ms.
 
 | Warmed `numeric_while` | Baseline CPU ms | Candidate CPU ms | Paired CPU change | Pairs favoring candidate |
 | --- | ---: | ---: | ---: | ---: |

@@ -63,6 +63,31 @@ static void bc_storage(void) {
         bc_close(s,&t,&scope);
     }
 }
+static void bc_mixed_fetch(void) {
+    /* One directory can alternate compact slots and all three tail forms.
+     * WIDE32 uses raw offsets. Only the other forms store ordinals. */
+    uint32_t words[]={
+        OP_SEND|(2u<<8)|(3u<<16)|(7u<<24), RB_I_PAIR+OP_GET,
+        RB_I_AD+OP_JUMP+(300u<<16), RB_I_WIDE16|(1u<<8), RB_I_WIDE32|(3u<<8),
+        7, 256u|(4096u<<16), OP_SEND|(256u<<16), 65535u|(3u<<16), OP_SEND,1,2,48
+    };
+    static const uint32_t expected[][4]={
+        {OP_SEND,2,3,112},{OP_GET,256,0,4096},{OP_JUMP,0,1200,0},
+        {OP_SEND,256,65535,48},{OP_SEND,1,2,48}
+    };
+    rb_code code={0}; uint32_t i,w[4];
+    code.words=words; code.word_count=20; code.flags=C_WIDE;
+    for (i=0;i<5;++i) {
+        BC(rb_code_fetch(&code,i*4,w)==(i==0 || i==2 ? RB_FETCH_COMPACT : RB_FETCH_GENERAL));
+        BC(!memcmp(w,expected[i],sizeof(w)));
+    }
+    words[7]=words[9]=OP_COUNT;
+    BC(!rb_code_fetch(&code,12,w) && !rb_code_fetch(&code,16,w));
+    words[3]=RB_I_WIDE16|(6u<<8);
+    BC(!rb_code_fetch(&code,12,w));
+    code.flags=C_COMPACT;
+    BC(!rb_code_fetch(&code,4,w));
+}
 static void bc_invalid_buffers(int single) {
     static const struct { int has_words; uint32_t count,flags; } cases[]={
         {0,8,0}, {1,7,0}, {1,8,C_WORD_MASK}
@@ -346,7 +371,7 @@ static void bc_parameters(void) {
     bc_close(s,&t,&scope);
 }
 static void rb_test_bytecode(void) {
-    bc_storage(); bc_invalid_buffers(0); bc_invalid_buffers(1);
+    bc_storage(); bc_mixed_fetch(); bc_invalid_buffers(0); bc_invalid_buffers(1);
     bc_single_argument(); bc_argument_windows(); bc_forwarding(); bc_operands(); bc_simple_prefix();
     bc_execute(); bc_branches(); bc_seal(); bc_parameters();
     puts("Bytecode: ABC/AD and three WIDE forms, pack denial/recovery, wide registers/constants, forward/backward PCs, malformed extensions and invalid-PC recovery passed");

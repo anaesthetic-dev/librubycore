@@ -1014,7 +1014,7 @@ static rb_step vm_exec(rb_state *s, int single, uint32_t limit) {
     rb_fiber *f = s->current;
     rb_frame *r;
     rb_code *code;
-    uint32_t op, a, b, c, instruction[4], base;
+    uint32_t op, a, b, c, instruction[4], base, endpc;
     unsigned countdown;
     int form;
     rb_value value;
@@ -1026,6 +1026,7 @@ reload_frame:
         return rb_builtin_step(s, f->frame_count-1);
     }
     code = r->code; base = r->base; countdown = 1;
+    endpc = rb_code_limit(code);
 dispatch:
     if (!single) {
         if (!--countdown) {
@@ -1036,7 +1037,7 @@ dispatch:
         }
         ++s->instructions;
     }
-    form=rb_code_fetch(code,r->pc,instruction);
+    form=rb_fetch_at(code,r->pc,endpc,instruction);
 #ifdef RB_WIN64_SLICE
     if (!single && form==RB_FETCH_COMPACT && slice_accepts(f,r,instruction)) {
         unsigned retired=RB_WIN64_SLICE(RB_SLICE_OWNER(s,f),r,countdown);
@@ -1046,7 +1047,7 @@ dispatch:
             if (retired==countdown) {s->instructions+=retired-1; countdown=1; goto dispatch;}
             s->instructions+=retired;
             countdown-=retired;
-            form=rb_code_fetch(code,r->pc,instruction);
+            form=rb_fetch_at(code,r->pc,endpc,instruction);
         }
     }
 #endif

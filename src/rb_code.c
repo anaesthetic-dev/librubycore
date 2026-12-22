@@ -183,24 +183,6 @@ invalid:
     return rb_fail(s,RB_CORE_RUNTIME_ERROR,"invalid bytecode control flow");
 }
 
-static unsigned pair_field(unsigned op) {return op==OP_GET || op==OP_SET ? 3u : 2u;}
-/* Full WIDE32 records are raw logical operands, including sentinels. All
- * other forms use instruction and site ordinals, expanded only after fetch. */
-int rb_code_fetch_wide(const rb_code *c,uint32_t head,uint32_t w[4]) {
-    uint32_t op=head&255u,at=head>>8,extent; const uint32_t *tail;
-    if (!(c->flags&C_WIDE)) return 0;
-    tail=c->words+c->word_count/4; extent=*tail++;
-    if (at>=extent) return 0;
-    if (op<3*OP_COUNT) {
-        uint32_t p=tail[at]; w[0]=op-RB_I_PAIR; w[1]=p&UINT16_MAX; w[2]=w[3]=0; w[pair_field(w[0])]=p>>16;
-    } else if (op==RB_I_WIDE16 && extent-at>=2) {
-        uint32_t p=tail[at],q=tail[at+1]; w[0]=p&UINT16_MAX; if (w[0]>=OP_COUNT) return 0;
-        w[1]=p>>16; w[2]=q&UINT16_MAX; w[3]=q>>16;
-    } else if (op==RB_I_WIDE32 && extent-at>=4) {
-        memcpy(w,tail+at,4*sizeof(*w)); return w[0]<OP_COUNT;
-    } else return 0;
-    rb_insn_unscale(w); return 1;
-}
 uint32_t rb_code_word(const rb_code *c,uint32_t i) {
     uint32_t w[4]; return rb_code_fetch(c,i&~3u,w) ? w[i&3u] : RB_NO_INDEX;
 }
@@ -213,7 +195,7 @@ static uint32_t encode(const uint32_t w[4],uint32_t at,uint32_t *head,uint32_t *
         if ((a|b|d)<=255) {h=op|a<<8|b<<16|d<<24; n=0;}
         else if (a<=255 && b<=UINT16_MAX && !d) {h=(op+RB_I_AD)|a<<8|b<<16; n=0;}
         else if ((a|b|d)<=UINT16_MAX) {
-            unsigned third=pair_field(op)==3;
+            unsigned third=rb_pair_third(op);
             if (!(third ? b : d)) {
                 h=(op+RB_I_PAIR)|at<<8; n=1; if (tail) tail[at]=a|(third ? d : b)<<16;
             } else {
