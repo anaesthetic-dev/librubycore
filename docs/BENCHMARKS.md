@@ -28,6 +28,22 @@ SIGPROF samples of each workload. It uses GNU `readelf` and `addr2line` to
 resolve sampled instruction pointers to source lines and inline frames.
 Compare candidate timings with the uninstrumented drivers.
 
+### Direct argument placement and compact fetch (Linux x86-64)
+
+The [four hosted pairs for `8136e02`](https://github.com/anaesthetic-dev/librubycore/actions/runs/51099865754) measured −6.71% CPU for `records`, +1.89% for `calls` and −2.26% for `numeric_while` against `a77b200`. The next trial targets copies in `records` and the common fetch path in `calls`.
+
+GCC 14.2.0 Release, one profiled invocation after two warmups. The `ruby-steady-profile` SHA-256 prefixes are `3fdabc07c3da` and `796fadc98659`. All seven checksums matched and the site profiler reported zero collisions.
+
+| Workload | MOVEs removed | VM steps at `8136e02` | VM steps after placement | Change |
+|---|---:|---:|---:|---:|
+| `records` | 328,000 | 5,145,289 | 4,817,533 | −6.37% |
+| `ivars` | 60,000 | 1,172,685 | 1,112,547 | −5.13% |
+| `leaves` | 150,003 | 1,530,030 | 1,380,027 | −9.80% |
+
+All three ran without a remaining `MOVE`. Changes in GC timing also moved fallback counts. In `records` positive allocator calls rose from 222,593 to 222,982 with 266 collections in both runs. The v2 prelude shrank from 10,856 to 10,023 bytes. The local CLI occupies 283,000 bytes before stripping and 264,576 after stripping, including 201,662 bytes of text and 24,804 of read-only data. Boot memory fell from 96,728 requested and 100,704 usable bytes to 95,996 and 99,952 respectively.
+
+The compiler-only build and the combined build retired the same number of VM steps in `calls`, `records` and `numeric_while`. Giving the WIDE decoder separate scratch space removed GCC's stack spill of the compact operands. The VM still validates the buffer and PC on every fetch. The local timing window exceeded 1.15 wall/CPU, so use hosted runs to compare speed.
+
 ### String literal identity and frozen Hash keys (Linux x86-64)
 
 In `a77b200`, two calls to `def key; 'abc'; end` supplied one key to a Hash using `compare_by_identity`. Fresh mutable literals now supply two, in agreement with CRuby 3.4.1. An ordinary Hash still has one entry for the two equal keys. The semantic probes cover repeated evaluations, literal and dynamic keys, frozen literals, interpolation, callbacks, redefinition during assignment and Fiber suspension.

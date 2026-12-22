@@ -144,6 +144,27 @@ static rb_status fold_operands(compiler *c) {
         w[i]=OP_FINISH; w[i+1]=w[i+2]; w[i+2]=0;
         if (next!=i+4 && !map[i/4+1]) w[i+4]=OP_COUNT;
     }
+    /* Pack a single-use expression directly into a later argument slot.
+     * Temps are issued in order. The reverse direction can assign a live
+     * conditional result or overwrite the old value of an operator assignment.
+     * Keep the producer at its original PC, including across intervening
+     * calls, and never redirect a write across an incoming edge. At this
+     * point counts are dead, so a tagged PC needs no extra scratch array. */
+    {
+        const uint32_t def=TEMP>>1; /* Builder PCs occupy at most 22 bits. */
+        uint32_t start=4;
+        for (i=4;i<n;i+=4) {
+            uint32_t op=w[i],a=w[i+1],r=w[i+2];
+            if (map[i/4]) start=i;
+            if (op==OP_MOVE && a>r && r>=b->local_count &&
+                (refs[r]&(TEMP|def))==def && (refs[r]^def)>=start) {
+                w[(refs[r]^def)+1]=a;
+                refs[r]=RB_NO_INDEX; w[i]=OP_COUNT;
+            } else if ((op==OP_CONST || op==OP_GET || op==OP_SEND || op==OP_SELF ||
+                        op==OP_IVAR_GET || op==OP_CELL_GET) && a>=b->local_count && refs[a]==2)
+                refs[a]=def|i;
+        }
+    }
     /* Reuse the two scratch arrays for the final PC and register maps.
      * Keep the leading nil at PC zero as the checked block redo entry. */
     for (i=0;i<=slots;++i) {

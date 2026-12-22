@@ -1,3 +1,15 @@
+REENTRY_CASE("def grab(a,b,c); [a,b,c]; end; "
+             "grab(20+1,fast_replace(),7+11)==[21,2,31]")
+FAST_CASE("def grab(a,b,c); [a,b,c]; end; x='old'; env=binding; "
+          "a=grab(x,env.eval(\"x='new'\"),x); b={x=>env.eval(\"x='last'\"),x=>x}; "
+          "a==['old','new','new'] && b['new']=='last' && b['last']=='last'")
+FAST_CASE("def grab(a,b,c); [a,b,c]; end; "
+          "f=Fiber.new {grab('a'+'b',Fiber.yield(9),guard_counter(1))}; "
+          "n=f.resume; gc; a=f.resume(42); n==9 && a[0]=='ab' && a[1]==42 && guard_counter(0)==1")
+FAST_CASE("def pack(x,y); [x,y]; end; h={}; x=nil; a=pack((h[1]=20+1),(x ||= 3*7)); "
+          "b=[h[1] && x, h[1] ||= guard_counter(1), (nil || 22)]; "
+          "c=begin; pack(guard_counter(1),raise('stop')); rescue RuntimeError; pack(h[1],x); end; "
+          "a==[21,21] && b==[21,21,22] && c==a && guard_counter(0)==1")
 FAST_CASE("p=proc {|a,b|a+b}; p.call(1,2); class Integer; alias_method(:saved,'+'); def +(x); 31; end; end; p.call(1,2)==31 && 1.saved(2)==3")
 FAST_CASE("class Integer; alias_method(:calc,'+'); end; class Mix; def calc(n); n*5; end; end; "
           "p=proc {|a,b| a.calc(b)}; a=[p.call(4,2),p.call(4,2),p.call(Mix.new,2),p.call(4,3)]; "

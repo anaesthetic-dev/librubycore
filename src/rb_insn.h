@@ -25,7 +25,13 @@ static inline int rb_code_fetch(const rb_code *c,uint32_t pc,uint32_t w[4]) {
     if (!c->words || ((pc|c->word_count)&3u) || pc>=c->word_count || (c->flags&C_WORD_MASK)==C_WORD_MASK) return RB_FETCH_INVALID;
     if (!(c->flags&C_WORD_MASK)) {memcpy(w,c->words+pc,4*sizeof(*w)); return RB_FETCH_GENERAL;}
     h=c->words[pc/4]; op=h&255u;
-    if (op>=RB_I_PAIR) return rb_code_fetch_wide(c,h,w) ? RB_FETCH_GENERAL : RB_FETCH_INVALID;
+    if (op>=RB_I_PAIR) {
+        /* Keep the compact operands eligible for registers. Only the WIDE
+         * scratch buffer needs an address visible to the out-of-line decoder. */
+        uint32_t wide[4];
+        if (!rb_code_fetch_wide(c,h,wide)) return RB_FETCH_INVALID;
+        memcpy(w,wide,sizeof(wide)); return RB_FETCH_GENERAL;
+    }
     w[1]=(h>>8)&255u;
     if (op<RB_I_AD) {w[0]=op; w[2]=(h>>16)&255u; w[3]=h>>24;}
     else {w[0]=op-RB_I_AD; w[2]=h>>16; w[3]=0;}
