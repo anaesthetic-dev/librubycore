@@ -12,8 +12,9 @@ do not predict performance against its native compilation mode.
 Open **Actions → Compare speed → Run workflow** after
 [the workflow](../.github/workflows/benchmark.yml) reaches the default branch.
 Select a revision containing the workflow and its benchmark scripts. That
-revision supplies the same workloads and checksums to both builds. Before
-merging, a push to a branch such as `bench/phase-3` runs the defaults.
+revision supplies the same workloads and checksums to all builds. A push to
+a branch such as `bench/phase-3` runs `steady` followed by `interpreters`
+on the same host with the same candidate binary.
 Ordinary pushes and pull requests keep the existing Native CI workflow.
 
 The default run compares `9b858f1` (A) with the selected commit (B). The
@@ -28,6 +29,7 @@ sequentially on one CPU.
 | `cli` | Entire process including startup, compilation and exit. Use this to compare with `main` at `44d9ccf`. |
 | `steady-verified`, `cli-verified` | Run the [guarded protocol](#linux-validate-aa-before-comparing-versions) per workload. A rejected A/A skips A/B. A first passing A/B triggers a second window. |
 | `mruby` | Candidate against [mruby 3.3.0](https://github.com/mruby/mruby/tree/32279e4128527bab4c961854b9cce727a060abea) using warm elapsed time. This ignores the baseline input. |
+| `interpreters` | Candidate, mruby 3.3.0 and CRuby 3.4.1 with JIT disabled. This ignores the baseline input. |
 
 Choose `all` for the mode's supported workloads, `primary` for the four above,
 or a space-separated list such as `numeric_while calls`. For a first look at
@@ -94,7 +96,18 @@ and `reference-wall` record check:
 
 ```sh
 python3 -B benchmarks/compare-mruby.py --steady build/tools/ruby-steady --out out/mruby-compare.json
+python3 -B benchmarks/compare-mruby.py --steady build/tools/ruby-steady --cruby ruby \
+  --rounds 6 --target-ms 500 --out out/interpreters.json
 ```
+
+The three-engine run uses each permutation once per six rounds. Each process
+checks two warmups before timing the same Ruby body. Each engine calibrates
+its own batch length. The table compares median elapsed milliseconds per
+invocation, excluding startup, compilation and setup. A Core/reference ratio
+above 1 means Ruby Core took longer. The artifact includes engine versions,
+binary hashes, batch lengths, calibration and individual samples.
+For contention checks, Core reports thread CPU time for the timed body.
+The two references use process CPU and elapsed time including startup.
 
 ## Linux: validate A/A before comparing versions
 

@@ -1,4 +1,5 @@
 from pathlib import Path
+import runpy
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -13,10 +14,37 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual(workloads(manifest, "cli", "all"), manifest["linux_cli"])
         self.assertEqual(workloads(manifest, "steady-verified", "primary"), manifest["primary"])
         self.assertEqual(workloads(manifest, "mruby", "wide calls"), ["wide", "calls"])
+        self.assertEqual(workloads(manifest, "interpreters", "all"), workloads(manifest, "steady", "all"))
         for mode, names in (("cli-verified", "wide"), ("mruby", "sort"), ("steady", "wide wide"),
                             ("cli", " "), ("steady", "../x")):
             with self.subTest(mode=mode, names=names), self.assertRaises(ContractError):
                 workloads(manifest, mode, names)
+
+    def test_three_engines_rotate_and_normalize_different_batch_sizes(self):
+        driver = runpy.run_path(str(BENCH / "compare-mruby.py"))
+        compare = driver["compare_workload"]
+        engines = {"core": ["A"], "mruby": ["B"], "cruby": ["C"]}
+        seen = []
+
+        def sample(command, want, count, warmups, clock, cpu):
+            arm = command[0]
+            seen.append(arm)
+            self.assertEqual(command[-2:], [str(want), str(count)])
+            self.assertEqual(clock, "linux-thread" if arm == "A" else "reference-wall")
+            duration = {"A": 10, "B": 20, "C": 2}[arm] * count
+            return {"wall_ms": duration, "cpu_ms": duration, "proc_wall_ms": duration,
+                    "proc_cpu_ms": duration / (1.3 if arm == "C" else 1)}
+
+        with patch.dict(compare.__globals__, sample_steady=sample):
+            row = compare(load_manifest()["workloads"]["wide"], engines, driver["TRIPLE_ORDER"],
+                          6, 100, 2, 1, "linux-thread")
+        orders = [r["order"] for r in row["rounds"]]
+        self.assertEqual(set(orders), {"ABC", "ACB", "BAC", "BCA", "CAB", "CBA"})
+        self.assertEqual("".join(seen), "ABC" + "".join(orders))
+        self.assertEqual([row[key + "_iterations"] for key in engines], [10, 5, 50])
+        self.assertEqual(row["core_over_mruby_wall"], 0.5)
+        self.assertEqual(row["core_over_cruby_wall"], 5)
+        self.assertAlmostEqual(row["max_wall_over_cpu"], 1.3)
 
     def test_quick_excludes_calibration_and_marks_contention(self):
         binaries = {"A": BENCH / "linux-perf.py", "B": BENCH / "compare_ci.py"}

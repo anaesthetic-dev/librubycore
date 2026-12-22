@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare two Release builds in one Linux job using the same checked workloads."""
+"""Compare Release builds or Ruby interpreters on the same checked Linux workloads."""
 
 import argparse
 import math
@@ -84,18 +84,33 @@ def verified(mode, name, binaries, affinity, out):
             break
 
 
-def mruby(names, candidate, affinity, out):
-    path = out / "mruby.json"
+def references(mode, names, candidate, affinity, out):
+    path = out / f"{mode}.json"
+    triple = mode == "interpreters"
+    extra = ["--cruby", "ruby", "--target-ms", "500"] if triple else ["--target-ms", "250"]
     subprocess.run([sys.executable, "-B", BENCH / "compare-mruby.py", "--steady", candidate,
-                    "--pairs", "4", "--target-ms", "250", "--workloads", *names,
-                    *affinity, "--out", path], check=True)
+                    *extra, "--workloads", *names, *affinity, "--out", path], check=True)
     report = read_json(path)
-    yield f"Four balanced pairs against {report['mruby_version']}. Ratios below 1 favor Ruby Core.\n"
-    yield "| Workload | Core wall ms | mruby wall ms | Core/mruby | Max wall/CPU |"
-    yield "|---|---:|---:|---:|---:|"
+    if triple:
+        require(report["cruby_version"].startswith("ruby 3.4.1 "), "expected CRuby 3.4.1")
+        yield f"Six balanced rounds with {report['mruby_version']} and {report['cruby_version']} (JIT off).\n"
+    else:
+        yield f"Four balanced pairs with {report['mruby_version']}.\n"
+    yield "Median elapsed ms per warm invocation. Ratios below 1 favor Ruby Core.\n"
+    engines = ["core", "mruby", "cruby"] if triple else ["core", "mruby"]
+    columns = ["Workload", "Core ms", "mruby ms"]
+    if triple:
+        columns.append("CRuby ms")
+    columns.extend(["Core/mruby", "Core/CRuby"] if triple else ["Core/mruby"])
+    columns.append("Max wall/CPU")
+    yield "| " + " | ".join(columns) + " |"
+    yield "|---|" + "---:|" * (len(columns) - 1)
     for name, row in report["workloads"].items():
-        yield (f"| {name} | {row['core_wall_ms'][0]:.2f} | {row['mruby_wall_ms'][0]:.2f} | "
-               f"{row['core_over_mruby_wall']:.3f}× | {row['max_wall_over_cpu']:.2f} |")
+        cells = [name] + [f"{row[e + '_wall_ms'][0]:.2f}" for e in engines]
+        cells.extend(f"{row['core_over_' + e + '_wall']:.3f}×" for e in engines[1:])
+        noise = " noisy" if row["max_wall_over_cpu"] > 1.15 else ""
+        cells.append(f"{row['max_wall_over_cpu']:.2f}{noise}")
+        yield "| " + " | ".join(cells) + " |"
 
 
 def compare(mode, names, manifest, root, out):
@@ -105,14 +120,15 @@ def compare(mode, names, manifest, root, out):
     kind = "cli" if mode.startswith("cli") else "steady"
     yield f"## Ruby Core · {mode}\n"
     binaries = {}
-    for arm in ("B" if mode == "mruby" else "AB"):
+    peers = mode in ("mruby", "interpreters")
+    for arm in ("B" if peers else "AB"):
         build = root / f"build-{arm}"
         binaries[arm] = build / ("ruby-core" if kind == "cli" else "ruby-steady")
         sha = (out / f"{arm}.sha").read_text().strip()
         yield f"- {arm} `{sha}` ({(build / 'stripped').stat().st_size:,} B stripped CLI)"
     yield ""
-    if mode == "mruby":
-        yield from mruby(names, binaries["B"], affinity, out)
+    if peers:
+        yield from references(mode, names, binaries["B"], affinity, out)
         return
     if digest(binaries["A"]) == digest(binaries["B"]):
         yield "**Control run.** Both measured binaries are identical.\n"
@@ -136,7 +152,7 @@ def compare(mode, names, manifest, root, out):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mode", choices=("steady", "cli", "steady-verified", "cli-verified", "mruby"),
+    parser.add_argument("--mode", choices=("steady", "cli", "steady-verified", "cli-verified", "mruby", "interpreters"),
                         default="steady")
     parser.add_argument("--workloads", default="all")
     parser.add_argument("--build-root", type=Path, required=True)

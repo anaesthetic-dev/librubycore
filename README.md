@@ -180,7 +180,7 @@ the ten surviving reference scripts and the Phase 1 grammar fixtures; repeat wit
 - [Architecture](docs/ARCHITECTURE.md): current ownership, GC, bytecode and native boundaries.
 - [Compatibility](docs/COMPATIBILITY.md): implemented behavior, known differences and staged features.
 - [Benchmarks](docs/BENCHMARKS.md): measurement boundaries, boot baseline and historical LuaJIT ratios.
-- [Compare speed on GitHub Actions](benchmarks/README.md#compare-speed-on-github-actions) runs two revisions or compares a candidate with mruby 3.3.0.
+- [Compare speed on GitHub Actions](benchmarks/README.md#compare-speed-on-github-actions) runs two revisions or compares a candidate with mruby 3.3.0 and CRuby 3.4.1.
 - [Plan](docs/PLAN.md): acceptance budgets and Phases 0–5, including optional future Assembly/JIT.
 
 Track changes as focused commits and PRs. Release tags identify qualified

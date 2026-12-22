@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
-"""Compare Ruby Core steady-state execution against an installed mruby binary."""
+"""Compare Ruby Core steady-state execution against mruby and optionally CRuby."""
 
 import argparse
-import json
 import math
 import os
 from pathlib import Path
@@ -19,6 +18,8 @@ from benchmark_contract import (
 )
 
 MRUBY_DRIVER = BENCH / "steady-reference-mruby.rb"
+CRUBY_DRIVER = BENCH / "steady-reference.rb"
+TRIPLE_ORDER = ("ABC", "CBA", "BCA", "ACB", "CAB", "BAC")
 PAIR_ORDER = ("AB", "BA", "BA", "AB")
 
 
@@ -52,14 +53,48 @@ def sample_steady(command, want, iterations, warmups, clock, cpu):
     return rec
 
 
-def calibrate(build_cmd, want, warmups, clock, cpu, target_ms):
-    pilot = sample_steady(build_cmd(1), want, 1, warmups, clock, cpu)
-    per_iter = max(pilot["wall_ms"], 1e-3)
-    return max(1, math.ceil(target_ms / per_iter)), pilot
-
-
 def summarize(values):
     return [statistics.median(values), min(values), max(values)]
+
+
+def compare_workload(identity, engines, orders, rounds, target_ms, warmups, cpu, core_clock):
+    source = BENCH / identity["source"]
+    marker, want = identity["marker"], identity["checksum"]
+    arms = dict(zip("ABC", engines))
+
+    def measure(engine, count):
+        command = [*engines[engine], source, marker, str(want), str(count)]
+        clock = core_clock if engine == "core" else "reference-wall"
+        return sample_steady(command, want, count, warmups, clock, cpu)
+
+    pilots = {engine: measure(engine, 1) for engine in engines}
+    counts = {engine: max(1, math.ceil(target_ms / max(row["wall_ms"], 1e-3)))
+              for engine, row in pilots.items()}
+    samples = []
+    max_wc = 0.0
+    for index in range(rounds):
+        order = orders[index % len(orders)]
+        sample = {"order": order}
+        for arm in order:
+            engine = arms[arm]
+            row = measure(engine, counts[engine])
+            sample[engine] = row
+            if engine == "core":
+                require(row["cpu_ms"] > 0, "Core CPU clock did not advance")
+                max_wc = max(max_wc, row["wall_ms"] / row["cpu_ms"])
+            elif row.get("proc_cpu_ms"):
+                max_wc = max(max_wc, row["proc_wall_ms"] / row["proc_cpu_ms"])
+        samples.append(sample)
+
+    result = {"input": identity, "max_wall_over_cpu": max_wc, "pilots": pilots,
+              "pairs" if len(engines) == 2 else "rounds": samples}
+    for engine, count in counts.items():
+        result[engine + "_iterations"] = count
+        result[engine + "_wall_ms"] = summarize([r[engine]["wall_ms"] / count for r in samples])
+        if engine != "core":
+            result[f"core_over_{engine}_wall"] = result["core_wall_ms"][0] / result[engine + "_wall_ms"][0]
+    result["core_cpu_ms"] = summarize([r["core"]["cpu_ms"] / counts["core"] for r in samples])
+    return result
 
 
 def main():
@@ -68,20 +103,34 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--steady", type=Path, required=True, help="path to uninstrumented ruby-steady")
     parser.add_argument("--mruby", default="mruby", help="mruby executable name or path")
+    parser.add_argument("--cruby", help="also include this CRuby executable with JIT disabled")
     parser.add_argument("--workloads", nargs="+", choices=steady_names, default=steady_names)
-    parser.add_argument("--pairs", type=int, default=4, help="balanced pairs per workload (multiple of 4)")
+    parser.add_argument("--pairs", "--rounds", dest="rounds", type=int,
+                        help="multiple of four pairs or six three-engine rounds")
     parser.add_argument("--target-ms", type=float, default=1500.0, help="target steady batch wall time per arm")
     parser.add_argument("--runner-cpu", type=int, default=0)
     parser.add_argument("--child-cpu", type=int, default=1)
     parser.add_argument("--out", type=Path, help="optional JSON output file")
     args = parser.parse_args()
 
-    require(args.pairs >= 4 and args.pairs % 4 == 0, "--pairs must be a positive multiple of 4")
+    orders = TRIPLE_ORDER if args.cruby else PAIR_ORDER
+    rounds = len(orders) if args.rounds is None else args.rounds
+    require(rounds > 0 and rounds % len(orders) == 0, f"use a positive multiple of {len(orders)} rounds")
+    require(math.isfinite(args.target_ms) and args.target_ms > 0, "choose a positive batch duration")
     require(len(args.workloads) == len(set(args.workloads)), "duplicate workload")
     steady_bin = binary(args.steady)
     mruby_resolved = shutil.which(args.mruby) or args.mruby
     mruby_bin = binary(Path(mruby_resolved))
     mruby_version = subprocess.check_output([mruby_bin, "--version"], text=True).strip()
+
+    engines = {"core": [steady_bin], "mruby": [mruby_bin, MRUBY_DRIVER]}
+    if args.cruby:
+        cruby_bin = binary(Path(shutil.which(args.cruby) or args.cruby))
+        flags = ["--disable-yjit", "--disable-gems"]
+        cruby_version = subprocess.check_output(
+            [cruby_bin, *flags, "-e", 'abort unless RUBY_ENGINE == "ruby"; puts RUBY_DESCRIPTION'],
+            text=True).strip()
+        engines["cruby"] = [cruby_bin, *flags, CRUBY_DRIVER]
 
     system = platform.system()
     core_clock = "linux-thread" if system == "Linux" else "windows-thread"
@@ -95,81 +144,43 @@ def main():
 
     report = {
         "schema": SCHEMA,
-        "kind": "mruby_comparison",
+        "kind": "interpreter_comparison" if args.cruby else "mruby_comparison",
         "system": system,
         "machine": platform.machine(),
         "kernel": platform.release(),
-        "pairs": args.pairs,
+        "rounds" if args.cruby else "pairs": rounds,
+        "arms": dict(zip("ABC", engines)),
+        "runner_cpu": args.runner_cpu if child_cpu is not None else None,
+        "child_cpu": child_cpu,
         "target_ms": args.target_ms,
         "ruby_core_steady_sha256": digest(steady_bin),
         "mruby_path": str(mruby_bin),
         "mruby_version": mruby_version,
+        "mruby_sha256": digest(mruby_bin),
         "driver_sha256": digest(MRUBY_DRIVER),
         "manifest_sha256": digest(BENCH / "workloads.json"),
         "workloads": {},
     }
 
-    print(f"Ruby Core vs {mruby_version} ({args.pairs} balanced pairs, target {args.target_ms:.0f} ms/batch)")
-    print(f"{'Workload':14s} {'Core wall ms [min-max]':>26s} {'mruby wall ms [min-max]':>26s} {'Core/mruby':>10s} {'Core CPU ms':>12s} {'Max w/c':>8s}")
+    if args.cruby:
+        report.update(cruby_path=str(cruby_bin), cruby_version=cruby_version, cruby_flags=flags,
+                      cruby_sha256=digest(cruby_bin), cruby_driver_sha256=digest(CRUBY_DRIVER))
 
+    print(f"Ruby Core vs {mruby_version}" + (f" vs {cruby_version}" if args.cruby else ""))
+    print(f"{rounds} balanced rounds, target {args.target_ms:.0f} ms per batch. Wall ms per invocation [min-max].")
     for name in args.workloads:
-        entry = manifest["workloads"][name]
-        identity = source_identity(entry)
-        source = BENCH / identity["source"]
-        marker, want, warmups = identity["marker"], identity["checksum"], manifest["warmups"]
-
-        def core_cmd(n):
-            return [steady_bin, source, marker, str(want), str(n)]
-
-        def mruby_cmd(n):
-            return [mruby_bin, MRUBY_DRIVER, source, marker, str(want), str(n)]
-
-        core_n, _ = calibrate(core_cmd, want, warmups, core_clock, child_cpu, args.target_ms)
-        mruby_n, _ = calibrate(mruby_cmd, want, warmups, "reference-wall", child_cpu, args.target_ms)
-
-        core_wall, core_cpu, mruby_wall = [], [], []
-        max_wc = 0.0
-        raw_pairs = []
-        for idx in range(args.pairs):
-            order = PAIR_ORDER[idx % len(PAIR_ORDER)]
-            pair = {}
-            for arm in order:
-                if arm == "A":
-                    rec = sample_steady(core_cmd(core_n), want, core_n, warmups, core_clock, child_cpu)
-                    pair["core"] = rec
-                else:
-                    rec = sample_steady(mruby_cmd(mruby_n), want, mruby_n, warmups, "reference-wall", child_cpu)
-                    pair["mruby"] = rec
-            cw = pair["core"]["wall_ms"] / core_n
-            cc = pair["core"]["cpu_ms"] / core_n
-            mw = pair["mruby"]["wall_ms"] / mruby_n
-            wc_core = pair["core"]["wall_ms"] / pair["core"]["cpu_ms"] if pair["core"]["cpu_ms"] > 0 else 0.0
-            wc_mruby = (pair["mruby"]["proc_wall_ms"] / pair["mruby"]["proc_cpu_ms"]
-                        if pair["mruby"].get("proc_cpu_ms") else 0.0)
-            max_wc = max(max_wc, wc_core, wc_mruby)
-            core_wall.append(cw)
-            core_cpu.append(cc)
-            mruby_wall.append(mw)
-            raw_pairs.append({"order": order, "core": pair["core"], "mruby": pair["mruby"]})
-
-        cw_s = summarize(core_wall)
-        cc_s = summarize(core_cpu)
-        mw_s = summarize(mruby_wall)
-        ratio = cw_s[0] / mw_s[0]
-        report["workloads"][name] = {
-            "input": identity,
-            "core_iterations": core_n,
-            "mruby_iterations": mruby_n,
-            "core_wall_ms": cw_s,
-            "core_cpu_ms": cc_s,
-            "mruby_wall_ms": mw_s,
-            "core_over_mruby_wall": ratio,
-            "max_wall_over_cpu": max_wc,
-            "pairs": raw_pairs,
-        }
-        print(f"{name:14s} {cw_s[0]:7.2f} [{cw_s[1]:6.2f}-{cw_s[2]:6.2f}] "
-              f"{mw_s[0]:7.2f} [{mw_s[1]:6.2f}-{mw_s[2]:6.2f}] "
-              f"{ratio:9.2f}x {cc_s[0]:12.2f} {max_wc:8.2f}", flush=True)
+        identity = source_identity(manifest["workloads"][name])
+        row = compare_workload(identity, engines, orders, rounds, args.target_ms, manifest["warmups"],
+                               child_cpu, core_clock)
+        report["workloads"][name] = row
+        cells = []
+        for engine in engines:
+            mid, low, high = row[engine + "_wall_ms"]
+            cells.append(f"{engine} {mid:.2f} [{low:.2f}-{high:.2f}]")
+            if engine != "core":
+                cells.append(f"Core/{engine} {row[f'core_over_{engine}_wall']:.3f}x")
+        print(f"{name:14s} {'  '.join(cells)}  Core CPU {row['core_cpu_ms'][0]:.2f} ms  "
+              f"Max wall/CPU {row['max_wall_over_cpu']:.2f}", flush=True)
 
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)
