@@ -71,7 +71,7 @@ typedef struct rb_string {
 enum rb_encoding_id { RB_ENC_BINARY, RB_ENC_US_ASCII, RB_ENC_UTF8 };
 enum rb_string_flags {
     RB_STR_VALID_UNKNOWN = 0u, RB_STR_VALID = 1u, RB_STR_INVALID = 2u,
-    RB_STR_STATIC_BYTES = 4u, RB_STR_EMBEDDED = 8u, RB_STR_INTERNED = 16u
+    RB_STR_STATIC_BYTES = 4u, RB_STR_EMBEDDED = 8u, RB_STR_INTERNED = 16u, RB_STR_TEMPORARY = 32u
 };
 typedef struct rb_fstring {
     rb_string text;
@@ -267,11 +267,12 @@ enum rb_native_effect {
     RB_E_ALLOCATE = 1u, RB_E_CALL_RUBY = 2u, RB_E_RAISE = 4u,
     RB_E_SUSPEND = 8u, RB_E_CALLER_CONTEXT = 16u
 };
+typedef struct rb_leaf_args { uint32_t argc, flags; } rb_leaf_args;
 /* A leaf borrows argv only until return. No poll, reentry or stack growth.
  * 1 commits *out, 0 declines before mutation, -1 reports a published OOM.
  * The resolved ID lets aliases and related operations share a handler. */
 typedef int (*rb_leaf_fn)(rb_state *s, unsigned id, rb_value self, const rb_value *argv,
-                          uint32_t argc, rb_value *out, uint32_t *effects);
+                          rb_leaf_args call, rb_value *out, uint32_t *effects);
 typedef struct rb_builtin_desc {
     rb_step (*step)(rb_state *, rb_index);
     uint32_t effects, minimum_args, maximum_args, flags;

@@ -17,6 +17,18 @@ static uint32_t lift_scalar(prologue *p,rb_code *b,const uint32_t *load) {
     memcpy(p->loads[p->count++],load,sizeof(*p->loads));
     return load[1];
 }
+/* Start at a borrowed text literal and follow single-use receiver links.
+ * Only the resolved String addition leaf can create or reuse private storage. */
+static void text_chain(rb_code *b, uint32_t producer, uint32_t consumer) {
+    rb_site first,last;
+    memcpy(&first,b->metadata+producer,sizeof(first));
+    if (!(first.flags&(RB_ARGS_TEXT|RB_TEXT_CONSUME)) || first.argc!=1) return;
+    memcpy(&last,b->metadata+consumer,sizeof(last));
+    if ((last.flags&~RB_ARGS_TEXT) || last.argc!=1 || first.selector!=last.selector) return;
+    first.flags|=RB_TEXT_PRODUCE; last.flags|=RB_TEXT_CONSUME;
+    memcpy(b->metadata+producer,&first,sizeof(first));
+    memcpy(b->metadata+consumer,&last,sizeof(last));
+}
 static rb_status fold_operands(compiler *c) {
     rb_state *s=c->p->s; rb_code *b=c->code;
     uint32_t i,j,n=b->word_count,slots=b->register_count,*w=b->words,*map,*refs;
@@ -156,12 +168,17 @@ static rb_status fold_operands(compiler *c) {
         for (i=4;i<n;i+=4) {
             uint32_t op=w[i],a=w[i+1],r=w[i+2];
             if (map[i/4]) start=i;
-            if (op==OP_MOVE && a>r && r>=b->local_count &&
+            if ((op==OP_MOVE || op==OP_SEND) && r>=b->local_count &&
                 (refs[r]&(TEMP|def))==def && (refs[r]^def)>=start) {
-                w[(refs[r]^def)+1]=a;
-                refs[r]=RB_NO_INDEX; w[i]=OP_COUNT;
-            } else if ((op==OP_CONST || op==OP_GET || op==OP_SEND || op==OP_SELF ||
-                        op==OP_IVAR_GET || op==OP_CELL_GET) && a>=b->local_count && refs[a]==2)
+                uint32_t pc=refs[r]^def;
+                if (op==OP_MOVE && a>r) {
+                    w[pc+1]=a;
+                    refs[r]=RB_NO_INDEX; w[i]=OP_COUNT;
+                } else if (op==OP_SEND && w[pc]==OP_SEND && !(s->flags&RB_COMPILE_PRELUDE))
+                    text_chain(b,w[pc+3],w[i+3]);
+            }
+            if ((op==OP_CONST || op==OP_GET || op==OP_SEND || op==OP_SELF ||
+                 op==OP_IVAR_GET || op==OP_CELL_GET) && a>=b->local_count && refs[a]==2)
                 refs[a]=def|i;
         }
     }

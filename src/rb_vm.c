@@ -511,7 +511,7 @@ static rb_status prepare_call(rb_state *s, int site, const rb_call_cache *resolv
         !rb_keyword_count(q.keywords) && s->next_identity<UINT64_MAX &&
         (!q.argc || (q.args_base<f->value_count && q.argc<=f->value_count-q.args_base))) {
         rb_value result; uint32_t effects;
-        int fast=rb_leaf_call(s,m->builtin_id,q.receiver,q.args_base,q.argc,&result,&effects);
+        int fast=rb_leaf_call(s,m->builtin_id,q.receiver,q.args_base,(rb_leaf_args){q.argc,0},&result,&effects);
         if (fast<0) return RB_OOM;
         if (fast>0) {
             ++s->next_identity;
@@ -1262,7 +1262,7 @@ dispatch:
             if (site.argc && site.args<code->local_count) {
                 /* The fresh result slot is free until the callee consumes
                  * this single argument, even if a conversion suspends. */
-                if (site.argc!=1 || (site.flags&~1u) || a<code->local_count)
+                if (site.argc!=1 || (site.flags&~(1u|RB_TEXT_CHAIN)) || a<code->local_count)
                     return vm_error(s,RB_CORE_RUNTIME_ERROR,"invalid local argument");
                 args=base+a;
                 rb_register_store(s,f,args,rb_local_get(s,f->frame_count-1,site.args));
@@ -1298,6 +1298,12 @@ dispatch:
             }
         }
 #endif
+        if (site.flags&RB_TEXT_CHAIN) {
+            /* This covers single stepping, sweep, cold sites and overrides. */
+            if ((site.flags&RB_TEXT_CONSUME) && rb_type(receiver,RB_T_STRING))
+                ((rb_string *)rb_header_of(receiver))->flags&=~RB_STR_TEMPORARY;
+            site.flags&=~RB_TEXT_CHAIN;
+        }
         if (site.flags & RB_ARGS_TEXT) {
             /* A miss, a Ruby override or a single step must see a fresh
              * mutable String. The other operands are already evaluated. */

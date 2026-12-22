@@ -161,6 +161,26 @@ static void bc_argument_windows(void) {
     BC(rb_push_code(s,c,NULL,NULL,s->core[RB_CORE_TOP_SELF],home,0,0,RB_NO_INDEX)==RB_OK);
     bc_result(s); bc_close(s,&t,&scope);
 }
+static void bc_text_chain(void) {
+    static const char text[]="a='a'; b='b'; c=a+':'+b+'!'; saved=a+':'; saved+b";
+    static const uint32_t flags[]={RB_TEXT_PRODUCE,RB_TEXT_CHAIN,RB_TEXT_CONSUME,0,0};
+    bc_tracker t={0}; rb_handle_scope scope; rb_state *s=bc_open(&t,&scope);
+    rb_value source=rb_string_new(s,text,sizeof(text)-1);
+    rb_code *c; rb_handle keep; uint32_t pc,i=0,previous=RB_NO_INDEX;
+    BC(source!=RB_UNDEF && rb_compile_text(s,source,NULL,&c)==RB_OK);
+    BC(rb_handle_push(&scope,rb_heap_value(c),&keep)==RB_OK);
+    for (pc=0;pc<c->word_count;pc+=4) {
+        uint32_t w[4]; rb_site site;
+        BC(rb_code_fetch(c,pc,w));
+        if (w[0]!=OP_SEND) continue;
+        memcpy(&site,c->metadata+w[3],sizeof(site));
+        BC(i<sizeof(flags)/sizeof(*flags) && (site.flags&RB_TEXT_CHAIN)==flags[i]);
+        if (flags[i]&RB_TEXT_CONSUME) BC(w[2]==previous && w[2]>=c->local_count);
+        previous=w[1]; ++i;
+    }
+    BC(i==sizeof(flags)/sizeof(*flags));
+    bc_close(s,&t,&scope);
+}
 static void bc_forwarding(void) {
     const char program[]="def pair(x,y,&b); yield(x,y); end; p=proc {|a,b|a+b}; pair(20,22,&p)";
     bc_tracker t={0}; rb_handle_scope scope; rb_state *s=bc_open(&t,&scope);
@@ -372,7 +392,7 @@ static void bc_parameters(void) {
 }
 static void rb_test_bytecode(void) {
     bc_storage(); bc_mixed_fetch(); bc_invalid_buffers(0); bc_invalid_buffers(1);
-    bc_single_argument(); bc_argument_windows(); bc_forwarding(); bc_operands(); bc_simple_prefix();
+    bc_single_argument(); bc_argument_windows(); bc_text_chain(); bc_forwarding(); bc_operands(); bc_simple_prefix();
     bc_execute(); bc_branches(); bc_seal(); bc_parameters();
     puts("Bytecode: ABC/AD and three WIDE forms, pack denial/recovery, wide registers/constants, forward/backward PCs, malformed extensions and invalid-PC recovery passed");
 }

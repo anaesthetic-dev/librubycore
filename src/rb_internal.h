@@ -86,6 +86,11 @@ enum { RB_PROBE_CALL, RB_PROBE_IMPLICIT, RB_PROBE_CONST, RB_PROBE_AT, RB_PROBE_Y
 /* A source-only send can borrow the first literal argument until a miss.
  * Clear this flag before lookup or publishing a Ruby request. */
 #define RB_ARGS_TEXT 131072u
+/* A source-only pair marks a private result and its sole receiver use.
+ * These hints never enter a lookup key or a Ruby request. */
+#define RB_TEXT_PRODUCE 262144u
+#define RB_TEXT_CONSUME 524288u
+#define RB_TEXT_CHAIN (RB_TEXT_PRODUCE|RB_TEXT_CONSUME)
 /* OP_ARG_APPEND mode 2: append one ordinary Hash only when it has entries. */
 #define RB_APPEND_NONEMPTY_HASH 2u
 enum { RB_PROC_LAMBDA = 1u };

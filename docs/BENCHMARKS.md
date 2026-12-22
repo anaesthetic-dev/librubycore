@@ -28,6 +28,23 @@ SIGPROF samples of each workload. It uses GNU `readelf` and `addr2line` to
 resolve sampled instruction pointers to source lines and inline frames.
 Compare candidate timings with the uninstrumented drivers.
 
+### Private intermediate Strings (Linux x86-64)
+
+The [four hosted pairs for `5ed77eb`](https://github.com/anaesthetic-dev/librubycore/actions/runs/51107558315) measured −35.62% CPU on `wide` against `3a9c8e8`. Every pair improved by at least 34.9%. The other medians were −1.06% on `numeric_while`, −0.28% on `records`, +0.47% on `numeric`, +1.39% on `leaves`, +1.83% on `calls` and +3.10% on `ivars`. All four `calls` pairs were slower. The six interpreter rounds put `records` at 72.83 ms on Core, 50.51 ms on mruby 3.3.0 and 38.84 ms on CRuby 3.4.1 without JIT.
+
+The next trial reuses the storage of a private intermediate in chained String additions. A GCC 14.2.0 Release run measured one `records` invocation after two warmups. Both profiles returned 165370. The `ruby-steady-profile` SHA-256 prefixes are `1f485145f67c` and `6f71e9ad5b95`. An independent allocator counter classified object allocations and summed positive size increments, including growth of existing buffers.
+
+| Measure | `5ed77eb` | Private intermediates |
+|---|---:|---:|
+| String allocations | 134,967 | 87,931 |
+| Positive allocator calls | 222,982 | 175,946 |
+| Bytes requested cumulatively | 19,073,818 | 15,981,014 |
+| Collections | 266 | 228 |
+| GC work units | 2,241,251 | 1,910,931 |
+| VM steps | 4,817,533 | 4,813,488 |
+
+All seven checksums matched. Tests cover identity, assignment, method replacement between additions, suspension during coercion, GC and allocation failure. The prelude image is byte-identical. The local CLI occupies 282,936 bytes before stripping and 264,576 after stripping, including 202,672 bytes of text and 25,093 bytes of read-only data. Published boot memory remains 95,996 requested and 99,952 usable bytes. Local timings were affected by contention.
+
 ### Shared compact and WIDE decoder (Linux x86-64)
 
 The [four hosted pairs for `3a9c8e8`](https://github.com/anaesthetic-dev/librubycore/actions/runs/51105095421) measured −6.80% CPU on `numeric_while`, −4.31% on `ivars`, −3.39% on `numeric`, −0.84% on `records`, −0.67% on `calls` and −0.37% on `leaves` against `8136e02`. **`wide` regressed 12.61%**, with all four pairs slower. The maximum wall/CPU ratio was 1.00 after rounding. In the six balanced interpreter rounds, `records` took 108.63 ms on Core, 73.94 ms on mruby 3.3.0 and 49.87 ms on CRuby 3.4.1 without JIT. The corresponding `calls` times were 83.32, 62.06 and 27.68 ms.

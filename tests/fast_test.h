@@ -76,6 +76,7 @@ static void fast_boundaries(void) {
 static void fast_failures(void) {
     static const char text[]=
         "a=[]; a.push(1,2,3); h={}; h['abc']=a.pop; h.delete('abc'); z=1.0/0.0; :leaf.to_s; "
+        "def join(x,y); x+':'+y; end; join('a','b'); join('xx','yy'); join('a','12345678901234567'); "
         "p=proc {|x|x+1}; p.call(1); begin; p.call(4611686018427387903); ensure; 1+2; end";
     size_t total,i;
     {
@@ -147,6 +148,38 @@ static void fast_constructor_guards(void) {
 }
 #endif
 #if RB_FAST_FIXNUM
+static void fast_text_leaf(void) {
+    lookup_tracker t={0}; rb_handle_scope scope; rb_state *s=lookup_open(&t,&scope);
+    rb_code *code=lookup_compile(&scope,"[1,2,3,4]"); rb_target home={0,0};
+    rb_leaf_args produce={1,RB_ARGS_TEXT|RB_TEXT_PRODUCE},consume={1,RB_TEXT_CONSUME};
+    rb_value prefix,part,out; rb_string *text; uint32_t effects; size_t calls;
+    CHECK(rb_push_code(s,code,NULL,NULL,s->core[RB_CORE_TOP_SELF],home,0,0,RB_NO_INDEX)==RB_OK);
+    CHECK(s->current->value_count>=4);
+    prefix=rb_string_new(s,"a",1); part=rb_string_new(s,"b",1);
+    CHECK(prefix!=RB_UNDEF && part!=RB_UNDEF);
+    rb_register_store(s,s->current,0,part);
+    CHECK(rb_leaf_call(s,B_STRING_ADD,prefix,0,produce,&out,&effects)==1 && effects==RB_E_ALLOCATE);
+    CHECK(out!=prefix && out!=part);
+    prefix=out; text=(rb_string *)rb_header_of(out);
+    CHECK(text->length==2 && (text->flags&RB_STR_TEMPORARY));
+    rb_register_store(s,s->current,1,prefix);
+    rb_register_store(s,s->current,2,rb_fixnum(1));
+    lookup_collect(s,&t);
+    calls=t.calls;
+    CHECK(!rb_leaf_call(s,B_STRING_ADD,prefix,2,consume,&out,&effects));
+    CHECK(text->length==2 && !memcmp(text->bytes,"ab",2) && (text->flags&RB_STR_TEMPORARY));
+    CHECK(rb_leaf_call(s,B_STRING_ADD,prefix,0,consume,&out,&effects)==1 && !effects);
+    CHECK(out==prefix && text->length==3 && !memcmp(text->bytes,"abb",3) && t.calls==calls);
+    CHECK(!(text->flags&RB_STR_TEMPORARY));
+    /* Spare capacity alone grants no permission to change a visible value. */
+    t.fail_at=t.calls+1;
+    CHECK(rb_leaf_call(s,B_STRING_ADD,prefix,0,consume,&out,&effects)==-1);
+    CHECK(s->pending_error==s->core[RB_CORE_OOM] && text->length==3);
+    t.fail_at=0; rb_root_store(s,&s->pending_error,RB_NIL);
+    CHECK(rb_leaf_call(s,B_STRING_ADD,prefix,0,consume,&out,&effects)==1 && effects==RB_E_ALLOCATE);
+    CHECK(out!=prefix && text->length==3 && !memcmp(text->bytes,"abb",3));
+    CHECK(rb_run(s,0,&out)==RB_OK); lookup_close(&t,&scope);
+}
 static void fast_leaf_guards(void) {
     lookup_tracker t={0}; rb_handle_scope scope; rb_state *s=lookup_open(&t,&scope);
     rb_value self=lookup_value(&scope,lookup_eval(&scope,"[]",NULL)),out;
@@ -157,16 +190,16 @@ static void fast_leaf_guards(void) {
     CHECK(s->current->value_count>=4);
     for (i=0;i<4;++i) s->current->values[i]=rb_fixnum(i+1);
     calls=t.calls;
-    CHECK(!rb_leaf_call(s,B_NATIVE,self,0,1,&out,&effects));
-    CHECK(!rb_leaf_call(s,B_ARRAY_PUSH,self,0,4,&out,&effects));
-    CHECK(!rb_leaf_call(s,B_ARRAY_APPEND,self,0,2,&out,&effects));
-    CHECK(!rb_leaf_call(s,B_ARRAY_STORE,self,0,2,&out,&effects));
+    CHECK(!rb_leaf_call(s,B_NATIVE,self,0,(rb_leaf_args){1,0},&out,&effects));
+    CHECK(!rb_leaf_call(s,B_ARRAY_PUSH,self,0,(rb_leaf_args){4,0},&out,&effects));
+    CHECK(!rb_leaf_call(s,B_ARRAY_APPEND,self,0,(rb_leaf_args){2,0},&out,&effects));
+    CHECK(!rb_leaf_call(s,B_ARRAY_STORE,self,0,(rb_leaf_args){2,0},&out,&effects));
     CHECK(!a->length && !a->mutation && t.calls==calls);
-    CHECK(rb_leaf_call(s,B_ARRAY_PUSH,self,0,3,&out,&effects)==1 && out==self);
+    CHECK(rb_leaf_call(s,B_ARRAY_PUSH,self,0,(rb_leaf_args){3,0},&out,&effects)==1 && out==self);
     CHECK(effects==RB_E_ALLOCATE && a->length==3 && a->mutation==1);
     calls=t.calls;
-    CHECK(rb_leaf_call(s,B_ARRAY_STORE,self,0,2,&out,&effects)==1 && !effects);
-    CHECK(rb_leaf_call(s,B_ARRAY_POP,self,RB_NO_INDEX,0,&out,&effects)==1 && !effects);
+    CHECK(rb_leaf_call(s,B_ARRAY_STORE,self,0,(rb_leaf_args){2,0},&out,&effects)==1 && !effects);
+    CHECK(rb_leaf_call(s,B_ARRAY_POP,self,RB_NO_INDEX,(rb_leaf_args){0,0},&out,&effects)==1 && !effects);
     CHECK(out==rb_fixnum(3) && a->length==2 && a->mutation==3 && t.calls==calls);
     CHECK(rb_run(s,0,&out)==RB_OK);
     lookup_close(&t,&scope);
@@ -178,6 +211,6 @@ static void fast_tests(void) {
     fast_constructor_guards();
 #endif
 #if RB_FAST_FIXNUM
-    fast_leaf_guards();
+    fast_leaf_guards(); fast_text_leaf();
 #endif
 }

@@ -190,10 +190,10 @@ static uint32_t hash_fast_find(rb_table *t, rb_value key, uint64_t code, int kin
 }
 #if RB_FAST_FIXNUM
 int rb_hash_leaf(rb_state *s, unsigned id, rb_value self, const rb_value *argv,
-                 uint32_t argc, rb_value *out, uint32_t *effects) {
+                 rb_leaf_args call, rb_value *out, uint32_t *effects) {
     rb_hash *h; rb_table *t; uint64_t code; int kind; uint32_t idx, bucket;
     rb_entry *e; rb_status status; rb_value key,value;
-    (void)argc;
+    (void)call;
     if (!rb_type(self,RB_T_HASH)) return 0;
     h=(rb_hash *)rb_header_of(self); t=h->table;
     if (id==B_HASH_SIZE || id==B_HASH_EMPTY) {

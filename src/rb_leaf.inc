@@ -2,10 +2,10 @@
  * same conversion, comparison and storage helpers. No Ruby callbacks here.
  * Decline all guards before allocating, consuming arguments or mutating. */
 #define LEAF(family) static int rb_##family##_leaf(rb_state *s, unsigned id, rb_value self, \
-    const rb_value *argv, uint32_t argc, rb_value *out, uint32_t *effects)
+    const rb_value *argv, rb_leaf_args call, rb_value *out, uint32_t *effects)
 
 LEAF(object) {
-    (void)argv; (void)argc; (void)effects;
+    (void)argv; (void)call; (void)effects;
     if (id==B_FROZEN) *out=frozen(self);
     else if (id>=B_RANGE_BEGIN && id<=B_RANGE_EXCLUSIVE) {
         if (!rb_type(self,RB_T_RANGE)) return 0;
@@ -33,7 +33,7 @@ static int direct_not_equal(rb_state *s, rb_value self, rb_value other, rb_value
 }
 
 LEAF(array) {
-    rb_array *a; uint32_t i,cap;
+    rb_array *a; uint32_t i,cap,argc=call.argc;
     if (!rb_type(self,RB_T_ARRAY)) return 0;
     a=(rb_array *)rb_header_of(self);
     if (id==B_ARRAY_SIZE || id==B_ARRAY_EMPTY) {
@@ -69,7 +69,6 @@ LEAF(array) {
 
 LEAF(string) {
     rb_string *left,*right,*result; uint32_t total;
-    (void)argc;
     if (id==B_TO_TEXT) {
         if (rb_type(self,RB_T_STRING)) { *out=self; return 1; }
         if (!rb_is_symbol(self) || ((rb_name *)s->symbols[rb_symbol_index(self)].name)->length>256) return 0;
@@ -88,19 +87,29 @@ LEAF(string) {
     if (id==B_STRING_EQUAL) { *out=boolean(rb_eql_string(left,right)); return 1; }
     if (left->encoding!=right->encoding) return 0;
     total=left->length+right->length;
-    result=rb_string_alloc(s,total);
-    if (!result) return -1;
-    *effects=RB_E_ALLOCATE;
-    result->encoding=left->encoding;
-    if (left->length) memcpy(result->bytes,left->bytes,left->length);
+    /* Both sends must resolve to this leaf. A Ruby method returning an
+     * existing String supplies no ownership, even at a marked site. */
+    if ((call.flags&RB_TEXT_CONSUME) && (left->flags&RB_STR_TEMPORARY) && total<=left->capacity) {
+        result=left;
+    } else {
+        uint32_t capacity=total;
+        if ((call.flags&RB_TEXT_PRODUCE) && total<=256) capacity+=16-(total&15u);
+        result=rb_string_alloc(s,capacity);
+        if (!result) return -1;
+        *effects=RB_E_ALLOCATE;
+        result->encoding=left->encoding;
+        if (left->length) memcpy(result->bytes,left->bytes,left->length);
+    }
     if (right->length) memcpy(result->bytes+left->length,right->bytes,right->length);
     result->length=total;
+    if (call.flags&RB_TEXT_CONSUME) left->flags&=~RB_STR_TEMPORARY;
+    if ((call.flags&RB_TEXT_PRODUCE) && total<result->capacity) result->flags|=RB_STR_TEMPORARY;
     *out=rb_heap_value(result); return 1;
 }
 
 LEAF(bits) {
     int64_t x,y; uint64_t shift;
-    (void)s; (void)argc; (void)effects;
+    (void)s; (void)call; (void)effects;
     if (!rb_is_fixnum(self) || !rb_is_fixnum(argv[0])) return 0;
     if (id==B_BIT_AND || id==B_BIT_OR || id==B_BIT_XOR) {
         /* AND/OR preserve the Fixnum tag, XOR needs it restored. */
@@ -136,7 +145,7 @@ static int leaf_double(rb_value value, double *out) {
 
 LEAF(compare) {
     rb_value other=argv[0]; double x,y;
-    (void)argc; (void)effects;
+    (void)call; (void)effects;
     if (id==B_IDENTITY) { *out=boolean(self==other); return 1; }
     if (id==B_NOT_EQUAL) return direct_not_equal(s,self,other,out);
     if (id==B_INTEGER_EQUAL && rb_is_fixnum(self) && other==RB_NIL) {
@@ -154,7 +163,7 @@ LEAF(compare) {
 
 LEAF(number) {
     uint64_t bits;
-    if (argc) {
+    if (call.argc) {
         double x,y;
         if (rb_is_fixnum(self) && rb_is_fixnum(argv[0])) return 0;
         if (!leaf_double(self,&x) || !leaf_double(argv[0],&y)) return 0;
@@ -215,10 +224,10 @@ int rb_leaf_borrows_text(unsigned id) {
     return id<B_CORE_LAST && (leaves[id].arities & LEAF_TEXT);
 }
 int rb_leaf_call(rb_state *s, unsigned id, rb_value self, uint32_t args,
-                 uint32_t argc, rb_value *out, uint32_t *effects) {
-    const rb_value *argv;
+                 rb_leaf_args call, rb_value *out, uint32_t *effects) {
+    const rb_value *argv; uint32_t argc=call.argc;
     if (id>=B_CORE_LAST || argc>3 || !(leaves[id].arities & (1u<<argc))) return 0;
     argv=argc ? s->current->values+args : NULL;
     *effects=0;
-    return families[leaves[id].family](s,id,self,argv,argc,out,effects);
+    return families[leaves[id].family](s,id,self,argv,call,out,effects);
 }

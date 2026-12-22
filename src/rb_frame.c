@@ -496,9 +496,9 @@ static int fast_construct(rb_state *s, rb_fiber *f, rb_value receiver,
 }
 
 static int finish_leaf(rb_state *s, rb_fiber *f, unsigned id, rb_value receiver,
-                       uint32_t args, uint32_t argc, uint32_t destination) {
+                       uint32_t args, rb_leaf_args call, uint32_t destination) {
     rb_value out; uint32_t effects;
-    int fast=rb_leaf_call(s,id,receiver,args,argc,&out,&effects);
+    int fast=rb_leaf_call(s,id,receiver,args,call,&out,&effects);
     if (fast<=0) return fast;
     ++s->next_identity;
     rb_request_clear(s);
@@ -514,25 +514,32 @@ int rb_fast_send_site(rb_state *s, rb_fiber *f, const rb_frame *caller, rb_site 
     if (s->next_identity==UINT64_MAX) return 0;
 #if RB_FAST_FIXNUM
     if (site.flags==RB_CALL_HASH_STORE)
-        return finish_leaf(s,f,B_HASH_SET,receiver,args,site.argc,destination);
+        return finish_leaf(s,f,B_HASH_SET,receiver,args,(rb_leaf_args){site.argc,site.flags},destination);
 #endif
-    if (s->gc.phase==RB_GC_SWEEP || (site.flags & ~(3u|RB_CALL_LITERAL|RB_ARGS_TEXT))) return 0;
+    if (s->gc.phase==RB_GC_SWEEP || (site.flags & ~(3u|RB_CALL_LITERAL|RB_ARGS_TEXT|RB_TEXT_CHAIN))) return 0;
     /* Ordinary heap receivers already carry the lookup class, including
      * singletons. Class receivers may inherit a singleton lookup host. */
     klass=rb_is_heap(receiver) && rb_header_of(receiver)->type!=RB_T_CLASS ?
         rb_header_of(receiver)->klass : rb_lookup_class(s,receiver);
-    cache=rb_call_site_slot(s,caller,offset,klass,site.flags & ~RB_ARGS_TEXT,caller->code->constants[site.selector]);
+    cache=rb_call_site_slot(s,caller,offset,klass,site.flags & ~(RB_ARGS_TEXT|RB_TEXT_CHAIN),caller->code->constants[site.selector]);
     if (!cache || !cache->body || (cache->entry->visibility &&
         !(cache->entry->visibility==1 && (site.flags&1u)))) return 0;
+    if ((site.flags&RB_TEXT_CHAIN) && cache->body->builtin_id!=B_STRING_ADD) {
+        /* A replacement may retain its receiver. Drop private ownership
+         * through the common fallback before exposing the String to Ruby. */
+        if ((site.flags&RB_TEXT_CONSUME) && rb_type(receiver,RB_T_STRING)) return 0;
+        site.flags&=~RB_TEXT_CHAIN;
+    }
     if (!cache->body->code && cache->body->builtin_id!=B_CALL) {
 #if RB_FAST_FIXNUM
         int fast;
-        if (site.flags==RB_ARGS_TEXT) {
-            if (!rb_leaf_borrows_text(cache->body->builtin_id)) return 0;
-        } else if (site.flags & ~1u) return 0;
+        if (site.flags & ~1u) {
+            if (site.flags & ~(RB_ARGS_TEXT|RB_TEXT_CHAIN)) return 0;
+            if ((site.flags&RB_ARGS_TEXT) && !rb_leaf_borrows_text(cache->body->builtin_id)) return 0;
+        }
         fast=cache->body->builtin_id==B_NEW ?
             fast_construct(s,f,receiver,args,site.argc,destination) :
-            finish_leaf(s,f,cache->body->builtin_id,receiver,args,site.argc,destination);
+            finish_leaf(s,f,cache->body->builtin_id,receiver,args,(rb_leaf_args){site.argc,site.flags},destination);
         if (fast>0) RB_CACHE_EVENT(s,RB_CACHE_HIT);
         return fast;
 #else

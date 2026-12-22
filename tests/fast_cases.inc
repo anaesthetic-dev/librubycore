@@ -278,3 +278,30 @@ FAST_CASE("def put(h); h['abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzab
           "abcdefghijklmnopqrstuvwxyz']=1; end; "
           "a={}; b={}; put(a); gc; put(b); ids={}.compare_by_identity; "
           "ids[a.keys[0]]=1; ids[b.keys[0]]=2; ids.size==1 && b.keys[0].bytesize==260")
+FAST_CASE("def join(x,y); x+':'+y+'!'; end; a='a'; b='b'; x=join(a,b); y=join(a,b); z=join(a,b); "
+          "keys={}.compare_by_identity; keys[x]=1; keys[y]=2; keys[z]=3; "
+          "a=='a' && b=='b' && x=='a:b!' && y==x && z==x && keys.size==3 && z.frozen? ==false")
+FAST_CASE("def join(x,y); saved=nil; z=(saved=x+':')+y; h={}; t=(h[0]=x+':')+y; [saved,h[0],z,t]; end; "
+          "join('a','b'); join('x','y'); gc; join('s','t')==['s:','s:','s:t','s:t']")
+FAST_CASE("def join(x,p); x+':'+p.call; end; p=-> {'z'}; join('a',p); join('b',p); "
+          "f=Fiber.new {join('c',-> {Fiber.yield(7); 'd'})}; n=f.resume; gc; "
+          "class String; def +(arg); guard_counter(1); self; end; end; "
+          "a=f.resume; n==7 && a=='c:' && a.frozen? ==false && guard_counter(0)==1")
+FAST_CASE("class String; alias_method(:saved_plus,'+'); end; "
+          "class Source; def initialize(s); @s=s; end; def +(o); @s; end; end; "
+          "def join(x,p); x+':'+p.call; end; p=-> {'z'}; join('a',p); join('b',p); "
+          "saved=join('c',-> {eval(\"class String; def +(o); self; end; end\"); 'x'}); "
+          "class String; alias_method('+',:saved_plus); end; "
+          "v=Source.new(saved); join('d',p); join('e',p); a=join(v,p); b=join(v,p); "
+          "a=='c:z' && b==a && saved=='c:' && a.equal?(saved)==false && a.equal?(b)==false")
+FAST_CASE("class Source; def initialize(s); @s=s; end; def +(a); guard_counter(1); @s; end; end; "
+          "def join(x,y); x+':'+y; end; join('a','b'); join('c','d'); "
+          "src='held'; obj=Source.new(src); a=join(obj,'a'); b=join(obj,'b'); "
+          "src=='held' && a=='helda' && b=='heldb' && guard_counter(0)==2")
+FAST_CASE("class TextPart; def to_str; guard_counter(1); Fiber.yield(7); 'tail'; end; end; "
+          "def join(x,y); x+':'+y; end; join('a','b'); join('c','d'); "
+          "f=Fiber.new {join('held',TextPart.new)}; n=f.resume; gc; "
+          "n==7 && f.resume=='held:tail' && guard_counter(0)==1")
+FAST_CASE("def lookup(h); h['a']['b']; end; h={'a'=>{'b'=>42}}; lookup(h); lookup(h); gc; "
+          "seen={}.compare_by_identity; h['a']=Hash.new {|t,k| seen[k]=1; k}; "
+          "a=lookup(h); b=lookup(h); a=='b' && b=='b' && seen.size==2 && b.frozen? ==false")

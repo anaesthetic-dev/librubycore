@@ -111,6 +111,13 @@ rb_status rb_code_seal(rb_state *s, rb_code *c, enum rb_code_origin origin) {
                 memcpy(&site,c->metadata+d,sizeof(site));
                 if (site.selector>=c->constant_count || site.args>c->register_count ||
                     site.argc>c->register_count-site.args) goto invalid;
+                if (site.flags&RB_TEXT_CHAIN) {
+                    if (site.argc!=1 || (site.flags&~(RB_ARGS_TEXT|RB_TEXT_CHAIN)) ||
+                        !(site.flags&(RB_ARGS_TEXT|RB_TEXT_CONSUME)) ||
+                        ((site.flags&RB_TEXT_PRODUCE) && a<c->local_count) ||
+                        ((site.flags&RB_TEXT_CONSUME) && (b<c->local_count || b==site.args))) goto invalid;
+                    site.flags&=~RB_TEXT_CHAIN;
+                }
                 if ((site.flags&RB_ARGS_TEXT) && (site.flags!=RB_ARGS_TEXT || !site.argc || site.argc>2 ||
                     site.args<c->local_count)) goto invalid;
                 /* A local argument borrows the fresh result slot if its

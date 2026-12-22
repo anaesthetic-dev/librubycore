@@ -38,7 +38,7 @@ enum { RB_INDEX_PROBE, RB_INDEX_RESPONDED, RB_INDEX_CLAIMED, RB_INDEX_RESULT,
        RB_INDEX_SPECULATIVE, RB_STORE_FILL };
 int rb_leaf_borrows_text(unsigned id);
 int rb_leaf_call(rb_state *s, unsigned id, rb_value self, uint32_t args,
-                 uint32_t argc, rb_value *out, uint32_t *effects);
+                 rb_leaf_args call, rb_value *out, uint32_t *effects);
 rb_step rb_core_step(rb_state *s, rb_index frame, unsigned id);
 rb_step rb_key_step(rb_state *s, rb_index frame, unsigned id);
 uint64_t rb_hash_integer_code(rb_value value);
@@ -52,7 +52,7 @@ rb_value rb_hash_copy(rb_state *s, rb_value value);
 rb_status rb_hash_symbol_set(rb_state *s, rb_hash *hash, rb_value key, rb_value value);
 void rb_hash_symbol_delete(rb_hash *hash, rb_value key);
 int rb_hash_leaf(rb_state *s, unsigned id, rb_value self, const rb_value *argv,
-                 uint32_t argc, rb_value *out, uint32_t *effects);
+                 rb_leaf_args call, rb_value *out, uint32_t *effects);
 rb_step rb_hash_step(rb_state *s, rb_index frame, unsigned id);
 rb_status rb_enumerators_init(rb_state *s);
 rb_step rb_enumerator_step(rb_state *s, rb_index frame, unsigned id);

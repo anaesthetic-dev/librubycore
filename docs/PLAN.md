@@ -114,6 +114,8 @@ Use Windows x64 to qualify a materially faster interpreter without JIT before po
 
 **C11 argument placement and fetch.** The [compiler and decoder trial](BENCHMARKS.md#direct-argument-placement-and-compact-fetch-linux-x86-64) removes the remaining argument copies in `records`, `ivars` and `leaves`. Keep evaluation order and the original register snapshot across callbacks, including reentrant calls that relocate the stack. A [follow-up](BENCHMARKS.md#shared-compact-and-wide-decoder-linux-x86-64) addresses the measured WIDE regression by sharing the decoder and deriving the immutable PC limit at frame reload. PC alignment, bounds and extension checks stay on the fetch path.
 
+**C11 String addition.** The [private intermediate String trial](BENCHMARKS.md#private-intermediate-strings-linux-x86-64) removes 47,036 String allocations per warmed `records` invocation. Keep separate method lookups, preserve the identity of every observable result and revoke private ownership before handing a receiver to Ruby. The source compiler and resolved leaf must both authorize reuse. The v2 image stays unchanged.
+
 **System V ABI fixture.** A small native Linux x64 fixture can proceed when it enables useful profiling or resolves a question about the C/Assembly boundary. Check target offsets, stack alignment, callee-saved registers, ELF unwind through a reentrant callback, relocation and partial reserve failure against C. Passing this fixture qualifies the ABI boundary. The full executor ports follow the performance checkpoint.
 
 ## Phase 4 — full interpreter profile
