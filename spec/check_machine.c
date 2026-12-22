@@ -1,7 +1,7 @@
 /* C-only representation checks and target-compilable layout assertions. */
 #include "rb_machine.h"
 
-_Static_assert(sizeof(rb_code)==128 && offsetof(rb_code,word_count)==88,
+_Static_assert(sizeof(rb_code)==136 && offsetof(rb_code,word_count)==88 && offsetof(rb_code,site_base)==128,
                "G3 baseline code header and count layout");
 _Static_assert(sizeof(rb_call_cache)==72 && offsetof(rb_call_cache,call_flags)==64,
                "G3 weak call cache layout");

@@ -31,9 +31,10 @@ typedef struct compiler {
     rb_binding *binding;
     rb_code *code;
     query *query;
+    uint32_t *constant_index, index_size;
     uint32_t last_line,file_index;
     uint32_t temps, handler, retry, loop, truth_reg, shadow_start;
-    int condition, void_value, block_body, free_redo, effects, truth_value, command, bar_header;
+    int condition, void_value, block_body, free_redo, effects, truth_value, command, bar_header, has_query;
 } compiler;
 enum { CATCH_EFFECT=1, FREE_EFFECT=2 }; /* a suffix loop can claim the latter */
 #define TEMP UINT32_C(0x80000000)
@@ -239,8 +240,35 @@ static uint32_t append_value(compiler *c,rb_value **values,uint32_t *count,rb_va
     }
     return n;
 }
+/* Small pools need no auxiliary allocation. Larger ones index exact immediate
+ * bits, including the sign of zero. Heap literals keep their own identity. */
+static uint32_t *constant_slot(compiler *c,rb_value v) {
+    uint32_t mask=c->index_size-1;
+    uint32_t i=(uint32_t)(((v^(v>>32))*UINT64_C(0x9e3779b97f4a7c15))>>32)&mask;
+    while (c->constant_index[i] && c->code->constants[c->constant_index[i]-1]!=v) i=(i+1)&mask;
+    return c->constant_index+i;
+}
 static uint32_t constant(compiler *c,rb_value v) {
-    return append_value(c,&c->code->constants,&c->code->constant_count,v);
+    rb_code *b=c->code; uint32_t i,n=b->constant_count;
+    if (c->p->status!=RB_OK) return 0;
+    if (!rb_is_heap(v) && v!=RB_UNDEF) {
+        if (n<32) {
+            for (i=0;i<n;++i) if (b->constants[i]==v) return i;
+        } else {
+            uint32_t *slot;
+            if (n>=c->index_size/2) {
+                uint32_t size=(uint32_t)rb_code_capacity(n+1)*2;
+                slot=rb_mem(c->p->s,c->constant_index,c->index_size*sizeof(*slot),size*sizeof(*slot));
+                if (!slot) { c->p->status=RB_OOM; return 0; }
+                c->constant_index=slot; c->index_size=size; memset(slot,0,size*sizeof(*slot));
+                for (i=0;i<n;++i) if (!rb_is_heap(b->constants[i])) *constant_slot(c,b->constants[i])=i+1;
+            }
+            slot=constant_slot(c,v);
+            if (*slot) return *slot-1;
+            *slot=n+1;
+        }
+    }
+    return append_value(c,&b->constants,&b->constant_count,v);
 }
 static uint32_t temporaries(compiler *c, uint32_t count) {
     uint32_t base = c->temps;
@@ -437,14 +465,29 @@ static void *seal_buffer(compiler *c, void *data, size_t count, size_t stride, u
     c->code->flags&=~flag;
     return data;
 }
+static unsigned register_mask(unsigned op,uint32_t d) {
+    unsigned mask=1u;
+    if (op == OP_ENTER || op == OP_END_ENSURE || op == OP_JUMP ||
+        op == OP_RESCUE_ELSE || op == OP_RESCUE_BODY || op == OP_RERAISE || op == OP_RETRY ||
+        op == OP_LOOP_ENTER || op == OP_LOOP_LEAVE ||
+        (op == OP_LOOP_CONTROL && d == RB_X_LOOP_REDO)) mask = 0;
+    else if (op == OP_LEAVE) mask = 6u;
+    else if (op == OP_RESCUE_MATCH) mask = 7u;
+    else if (op == OP_MOVE || op == OP_SEND || op == OP_ARRAY || op == OP_CONSTANT_AT ||
+             op==OP_STRINGIFY || op==OP_TEXT_JOIN || op==OP_INTERN_TEXT || op==OP_RANGE || op==OP_RANGE_COMPARE || op==OP_CASE_NEXT || op==OP_PART || op==OP_PROBE ||
+             op==OP_ARG_CONVERT || op==OP_ARG_CHECK || op==OP_ARG_APPEND || op==OP_KEY_MERGE) mask = 3u;
+    return mask;
+}
+#include "rb_operands.inc"
 static void finish(compiler *c,uint32_t body_pc) {
     uint32_t i, j;
     rb_code *b = c->code;
+    if (c->constant_index) rb_mem(c->p->s,c->constant_index,c->index_size*sizeof(uint32_t),0);
     if (c->p->status != RB_OK) return;
     /* Relocate registers only: handler IDs, metadata offsets and word PCs are
      * not registers, including the temporary fixup links in jump operands. */
     for (i = 0; i < b->word_count; i += 4) {
-        unsigned op = b->words[i], mask = 1u;
+        unsigned op = b->words[i], mask;
         /* A suffix on an enclosing statement can claim a transfer after its
          * body has been parsed. Check only transfers still unbound here. */
         if (op==OP_LOOP_CONTROL && b->words[i+2]==RB_NO_INDEX) {
@@ -455,15 +498,7 @@ static void finish(compiler *c,uint32_t body_pc) {
         } else if ((op==OP_BREAK || op==OP_NEXT) && !control_context(c,C_PROC)) {
             error(c->p,"control outside a loop or block"); return;
         }
-        if (op == OP_ENTER || op == OP_END_ENSURE || op == OP_JUMP ||
-            op == OP_RESCUE_ELSE || op == OP_RESCUE_BODY || op == OP_RERAISE || op == OP_RETRY ||
-            op == OP_LOOP_ENTER || op == OP_LOOP_LEAVE ||
-            (op == OP_LOOP_CONTROL && b->words[i+3] == RB_X_LOOP_REDO)) mask = 0;
-        else if (op == OP_LEAVE) mask = 6u;
-        else if (op == OP_RESCUE_MATCH) mask = 7u;
-        else if (op == OP_MOVE || op == OP_SEND || op == OP_ARRAY || op == OP_CONSTANT_AT ||
-                 op==OP_STRINGIFY || op==OP_TEXT_JOIN || op==OP_INTERN_TEXT || op==OP_RANGE || op==OP_RANGE_COMPARE || op==OP_CASE_NEXT || op==OP_PART || op==OP_PROBE ||
-                 op==OP_ARG_CONVERT || op==OP_ARG_CHECK || op==OP_ARG_APPEND || op==OP_KEY_MERGE) mask = 3u;
+        mask=register_mask(op,b->words[i+3]);
         for (j = 0; j < 3; ++j) if ((mask & (1u << j)) && (b->words[i+j+1] & TEMP))
             b->words[i+j+1] = b->local_count + (b->words[i+j+1] & ~TEMP);
     }
@@ -486,6 +521,10 @@ static void finish(compiler *c,uint32_t body_pc) {
         }
     }
     b->register_count = b->local_count + c->temps;
+    if (b->word_count>=16 && b->words[0]==OP_CONST && !c->has_query) {
+        c->p->status=fold_operands(c->p->s,b);
+        if (c->p->status!=RB_OK) return;
+    }
     c->p->status=rb_code_seal(c->p->s,b,RB_SEAL_SOURCE);
     if (b->flags & C_SPARE_WORDS) b->words=seal_buffer(c,b->words,b->word_count,4,C_SPARE_WORDS);
     b->constants=seal_buffer(c,b->constants,b->constant_count,8,C_SPARE_CONSTANTS);
@@ -757,7 +796,7 @@ static uint32_t invocation(compiler *c, uint32_t receiver, uint32_t selector, ui
     }
     /* One evaluated temporary is already a contiguous argument window.
      * defined? still uses the argument MOVEs to find operand dependencies. */
-    bool direct = argc==1 && !(flags & ~1u) && !c->query && (args[0] & TEMP);
+    bool direct = argc==1 && (!(flags & ~1u) || flags==RB_META_YIELD) && !c->query && (args[0] & TEMP);
     base=direct ? args[0] : temporaries(c,argc); result=temp(c);
     if (!direct) for (i = 0; i < argc; ++i) emit(c, OP_MOVE, base + i, args[i], 0);
     site.selector = selector; site.args = base; site.argc = argc; site.flags = flags;
@@ -1172,18 +1211,18 @@ static uint32_t primary(compiler *c, int assignable) {
 #endif
     else if (p->token == T_ID && !keyword(p)) {
         rb_value symbol = name(p);
-        uint32_t depth, index, k = constant(c, symbol);
+        uint32_t depth, index;
         int uppercase = upper(p->source[p->start]) && !method_suffix(p);
         next(p);
         if (take(p, '=')) {
             error(p, "invalid assignment position");
-        } else if (uppercase) { r = temp(c); emit(c, OP_CONSTANT, r, k, 0); }
+        } else if (uppercase) { r = temp(c); emit(c, OP_CONSTANT, r, constant(c,symbol), 0); }
         else if (p->token != '(' && !block_here(c) && local_find(c, symbol, &depth, &index)) {
             r=temp(c); emit(c,OP_GET,r,depth,index);
         } else {
             uint32_t receiver = temp(c); emit(c, OP_SELF, receiver, 0, 0);
             query_record(c,receiver,first,"self",1);
-            r = arguments(c, receiver, k, 1, 0, 0);
+            r = arguments(c, receiver, constant(c,symbol), 1, 0, 0);
         }
     } else if (take(p, '-')) {
         if ((p->token==T_INT || p->token==T_FLOAT) && peek_token(p)!=T_DSTAR) r=number_literal(c,1);
@@ -1457,6 +1496,7 @@ done:
     return description;
 }
 static uint32_t defined_expression(compiler *c) {
+    c->has_query=1;
     parser *p=c->p; rb_code *b=c->code; query q={0},*outer=c->query; uint32_t result=literal(c,RB_NIL),id=region(c,RB_H_RESCUE);
     uint32_t skip,operand,text,caught,klass,yes,miss; int effects=c->effects; const char *desc;
     if (id==RB_NO_INDEX) return 0;

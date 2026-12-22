@@ -131,7 +131,11 @@ static void control_validate(rb_state *s, rb_code *code) {
         if (op == OP_SEND || op == OP_YIELD) {
             rb_site site = control_site(code, pc);
             CONTROL_CHECK(rb_code_word(code,pc+1) < code->register_count);
-            CONTROL_CHECK(site.args >= code->local_count && site.args < code->register_count);
+            CONTROL_CHECK(site.args <= code->register_count);
+            if (site.args < code->local_count) {
+                CONTROL_CHECK(op == OP_SEND && site.argc == 1 && !(site.flags & ~1u));
+                CONTROL_CHECK(rb_code_word(code,pc+1) >= code->local_count);
+            }
             CONTROL_CHECK(site.argc <= code->register_count - site.args);
             if (op == OP_YIELD) {
                 CONTROL_CHECK(site.flags == RB_META_YIELD && site.selector == 0);

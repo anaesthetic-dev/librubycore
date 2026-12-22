@@ -3,6 +3,7 @@
 void rb_call_cache_clear(rb_state *s) {
 #if RB_CALL_CACHE_SIZE
     memset(s->call_cache,0,sizeof(s->call_cache));
+    memset(s->cache_victim,0,sizeof(s->cache_victim));
 #else
     (void)s;
 #endif
@@ -57,23 +58,34 @@ static rb_method *call_lookup(rb_state *s, rb_class *klass, const rb_request *q,
     /* Crefs are immutable lexical contexts (including their outer refinement
      * chain). Protected eligibility is deliberately not part of this result. */
     if (s->gc.phase!=RB_GC_SWEEP) {
+        uint32_t index, way;
         if (caller) {
             pc=caller->pc-4;
             flags|=RB_CACHE_SITE;
-            cache=rb_call_site_slot(s,caller->code,pc);
+            index=rb_site_index(caller->code,rb_code_word(caller->code,pc+3));
         } else {
-            uint64_t hash=q->selector ^ ((uint64_t)(uintptr_t)klass>>3) ^
-                ((uint64_t)(uintptr_t)cref>>3) ^ ((uint64_t)(uintptr_t)from>>3) ^ flags;
-            hash^=hash>>32; hash^=hash>>16;
-            cache=&s->call_cache[hash & (RB_CALL_CACHE_SIZE-1)];
+            /* The full lexical context and super origin remain key guards. */
+            uint32_t hash=rb_symbol_index(q->selector)*31u + klass->cache_id*17u + flags;
+            index=(hash^(hash>>16)) & (RB_CALL_CACHE_SIZE-1);
         }
-        if (cache->epoch && cache->epoch==s->lookup_epoch && cache->klass==klass &&
-            cache->selector==q->selector && cache->call_flags==flags && cache->cref==cref &&
-            (caller ? cache->code==caller->code && cache->pc==pc : cache->super_origin==from)) {
-            RB_CACHE_EVENT(s,RB_CACHE_HIT);
-            *entry=cache->entry; *origin=cache->origin; return cache->body;
+        for (way=0;way<=RB_CACHE_OTHER;++way) {
+            rb_call_cache *c=&s->call_cache[index^way];
+            if (!c->epoch || c->epoch!=s->lookup_epoch) {
+                if (!cache) cache=c;
+            } else if (c->klass==klass && c->selector==q->selector && c->call_flags==flags &&
+                       c->cref==cref && (caller ? c->code==caller->code && c->pc==pc : c->super_origin==from)) {
+                RB_CACHE_EVENT(s,RB_CACHE_HIT);
+                *entry=c->entry; *origin=c->origin; return c->body;
+            }
         }
-        if (cache->epoch && cache->epoch==s->lookup_epoch) RB_CACHE_EVENT(s,RB_CACHE_COLLISION);
+        if (!cache) {
+            /* Alternate victims within a full pair, without writes on hits. */
+            uint8_t *victim=&s->cache_victim[index>>4];
+            uint8_t bit=(uint8_t)(1u<<((index>>1)&7u));
+            cache=&s->call_cache[(index&~1u) | ((*victim&bit) ? RB_CACHE_OTHER : 0u)];
+            *victim^=bit;
+            RB_CACHE_EVENT(s,RB_CACHE_COLLISION);
+        }
         RB_CACHE_EVENT(s,RB_CACHE_MISS);
     } else RB_CACHE_EVENT(s,RB_CACHE_BYPASS);
 #else

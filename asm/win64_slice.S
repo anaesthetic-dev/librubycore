@@ -93,6 +93,8 @@ rb_win64_slice:
     jbe .Lexit
     cmp ecx, RB_ASM_JUMP
     je .Ltaken
+    cmp edx, [rsi + RB_ASM_CODE_NLOCAL]
+    jb .Lexit                           /* folded local may have a closed cell */
     cmp edx, [rdi + RB_ASM_FRAME_NSLOT]
     jae .Lexit
     mov rdx, [r8 + rdx*8]

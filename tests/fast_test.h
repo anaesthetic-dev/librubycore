@@ -22,7 +22,7 @@ static void fast_semantics(void) {
         CHECK(reentries==(unsigned)(i+1==sizeof(cases)/sizeof(*cases)));
         lookup_collect(s,&t); lookup_close(&t,&scope);
     }
-    printf("fast Fixnum: %zu mutation/coercion/keyword/block/native/suspended cases, production/stress passed\n",
+    printf("fast dispatch: %zu mutation/coercion/keyword/block/native/suspended cases, production/stress passed\n",
         sizeof(cases)/sizeof(*cases));
 }
 static void fast_boundaries(void) {
@@ -72,7 +72,9 @@ static void fast_boundaries(void) {
     printf("fast Fixnum boundaries: %zu nonallocating results, %zu overflow fallbacks, serial exhaustion passed\n",hits,overflow);
 }
 static void fast_failures(void) {
-    static const char text[]="p=proc {|x|x+1}; p.call(1); begin; p.call(4611686018427387903); ensure; 1+2; end";
+    static const char text[]=
+        "a=[]; a.push(1,2,3); h={}; h['abc']=a.pop; h.delete('abc'); z=1.0/0.0; :leaf.to_s; "
+        "p=proc {|x|x+1}; p.call(1); begin; p.call(4611686018427387903); ensure; 1+2; end";
     size_t total,i;
     {
         lookup_tracker t={0}; rb_handle_scope scope; rb_state *s=lookup_open(&t,&scope);
@@ -89,6 +91,37 @@ static void fast_failures(void) {
         CHECK(s->root_count==roots && !s->current->frame_count && !s->current->cont_count && !s->current->value_count);
         lookup_collect(s,&t); lookup_number(&scope,"1+2",NULL,3); lookup_close(&t,&scope);
     }
-    printf("fast overflow/ensure allocation-failure sweep: %zu points passed\n",total);
+    printf("fast leaf/overflow/ensure allocation-failure sweep: %zu points passed\n",total);
 }
-static void fast_tests(void) { fast_semantics(); fast_boundaries(); fast_failures(); }
+#if RB_FAST_FIXNUM
+static void fast_leaf_guards(void) {
+    lookup_tracker t={0}; rb_handle_scope scope; rb_state *s=lookup_open(&t,&scope);
+    rb_value self=lookup_value(&scope,lookup_eval(&scope,"[]",NULL)),out;
+    rb_array *a=(rb_array *)rb_header_of(self);
+    rb_code *code=lookup_compile(&scope,"[1,2,3,4]"); rb_target home={0,0};
+    uint32_t effects,i; size_t calls;
+    CHECK(rb_push_code(s,code,NULL,NULL,s->core[RB_CORE_TOP_SELF],home,0,0,RB_NO_INDEX)==RB_OK);
+    CHECK(s->current->value_count>=4);
+    for (i=0;i<4;++i) s->current->values[i]=rb_fixnum(i+1);
+    calls=t.calls;
+    CHECK(!rb_leaf_call(s,B_NATIVE,self,0,1,&out,&effects));
+    CHECK(!rb_leaf_call(s,B_ARRAY_PUSH,self,0,4,&out,&effects));
+    CHECK(!rb_leaf_call(s,B_ARRAY_APPEND,self,0,2,&out,&effects));
+    CHECK(!rb_leaf_call(s,B_ARRAY_STORE,self,0,2,&out,&effects));
+    CHECK(!a->length && !a->mutation && t.calls==calls);
+    CHECK(rb_leaf_call(s,B_ARRAY_PUSH,self,0,3,&out,&effects)==1 && out==self);
+    CHECK(effects==RB_E_ALLOCATE && a->length==3 && a->mutation==1);
+    calls=t.calls;
+    CHECK(rb_leaf_call(s,B_ARRAY_STORE,self,0,2,&out,&effects)==1 && !effects);
+    CHECK(rb_leaf_call(s,B_ARRAY_POP,self,RB_NO_INDEX,0,&out,&effects)==1 && !effects);
+    CHECK(out==rb_fixnum(3) && a->length==2 && a->mutation==3 && t.calls==calls);
+    CHECK(rb_run(s,0,&out)==RB_OK);
+    lookup_close(&t,&scope);
+}
+#endif
+static void fast_tests(void) {
+    fast_semantics(); fast_boundaries(); fast_failures();
+#if RB_FAST_FIXNUM
+    fast_leaf_guards();
+#endif
+}

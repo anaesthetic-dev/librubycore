@@ -113,6 +113,44 @@ static void bc_single_argument(void) {
     BC(rb_push_code(s,c,NULL,NULL,s->core[RB_CORE_TOP_SELF],home,0,0,RB_NO_INDEX)==RB_OK);
     bc_result(s); bc_close(s,&t,&scope);
 }
+static void bc_operands(void) {
+    const char loop[]="i=0; x=0; while i<7; x=x+3; i=i+1; end; x+x";
+    bc_tracker t={0}; rb_handle_scope scope; rb_state *s=bc_open(&t,&scope);
+    rb_value source=rb_string_new(s,loop,sizeof(loop)-1); rb_code *c;
+    rb_target home={0,0}; rb_handle keep; uint32_t i,j,pc,locals=0,borrowed=0;
+    char many[1024]; size_t end=0;
+    BC(source!=RB_UNDEF && rb_compile_text(s,source,NULL,&c)==RB_OK);
+    BC(rb_handle_push(&scope,rb_heap_value(c),&keep)==RB_OK);
+    BC(c->handler_count==1 && c->local_count==2);
+    for (pc=0;pc<c->word_count;pc+=4) {
+        uint32_t w[4]; rb_site site;
+        BC(rb_code_fetch(c,pc,w));
+        if (pc>=c->handlers[0].start_pc && pc<c->handlers[0].entry_pc)
+            BC(w[0]!=OP_CONST && w[0]!=OP_GET && w[0]!=OP_SET && w[0]!=OP_MOVE);
+        if (w[0]!=OP_SEND) continue;
+        memcpy(&site,c->metadata+w[3],sizeof(site));
+        BC(w[2]<c->local_count && site.argc==1);
+        if (w[1]<c->local_count) { BC(w[1]==w[2]); ++locals; }
+        if (site.args<c->local_count) { BC(w[1]>=c->local_count); ++borrowed; }
+    }
+    BC(locals==2 && borrowed==1);
+    BC(rb_push_code(s,c,NULL,NULL,s->core[RB_CORE_TOP_SELF],home,0,0,RB_NO_INDEX)==RB_OK);
+    bc_result(s);
+    for (i=0;i<2;++i) for (j=0;j<96;++j)
+        end+=(size_t)snprintf(many+end,sizeof(many)-end,"%u;",(unsigned)j);
+    end+=(size_t)snprintf(many+end,sizeof(many)-end,"0.0;-0.0;0.0;:s;:s;'x';'x';42");
+    BC(end<sizeof(many));
+    source=rb_string_new(s,many,end);
+    BC(source!=RB_UNDEF && rb_compile_text(s,source,NULL,&c)==RB_OK);
+    BC(rb_handle_push(&scope,rb_heap_value(c),&keep)==RB_OK);
+    BC(c->constant_count==102 && c->constants[97]==RB_FZERO);
+    BC(rb_type(c->constants[98],RB_T_FLOAT) && ((rb_float *)rb_header_of(c->constants[98]))->bits==RB_SIGN);
+    BC(rb_is_symbol(c->constants[99]) && rb_type(c->constants[100],RB_T_STRING) &&
+       rb_type(c->constants[101],RB_T_STRING) && c->constants[100]!=c->constants[101]);
+    bc_collect(s,&t);
+    BC(rb_push_code(s,c,NULL,NULL,s->core[RB_CORE_TOP_SELF],home,0,0,RB_NO_INDEX)==RB_OK);
+    bc_result(s); bc_close(s,&t,&scope);
+}
 static void bc_execute(void) {
     static const uint32_t slots[]={255,256,65535,65536}; size_t n;
     for (n=0;n<sizeof(slots)/sizeof(*slots);++n) {
@@ -165,7 +203,7 @@ static void bc_seal(void) {
      * precede any pack or execution, and the same owner must be repairable. */
     static const uint32_t bad[][4]={
         {OP_BRANCH_FALSE,0,1,0},{OP_BRANCH_TRUE,0,16,0},{OP_JUMP,0,UINT32_MAX-3,0},
-        {OP_PATTERN,0,4,0},{OP_LOOP_CONTROL,0,4,RB_X_REDO},{OP_ENTER,0,0,0},
+        {OP_PATTERN,0,4,0},{OP_LOOP_CONTROL,0,4,RB_X_REDO},{OP_ENTER,0,0,0},{OP_SEND,0,0,0},
         {OP_UNIT,0,0,0},{OP_ENUM_DRIVE,0,0,0},{OP_ENUM_YIELD,0,0,0},{OP_COUNT,0,0,0}
     };
     bc_tracker t={0}; rb_handle_scope scope; rb_state *s=bc_open(&t,&scope); rb_target home={0,0};
@@ -229,7 +267,7 @@ static void bc_parameters(void) {
 }
 static void rb_test_bytecode(void) {
     bc_storage(); bc_invalid_buffers(0); bc_invalid_buffers(1);
-    bc_single_argument(); bc_execute(); bc_branches(); bc_seal(); bc_parameters();
+    bc_single_argument(); bc_operands(); bc_execute(); bc_branches(); bc_seal(); bc_parameters();
     puts("Bytecode: ABC/AD and three WIDE forms, pack denial/recovery, wide registers/constants, forward/backward PCs, malformed extensions and invalid-PC recovery passed");
 }
 #undef BC

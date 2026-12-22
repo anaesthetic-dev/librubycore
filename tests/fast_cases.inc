@@ -76,4 +76,89 @@ FAST_CASE("cat=proc {|x,y| x+y}; sz=proc {|x| x.bytesize}; "
           "d=cat.call('ab','cd'); "
           "h={'k'=>1}; err=false; h.each {|k,v| begin; h['new']=2; rescue RuntimeError; err=true; end}; "
           "a=='abcd' && b==4 && c=='hi!' && d=='over' && err && guard_counter(0)==2")
+FAST_CASE("def span_yield(n); i=0; s=0; while i<n; s=s+yield(i); i=i+1; end; s; end; "
+          "fn=->(x) { x*3+1 }; pr=proc {|a,b| if a; if b; a+b; else; a*10; end; else; -1; end}; "
+          "a=span_yield(5) {|v| fn.call(v) + fn[v] + fn.yield(v)}; "
+          "b=[pr.call, pr.call(4), pr.call(4,5), pr.call(4,5,6), pr.call([7,8])]; "
+          "err=(begin; fn.call(1,2); false; rescue ArgumentError; true; end); "
+          "brk=span_yield(5) {|v| break 77 if v==3; v}; "
+          "nxt=span_yield(4) {|v| next 100 if v==2; v}; "
+          "lret=->(x) { return x+9 if x>0; 0 }.call(5); "
+          "lbrk=->(x) { break x+8 if x>0; 0 }.call(5); "
+          "a==105 && b==[-1,40,9,9,15] && err && brk==77 && nxt==104 && lret==14 && lbrk==13")
+FAST_CASE("class PairLike; def to_ary; guard_counter(1); [11,22]; end; end; "
+          "def feed_one(v); yield(v); end; def feed_two(a,b); yield(a,b); end; "
+          "x=feed_two(3,4) {|a,b| a*10+b}; y=feed_one(PairLike.new) {|a,b| a+b}; "
+          "def invoke_proc(fn,v); fn.call(v); end; "
+          "fn=->(v) { b=binding; b.eval('v=v+40'); v }; z=[invoke_proc(fn,2), invoke_proc(fn,5)]; "
+          "def fn.call(v); guard_counter(1); 999; end; over=invoke_proc(fn,2); "
+          "class Proc; def call(v); guard_counter(1); 888; end; end; "
+          "fn2=->(v) { v+1 }; over2=invoke_proc(fn2,2); "
+          "x==34 && y==33 && z==[42,45] && over==999 && over2==888 && guard_counter(0)==3")
+FAST_CASE("def pass_block(v,&b); yield(v); end; def forward(v,&b); pass_block(v,&b); 0; end; "
+          "def invoke(f,v); f.call(v); end; "
+          "fn=proc {|v,&b| [v,b]}; f=->(x) { Fiber.yield(x); x }; "
+          "a=invoke(fn,3); b=fn.call(5,6); c=fn.call; d=fn.call(7) {8}; "
+          "task=Fiber.new { invoke(f,'alive') }; first=task.resume; gc; last=task.resume; "
+          "i=0; sum=0; while i<4; sum=sum+forward(i) {|v| break v+1}; i=i+1; end; "
+          "a==[3,nil] && b==[5,nil] && c==[nil,nil] && d[1].call==8 && "
+          "first=='alive' && last==first && sum==10")
+FAST_CASE("def eq_nil(v); v==nil; end; def ne_nil(v); v!=nil; end; "
+          "a=eq_nil(1); b=ne_nil(1); class NilClass; def ==(o); guard_counter(1); true; end; end; "
+          "a==false && b && eq_nil(1) && ne_nil(1)==false && guard_counter(0)==2")
+FAST_CASE("def update(a,i,v); a[i]=v; end; a=[1,2]; update(a,-1,7); update(a,0,6); "
+          "class Idx; def to_int; guard_counter(1); 1; end; end; update(a,Idx.new,9); update(a,4,11); "
+          "err=begin; update(a,-9,3); false; rescue IndexError; true; end; "
+          "a.push(4,5,6); b=a.pop; a.push(1,2,3,4); gc; "
+          "err && a==[6,9,nil,nil,11,4,5,1,2,3,4] && b==6 && guard_counter(0)==1")
+FAST_CASE("def take(h,k); h.delete(k); end; h=Hash.new {|m,k| guard_counter(1); 88}; "
+          "h[:a]=nil; h[:b]='yes'; h[3]=99; x=h.has_key?(:a) && h.include?(:b) && h.key?(3); "
+          "y=take(h,:z); r=take(h,:b); gc; z=h.delete(:gone){|k|guard_counter(1); 7}; "
+          "h.each {|k,v| take(h,k)}; x && y==nil && r=='yes' && z==7 && h.empty? && h.size==0 && guard_counter(0)==1")
+FAST_CASE("def present(h,k); h.key?(k); end; h={'abc'=>1}; a=present(h,'abc'); "
+          "class String; def hash; guard_counter(1); 42; end; end; h['xyz']=7; b=present(h,'xyz'); "
+          "class Hash; def key?(k); guard_counter(1); 8; end; end; c=present(h,'xyz'); "
+          "a && b && c==8 && guard_counter(0)==3")
+FAST_CASE("def calc(x,y); x+y; end; def cmp(x,y); x<=>y; end; "
+          "class Operand; def coerce(x); guard_counter(1); [3.0,4.0]; end; end; "
+          "a=calc(1.5,2); b=calc(1.5,Operand.new); n=0.0/0.0; inf=1.0/0.0; "
+          "err=begin; inf.to_i; false; rescue FloatDomainError; true; end; "
+          "big=9007199254740993; lower=9007199254740992.0; "
+          "class Float; def +(y); guard_counter(1); 9; end; end; "
+          "a==3.5 && b==7.0 && calc(1.5,2)==9 && guard_counter(0)==2 && err && "
+          "n.nan? && cmp(n,1.0)==nil && cmp(big,lower)==1 && cmp(lower,big)==-1 && big>lower && "
+          "inf.infinite? ==1 && (-1.25).abs==1.25 && (-0.0).zero? && (-1.75).to_i==-1")
+FAST_CASE("def shift(x,n); x<<n; end; x=-4611686018427387904; "
+          "shift(3,2)==12 && shift(1,62)==4611686018427387904 && shift(-1,62)==x && "
+          "shift(-5,-1)==-3 && shift(-1,-100)==-1 && (1>>100)==0 && (2>>-3)==16 && "
+          "(x & -1)==x && (x | 3)==-4611686018427387901 && (x ^ -1)==4611686018427387903 && -x==4611686018427387904")
+FAST_CASE("def what(x); x.class; end; o=Object.new; a=what(o); def o.some; 1; end; "
+          "p=->(n) {n}; r=3...7; str=:abc.to_s; gc; "
+          "a==Object && what(o)==Object && p.lambda? && p.to_proc.call(9)==9 && "
+          "r.begin==3 && r.end==7 && r.exclude_end? && str=='abc' && str.frozen? ==false && "
+          "''.empty? && 3.frozen? && ('x'==='x')")
+FAST_CASE("def read(v); v.empty?; end; a=read([]); b=read([1]); "
+          "class Array; alias original empty?; def empty?; 8; end; end; "
+          "err=begin; [1].original(1); false; rescue ArgumentError; true; end; "
+          "a && b==false && read([1])==8 && [].original && err")
+FAST_CASE("x=3; a=x+(x=10); m=proc {x=40; 5}; b=x+m.call; "
+          "p=proc {|v| v}; d=p.call(x)+(x=7); a==13 && b==15 && d==47 && x==7")
+FAST_CASE("def live(x,y); view=binding; view.eval('x=11; y=3'); "
+          "i=0; while i<4; x=x+2; y=x+y; i=i+1; end; gc; "
+          "[x,y,view.eval('x+y')]; end; live(0,0)==[19,67,86]")
+FAST_CASE("class Object; alias keep_frame binding; end; "
+          "def observe(n); ref=keep_frame; n=n+1; ref.eval('n=n+2'); gc; [n,ref.eval('n')]; end; "
+          "observe(39)==[42,42] && observe(0)==[3,3]")
+FAST_CASE("def change(x); x.eval('v=90'); 17; end; "
+          "def post; v=3; get=proc {binding}; v=change(get.call); gc; v; end; post==17")
+FAST_CASE("x=5; b=binding; p=proc {|v| Fiber.yield(v); v+1}; "
+          "f=Fiber.new { n=3; k=binding; n=p.call(n); [n,k.eval('n')] }; "
+          "v=f.resume; gc; v==3 && f.resume==[4,4] && b.eval('t=8; t=t+1; t')==9")
+FAST_CASE("def bump; raise 'bad'; end; x=5; b=binding; begin; x=bump; rescue RuntimeError; end; "
+          "x==5 && b.eval('x')==5")
+FAST_CASE("def loop_cells; i=0; run=true; b=binding; while run; i=i+1; "
+          "if i==3; b.eval('run=false'); end; break if i>4; end; [i,run]; end; "
+          "loop_cells==[3,false]")
+FAST_CASE("x=8; v=binding; if x; x=x+1; end; if false; guard_counter(1); else; guard_counter(1); end; "
+          "v.eval('x')==9 && guard_counter(0)==1")
 FAST_CASE("p=proc {|a,b|a+b}; p.call(1,2); warm=p.call(1,2); n=p.call(1,fast_replace()); warm==3 && n==31 && guard_counter(0)==0")

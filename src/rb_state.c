@@ -211,6 +211,7 @@ rb_class *rb_lookup_class(rb_state *s, rb_value receiver) {
  * boundaries keep special object/descriptor installation in its original order. */
 typedef struct { uint8_t owner,builtin,length; } rb_boot_method;
 _Static_assert(sizeof(rb_boot_method)==3 && RB_CORE_COUNT<=UINT8_MAX && B_CORE_LAST<=UINT8_MAX+1u,"bootstrap row width");
+#define L(owner,id,text,arity,family) M(owner,id,text)
 #define M(owner,id,text) _Static_assert(sizeof(text)>1 && sizeof(text)-1<=UINT8_MAX,"bootstrap selector length");
 #define GROUP(group,rows) rows
 #include "rb_boot_methods.def"
@@ -228,6 +229,7 @@ static const struct { const char *names; const rb_boot_method *rows; } boot_meth
 };
 #undef M
 #undef GROUP
+#undef L
 rb_status rb_install_methods(rb_state *s, enum rb_boot_group group) {
     const rb_boot_method *row=boot_methods[group].rows; const char *text=boot_methods[group].names;
     for (; row->length; ++row) {

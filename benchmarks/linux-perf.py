@@ -24,6 +24,7 @@ WORKLOADS = {
     "records": ("lua_compare/records.rb", 165370, "checksum = 0"),
     "ivars": ("ivars.rb", 450314970, "records = []"),
     "wide": ("bytecode/wide.rb", 935003, "wide_sum("),
+    "leaves": ("leaves.rb", 9701606, "checksum = 0"),
     "pipeline": ("long/pipeline.rb", 261690, None),
     "sort": ("long/sort.rb", 425495, None),
 }

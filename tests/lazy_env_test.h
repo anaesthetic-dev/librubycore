@@ -220,6 +220,39 @@ static void le_depth0_opcodes(void) {
     GF_CHECK(rb_scope_close(&scope)==RB_OK); gf_close(s,&t);
     puts("Lazy environments: depth-0 OP_GET/OP_SET fast path, GC barriers and cell handoff passed");
 }
+/* Make the new frame the only reference after the Fiber was scanned. */
+static void le_fast_proc(void) {
+    gf_tracker t={0}; rb_state *s=gf_open(&t); rb_handle_scope scope;
+    rb_fiber *f=s->current; rb_proc proc={0}; rb_code *code;
+    rb_header *arg,*self,*late; uint64_t serial;
+    static const uint32_t words[]={OP_FINISH,0,0,0};
+    GF_CHECK(rb_scope_open(s,&scope)==RB_OK);
+    gf_push(s,gf_code(&scope,"caller",1,2,0),NULL);
+    code=gf_code(&scope,"simple",1,2,0); code->flags=C_PROC|1u;
+    code->words=rb_mem(s,NULL,0,sizeof(words)); GF_CHECK(code->words);
+    memcpy(code->words,words,sizeof(words)); code->word_count=4;
+    GF_CHECK(rb_code_seal(s,code,RB_SEAL_SOURCE)==RB_OK && (code->h.flags&RB_CODE_SIMPLE_PARAMETERS));
+    proc.h.type=RB_T_PROC; proc.code=code; proc.block=RB_NIL; proc.flags=RB_PROC_LAMBDA;
+    arg=gf_object(s); self=gf_object(s); late=gf_object(s);
+    gf_begin(s,&t); GF_UNTIL(s,&t,s->gc.phase==RB_GC_MARK && f->h.color==RB_BLACK && f->h.epoch==s->gc.epoch);
+    serial=s->next_identity; t.no_positive=1;
+    GF_CHECK(!rb_fast_push_proc(s,f,&proc,0,0,1) && s->next_identity==serial);
+    f->values[0]=rb_heap_value(arg); proc.self=rb_heap_value(self);
+    GF_CHECK(rb_fast_push_proc(s,f,&proc,0,1,1));
+    GF_CHECK((f->h.flags&RB_FIBER_REMEMBERED) && self->epoch==s->gc.epoch);
+    GF_CHECK(f->frames[1].return_home.invocation==serial+1 && f->frames[1].break_home.invocation==serial+1);
+    f->values[0]=RB_NIL;
+    GF_UNTIL(s,&t,s->gc.phase==RB_GC_REMARK);
+    f->values[0]=rb_heap_value(late);
+    GF_CHECK(rb_fast_push_proc(s,f,&proc,0,1,1) && late->epoch==s->gc.epoch);
+    f->values[0]=RB_NIL;
+    GF_UNTIL(s,&t,s->gc.phase==RB_GC_SWEEP);
+    GF_CHECK(!rb_fast_push_proc(s,f,&proc,0,1,1) && f->frame_count==3 && s->next_identity==serial+2);
+    gf_finish(s,&t); t.no_positive=0;
+    GF_CHECK(gf_live(s,(uintptr_t)arg) && gf_live(s,(uintptr_t)self) && gf_live(s,(uintptr_t)late));
+    gf_pop(s); gf_pop(s); gf_pop(s);
+    GF_CHECK(rb_scope_close(&scope)==RB_OK); gf_close(s,&t);
+}
 static void le_test(void) {
-    le_entries_and_depths(); le_depth0_opcodes(); le_source_contexts(); le_foreign_owner(); (void)le_denials();
+    le_entries_and_depths(); le_fast_proc(); le_depth0_opcodes(); le_source_contexts(); le_foreign_owner(); (void)le_denials();
 }

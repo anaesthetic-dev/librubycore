@@ -28,6 +28,7 @@ rb_header *rb_object_new(rb_state *s, uint8_t type, size_t bytes, unsigned klass
     if (!h) return NULL;
     memset(h, 0, bytes);
     h->bytes = (uint32_t)bytes; h->type = type;
+    if (type==RB_T_CLASS || type==RB_T_MODULE) ((rb_class *)h)->cache_id=++s->next_class_id;
     h->epoch = s->gc.epoch; h->color = RB_BLACK;
     if (klass < RB_CORE_COUNT && rb_is_heap(s->core[klass]))
         h->klass = (rb_class *)rb_header_of(s->core[klass]);

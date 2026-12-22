@@ -131,13 +131,19 @@ static unsigned bf_validate(rb_state *s, rb_code *code) {
         uint32_t a = rb_code_word(code,pc+1), b = rb_code_word(code,pc+2), d = rb_code_word(code,pc+3);
         if (op == OP_JUMP || op == OP_BRANCH_FALSE || op == OP_BRANCH_TRUE) {
             BF_CHECK(b > pc && b < code->word_count && !(b % 4) && d == 0);
-            BF_CHECK(op == OP_JUMP ? a == 0 : a >= code->local_count && a < code->register_count);
+            BF_CHECK(op == OP_JUMP ? a == 0 : a < code->register_count);
             ++branches;
         } else if (op == OP_ENTER || op == OP_END_ENSURE || op == OP_LEAVE) {
             BF_CHECK(a < code->handler_count);
             if (op == OP_LEAVE) BF_CHECK(b < code->register_count && d < code->register_count);
         } else {
-            BF_CHECK(a >= code->local_count && a < code->register_count);
+            BF_CHECK((a >= code->local_count || op == OP_SEND) && a < code->register_count);
+            if (op == OP_SEND && a < code->local_count) {
+                rb_site site;
+                BF_CHECK(d < code->metadata_bytes && d % sizeof(site) == 0);
+                memcpy(&site,code->metadata+d,sizeof(site));
+                BF_CHECK(!(site.flags & ~1u) && site.argc <= 1 && site.args >= code->local_count);
+            }
             if (op == OP_MOVE || op == OP_SEND || op == OP_ARRAY) BF_CHECK(b < code->register_count);
         }
     }
@@ -150,7 +156,8 @@ static unsigned bf_validate(rb_state *s, rb_code *code) {
             BF_CHECK(rb_type(code->constants[klass.body], RB_T_CODE));
             if (klass.flags & 1u) BF_CHECK(klass.superclass < code->register_count);
         } else {
-            BF_CHECK(site.args >= code->local_count && site.args < code->register_count);
+            BF_CHECK(site.args <= code->register_count);
+            if (site.args < code->local_count) BF_CHECK(site.argc == 1 && !(site.flags & ~1u));
             BF_CHECK(site.argc <= code->register_count - site.args);
             if (!(site.flags & RB_META_YIELD)) {
                 BF_CHECK(site.selector < code->constant_count);

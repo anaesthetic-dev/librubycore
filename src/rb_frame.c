@@ -297,93 +297,187 @@ static rb_status push_code(rb_state *s, rb_code *code, rb_env *outer, rb_binding
     return RB_OK;
 }
 
-#if RB_CALL_CACHE_SIZE
-int rb_fast_send_site(rb_state *s, rb_fiber *f, const rb_frame *caller, rb_site site,
-                      rb_value receiver, uint32_t args, rb_value selector, uint32_t destination) {
-    uint32_t pc=caller->pc-4, base=f->value_count, slot, positional;
-    const rb_call_cache *cache;
-    rb_code *code;
+/* Callers have validated the indexed argument window and the sealed
+ * signature. The two windows cannot overlap. No poll or allocation until
+ * the new frame, including the caller-specific fields, is published. */
+static rb_frame *simple_frame(rb_state *s, rb_fiber *f, rb_code *code,
+                              uint32_t args, uint32_t argc, uint32_t destination, unsigned identities) {
+    uint32_t base=f->value_count, i;
+    rb_frame *r;
+    if (s->gc.phase==RB_GC_SWEEP || s->next_identity>UINT64_MAX-identities ||
+        f->frame_count==f->frame_capacity || code->register_count>f->value_capacity-base) return NULL;
+    r=&f->frames[f->frame_count];
+    memset(r,0,sizeof(*r));
+    s->next_identity+=identities;
+    r->invocation=s->next_identity;
+    r->previous=f->frame_count-1;
+    r->code=code;
+    r->base=r->arg_base=base;
+    r->nslot=code->register_count;
+    r->argc=argc;
+    r->destination=destination;
+    r->unwind_base=f->cont_count;
+    r->handler=r->continuation=RB_NO_INDEX;
+    r->flags=RB_F_BYTECODE|RB_F_LAZY_ENV;
+    r->keywords=RB_UNDEF;
+    for (i=0;i<argc;++i) f->values[base+i]=f->values[args+i];
+    for (;i<r->nslot;++i) f->values[base+i]=RB_NIL;
+    /* Seed the compact, untraced part of the constant prologue while
+     * initializing the frame. Keep the logical loads for redo, ordinary
+     * entry, stress polling, WIDE and images. Never consume header code. */
+    if (!(s->flags&RB_STRESS) && (code->flags&C_WORD_MASK)) {
+        for (i=0;i<code->word_count/4 && i<32;++i) {
+            uint32_t h=code->words[i],a=(h>>8)&255u,k=h>>16;
+            rb_value v;
+            if ((h&255u)!=OP_CONST || k>=code->constant_count || a<code->local_count || a>=r->nslot) break;
+            v=code->constants[k];
+            if (rb_is_heap(v) || rb_is_symbol(v)) break;
+            f->values[base+a]=v;
+        }
+        r->pc=i*4;
+    }
+    return r;
+}
+
+static void publish_frame(rb_state *s, rb_fiber *f, rb_frame *r) {
+    uint32_t i;
+    f->value_count+=r->nslot;
+    ++f->frame_count;
+    RB_PROFILE(RB_PROF_FRAME,r->code->flags & (C_METHOD|C_PROC));
+    RB_PROFILE(RB_PROF_FAST_FRAME,(r->code->flags&C_PROC)!=0);
+    if (!rb_gc_marking(s)) return;
+    rb_gc_link(s,&f->h,&r->code->h);
+    rb_gc_link(s,&f->h,(rb_header *)r->env);
+    rb_gc_link(s,&f->h,(rb_header *)r->cref);
+    rb_gc_link(s,&f->h,(rb_header *)r->method);
+    rb_gc_link(s,&f->h,(rb_header *)r->lookup_origin);
+    rb_gc_store(s,&f->h,&r->self,r->self);
+    rb_gc_store(s,&f->h,&r->block,r->block);
+    /* A trailing &block slot holds the already shaded block or nil. */
+    for (i=0;i<r->argc;++i)
+        rb_register_store(s,f,r->base+i,f->values[r->base+i]);
+}
+
+static uint32_t simple_arity(const rb_code *code) {
+    return (code->flags&0xffffu)-((code->flags&C_ARGMAP)!=0);
+}
+
+static int simple_proc(rb_state *s, rb_fiber *f, rb_proc *proc, uint32_t args,
+                       uint32_t argc, uint32_t destination, unsigned identities) {
+    rb_code *code=proc->code;
+    rb_frame *r;
+    uint32_t positional;
+    if (!code || !(code->h.flags&RB_CODE_SIMPLE_PARAMETERS)) return 0;
+    positional=simple_arity(code);
+    if (proc->flags&RB_PROC_LAMBDA) {
+        if (argc!=positional) return 0;
+    } else {
+        if (argc==1 && positional>1) return 0;
+        if (argc>positional) argc=positional;
+    }
+    r=simple_frame(s,f,code,args,argc,destination,identities);
+    if (!r) return 0;
+    r->env=proc->env;
+    r->cref=proc->cref;
+    r->self=proc->self;
+    r->block=proc->block;
+    if (proc->flags&RB_PROC_LAMBDA) {
+        r->flags|=RB_F_LAMBDA;
+        r->return_home.fiber=f->identity;
+        r->return_home.invocation=r->invocation;
+        r->break_home=r->return_home;
+    } else {
+        r->return_home=proc->return_home;
+        r->break_home=proc->break_home;
+    }
+    publish_frame(s,f,r);
+    return 1;
+}
+
+int rb_fast_push_proc(rb_state *s, rb_fiber *f, rb_proc *proc, uint32_t args,
+                      uint32_t argc, uint32_t destination) {
+    return simple_proc(s,f,proc,args,argc,destination,1);
+}
+
+int rb_fast_push_method(rb_state *s, rb_method *method, rb_ancestor *origin,
+                        rb_value receiver, rb_value block, uint32_t flags,
+                        uint32_t args, uint32_t argc, uint32_t destination) {
+    rb_fiber *f=s->current;
     rb_frame *frame;
+    rb_code *code=method->code;
+    if (!code) {
+        /* Proc#call consumes both invocation serials even when the builtin
+         * frame is elided. Exhaustion must fail at the same logical entry. */
+        if (method->builtin_id!=B_CALL || (flags&2u) || !rb_type(receiver,RB_T_PROC)) return 0;
+        return simple_proc(s,f,(rb_proc *)rb_header_of(receiver),args,argc,destination,2);
+    }
+    if (!(code->h.flags&RB_CODE_SIMPLE_PARAMETERS) || argc!=simple_arity(code)) return 0;
+    frame=simple_frame(s,f,code,args,argc,destination,1);
+    if (!frame) return 0;
+    frame->cref=code->cref;
+    frame->method=method;
+    frame->lookup_origin=origin;
+    frame->call_flags=flags;
+    frame->self=receiver;
+    frame->block=block;
+    frame->return_home.fiber=f->identity;
+    frame->return_home.invocation=frame->invocation;
+    if (rb_type(block,RB_T_PROC)) {
+        rb_proc *proc=(rb_proc *)rb_header_of(block);
+        if ((proc->code->flags&C_BLOCK) && !proc->break_home.invocation) {
+            proc->break_home.fiber=f->identity;
+            proc->break_home.invocation=frame->invocation;
+        }
+    }
+    if (code->flags&C_ARGMAP) f->values[frame->base+argc]=block;
+    publish_frame(s,f,frame);
+    return 1;
+}
+
+#if RB_CALL_CACHE_SIZE
+#if RB_FAST_FIXNUM
+static int finish_leaf(rb_state *s, rb_fiber *f, unsigned id, rb_value receiver,
+                       uint32_t args, uint32_t argc, uint32_t destination) {
+    rb_value out; uint32_t effects;
+    int fast=rb_leaf_call(s,id,receiver,args,argc,&out,&effects);
+    if (fast<=0) return fast;
+    ++s->next_identity;
+    rb_request_clear(s);
+    rb_call_store(s,f,destination,out);
+    return effects & RB_E_ALLOCATE ? 3 : 2;
+}
+#endif
+int rb_fast_send_site(rb_state *s, rb_fiber *f, const rb_frame *caller, rb_site site, uint32_t offset,
+                      rb_value receiver, uint32_t args, uint32_t destination) {
+    const rb_call_cache *cache;
+    rb_class *klass;
     rb_value block=RB_NIL;
     if (s->next_identity==UINT64_MAX) return 0;
 #if RB_FAST_FIXNUM
-    if (site.flags==RB_CALL_HASH_STORE) {
-        rb_value out; int alloc=0, fast;
-        if (site.argc!=2) return 0;
-        fast=rb_fast_builtin_call(s,B_HASH_SET,receiver,args,2,&out,&alloc);
-        if (fast<=0) return fast;
-        ++s->next_identity;
-        rb_request_clear(s);
-        rb_register_store(s,f,destination,out);
-        return alloc ? 3 : 2;
-    }
+    if (site.flags==RB_CALL_HASH_STORE)
+        return finish_leaf(s,f,B_HASH_SET,receiver,args,site.argc,destination);
 #endif
-    if (s->gc.phase==RB_GC_SWEEP || (site.flags & ~3u)) return 0;
-    cache=rb_call_site_slot(s,caller->code,pc);
-    if (cache->epoch!=s->lookup_epoch || cache->code!=caller->code || cache->pc!=pc ||
-        cache->call_flags!=(site.flags|RB_CACHE_SITE) || cache->selector!=selector || cache->cref!=caller->cref ||
-        !cache->body || (cache->entry->visibility && !(cache->entry->visibility==1 && (site.flags&1u))) ||
-        cache->klass!=rb_lookup_class(s,receiver)) return 0;
-    code=cache->body->code;
-    if (!code) {
+    if (s->gc.phase==RB_GC_SWEEP || (site.flags & ~(3u|RB_CALL_LITERAL))) return 0;
+    klass=rb_lookup_class(s,receiver);
+    cache=rb_call_site_slot(s,caller,offset,klass,site.flags,caller->code->constants[site.selector]);
+    if (!cache || !cache->body || (cache->entry->visibility &&
+        !(cache->entry->visibility==1 && (site.flags&1u)))) return 0;
+    if (!cache->body->code && cache->body->builtin_id!=B_CALL) {
 #if RB_FAST_FIXNUM
-        rb_value out; int alloc=0, fast;
-        if ((site.flags & ~1u) || site.argc>2) return 0;
-        fast=rb_fast_builtin_call(s,cache->body->builtin_id,receiver,args,site.argc,&out,&alloc);
-        if (fast<=0) return fast;
-        ++s->next_identity;
-        rb_request_clear(s);
-        RB_CACHE_EVENT(s,RB_CACHE_HIT);
-        rb_register_store(s,f,destination,out);
-        return alloc ? 3 : 2;
+        int fast;
+        if (site.flags & ~1u) return 0;
+        fast=finish_leaf(s,f,cache->body->builtin_id,receiver,args,site.argc,destination);
+        if (fast>0) RB_CACHE_EVENT(s,RB_CACHE_HIT);
+        return fast;
 #else
         return 0;
 #endif
     }
-    if (s->gc.phase!=RB_GC_IDLE || !(code->h.flags&RB_CODE_SIMPLE_PARAMETERS) ||
-        f->frame_count==f->frame_capacity || code->register_count>f->value_capacity-base) return 0;
-    positional=(code->flags&0xffffu)-((code->flags&C_ARGMAP)!=0);
-    if (site.argc!=positional+((site.flags&2u)!=0)) return 0;
-    if (site.flags&2u) {
-        block=f->values[caller->base+site.args+positional];
-        if (rb_type(block,RB_T_PROC)) {
-            rb_proc *proc=(rb_proc *)rb_header_of(block);
-            if ((proc->code->flags&C_BLOCK) && !proc->break_home.invocation) return 0;
-        }
-    }
-    /* The caller window precedes the reserved callee window. GC is idle
-     * here and the next fetch polls after the new frame is published. */
-    frame=&f->frames[f->frame_count];
-    memset(frame,0,sizeof(*frame));
-    frame->code=code;
-    frame->cref=code->cref;
-    frame->method=cache->body;
-    frame->lookup_origin=cache->origin;
-    frame->invocation=++s->next_identity;
-    frame->previous=f->frame_count-1;
-    frame->base=frame->arg_base=base;
-    frame->nslot=code->register_count;
-    frame->argc=positional;
-    frame->destination=destination;
-    frame->unwind_base=f->cont_count;
-    frame->handler=frame->continuation=RB_NO_INDEX;
-    frame->flags=RB_F_BYTECODE|RB_F_LAZY_ENV;
-    frame->call_flags=site.flags;
-    frame->self=receiver;
-    frame->block=block;
-    frame->keywords=RB_UNDEF;
-    frame->return_home.fiber=f->identity;
-    frame->return_home.invocation=frame->invocation;
-    for (slot=0;slot<positional;++slot)
-        f->values[base+slot]=f->values[caller->base+site.args+slot];
-    if (code->flags&C_ARGMAP) f->values[base+slot++]=block;
-    for (;slot<code->register_count;++slot) f->values[base+slot]=RB_NIL;
-    f->value_count+=code->register_count;
-    ++f->frame_count;
+    if (site.flags&2u) block=f->values[args+site.argc-1];
+    if (!rb_fast_push_method(s,cache->body,cache->origin,receiver,block,site.flags,
+                             args,site.argc-((site.flags&2u)!=0),destination)) return 0;
     rb_request_clear(s);
     RB_CACHE_EVENT(s,RB_CACHE_HIT);
-    RB_PROFILE(RB_PROF_FRAME,C_METHOD);
-    RB_PROFILE(RB_PROF_FAST_FRAME,0);
     return 1;
 }
 #endif

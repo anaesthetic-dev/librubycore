@@ -239,12 +239,22 @@ void rb_test_argument_summary(void) {
           AR(m->length==26 && !memcmp(m->bytes,"invalid parameter metadata",26)); }
         map[1]=saved; code.flags=C_ARGMAP|3u; code.argmap_offset=0; ar_idle(s); ar_collect(s,&t);
     }
+    /* Duplicate rejection on both bitmap words and the sparse fallback. */
+    code.local_count=129;
+    for (i=0;i<4;++i) {
+        static const uint32_t slots[]={63,64,127,128};
+        map[0].local=map[1].local=slots[i];
+        AR(rb_parameters_read(s,&code,&p)==RB_EXCEPTION);
+        ar_idle(s); ar_collect(s,&t);
+    }
+    map[0].local=63; map[1].local=127; map[2].local=128;
+    AR(rb_parameters_read(s,&code,&p)==RB_OK);
     ar_true(&scope,"def plain(a,b); [a,b]; end; plain(40,2)==[40,2] && begin; plain([40,2]); false; rescue ArgumentError; true; end",NULL);
     ar_true(&scope,"p=proc {|a,b| [a,b]}; p.call([40,2])==[40,2] && p.call(40)==[40,nil] && p.call(40,2,9)==[40,2]",NULL);
     ar_true(&scope,"def emit(); yield([40,2]); end; emit {|a,b| a+b}==42 && begin; emit(&->(a,b) {a+b}); false; rescue ArgumentError; true; end",NULL);
     ar_true(&scope,"n=0; def mapped(a,b=raise('default'),z); end; begin; mapped(1); rescue ArgumentError; n=1; end; n==1",NULL);
     ar_true(&scope,"n=0; l=->(a=(n=n+1),z) {42}; begin; l.call; rescue ArgumentError; end; n==0 && l.call(0)==42 && n==1",NULL);
-    ar_close(&t,&scope); puts("Argument summary: 4 valid/8 invalid metadata cases and 5 binding cases: passed");
+    ar_close(&t,&scope); puts("Argument summary: 5 valid/12 invalid metadata cases and 5 binding cases: passed");
 }
 #include "trailing_comma_cases.inc"
 #include "underscore_cases.inc"

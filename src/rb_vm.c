@@ -379,7 +379,7 @@ static int immediate_call(rb_state *s, rb_method *m, const rb_request *q) {
     result=fixnum_result(id,q->receiver,f->values[q->args_base]);
     if (result==RB_UNDEF) goto fallback;
     ++s->next_identity; /* Even an unmaterialized invocation consumes its serial. */
-    f->values[q->destination]=result; rb_request_clear(s); /* Fixnum or boolean. */
+    rb_call_store(s,f,q->destination,result); rb_request_clear(s); /* Fixnum or boolean. */
     RB_CACHE_EVENT(s,RB_FAST_HIT); return 1;
 fallback:
     RB_CACHE_EVENT(s,RB_FAST_MISS); return 0;
@@ -389,17 +389,18 @@ fallback:
 #if RB_FAST_FIXNUM && RB_CALL_CACHE_SIZE
 #define DECLINE(why) (RB_SEND_GUARD(s,r,selector,why),RB_UNDEF)
 static rb_value guarded_send(rb_state *s, const rb_frame *r, rb_value selector,
-                             uint32_t flags, rb_value left, rb_value right,
+                             uint32_t flags, uint32_t offset, rb_value left, rb_value right,
                              const rb_call_cache **resolved) {
     const rb_call_cache *cache;
-    uint32_t pc=r->pc-4;
     rb_value result;
     if (!rb_is_fixnum(left) || !rb_is_fixnum(right)) return DECLINE(SG_OPERANDS);
     if (s->gc.phase==RB_GC_SWEEP) return DECLINE(SG_SWEEP);
     if (s->next_identity==UINT64_MAX) return DECLINE(SG_SERIAL);
-    cache=rb_call_site_slot(s,r->code,pc);
+    /* Keep only the primary way in the arithmetic loop. Paired lookup
+     * remains available on the ordinary send path below. */
+    cache=&s->call_cache[rb_site_index(r->code,offset)];
     if (cache->epoch!=s->lookup_epoch) return DECLINE(cache->epoch ? SG_STALE : SG_KEY);
-    if (cache->call_flags!=(flags|RB_CACHE_SITE) || cache->code!=r->code || cache->pc!=pc ||
+    if (cache->call_flags!=(flags|RB_CACHE_SITE) || cache->code!=r->code || cache->pc!=r->pc-4 ||
         cache->selector!=selector || cache->cref!=r->cref || cache->klass!=(rb_class *)rb_header_of(s->core[RB_CORE_INTEGER]))
         return DECLINE(SG_KEY);
     if (!cache->body || cache->entry->visibility || cache->body->code || !fixnum_primitive(cache->body->builtin_id))
@@ -499,17 +500,25 @@ static rb_status prepare_call(rb_state *s, int site, const rb_call_cache *resolv
         if (!m && selector_is(s,q.selector,"method_missing")) return rb_fail(s,RB_CORE_NO_METHOD_ERROR,"undefined method_missing");
         m=(rb_method *)rb_header_of(s->core[RB_CORE_MISSING_DRIVER]); origin=NULL; missing=1;
     }
+    /* A cold or displaced SEND still has a resolved, visibility-checked
+     * target. Never bypass B_CALL for API entry or block forwarding. */
+    if (site && (m->code || m->builtin_id==B_CALL) && q.keywords==RB_UNDEF &&
+        !(q.call_flags&~(3u|RB_CALL_LITERAL)) &&
+        rb_fast_push_method(s,m,origin,q.receiver,q.block,q.call_flags,q.args_base,q.argc,q.destination)) {
+        rb_request_clear(s);
+        return RB_OK;
+    }
 #if RB_FAST_FIXNUM
     if (!resolved && immediate_call(s,m,&q)) return RB_OK;
     if (!m->code && f->frame_count && q.destination<f->value_count && q.block==RB_NIL &&
         !rb_keyword_count(q.keywords) && s->next_identity<UINT64_MAX &&
         (!q.argc || (q.args_base<f->value_count && q.argc<=f->value_count-q.args_base))) {
-        rb_value result; int alloc=0;
-        int fast=rb_fast_builtin_call(s,m->builtin_id,q.receiver,q.args_base,q.argc,&result,&alloc);
+        rb_value result; uint32_t effects;
+        int fast=rb_leaf_call(s,m->builtin_id,q.receiver,q.args_base,q.argc,&result,&effects);
         if (fast<0) return RB_OOM;
         if (fast>0) {
             ++s->next_identity;
-            rb_root_store(s,&f->values[q.destination],result);
+            rb_call_store(s,f,q.destination,result);
             rb_request_clear(s);
             return RB_OK;
         }
@@ -996,7 +1005,7 @@ static inline int slice_accepts(const rb_fiber *f,const rb_frame *r,const uint32
         v=f->values[r->base+b]; break;
     case OP_JUMP: case OP_BRANCH_FALSE: case OP_BRANCH_TRUE:
         /* Compact branch fields were expanded from instruction ordinals. */
-        return b>r->pc && b<r->code->word_count && (w[0]==OP_JUMP || a<r->nslot);
+        return b>r->pc && b<r->code->word_count && (w[0]==OP_JUMP || (a>=r->code->local_count && a<r->nslot));
     default: return 0;
     }
     return rb_is_fixnum(v) || v==RB_NIL || v==RB_FALSE || v==RB_TRUE;
@@ -1058,7 +1067,9 @@ dispatch:
         if (c || b % 4 || b >= code->word_count || (op != OP_JUMP && a >= r->nslot)) {
             return vm_error(s,RB_CORE_RUNTIME_ERROR, "invalid branch target or condition");
         }
-        if (op == OP_JUMP || (op == OP_BRANCH_TRUE) == rb_truthy(f->values[base+a])) {
+        if (op!=OP_JUMP)
+            value=a<code->local_count && !direct_local(r) ? rb_local_get(s,f->frame_count-1,a) : f->values[base+a];
+        if (op == OP_JUMP || (op == OP_BRANCH_TRUE) == rb_truthy(value)) {
             if (b < r->pc) countdown = 1; /* r->pc already advanced past this branch. */
             r->pc = b;
         }
@@ -1226,7 +1237,7 @@ dispatch:
         break;
     }
     case OP_SEND: {
-        rb_site site; uint32_t args,count,extra; rb_value block,keywords;
+        rb_site site; uint32_t args,count,extra; rb_value block,keywords,receiver;
         const rb_call_cache *resolved=NULL;
         if (a>=r->nslot || b>=r->nslot || c>code->metadata_bytes || sizeof(site)>code->metadata_bytes-c) {
             RB_SEND_GUARD(s,r,RB_UNDEF,SG_INVALID);
@@ -1239,11 +1250,24 @@ dispatch:
             return vm_error(s,RB_CORE_RUNTIME_ERROR,"invalid call argument window");
         }
         args=base+site.args; count=site.argc-extra;
+        receiver=f->values[base+b];
+        if (!direct_local(r)) {
+            if (b<code->local_count) receiver=rb_local_get(s,f->frame_count-1,b);
+            if (site.argc && site.args<code->local_count) {
+                /* The fresh result slot is free until the callee consumes
+                 * this single argument, even if a conversion suspends. */
+                if (site.argc!=1 || (site.flags&~1u) || a<code->local_count)
+                    return vm_error(s,RB_CORE_RUNTIME_ERROR,"invalid local argument");
+                args=base+a;
+                rb_register_store(s,f,args,rb_local_get(s,f->frame_count-1,site.args));
+            }
+        }
 #if RB_FAST_FIXNUM && RB_CALL_CACHE_SIZE
         if (!single && site.argc==1 && !(site.flags & ~1u)) {
-            value=guarded_send(s,r,code->constants[site.selector],site.flags,f->values[base+b],f->values[args],&resolved);
+            value=guarded_send(s,r,code->constants[site.selector],site.flags,c,receiver,f->values[args],&resolved);
             if (value!=RB_UNDEF) {
-                f->values[base+a]=value;
+                if (a<code->local_count && !direct_local(r)) rb_local_set(s,f->frame_count-1,a,value);
+                else f->values[base+a]=value;
 #ifdef RB_PROFILE_VM
                 if (form==RB_FETCH_COMPACT && countdown>1) {
                     unsigned successor=send_successor(r,a,value);
@@ -1258,7 +1282,7 @@ dispatch:
 #endif
 #if RB_CALL_CACHE_SIZE
         if (!single && !resolved) {
-            int fast=rb_fast_send_site(s,f,r,site,f->values[base+b],args,code->constants[site.selector],base+a);
+            int fast=rb_fast_send_site(s,f,r,site,c,receiver,args,base+a);
             if (fast) {
                 if (fast==1) { RB_SEND_SETUP(s,f->frame_count-1,RB_OK); goto reload_frame; }
                 RB_SEND_SETUP(s,f->frame_count,fast>0 ? RB_OK : RB_OOM);
@@ -1274,7 +1298,7 @@ dispatch:
             status=rb_argument_window(s,f->frame_count-1,f->values[args],&args,&count);
             if (status!=RB_OK) { RB_SEND_SETUP(s,f->frame_count,status); return failed(s,status); }
         }
-        rb_root_store(s, &f->request.receiver, f->values[base+b]);
+        rb_root_store(s, &f->request.receiver, receiver);
         rb_root_store(s, &f->request.selector, code->constants[site.selector]);
         rb_root_store(s, &f->request.block, block);
         rb_root_store(s, &f->request.keywords, keywords);
@@ -1306,6 +1330,10 @@ dispatch:
             return vm_error(s,RB_CORE_LOCAL_JUMP_ERROR, "no block given");
         }
         args=base+site.args; count=site.argc-extra;
+        if (!single && site.flags==RB_META_YIELD &&
+            rb_fast_push_proc(s,f,(rb_proc *)rb_header_of(block),args,count,base+a)) {
+            goto reload_frame;
+        }
         keywords=extra ? f->values[args+count] : RB_UNDEF;
         if (site.flags & RB_ARGS_PACKED) {
             status=rb_argument_window(s,f->frame_count-1,f->values[args],&args,&count);
@@ -1386,8 +1414,9 @@ dispatch:
             return returned(s, value);
         /* A lazy frame has no open cells of its own. Publish into the caller
          * before shrinking the roots and polling at its next instruction. */
-        rb_root_store(s, &f->values[r->destination], value);
-        f->value_count=base; f->cont_count=r->unwind_base; --f->frame_count;
+        --f->frame_count;
+        rb_call_store(s,f,r->destination,value);
+        f->value_count=base; f->cont_count=r->unwind_base;
         goto reload_frame;
     case OP_RETURN: {
         unsigned kind=RB_X_RETURN;
@@ -1714,7 +1743,7 @@ rb_status rb_run(rb_state *s, uint32_t boundary, rb_value *out) {
             }
             f->value_count = r.base; f->cont_count = r.unwind_base; --f->frame_count;
             if (targeted && r.invocation == t.target.invocation) {
-                if (r.destination != RB_NO_INDEX) rb_root_store(s, &f->values[r.destination], t.value);
+                if (r.destination != RB_NO_INDEX) rb_call_store(s,f,r.destination,t.value);
                 if (f->frame_count == limit) {
                     /* Keep the value in the transfer root until the child
                      * completion helper has published it in the resumer. */

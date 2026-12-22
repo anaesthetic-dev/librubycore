@@ -70,13 +70,16 @@ rb_status rb_code_seal(rb_state *s, rb_code *c, enum rb_code_origin origin) {
         if (origin!=RB_SEAL_SOURCE || (c->flags&C_RAW_ARGS)) goto invalid;
         c->h.flags &= (uint8_t)(UINT8_MAX ^ RB_CODE_SIMPLE_PARAMETERS);
         status=rb_parameters_read(s,c,&params); if (status!=RB_OK) return status;
-        if ((c->flags & (C_METHOD|C_PROC|C_CLASS|C_DECOMPOSE))==C_METHOD && !c->unwind_reserve) {
-            /* A mapped signature needs contiguous positional slots
-             * followed by a single block parameter. */
-            if (!(c->flags&C_ARGMAP)) simple_parameters=1;
-            else if (params.pre+1==(c->flags&0xffffu) && params.block==params.pre) {
-                for (i=0;i<params.pre;++i) if (rb_parameter_at(c,i).local!=i) break;
-                simple_parameters=i==params.pre;
+        /* Only a positional prefix and an optional final &block can bind
+         * without running argument conversion or reserving unwind state. */
+        if (!c->unwind_reserve && !(c->flags&(C_DECOMPOSE|C_FOR)) && w[0]!=OP_AUTOSPLIT) {
+            unsigned kind=c->flags & (C_METHOD|C_PROC|C_CLASS);
+            if (kind==C_METHOD || kind==C_PROC) {
+                if (!(c->flags&C_ARGMAP)) simple_parameters=1;
+                else if (params.pre+1==(c->flags&0xffffu) && params.block==params.pre) {
+                    for (i=0;i<params.pre;++i) if (rb_parameter_at(c,i).local!=i) break;
+                    simple_parameters=i==params.pre;
+                }
             }
         }
         for (i=0;i<c->handler_count;++i) if (!region_valid(c,i)) goto invalid;
@@ -92,6 +95,19 @@ rb_status rb_code_seal(rb_state *s, rb_code *c, enum rb_code_origin origin) {
             uint32_t op=w[pc],a=w[pc+1],b=w[pc+2],d=w[pc+3];
             if (op>=OP_COUNT || op==OP_ENUM_DRIVE || op==OP_ENUM_YIELD || op==OP_UNIT) goto invalid;
             switch (op) {
+            case OP_SEND: {
+                rb_site site;
+                if (a>=c->register_count || b>=c->register_count || d%sizeof(site) ||
+                    d>=c->metadata_bytes) goto invalid;
+                memcpy(&site,c->metadata+d,sizeof(site));
+                if (site.selector>=c->constant_count || site.args>c->register_count ||
+                    site.argc>c->register_count-site.args) goto invalid;
+                /* A local argument borrows the fresh result slot if its
+                 * frame has cells. Other packets own a temporary window. */
+                if (site.argc && site.args<c->local_count &&
+                    (site.argc!=1 || (site.flags&~1u) || a<c->local_count)) goto invalid;
+                break;
+            }
             case OP_PATTERN: case OP_KEY_DEFAULT: case OP_DEFAULT:
                 if (b<=pc || (op==OP_PATTERN ? a!=0 : a>=c->local_count) ||
                     (op==OP_DEFAULT ? d>=params.optional : d!=0) || !entry(c,b)) goto invalid;
@@ -133,6 +149,10 @@ rb_status rb_code_seal(rb_state *s, rb_code *c, enum rb_code_origin origin) {
     status=rb_code_pack(s,c);
     if (status==RB_OK) {
         c->linemap_offset=line;
+        /* Adjacent metadata records get adjacent primary slots across code
+         * objects. Unsigned wrap can only create a placement conflict. */
+        c->site_base=s->next_site;
+        s->next_site+=c->metadata_bytes/sizeof(rb_site);
         if (simple_parameters) c->h.flags |= RB_CODE_SIMPLE_PARAMETERS;
     }
     return status;

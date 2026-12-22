@@ -72,6 +72,12 @@ static int number_magnitude(rb_value value, core_magnitude *m) {
     }
     return 1;
 }
+static rb_value float_compare(unsigned id, double x, double y) {
+    if (id==B_CMP) return x==y ? rb_fixnum(0) : x<y ? rb_fixnum(-1) : x>y ? rb_fixnum(1) : RB_NIL;
+    return boolean(id==B_INTEGER_EQUAL ? x==y : id==B_LESS ? x<y :
+                   id==B_LESS_EQUAL ? x<=y : id==B_GREATER ? x>y : x>=y);
+}
+
 static rb_step number_compare(rb_state *s, rb_index frame, unsigned id) {
     static const char *const operators[] = {"==", "<", "<=", ">", ">="};
     rb_fiber *f = s->current; rb_frame *r = &f->frames[frame];
@@ -91,10 +97,8 @@ static rb_step number_compare(rb_state *s, rb_index frame, unsigned id) {
     }
     if (rb_float_bits(r->self,&abits)) {
         if (rb_float_bits(other,&bbits)) {
-              double x,y; memcpy(&x,&abits,8); memcpy(&y,&bbits,8);
-              if (id==B_CMP) return rb_builtin_return(s,x==y ? rb_fixnum(0) : x<y ? rb_fixnum(-1) : x>y ? rb_fixnum(1) : RB_NIL);
-            return rb_builtin_return(s,boolean(id==B_INTEGER_EQUAL ? x==y : id==B_LESS ? x<y :
-                id==B_LESS_EQUAL ? x<=y : id==B_GREATER ? x>y : x>=y));
+            double x,y; memcpy(&x,&abits,8); memcpy(&y,&bbits,8);
+            return rb_builtin_return(s,float_compare(id,x,y));
         }
         if (integer_magnitude(other,&a)) { other=r->self; reverse=1; }
     } else if (!integer_magnitude(r->self,&a))
@@ -134,13 +138,34 @@ static rb_step numeric_pair(rb_state *s, uint32_t slot) {
     rb_gc_store(s,&pair->h,&pair->items[1],f->values[slot+3]); pair->length=2;
     return rb_builtin_return(s,rb_heap_value(pair));
 }
+static unsigned arithmetic_op(unsigned id) {
+    return id==B_ADD ? N_ADD : id==B_SUB ? N_SUB : id>=B_INTEGER_MUL ? id-B_INTEGER_MUL+N_MUL : id-B_FLOAT_ADD;
+}
+static uint64_t float_arithmetic(unsigned op,double x,double y) {
+    double z=op==N_ADD ? x+y : op==N_SUB ? x-y : op==N_MUL ? x*y : x/y;
+    uint64_t bits; memcpy(&bits,&z,8); return bits;
+}
+static rb_value float_unary(rb_state *s,unsigned id,uint64_t bits) {
+    uint64_t magnitude=bits & ~RB_SIGN;
+    const uint64_t infinity=UINT64_C(0x7ff0000000000000);
+    double x; memcpy(&x,&bits,8);
+    if (id==B_TO_INTEGER) return rb_float_integer(s,bits);
+    if (id==B_FLOAT_ZERO) return boolean(!magnitude);
+    if (id==B_FLOAT_NAN) return boolean(magnitude>infinity);
+    if (id==B_FLOAT_FINITE) return boolean(magnitude<infinity);
+    if (id==B_FLOAT_INFINITE) return magnitude==infinity ? rb_fixnum(bits & RB_SIGN ? -1 : 1) : RB_NIL;
+    if (id==B_FLOAT_POSITIVE) return boolean(x>0);
+    if (id==B_FLOAT_NEGATIVE) return boolean(x<0);
+    assert(id==B_FLOAT_NEG || id==B_FLOAT_ABS);
+    return rb_float_new(s,id==B_FLOAT_NEG ? bits^RB_SIGN : magnitude);
+}
 static rb_step numeric_operation(rb_state *s, rb_index frame, unsigned id) {
     static const char *const operators[]={"+","-","*","/","div","%","modulo","divmod","remainder"};
     rb_fiber *f=s->current; rb_frame *r=&f->frames[frame]; rb_cont *c=&f->continuations[r->continuation];
     uint32_t slot=r->base+r->argc; rb_value other=f->values[r->base], value; uint64_t bits;
     double x,y,z; int arithmetic=id==B_ADD || id==B_SUB || (id>=B_FLOAT_ADD && id<=B_FLOAT_DIV) ||
         (id>=B_INTEGER_MUL && id<=B_REMAINDER);
-    unsigned op=id==B_ADD ? N_ADD : id==B_SUB ? N_SUB : id>=B_INTEGER_MUL ? id-B_INTEGER_MUL+N_MUL : id-B_FLOAT_ADD;
+    unsigned op=arithmetic_op(id);
     if (r->argc!=(arithmetic || id==B_COERCE ? 1u : 0u))
         return rb_builtin_error(s,RB_CORE_ARGUMENT_ERROR,"wrong number of arguments");
     if (arithmetic) {
@@ -165,7 +190,7 @@ static rb_step numeric_operation(rb_state *s, rb_index frame, unsigned id) {
         }
         if (!rb_number_double(other,&y)) return core_send(s,frame,other,"coerce",r->self,1,1,RB_CORE_TYPE_ERROR);
         if (!rb_number_double(r->self,&x)) return rb_builtin_error(s,RB_CORE_TYPE_ERROR,"numeric receiver required");
-        if (op<=N_QUO) { z=op==N_ADD ? x+y : op==N_SUB ? x-y : op==N_MUL ? x*y : x/y; memcpy(&bits,&z,8); }
+        if (op<=N_QUO) bits=float_arithmetic(op,x,y);
         else {
             uint64_t xb,yb; double quotient;
             if (y==0) return rb_builtin_error(s,RB_CORE_ZERO_DIVISION_ERROR,"divided by 0");
@@ -227,23 +252,9 @@ static rb_step numeric_operation(rb_state *s, rb_index frame, unsigned id) {
         if (!rb_number_double(r->self,&x)) return rb_builtin_error(s,RB_CORE_TYPE_ERROR,"numeric receiver required");
         memcpy(&bits,&x,8);
     } else {
-        uint64_t magnitude; int nan,infinite;
         if (!rb_float_bits(r->self,&bits)) return rb_builtin_error(s,RB_CORE_TYPE_ERROR,"Float required");
-        magnitude=bits & ~RB_SIGN; nan=magnitude>UINT64_C(0x7ff0000000000000);
-        infinite=magnitude==UINT64_C(0x7ff0000000000000); memcpy(&x,&bits,8);
-        if (id==B_TO_INTEGER) {
-            value=rb_float_integer(s,bits);
-            return value==RB_UNDEF ? rb_builtin_fail(s,RB_EXCEPTION) : rb_builtin_return(s,value);
-        }
-        if (id==B_FLOAT_ZERO) return rb_builtin_return(s,boolean(!magnitude));
-        if (id==B_FLOAT_NAN) return rb_builtin_return(s,boolean(nan));
-        if (id==B_FLOAT_FINITE) return rb_builtin_return(s,boolean(!nan && !infinite));
-        if (id==B_FLOAT_INFINITE) return rb_builtin_return(s,infinite ? rb_fixnum(bits & RB_SIGN ? -1 : 1) : RB_NIL);
-        if (id==B_FLOAT_POSITIVE) return rb_builtin_return(s,boolean(x>0));
-        if (id==B_FLOAT_NEGATIVE) return rb_builtin_return(s,boolean(x<0));
-        if (id==B_FLOAT_NEG) bits^=RB_SIGN;
-        else if (id==B_FLOAT_ABS) bits=magnitude;
-        else return rb_builtin_error(s,RB_CORE_RUNTIME_ERROR,"unknown numeric builtin");
+        value=float_unary(s,id,bits);
+        return value==RB_UNDEF ? rb_builtin_fail(s,RB_EXCEPTION) : rb_builtin_return(s,value);
     }
     value=rb_float_new(s,bits);
     return value==RB_UNDEF ? rb_builtin_fail(s,RB_OOM) : rb_builtin_return(s,value);
@@ -549,104 +560,22 @@ static rb_value basic_text(rb_state *s,rb_value v) {
     } else return rb_object_text(s,v);
     return n<0 ? RB_UNDEF : rb_string_new(s,buf,(size_t)n);
 }
-#if RB_FAST_FIXNUM
-int rb_fast_builtin_call(rb_state *s, unsigned id, rb_value receiver, uint32_t args,
-                         uint32_t argc, rb_value *out, int *allocated) {
-    rb_fiber *f=s->current;
-    switch (id) {
-    case B_HASH_GET:
-        if (argc!=1 || !rb_hash_fast_get(s,receiver,f->values[args],out)) return 0;
-        return 1;
-    case B_HASH_SET: {
-        rb_status status;
-        if (argc!=2) return 0;
-        status=rb_hash_fast_set(s,receiver,f->values[args],f->values[args+1],allocated);
-        if (status==RB_BUSY) return 0;
-        if (status!=RB_OK) return -1;
-        *out=f->values[args+1];
-        return 1;
-    }
-    case B_ARRAY_AT: {
-        rb_array *a; rb_value index; int64_t n;
-        if (argc!=1 || !rb_type(receiver,RB_T_ARRAY)) return 0;
-        index=f->values[args];
-        if (!rb_is_fixnum(index)) return 0;
-        n=rb_fixnum_get(index);
-        if (n<LONG_MIN/2 || n>LONG_MAX/2) return 0;
-        a=(rb_array *)rb_header_of(receiver);
-        if (n<0) n+=a->length;
-        *out=(uint64_t)n<a->length ? a->items[n] : RB_NIL;
-        return 1;
-    }
-    case B_ARRAY_APPEND:
-    case B_ARRAY_PUSH: {
-        rb_array *a; uint32_t cap; rb_status status;
-        if (argc!=1 || !rb_type(receiver,RB_T_ARRAY)) return 0;
-        a=(rb_array *)rb_header_of(receiver);
-        if ((a->h.flags & RB_OBJ_FROZEN) || a->length==UINT32_MAX) return 0;
-        cap=a->capacity;
-        status=rb_array_append(s,a,f->values[args]);
-        if (status==RB_LIMIT) return 0;
-        if (status!=RB_OK) return -1;
-        if (a->capacity!=cap) *allocated=1;
-        *out=receiver;
-        return 1;
-    }
-    case B_ARRAY_SIZE:
-        if (argc || !rb_type(receiver,RB_T_ARRAY)) return 0;
-        *out=rb_fixnum(((rb_array *)rb_header_of(receiver))->length);
-        return 1;
-    case B_BYTESIZE:
-        if (argc || !rb_type(receiver,RB_T_STRING)) return 0;
-        *out=rb_fixnum(((rb_string *)rb_header_of(receiver))->length);
-        return 1;
-    case B_STRING_ADD: {
-        rb_string *left, *right, *result; uint32_t total;
-        if (argc!=1 || !rb_type(receiver,RB_T_STRING) || !rb_type(f->values[args],RB_T_STRING)) return 0;
-        left=(rb_string *)rb_header_of(receiver);
-        right=(rb_string *)rb_header_of(f->values[args]);
-        if (left->encoding!=right->encoding || left->length>256 || right->length>256) return 0;
-        result=(rb_string *)rb_object_new(s,RB_T_STRING,sizeof(*result),RB_CORE_STRING);
-        if (!result) return -1;
-        *allocated=1;
-        result->encoding=left->encoding;
-        total=left->length+right->length;
-        if (total) {
-            result->bytes=rb_mem(s,NULL,0,total);
-            if (!result->bytes) return -1;
-            if (left->length) memcpy(result->bytes,left->bytes,left->length);
-            if (right->length) memcpy(result->bytes+left->length,right->bytes,right->length);
-            result->length=result->capacity=total;
-        }
-        *out=rb_heap_value(result);
-        return 1;
-    }
-    case B_IDENTITY:
-        if (argc!=1) return 0;
-        *out=receiver==f->values[args] ? RB_TRUE : RB_FALSE;
-        return 1;
-    case B_INTEGER_EQUAL:
-        if (argc!=1 || !rb_is_fixnum(receiver) || f->values[args]!=RB_NIL) return 0;
-        *out=RB_FALSE;
-        return 1;
-    case B_NOT_EQUAL: {
-        rb_value other;
-        if (argc!=1) return 0;
-        other=f->values[args];
-        if (receiver==RB_NIL && (rb_fast_flags(s) & RB_FAST_NIL_EQ)) {
-            *out=other!=RB_NIL ? RB_TRUE : RB_FALSE;
-            return 1;
-        }
-        if (rb_is_fixnum(receiver) && (rb_is_fixnum(other) || other==RB_NIL) &&
-            (rb_fast_flags(s) & RB_FAST_INT_EQ)) {
-            *out=receiver!=other ? RB_TRUE : RB_FALSE;
-            return 1;
-        }
-        return 0;
-    }
-    default: return 0;
-    }
+static rb_value frozen(rb_value self) {
+    return boolean(!rb_is_heap(self) || rb_type(self,RB_T_BIGINT) || rb_type(self,RB_T_FLOAT) ||
+                   (rb_header_of(self)->flags & RB_OBJ_FROZEN));
 }
+static rb_value range_part(const rb_range *range, unsigned id) {
+    return id==B_RANGE_BEGIN ? range->first : id==B_RANGE_END ? range->last : boolean((int)range->exclusive);
+}
+static rb_value array_pop(rb_array *a) {
+    rb_value value;
+    if (!a->length) return RB_NIL;
+    value=a->items[--a->length]; ++a->mutation;
+    a->items[a->length]=RB_NIL;
+    return value;
+}
+#if RB_FAST_FIXNUM
+#include "rb_leaf.inc"
 #endif
 
 rb_step rb_core_step(rb_state *s, rb_index frame, unsigned id) {
@@ -696,7 +625,7 @@ rb_step rb_core_step(rb_state *s, rb_index frame, unsigned id) {
             return rb_builtin_return(s,self);
         }
         if (argc) goto arity;
-        return rb_builtin_return(s,id==B_RANGE_BEGIN ? range->first : id==B_RANGE_END ? range->last : boolean((int)range->exclusive));
+        return rb_builtin_return(s,range_part(range,id));
     }
     if (id>=B_ENUM_FIRST && id<B_ENUM_LAST) return rb_enumerator_step(s,frame,id);
     if (id==B_ADD || id==B_SUB || (id>=B_NUMBER_FIRST && id<B_NUMBER_LAST)) return numeric_operation(s,frame,id);
@@ -722,8 +651,7 @@ rb_step rb_core_step(rb_state *s, rb_index frame, unsigned id) {
         return a ? rb_builtin_return(s,rb_heap_value(a)) : rb_builtin_fail(s,RB_OOM);
     }
     if (id == B_IDENTITY) return rb_builtin_return(s, boolean(self == other));
-    if (id == B_FROZEN) return rb_builtin_return(s, boolean(!rb_is_heap(self) ||
-        rb_type(self, RB_T_BIGINT) || rb_type(self, RB_T_FLOAT) || (rb_header_of(self)->flags & RB_OBJ_FROZEN)));
+    if (id == B_FROZEN) return rb_builtin_return(s,frozen(self));
     if (id == B_NOT_EQUAL) {
         if (c->stage) return rb_builtin_return(s, boolean(!rb_truthy(f->values[base+argc])));
         return core_send(s, frame, self, "==", other, 1, 1, 0);
@@ -744,13 +672,7 @@ rb_step rb_core_step(rb_state *s, rb_index frame, unsigned id) {
             rb_status status=rb_array_append(s,a,other);
             return status==RB_OK ? rb_builtin_return(s,self) : core_fail(s,status);
         }
-        if (id == B_ARRAY_POP) {
-            if (!a->length) return rb_builtin_return(s, RB_NIL);
-            other = a->items[--a->length]; ++a->mutation;
-            rb_root_store(s, &f->values[base], other);
-            a->items[a->length] = RB_NIL;
-            return rb_builtin_return(s, other);
-        }
+        if (id == B_ARRAY_POP) return rb_builtin_return(s,array_pop(a));
         if (argc) {
             uint32_t needed, i; rb_status status;
             if (argc > UINT32_MAX-a->length) return core_fail(s, RB_LIMIT);

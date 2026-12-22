@@ -1,0 +1,222 @@
+/* Included by rb_core.c so the resumable and synchronous paths can use the
+ * same conversion, comparison and storage helpers. No Ruby callbacks here.
+ * Decline all guards before allocating, consuming arguments or mutating. */
+#define LEAF(family) static int rb_##family##_leaf(rb_state *s, unsigned id, rb_value self, \
+    const rb_value *argv, uint32_t argc, rb_value *out, uint32_t *effects)
+
+LEAF(object) {
+    (void)argv; (void)argc; (void)effects;
+    if (id==B_FROZEN) *out=frozen(self);
+    else if (id>=B_RANGE_BEGIN && id<=B_RANGE_EXCLUSIVE) {
+        if (!rb_type(self,RB_T_RANGE)) return 0;
+        *out=range_part((rb_range *)rb_header_of(self),id);
+    } else if (id==B_CLASS_OF) {
+        rb_class *klass=rb_class_of(s,self);
+        while (klass->attached!=RB_NIL) klass=klass->superclass;
+        *out=rb_heap_value(klass);
+    } else {
+        if (!rb_type(self,RB_T_PROC)) return 0;
+        *out=id==B_PROC_TO_PROC ? self : boolean(((rb_proc *)rb_header_of(self))->flags & RB_PROC_LAMBDA);
+    }
+    return 1;
+}
+
+static int direct_not_equal(rb_state *s, rb_value self, rb_value other, rb_value *out) {
+    /* Integer#== may delegate back to the right operand. */
+    if (self==RB_NIL) {
+        if (!(rb_fast_flags(s)&RB_FAST_NIL_EQ)) return 0;
+    } else if (rb_is_fixnum(self) && (rb_is_fixnum(other) || other==RB_NIL)) {
+        unsigned required=RB_FAST_INT_EQ | (other==RB_NIL ? RB_FAST_NIL_EQ : 0);
+        if ((rb_fast_flags(s)&required)!=required) return 0;
+    } else return 0;
+    *out=boolean(self!=other); return 1;
+}
+
+LEAF(array) {
+    rb_array *a; uint32_t i,cap;
+    if (!rb_type(self,RB_T_ARRAY)) return 0;
+    a=(rb_array *)rb_header_of(self);
+    if (id==B_ARRAY_SIZE || id==B_ARRAY_EMPTY) {
+        *out=id==B_ARRAY_SIZE ? rb_fixnum(a->length) : boolean(!a->length);
+        return 1;
+    }
+    if (id==B_ARRAY_AT || id==B_ARRAY_STORE) {
+        int64_t n;
+        if (!rb_is_fixnum(argv[0])) return 0;
+        n=rb_fixnum_get(argv[0]);
+        if (n<LONG_MIN/2 || n>LONG_MAX/2) return 0;
+        if (n<0) n+=a->length;
+        if (id==B_ARRAY_AT) {
+            *out=(uint64_t)n<a->length ? a->items[n] : RB_NIL;
+            return 1;
+        }
+        /* Leave sparse fills, conversion and storage growth to array_index. */
+        if ((uint64_t)n>=a->length || (a->h.flags&RB_OBJ_FROZEN) || a->mutation==UINT64_MAX) return 0;
+        *out=argv[1]; rb_gc_store(s,&a->h,&a->items[n],*out); ++a->mutation;
+        return 1;
+    }
+    if ((a->h.flags&RB_OBJ_FROZEN) || a->mutation==UINT64_MAX) return 0;
+    if (id==B_ARRAY_POP) { *out=array_pop(a); return 1; }
+    assert(id==B_ARRAY_APPEND || id==B_ARRAY_PUSH);
+    if (argc>UINT32_MAX-a->length) return 0;
+    cap=a->capacity;
+    if (array_space(s,a,a->length+argc)!=RB_OK) return -1;
+    if (cap!=a->capacity) *effects=RB_E_ALLOCATE;
+    for (i=0;i<argc;++i) rb_gc_store(s,&a->h,&a->items[a->length+i],argv[i]);
+    a->length+=argc; if (argc) ++a->mutation;
+    *out=self; return 1;
+}
+
+LEAF(string) {
+    rb_string *left,*right,*result; uint32_t total;
+    (void)argc;
+    if (id==B_TO_TEXT) {
+        if (rb_type(self,RB_T_STRING)) { *out=self; return 1; }
+        if (!rb_is_symbol(self) || ((rb_name *)s->symbols[rb_symbol_index(self)].name)->length>256) return 0;
+        *effects=RB_E_ALLOCATE; *out=basic_text(s,self);
+        return *out==RB_UNDEF ? -1 : 1;
+    }
+    if (!rb_type(self,RB_T_STRING)) return 0;
+    left=(rb_string *)rb_header_of(self);
+    if (id==B_BYTESIZE || id==B_STRING_EMPTY) {
+        *out=id==B_BYTESIZE ? rb_fixnum(left->length) : boolean(!left->length);
+        return 1;
+    }
+    if (!rb_type(argv[0],RB_T_STRING)) return 0;
+    right=(rb_string *)rb_header_of(argv[0]);
+    if (left->length>256 || right->length>256) return 0;
+    if (id==B_STRING_EQUAL) { *out=boolean(rb_eql_string(left,right)); return 1; }
+    if (left->encoding!=right->encoding) return 0;
+    result=(rb_string *)rb_object_new(s,RB_T_STRING,sizeof(*result),RB_CORE_STRING);
+    if (!result) return -1;
+    *effects=RB_E_ALLOCATE;
+    result->encoding=left->encoding;
+    total=left->length+right->length;
+    if (total) {
+        result->bytes=rb_mem(s,NULL,0,total);
+        if (!result->bytes) return -1;
+        if (left->length) memcpy(result->bytes,left->bytes,left->length);
+        if (right->length) memcpy(result->bytes+left->length,right->bytes,right->length);
+        result->length=result->capacity=total;
+    }
+    *out=rb_heap_value(result); return 1;
+}
+
+LEAF(bits) {
+    int64_t x,y; uint64_t shift;
+    (void)s; (void)argc; (void)effects;
+    if (!rb_is_fixnum(self) || !rb_is_fixnum(argv[0])) return 0;
+    if (id==B_BIT_AND || id==B_BIT_OR || id==B_BIT_XOR) {
+        /* AND/OR preserve the Fixnum tag, XOR needs it restored. */
+        *out=id==B_BIT_AND ? self&argv[0] : id==B_BIT_OR ? self|argv[0] : (self^argv[0])|1u;
+        return 1;
+    }
+    x=rb_fixnum_get(self); y=rb_fixnum_get(argv[0]);
+    if (!x || !y) { *out=self; return 1; }
+    shift=(uint64_t)(y<0 ? -y : y);
+    if ((id==B_LSHIFT)!=(y<0)) {
+        uint64_t limit=(uint64_t)RB_FIX_MAX+(x<0);
+        if (shift>62 || (uint64_t)(x<0 ? -x : x)>(limit>>shift)) return 0;
+        *out=rb_fixnum(x*(INT64_C(1)<<shift));
+    } else {
+        if (shift>62) shift=62;
+        /* Avoid implementation-defined signed right shift for negatives. */
+        *out=rb_fixnum(x<0 ? -1-((-1-x)>>shift) : x>>shift);
+    }
+    return 1;
+}
+
+/* Only exactly representable integers may join a floating comparison.
+ * Wider mixed pairs retain the general magnitude comparison. */
+static int leaf_double(rb_value value, double *out) {
+    if (rb_is_fixnum(value)) {
+        int64_t n=rb_fixnum_get(value);
+        if (n<-INT64_C(9007199254740992) || n>INT64_C(9007199254740992)) return 0;
+        *out=(double)n; return 1;
+    }
+    if (!rb_is_flonum(value) && !rb_type(value,RB_T_FLOAT)) return 0;
+    return rb_number_double(value,out);
+}
+
+LEAF(compare) {
+    rb_value other=argv[0]; double x,y;
+    (void)argc; (void)effects;
+    if (id==B_IDENTITY) { *out=boolean(self==other); return 1; }
+    if (id==B_NOT_EQUAL) return direct_not_equal(s,self,other,out);
+    if (id==B_INTEGER_EQUAL && rb_is_fixnum(self) && other==RB_NIL) {
+        if (!(rb_fast_flags(s)&RB_FAST_NIL_EQ)) return 0;
+        *out=RB_FALSE; return 1;
+    }
+    if (rb_is_fixnum(self) && rb_is_fixnum(other)) {
+        int64_t a=rb_fixnum_get(self),b=rb_fixnum_get(other);
+        if (id!=B_CMP) return 0; /* The inline arithmetic guard owns these. */
+        *out=rb_fixnum((a>b)-(a<b)); return 1;
+    }
+    if (!leaf_double(self,&x) || !leaf_double(other,&y)) return 0;
+    *out=float_compare(id,x,y); return 1;
+}
+
+LEAF(number) {
+    uint64_t bits;
+    if (argc) {
+        double x,y;
+        if (rb_is_fixnum(self) && rb_is_fixnum(argv[0])) return 0;
+        if (!leaf_double(self,&x) || !leaf_double(argv[0],&y)) return 0;
+        bits=float_arithmetic(arithmetic_op(id),x,y);
+    } else if (id==B_UNARY_PLUS) {
+        *out=self; return 1;
+    } else if (id==B_NEG) {
+        if (!rb_is_fixnum(self) || rb_fixnum_get(self)==RB_FIX_MIN) return 0;
+        *out=rb_fixnum(-rb_fixnum_get(self)); return 1;
+    } else if (id==B_TO_FLOAT) {
+        double x;
+        if (rb_float_bits(self,&bits)) { *out=self; return 1; }
+        if (!leaf_double(self,&x)) return 0;
+        memcpy(&bits,&x,8);
+    } else {
+        if (!rb_float_bits(self,&bits)) return 0;
+        /* Non-finite and large conversions may raise or build a Bigint. */
+        if (id==B_TO_INTEGER && ((bits>>52)&0x7ff)>=1023+62) return 0;
+        *out=float_unary(s,id,bits);
+        goto result;
+    }
+    *out=rb_float_new(s,bits);
+result:
+    if (*out==RB_UNDEF) return -1;
+    if (rb_is_heap(*out)) *effects=RB_E_ALLOCATE;
+    return 1;
+}
+#undef LEAF
+
+/* Two bytes per builtin, one relocated pointer per family. A zero mask
+ * declines holes in the ID space. Aliases resolve to their original body. */
+#define FAMILIES(F) F(object) F(array) F(hash) F(string) F(bits) F(compare) F(number)
+#define FAMILY(name) FAMILY_##name,
+enum { FAMILIES(FAMILY) FAMILY_COUNT };
+#undef FAMILY
+#define FAMILY(name) rb_##name##_leaf,
+static const rb_leaf_fn families[]={ FAMILIES(FAMILY) };
+#undef FAMILY
+#undef FAMILIES
+_Static_assert(FAMILY_COUNT<=UINT8_MAX,"leaf family width");
+
+#define GROUP(group,rows) rows
+#define M(owner,id,text)
+#define SMALL 4
+#define L(owner,id,text,n,family) [B_##id]={FAMILY_##family, (n)==SMALL ? 15u : 1u<<(n)},
+static const struct { uint8_t family,arities; } leaves[B_CORE_LAST]={
+#include "rb_boot_methods.def"
+};
+#undef L
+#undef SMALL
+#undef M
+#undef GROUP
+
+int rb_leaf_call(rb_state *s, unsigned id, rb_value self, uint32_t args,
+                 uint32_t argc, rb_value *out, uint32_t *effects) {
+    const rb_value *argv;
+    if (id>=B_CORE_LAST || argc>3 || !(leaves[id].arities & (1u<<argc))) return 0;
+    argv=argc ? s->current->values+args : NULL;
+    *effects=0;
+    return families[leaves[id].family](s,id,self,argv,argc,out,effects);
+}

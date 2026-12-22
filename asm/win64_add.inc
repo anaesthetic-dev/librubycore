@@ -10,6 +10,15 @@
 .Lsend_ad:
     xor ecx, ecx                        /* full D is receiver, site zero */
 .Lsend:
+    /* A folded SEND can read or write a local. A Binding can close it. */
+    test dword ptr [rdi + RB_ASM_FRAME_FLAGS], RB_ASM_LAZY_ENV
+    jnz .Lsend_direct
+    mov r14, [rdi + RB_ASM_FRAME_ENV]
+    test r14, r14
+    jz .Lsend_direct
+    cmp qword ptr [r14 + RB_ASM_ENV_CELLS], 0
+    jne .Lexit
+.Lsend_direct:
     cmp dword ptr [r12 + RB_ASM_STATE_PHASE], RB_ASM_SWEEP
     je .Lexit
     cmp edx, [rdi + RB_ASM_FRAME_NSLOT]
@@ -20,18 +29,11 @@
     test al, 1
     jz .Lexit
 
-    /* rb_call_site_slot(code, logical PC); inspect weak pointers only after
-     * checking the epoch. Non-site slots share this direct-mapped table. */
-    /* Reuse the directory register for this attempt. A miss returns directly;
-     * a hit reloads it before the next fetch. Five pushes keep RSP aligned. */
-    mov rbx, rsi
-    shr rbx, RB_ASM_HASH_CODE_SHIFT
-    mov r14d, r10d
-    shr r14d, RB_ASM_HASH_PC_SHIFT
-    xor rbx, r14
-    mov r14, rbx
-    shr r14, RB_ASM_HASH_FOLD
-    xor rbx, r14
+    /* Match guarded_send's primary way. C probes the pair on a miss.
+     * Reload the directory on commit and keep the PC unchanged on exit. */
+    mov ebx, ecx
+    shr ebx, 4                          /* rb_site ordinal */
+    add ebx, [rsi + RB_ASM_CODE_SITE_BASE]
     and ebx, RB_ASM_CACHE_MASK
     imul rbx, rbx, RB_ASM_CACHE_SIZE
     lea rbx, [r12 + rbx + RB_ASM_STATE_CACHE]

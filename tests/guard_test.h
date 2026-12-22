@@ -133,7 +133,20 @@ static void guard_lookup_keys(void) {
             }
         }
     }
-    q.selector=rb_intern(s,"barrier",7); q.call_flags=RB_CALL_SUPER;
+    q.selector=rb_intern(s,"barrier",7);
+#if RB_CALL_CACHE_SIZE
+    /* A wrapped placement number can alias two classes. The parent defines
+     * this method and the child explicitly undefines it. */
+    CHECK(klass->cache_id!=klass->superclass->cache_id);
+    klass->cache_id=klass->superclass->cache_id;
+    rb_call_cache_clear(s);
+    q.call_flags=0;
+    for (i=0;i<2;++i) {
+        CHECK(rb_call_lookup(s,klass->superclass,&q,&entry,&origin));
+        CHECK(!rb_call_lookup(s,klass,&q,&entry,&origin) && origin);
+    }
+#endif
+    q.call_flags=RB_CALL_SUPER;
     q.lookup_origin=rb_own_origin(klass);
     CHECK(rb_call_lookup(s,klass,&q,&entry,&origin));
     q.lookup_origin=rb_own_origin(klass->superclass);
@@ -143,9 +156,56 @@ static void guard_lookup_keys(void) {
     puts("guard call-form/lexical/super keys and absent/undef distinction: passed");
 }
 #if RB_CALL_CACHE_SIZE
+static void guard_cache_pair(void) {
+    static const char *const source[]={"2+3","2+4","2*4"};
+    lookup_tracker t={0}; rb_handle_scope scope; rb_state *s=lookup_open(&t,&scope);
+    rb_code *code[3]; rb_value result; uint32_t i,pc,index,offset;
+    rb_call_cache *pair;
+    s->flags &= ~RB_STRESS;
+    /* Force a range-counter wrap and three live owners of one placement.
+     * A placement alias must never substitute for the code/PC guard. */
+    for (i=0;i<3;++i) {
+        s->next_site=UINT32_MAX;
+        code[i]=lookup_compile(&scope,source[i]);
+        CHECK(code[i]->site_base==UINT32_MAX && s->next_site<UINT32_MAX);
+    }
+    lookup_collect(s,&t);
+    for (pc=0;pc<code[0]->word_count;pc+=4) if (rb_code_word(code[0],pc)==OP_SEND) break;
+    CHECK(pc<code[0]->word_count);
+    offset=rb_code_word(code[0],pc+3);
+    index=rb_site_index(code[0],offset);
+    pair=&s->call_cache[index&~1u];
+    for (i=0;i<3;++i) CHECK(rb_code_word(code[i],pc+3)==offset && rb_site_index(code[i],offset)==index);
+    CHECK(lookup_execute(s,code[0],&result)==RB_OK && result==rb_fixnum(5));
+    CHECK(lookup_execute(s,code[1],&result)==RB_OK && result==rb_fixnum(6));
+#if RB_CALL_CACHE_SIZE>1
+    CHECK(s->call_cache[index].code==code[0] && s->call_cache[index^1u].code==code[1]);
+    for (i=0;i<2;++i) {
+        rb_frame caller={0}; rb_site site;
+        caller.code=code[i]; caller.pc=pc+4; caller.cref=code[i]->cref;
+        memcpy(&site,code[i]->metadata+offset,sizeof(site));
+        CHECK(rb_call_site_slot(s,&caller,offset,lookup_class(s,"Integer"),site.flags,
+                                code[i]->constants[site.selector])==&s->call_cache[index^i]);
+    }
+    CHECK(lookup_execute(s,code[1],&result)==RB_OK && result==rb_fixnum(6));
+    CHECK(lookup_execute(s,code[0],&result)==RB_OK && result==rb_fixnum(5));
+#endif
+    CHECK(lookup_execute(s,code[2],&result)==RB_OK && result==rb_fixnum(8));
+    CHECK(pair[0].code==code[2]);
+#if RB_CALL_CACHE_SIZE>1
+    CHECK(lookup_execute(s,code[index&1u],&result)==RB_OK && result==rb_fixnum(index&1u ? 6 : 5));
+    CHECK(pair[1].code==code[index&1u] && pair[0].code==code[2]);
+#endif
+    rb_lookup_changed(s);
+    CHECK(lookup_execute(s,code[1],&result)==RB_OK && result==rb_fixnum(6));
+    CHECK(s->call_cache[index].epoch==s->lookup_epoch && s->call_cache[index].code==code[1]);
+    lookup_collect(s,&t);
+    CHECK(!pair[0].epoch && !pair[RB_CACHE_OTHER].epoch && !s->cache_victim[index>>4]);
+    lookup_close(&t,&scope);
+}
 static void guard_bytecode_sites(void) {
     lookup_tracker t={0}; rb_handle_scope scope, temporary; rb_state *s=lookup_open(&t,&scope);
-    rb_code *code; rb_call_cache *cache; rb_header *h;
+    rb_code *code; const rb_call_cache *cache; rb_header *h;
     rb_value value; uint32_t pc; uintptr_t address;
     rb_target home={0,0};
     s->flags &= ~RB_STRESS;
@@ -155,7 +215,7 @@ static void guard_bytecode_sites(void) {
     CHECK(lookup_execute(s,code,&value)==RB_OK && value==rb_fixnum(5));
     for (pc=0;pc<code->word_count;pc+=4) if (rb_code_word(code,pc)==OP_SEND) break;
     CHECK(pc<code->word_count);
-    cache=rb_call_site_slot(s,code,pc);
+    cache=&s->call_cache[rb_site_index(code,rb_code_word(code,pc+3))];
     CHECK((cache->call_flags & RB_CACHE_SITE) && cache->epoch==s->lookup_epoch && cache->code==code && cache->pc==pc);
     /* An interrupted call can leave rooted request values while unwinding. */
     rb_root_store(s,&s->current->request.receiver,rb_heap_value(code));
@@ -173,6 +233,6 @@ static void guard_bytecode_sites(void) {
 static void guard_tests(void) {
     guard_semantics(); guard_lookup_keys(); guard_weak_ownership(); guard_failures();
 #if RB_CALL_CACHE_SIZE
-    guard_bytecode_sites();
+    guard_cache_pair(); guard_bytecode_sites();
 #endif
 }

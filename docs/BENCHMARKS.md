@@ -28,6 +28,210 @@ SIGPROF samples of each workload. It uses GNU `readelf` and `addr2line` to
 resolve sampled instruction pointers to source lines and inline frames.
 Compare candidate timings with the uninstrumented drivers.
 
+### Register operands and constant loads (Linux x86-64)
+
+The baseline is the declarative leaf build frozen before the compiler change. The two uninstrumented Release drivers have SHA-256 prefixes `b22016eb8868` and `71c3c1dc10db`. Both use GCC 14.2.0, 256 cache entries and the same seven sources. Each uses its own generated RBCP v2 image. Local measurements are under `out/p3-h4/`.
+
+After two warmups, one invocation per profiled driver produced the following counts. Steps include dispatched opcodes and builtin steps. Fast frame setup can initialize compact immediate loads without separate dispatch. The table counts VM work independently of native instruction counts or elapsed time.
+
+| Workload | Baseline steps | Candidate steps | Change | GC cycles | GC work units |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `numeric_while` | 15,954,910 | 7,054,920 | −55.78% | 0 → 0 | 0 → 0 |
+| `numeric` | 40,454,873 | 27,924,867 | −30.97% | 263 → 286 | 1,959,946 → 2,200,481 |
+| `calls` | 11,880,740 | 8,385,319 | −29.42% | 123 → 137 | 907,227 → 932,711 |
+| `records` | 8,592,978 | 6,082,865 | −29.21% | 333 → 334 | 3,117,196 → 2,850,737 |
+| `ivars` | 1,770,026 | 1,260,024 | −28.81% | 3 → 3 | 1,007,799 → 843,907 |
+| `wide` | 1,600,023 | 600,021 | −62.50% | 0 → 0 | 0 → 0 |
+| `leaves` | 2,670,026 | 1,710,030 | −35.95% | 0 → 0 | 0 → 0 |
+
+In `numeric_while`, `CONST` fell from 4,625,003 to 14, `GET` from 3,425,003 to 425,002, `SET` from 1,325,002 to 450,002 and `MOVE` from 400,000 to zero. Both builds executed 4,650,001 sends. The compiler keeps a receiver snapshot across intervening calls and assignments. The `wide` workload still exercises high register indices even though the 256 repeated zeros now share a constant.
+
+All checksums matched. Both drivers recorded zero cache collisions and identical counts of positive allocator calls on each workload. GC work increased in `numeric` and `calls`. The collector computes its trigger from allocated bytes and services debt at polls. Both the live footprint and the number of dispatched instructions changed. In `calls`, builtin frames rose from 382 to 581, all for `Proc#call`, while direct Ruby entries fell from 692,773 to 692,122. The GC policy was unchanged.
+
+**Timing remains unqualified.** The guarded A/A for `numeric_while` rejected all 16 attempts for contention, including those before compilation resumed. A separate exploratory pilot on CPU 1 after the builds used two warmups, AB/BA order and an additional BA/AB pair of runs for `numeric_while`. All 16 pilot pairs exceeded the 1.15 wall/CPU ceiling on at least one arm. Values below are milliseconds per invocation, median [minimum–maximum], and median paired changes. The pilot cannot establish release-level speedups or resolve the earlier `ivars` regression.
+
+| Workload | Pairs × invocations per arm | CPU baseline → candidate | CPU change | Wall baseline → candidate | Wall change |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `numeric_while` | 4 × 2 | 235.16 [232.70–237.73] → 148.39 [145.57–150.45] | −37.11% | 386.82 [351.77–484.06] → 214.35 [200.53–227.97] | −44.88% |
+| `numeric` | 2 × 1 | 812.10 [807.34–816.87] → 689.39 [673.77–705.01] | −15.12% | 2218.40 [1730.87–2705.94] → 949.34 [906.22–992.47] | −54.59% |
+| `calls` | 2 × 1 | 260.69 [258.16–263.21] → 243.79 [242.10–245.47] | −6.47% | 1013.33 [403.85–1622.82] → 779.56 [585.23–973.88] | +2.46% |
+| `records` | 2 × 1 | 399.96 [390.28–409.65] → 342.47 [341.15–343.79] | −14.32% | 1345.79 [679.90–2011.68] → 527.54 [514.34–540.74] | −47.45% |
+| `ivars` | 2 × 4 | 91.03 [90.49–91.57] → 82.86 [82.01–83.70] | −8.97% | 125.83 [125.15–126.52] → 115.64 [109.35–121.93] | −8.12% |
+| `wide` | 2 × 8 | 28.58 [28.52–28.65] → 15.74 [15.67–15.81] | −44.94% | 55.24 [54.32–56.15] → 25.61 [23.70–27.53] | −53.67% |
+| `leaves` | 2 × 3 | 52.74 [50.95–54.52] → 45.79 [45.49–46.09] | −13.05% | 210.62 [171.59–249.65] → 219.44 [200.69–238.19] | +9.60% |
+
+The separate mruby 3.3.0 comparison checked all seven results in four balanced pairs per workload with a 200 ms batch target. Each workload reached a maximum Ruby Core wall/CPU ratio between 2.39 and 3.97. For instance, the `numeric` median elapsed time favored Ruby Core, but mruby ranged from 653 to 1,654 ms. These runs do not establish parity. The raw pairs are in `out/p3-h4/mruby.json`.
+
+| Release footprint in bytes | Declarative leaves | Register operands |
+| --- | ---: | ---: |
+| CLI | 278,144 | 274,272 |
+| Stripped CLI | 260,480 | 256,384 |
+| `.text` | 192,181 | 196,042 |
+| `.rodata` | 27,972 | 25,700 |
+| Prelude image | 13,300 | 10,990 |
+| Boot requested | 99,678 | 96,306 |
+| Boot usable | 104,104 | 100,696 |
+
+The CRT boot peak was 106,007 requested and 111,104 usable bytes. The stripped ELF crossed a file alignment boundary. Release, forced WIDE, AddressSanitizer and the cache-disabled general profile passed 13 CTests each. The Release run exercised 50 dispatch cases both normally and under GC stress. Compiler denial tests covered 127 allocation points including constant index growth, followed by collection and a fresh compile. The image suite checked 10,990 truncations and 10,990 mutations with recomputed checksums. Clang verified the four target layouts and cross-assembled the Win64 trial. Native Windows execution remains unverified.
+
+### Declarative leaf builtins (Linux x86-64)
+
+The baseline is the preceding 256-entry cache build, frozen before replacing the manual leaf switch. The Release uninstrumented driver SHA-256 prefixes are `e3023193af50` and `b22016eb8868`. Both use the same prelude and GCC 14.2.0. Local receipts are under `out/p3-h2/`.
+
+The existing six workloads spend most of their time elsewhere or already use the earlier fast paths. The new [leaves workload](../benchmarks/leaves.rb) exercises 30,000 iterations of bit masking, mixed Float arithmetic, scalar Array updates, three-argument push, pop, Range reads, Hash membership and size, and String equality. Its checksum is 9,701,606. The four primary workloads and their Lua inputs stay unchanged.
+
+One profiled invocation after two warmups produced the following counts. Positive allocator calls count allocations and resizes. The remaining builtin frame is the driver's outer `Proc#call`.
+
+| `leaves` metric | Cache baseline | Declarative leaves |
+| --- | ---: | ---: |
+| Builtin frames | 540,001 | 1 |
+| Positive allocator calls | 60,007 | 7 |
+| VM steps | 3,210,026 | 2,670,026 |
+| GC cycles | 58 | 0 |
+
+The six earlier workloads retained identical builtin frame counts, positive allocator calls, VM steps and collection counts between builds. All seven reported zero cache collisions. The new workload isolates the cost of short calls. Its gain does not estimate the speedup of an arbitrary Ruby program.
+
+**Timing remains unqualified.** The guarded `verified_linux.py` A/A on `leaves` had no valid pairs after 16 attempts. A second attempt was stopped after two more contended pairs. With compilation and CTest finished, a separate exploratory run used eight balanced AB/BA pairs on CPU 1, two warmups and four measured invocations per process. All pairs exceeded the 1.15 wall/CPU ceiling on at least one arm (maximum 2.19). A five-invocation check on CPU 0 also exceeded the ceiling on both arms. These are raw medians [min–max] in milliseconds per invocation under interference.
+
+| `leaves` pilot | Cache baseline | Declarative leaves | Median paired change |
+| --- | ---: | ---: | ---: |
+| CPU | 198.17 [194.53–205.47] | 52.20 [50.41–53.87] | −73.84% |
+| Wall | 308.45 [243.96–450.33] | 74.48 [61.48–95.25] | −75.17% |
+
+All eight raw CPU pairs favored the candidate. Two short AB/BA pairs on each of the older workloads also exceeded the interference limit. Raw paired CPU changes ranged from −1.76% on `numeric_while` to +3.08% on `calls`. There is no qualified timing conclusion for these workloads, including the previous `ivars` regression.
+
+Each body ID uses a two-byte descriptor. Seven function pointers cover 58 body IDs. A prototype with a pointer per registered ID occupied 264,576 stripped bytes. Grouping the handlers also reduced dynamic relocations and crossed an ELF alignment boundary.
+
+| Release footprint in bytes | Cache baseline | Declarative leaves |
+| --- | ---: | ---: |
+| CLI | 273,616 | 278,144 |
+| Stripped CLI | 256,384 | 260,480 |
+| `.text` | 190,453 | 192,181 |
+| `.rodata` | 27,780 | 27,972 |
+| Boot requested | 99,678 | 99,678 |
+| Boot usable | 104,104 | 104,104 |
+
+The candidate's boot peak was 109,435 requested and 114,560 usable bytes with the CRT allocator. The method installation rows are unchanged in size and order. Direct execution honors current lookup results, including a redefined `NilClass#==` when comparing a small Integer to `nil`. The previous optimized build skipped this callback for both `==` and `!=`.
+
+Release, forced WIDE, GCC AddressSanitizer and the cache-disabled general build each passed 13/13 CTests. The dispatch suite ran 42 cases in normal and stress modes. Native checks exercised arity rejection before mutation, allocation effects, a zero-argument call with no argument window and 23 allocator failure points across leaves, overflow and ensure. The CLI and steady driver passed the seven checksums. The new workload also produced 9,701,606 on mruby 3.3.0. Clang verified all four target layouts and cross-assembled the Win64 trial. Native Windows execution remains unverified.
+
+### Deterministic call cache (Linux x86-64)
+
+The default cache holds 256 weak entries in 128 pairs. The metadata range reserved when sealing each code object determines its primary slots. General lookup uses the selector index, a class allocation number and the call flags. Placement counters may wrap. Each hit still requires the full key and the active lookup epoch. The sweep barrier clears both ways and the replacement bits.
+
+The baseline here is the preceding direct block entry build, frozen in `out/p3-h3/ref/` before changing the cache. Both builds used the same compiler, host, CPU assignments and workload checksums. Two separate candidate processes per workload produced identical profile counters after two warmups. The address-based baseline varied across launches, so its columns show one profile sample per workload.
+
+| Workload | Baseline misses | Candidate misses | Baseline collisions | Candidate collisions |
+| --- | ---: | ---: | ---: | ---: |
+| `calls` | 313,144 | 3,201 | 309,969 | 0 |
+| `numeric` | 437,285 | 7,893 | 429,639 | 0 |
+| `numeric_while` | 100,002 | 0 | 100,002 | 0 |
+| `records` | 244,112 | 22,352 | 230,969 | 0 |
+| `ivars` | 30 | 31 | 4 | 0 |
+| `wide` | 0 | 0 | 0 | 0 |
+
+The profiler counts a collision when a miss evicts a valid entry from a full set. Filling an empty or stale entry counts as a miss only. The 128-entry variant also recorded zero collisions on the six workloads. To exercise capacity, a separate loop executed 160 distinct `total = total + 1` statements, each on its own line, 1,000 times. All variants returned 160,000 in 650,015 steps. The old 64-entry build recorded 161,001 collisions. The paired 128-entry build recorded 51,003 and the paired 256-entry build recorded zero. Larger working sets can still evict entries. To reproduce the capacity check, run the same input with each build of the profiling driver.
+
+```sh
+mkdir -p out/p3-h3
+{
+  printf 'total = 0\ni = 0\nwhile i < 1000\n'
+  awk 'BEGIN { for (i = 0; i < 160; i++) print "  total = total + 1" }'
+  printf '  i = i + 1\nend\ntotal\n'
+} > out/p3-h3/sites.rb
+build/dev/ruby-steady-profile out/p3-h3/sites.rb 'total =' 160000 1
+```
+
+The C arithmetic guard and the Win64 addition trial probe the primary way inline. A miss continues into ordinary C dispatch, which probes both ways. An earlier version that probed both ways inside the arithmetic loop increased the two-pair `wide` CPU pilot by 9%. Limiting inline probing reduced this difference to 1.2%.
+
+The uninstrumented comparison used GCC 14.2.0, Linux x86-64, ASLR enabled, CPU 0 for the runner and CPU 1 for the child. The first `records` A/A control had a paired CPU median of +3.50%. The second passed at −0.41%. Both A/B windows used the accepted reference with `verified_linux.py` and passed the CPU threshold with eight valid pairs. Times are medians [min–max] per invocation in milliseconds.
+
+| `records` window | CPU baseline → candidate | Paired CPU | Wall baseline → candidate | Paired wall | CPU wins |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| First | 288.86 [274.30–312.20] → 264.95 [257.37–267.89] | -9.63% | 300.65 [282.63–328.64] → 274.25 [266.37–302.06] | -8.57% | 8/8 |
+| Repeat | 291.56 [278.25–307.48] → 262.68 [259.40–268.63] | -9.98% | 307.84 [284.57–327.32] → 276.85 [269.92–288.32] | -10.55% | 8/8 |
+
+The old binary missed the ±1% A/A CPU threshold twice on both `calls` (−4.56%, +2.18%) and `numeric` (+1.50%, +2.47%). The candidate's own `calls` A/A measured -0.42% across 8 valid pairs. The median absolute deviation of the paired CPU changes fell from 5.93 and 2.53 percentage points to 0.43. That control only measures candidate stability.
+
+The following shorter comparisons are exploratory. Each used eight balanced pairs with two warmups per process, retaining only pairs with wall/CPU at most 1.15 on both arms. No A/A qualification applies to this table.
+
+| Workload | Invocations per batch | Retained pairs | CPU wins | Median paired CPU | Median paired wall |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `calls` | 2 | 8/8 | 8 | -19.63% | -18.91% |
+| `numeric` | 1 | 7/8 | 7 | -9.00% | -9.01% |
+| `numeric_while` | 2 | 8/8 | 8 | -2.71% | -3.47% |
+| `ivars` | 6 | 8/8 | 2 | +3.02% | +2.92% |
+| `wide` | 14 | 7/8 | 0 | +0.64% | -0.40% |
+
+The `ivars` pilot prompted two longer checks with `verified_linux.py`. The first control missed the ±1% A/A cutoff at +1.0019%. The second passed at −0.23%. Each row reports the median of paired changes separately from the per-arm medians [min–max] in milliseconds.
+
+| `ivars` window | CPU baseline → candidate | Paired CPU | Wall baseline → candidate | Paired wall | CPU wins |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| First | 71.89 [68.16–72.79] → 71.80 [70.35–74.02] | +2.17% | 77.01 [70.60–78.63] → 74.66 [73.78–79.60] | +2.57% | 1/8 |
+| Repeat | 69.04 [68.37–70.53] → 70.39 [69.53–71.55] | +2.41% | 72.66 [69.78–76.21] → 73.63 [71.61–78.42] | +3.74% | 1/8 |
+
+The `ivars` slowdown repeated in 14 of 16 CPU pairs. The two arms had the same median number of VM steps and collections per batch in both windows. Median GC work units increased by 0.36% and 0.35%. The larger state affects the collection trigger, which depends on allocated bytes. These measurements do not isolate the cause of the slowdown. Keep `ivars` as a regression check in further dispatch work.
+
+`compare-mruby.py` ran four balanced pairs per workload against mruby 3.3.0 with a 200 ms batch target. The first `numeric` comparison had a maximum wall/CPU ratio of 1.17, above 1.15. Its row uses a separate run with a 1,000 ms target. Wall times are medians [min–max] in milliseconds. Local receipts are in `out/p3-h3/`.
+
+| Workload | Core wall | mruby wall | Core / mruby | Max wall/CPU |
+| --- | ---: | ---: | ---: | ---: |
+| `numeric` | 695.23 [675.17–710.10] | 438.95 [425.99–453.83] | 1.58× | 1.06 |
+| `numeric_while` | 222.58 [218.82–226.73] | 194.29 [187.22–204.16] | 1.15× | 1.04 |
+| `calls` | 225.36 [219.08–230.26] | 121.10 [115.23–122.58] | 1.86× | 1.06 |
+| `records` | 296.54 [278.74–306.94] | 146.13 [142.55–148.21] | 2.03× | 1.11 |
+| `ivars` | 76.82 [73.43–81.45] | 40.77 [38.72–42.77] | 1.88× | 1.13 |
+| `wide` | 27.05 [26.28–29.04] | 12.73 [12.69–13.00] | 2.13× | 1.11 |
+
+| Release footprint in bytes | Block entry, 64 | Paired, 128 | Paired, 256 |
+| --- | ---: | ---: | ---: |
+| Boot requested | 85,582 | 90,454 | 99,678 |
+| Boot usable | 90,264 | 94,888 | 104,104 |
+
+The default stripped CLI stayed at 256,384 bytes. `.text` grew by 229 bytes to 190,453. Each code header grew by 8 bytes. The state owns all entries and victim bits, so filling or evicting a site never allocates. The snapshot format is unchanged. Existing CMake build trees keep the old cached capacity until configured with `-DRB_CALL_CACHE_SIZE=256`.
+
+Release, forced WIDE, GCC AddressSanitizer and the cache-disabled general dispatch build each passed 13/13 CTests. The one-entry build passed `guard-probe`. Added tests force counter wrap, two distinct code objects at the same placement with identical selectors and PCs, class placement aliases, eviction, epoch invalidation and sweep. All six CLI and steady workload checksums passed. Clang verified the four target layouts and cross-assembled the Win64 addition trial. Native Windows execution remains unverified for this change.
+
+### Direct block and Proc entry (Linux x86-64)
+
+`rb_code_seal` recognizes contiguous positional parameters with an optional trailing block slot. `OP_YIELD` and resolved `Proc#call`, `Proc#[]` and `Proc#yield` can push a lazy Ruby frame in reserved space. Warm sites resume inside `vm_exec`. A site miss can use the same frame setup after lookup and visibility checks. This keeps cache replacement from deciding whether a simple Proc needs an intermediate builtin frame. Calls through `B_CALL` still consume two invocation serials, so exhaustion inside a method hook raises the same exception as the full path.
+
+Decomposition, autosplit, scalar `for`, unwind storage, insufficient stack capacity and GC sweep retain full setup. During marking the VM publishes frame edges eagerly and uses the register barrier for copied arguments. The general parameter reader checks duplicate slots 0–127 with two bitmaps and retains the sparse fallback. Packing can occur independently of sealing, so the word format alone cannot certify metadata.
+
+One profiled invocation after two warmups per binary, comparing `9b858f1` with this change. Counts can vary with weak cache collisions and sweep timing.
+
+| Workload | Builtin frames | Parameter reads | Duplicate slot comparisons | Direct Ruby entries |
+| --- | ---: | ---: | ---: | ---: |
+| `calls` | 96,001 → 560 | 330,545 → 3,740 | 63,936 → 0 | 365,455 → 692,260 |
+| `numeric` | 1 → 1 | 488,112 → 4,738 | 189,333 → 0 | 761,888 → 1,245,262 |
+| `records` | 1 → 1 | 160,711 → 6,385 | 260,130 → 0 | 56,289 → 210,615 |
+
+`calls` retired 11,881,096 VM steps versus 12,071,978. The difference is exactly two steps per elided builtin frame. `numeric` retained all 40,454,873 VM steps. The optimization reduces the cost of entering a block while leaving the bytecode inside the block unchanged.
+
+Release GCC 14.2.0, Linux `6.12.118+deb13-amd64`, ASLR 2, `schedutil`, runner CPU 0 and child CPU 1. The frozen steady and profiling binaries matched a fresh build of `9b858f1` by SHA-256. Guarded timings use `verified_linux.py` and the uninstrumented driver. Local receipts are in `out/p3-h1/`.
+
+| `numeric` window | CPU ms baseline → candidate | Paired CPU | Wall ms baseline → candidate | Paired wall | CPU pairs favoring candidate |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| First | 772.72 [735.78–894.11] → 704.88 [668.33–781.91] | -8.83% | 806.18 [772.78–937.82] → 742.15 [696.64–813.60] | -9.01% | 7/8 |
+| Repeat | 772.02 [765.21–855.86] → 708.45 [698.28–713.65] | -8.27% | 803.16 [788.63–886.12] → 743.01 [719.55–774.18] | -8.30% | 8/8 |
+
+Times are medians [min–max] per invocation. The `numeric` A/A paired CPU median was −0.37%. Both windows passed the paired CPU threshold.
+
+For `calls`, the initial A/A had just one valid pair. Four more eight-pair controls missed the ±1% median CPU requirement (+8.69%, +4.31%, −1.91%, −1.21%). A separate two-pair AB/BA pilot averaged 304.42 → 251.57 ms CPU (−17.4%). This remains an estimate without a qualifying A/A. The other pilot CPU changes were −6.0% for `records`, −0.8% for `ivars`, +0.2% for `numeric_while` and −0.2% for `wide`.
+
+`compare-mruby.py` used four balanced pairs with mruby 3.3.0 and a 200 ms batch target. The initial `calls` comparison exceeded 1.15 wall/CPU, so its row uses a separate 500 ms run. All reported comparisons checked the workload checksum.
+
+| Workload | Core wall ms [min–max] | mruby wall ms [min–max] | Core / mruby | Max wall/CPU |
+| --- | ---: | ---: | ---: | ---: |
+| `numeric` | 710.27 [692.21–738.57] | 440.53 [426.53–479.37] | 1.61× | 1.05 |
+| `numeric_while` | 235.29 [224.30–242.88] | 192.43 [189.85–194.53] | 1.22× | 1.08 |
+| `calls` | 271.73 [247.33–286.92] | 121.08 [116.91–136.98] | 2.24× | 1.14 |
+| `records` | 297.83 [292.12–303.88] | 142.49 [137.77–167.12] | 2.09× | 1.13 |
+| `ivars` | 74.41 [72.32–75.86] | 38.76 [37.83–41.04] | 1.92× | 1.08 |
+| `wide` | 26.53 [25.85–27.66] | 13.04 [12.71–13.42] | 2.03× | 1.12 |
+
+The stripped CLI grew from 252,288 to 256,384 bytes. `.text` grew from 188,996 to 190,224 bytes and `.rodata` stayed at 27,780 bytes. Published boot heap stayed at 85,582 requested and 90,264 usable bytes. Release, forced WIDE and GCC AddressSanitizer each passed 13/13 CTests. Coverage includes mutation at a reused call site, block forwarding, Fiber suspension, binding, resource exhaustion and explicit mark, remark and sweep transitions.
+
 ### Guarded Hash keys and direct leaf builtins (Linux x86-64)
 
 **Qualified and retained in the default C executor.** Two structural runtime changes work together under `RB_FAST_FIXNUM`:

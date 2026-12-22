@@ -43,6 +43,9 @@ rb_parameter rb_parameter_at(rb_code *code, uint32_t index) {
 }
 rb_status rb_parameters_read(rb_state *s, rb_code *code, rb_parameters *out) {
     uint32_t count=code->flags & 0xffffu,i,previous=0;
+    /* Packed words alone do not prove a signature was sealed. Keep full
+     * duplicate checks, including sparse slots beyond the common range. */
+    uint64_t seen[2]={0,0};
     RB_PROFILE(RB_PROF_PARAMETERS,(code->flags & C_ARGMAP)!=0);
     memset(out,0,sizeof(*out)); out->rest=out->block=out->keyrest=RB_NO_INDEX;
     if (code->flags & C_DECOMPOSE) {
@@ -64,8 +67,16 @@ rb_status rb_parameters_read(rb_state *s, rb_code *code, rb_parameters *out) {
         uint32_t j;
         if (p.flags!=RB_META_PARAMETER || p.default_pc || p.kind<previous ||
             (p.kind==RB_PARAM_NOKEY ? p.local!=RB_NO_INDEX : p.local>=code->local_count)) goto invalid;
-        RB_PROFILE(RB_PROF_PARAMETER_PAIRS,i);
-        for (j=0;j<i;++j) if (rb_parameter_at(code,j).local==p.local) goto invalid;
+        if (p.local==RB_NO_INDEX) {
+            if (out->nokey) goto invalid;
+        } else if (p.local<128) {
+            uint64_t mask=UINT64_C(1)<<(p.local&63u);
+            if (seen[p.local>>6]&mask) goto invalid;
+            seen[p.local>>6]|=mask;
+        } else {
+            RB_PROFILE(RB_PROF_PARAMETER_PAIRS,i);
+            for (j=0;j<i;++j) if (rb_parameter_at(code,j).local==p.local) goto invalid;
+        }
         previous=p.kind;
         switch (p.kind) {
         case RB_PARAM_PRE: ++out->pre; break;

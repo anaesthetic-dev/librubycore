@@ -96,8 +96,8 @@ use native [GitHub Actions jobs](.github/workflows/ci.yml).
 
 | CMake setting | Default | Meaning |
 |---|---:|---|
-| `RB_CALL_CACHE_SIZE` | `64` | Weak entries shared by bytecode send sites and general dispatch. Zero or a power of two |
-| `RB_FAST_FIXNUM` | `1` | Enable guarded small-integer operations; `0` uses general dispatch |
+| `RB_CALL_CACHE_SIZE` | `256` | Weak cache shared by bytecode sites and general dispatch. Zero disables it, one uses a single entry, larger powers of two use paired entries |
+| `RB_FAST_FIXNUM` | `1` | Enable guarded small-integer operations, fast Hash keys and direct leaf builtins. Set to `0` to test their general paths |
 | `RB_CODE_FORCE_WIDE` | `OFF` | Exercise the full-width extension path on every target instruction |
 | `RB_IVAR_SHAPES` | `ON` | Share small instance-variable layouts. `OFF` uses name-pair dictionaries |
 | `RB_BUILD_TESTS` | top-level only | Register native CTest coverage |

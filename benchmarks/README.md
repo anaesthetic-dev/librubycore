@@ -15,6 +15,11 @@ files are fingerprinted separately. The Windows comparison scripts use the
 same manifest without depending on Python. Their argument names, default
 workloads, native clocks, timing formats and multi-arm orders are unchanged.
 
+The additional [leaves workload](leaves.rb) measures short numeric, collection
+and string operations in one loop. The steady driver starts at `checksum = 0`.
+The expected result is 9,701,606. Use `--workloads leaves` to run it separately.
+It has no paired Lua source and stays outside the primary corpus.
+
 On Linux (examples use installed CMake and Ninja):
 
 ```sh

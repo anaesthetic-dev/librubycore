@@ -131,7 +131,7 @@ struct rb_class {
     rb_ancestor *lookup_head;
     rb_value attached;  /* Singleton attachment, otherwise nil. */
     rb_value name;      /* Full constant-path String when named, otherwise nil. */
-    uint32_t flags, reserved;
+    uint32_t flags, cache_id;
 };
 struct rb_ancestor {
     rb_header h;
@@ -178,6 +178,7 @@ struct rb_code {
     uint32_t word_count, constant_count, local_count, register_count; /* word_count/PCs stay logical. */
     uint32_t handler_count, metadata_bytes, argmap_offset, linemap_offset;
     uint32_t unwind_reserve, flags;
+    uint32_t site_base; /* Placement only. Never serialized or used as identity. */
 };
 struct rb_method {
     rb_header h;
@@ -256,6 +257,11 @@ enum rb_native_effect {
     RB_E_ALLOCATE = 1u, RB_E_CALL_RUBY = 2u, RB_E_RAISE = 4u,
     RB_E_SUSPEND = 8u, RB_E_CALLER_CONTEXT = 16u
 };
+/* A leaf borrows argv only until return. No poll, reentry or stack growth.
+ * 1 commits *out, 0 declines before mutation, -1 reports a published OOM.
+ * The resolved ID lets aliases and related operations share a handler. */
+typedef int (*rb_leaf_fn)(rb_state *s, unsigned id, rb_value self, const rb_value *argv,
+                          uint32_t argc, rb_value *out, uint32_t *effects);
 typedef struct rb_builtin_desc {
     rb_step (*step)(rb_state *, rb_index);
     uint32_t effects, minimum_args, maximum_args, flags;
@@ -270,12 +276,12 @@ typedef struct rb_request {
 /* Weak, state-local dispatch observations. No entry is read or populated during
  * sweep; all entries are cleared before the first object can be freed. */
 #ifndef RB_CALL_CACHE_SIZE
-#define RB_CALL_CACHE_SIZE 64
+#define RB_CALL_CACHE_SIZE 256
 #endif
 _Static_assert(RB_CALL_CACHE_SIZE==0 || (RB_CALL_CACHE_SIZE & (RB_CALL_CACHE_SIZE-1))==0,
                "call cache capacity must be zero or a power of two");
 enum { RB_LOOKUP_FOUND=1, RB_LOOKUP_ABSENT, RB_LOOKUP_UNDEF, RB_LOOKUP_UNRESOLVED };
-enum { RB_SITE_CODE_SHIFT=3, RB_SITE_PC_SHIFT=2, RB_SITE_FOLD=11, RB_SITE_FLAG_BIT=31 };
+enum { RB_SITE_FLAG_BIT=31, RB_CACHE_OTHER=RB_CALL_CACHE_SIZE>1 };
 #define RB_CACHE_SITE (UINT32_C(1)<<RB_SITE_FLAG_BIT)
 typedef struct rb_call_cache {
     uint64_t epoch;
@@ -370,9 +376,10 @@ struct rb_state {
     uint32_t native_count, native_capacity;
 #if RB_CALL_CACHE_SIZE
     rb_call_cache call_cache[RB_CALL_CACHE_SIZE];
+    uint8_t cache_victim[(RB_CALL_CACHE_SIZE+15)/16]; /* One bit per pair. */
 #endif
     uint64_t fast_epoch;
-    uint32_t fast_flags, fast_reserved;
+    uint32_t fast_flags, next_site, next_class_id; /* Wrapping placement counters. */
 };
 
 /* Must never allocate, collect, execute Ruby, or invoke an allocator callback. */

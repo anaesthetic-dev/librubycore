@@ -69,6 +69,11 @@
       "checksum": 935003,
       "marker": "wide_sum("
     },
+    "leaves": {
+      "source": "leaves.rb",
+      "checksum": 9701606,
+      "marker": "checksum = 0"
+    },
     "pipeline": {
       "source": "long/pipeline.rb",
       "checksum": 261690,

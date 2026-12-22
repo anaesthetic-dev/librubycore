@@ -157,10 +157,20 @@ rb_method *rb_call_lookup(rb_state *s, rb_class *klass, const rb_request *reques
 rb_method *rb_call_lookup_site(rb_state *s, rb_class *klass, const rb_request *request,
                               rb_method **entry, rb_ancestor **origin, const rb_frame *caller);
 #if RB_CALL_CACHE_SIZE
-static inline rb_call_cache *rb_call_site_slot(rb_state *s, const rb_code *code, uint32_t pc) {
-    uint64_t hash = ((uint64_t)(uintptr_t)code >> RB_SITE_CODE_SHIFT) ^ ((uint64_t)pc >> RB_SITE_PC_SHIFT);
-    hash ^= hash >> RB_SITE_FOLD;
-    return &s->call_cache[hash & (RB_CALL_CACHE_SIZE-1)];
+static inline uint32_t rb_site_index(const rb_code *code, uint32_t offset) {
+    return (code->site_base+offset/sizeof(rb_site)) & (RB_CALL_CACHE_SIZE-1);
+}
+/* The ordinary send guard probes both ways after excluding sweep. */
+static inline const rb_call_cache *rb_call_site_slot(const rb_state *s, const rb_frame *caller,
+        uint32_t offset, const rb_class *klass, uint32_t flags, rb_value selector) {
+    uint32_t index=rb_site_index(caller->code,offset), way;
+    for (way=0;way<=RB_CACHE_OTHER;++way) {
+        const rb_call_cache *c=&s->call_cache[index^way];
+        if (c->epoch==s->lookup_epoch && c->call_flags==(flags|RB_CACHE_SITE) &&
+            c->code==caller->code && c->pc==caller->pc-4 && c->klass==klass &&
+            c->selector==selector && c->cref==caller->cref) return c;
+    }
+    return NULL;
 }
 #endif
 void rb_call_cache_clear(rb_state *s);
@@ -210,8 +220,13 @@ rb_status rb_push_proc_keywords(rb_state *s, rb_proc *proc, uint32_t argc, uint3
     uint32_t destination, rb_value keywords);
 uint32_t rb_keyword_count(rb_value keywords);
 rb_status rb_keyword_bind(rb_state *s, uint32_t frame, const rb_parameters *params);
-int rb_fast_send_site(rb_state *s, rb_fiber *f, const rb_frame *caller, rb_site site,
-                      rb_value receiver, uint32_t args, rb_value selector, uint32_t destination);
+int rb_fast_push_proc(rb_state *s, rb_fiber *f, rb_proc *proc, uint32_t args,
+                      uint32_t argc, uint32_t destination);
+int rb_fast_push_method(rb_state *s, rb_method *method, rb_ancestor *origin,
+                        rb_value receiver, rb_value block, uint32_t flags,
+                        uint32_t args, uint32_t argc, uint32_t destination);
+int rb_fast_send_site(rb_state *s, rb_fiber *f, const rb_frame *caller, rb_site site, uint32_t offset,
+                      rb_value receiver, uint32_t args, uint32_t destination);
 rb_status rb_parameters_read(rb_state *s, rb_code *code, rb_parameters *out);
 uint32_t rb_decompose_header(const rb_code *code); /* checked body PC, or zero */
 static inline uint32_t rb_local_index(const rb_code *c,rb_value name,uint32_t start) {
@@ -276,6 +291,14 @@ static inline void rb_register_store(rb_state *s, rb_fiber *f, rb_index slot, rb
         f->remembered_next = s->gc.remembered;
         s->gc.remembered = f;
     }
+}
+/* A callee can close the caller's locals by capturing a Binding. Resolve
+ * the destination against the surviving caller at publication time. */
+static inline void rb_call_store(rb_state *s,rb_fiber *f,uint32_t dst,rb_value value) {
+    rb_frame *r=f->frame_count ? &f->frames[f->frame_count-1] : NULL;
+    if (r && r->code && dst-r->base<r->code->local_count)
+        rb_local_set(s,f->frame_count-1,dst-r->base,value);
+    else rb_root_store(s,&f->values[dst],value);
 }
 static inline void rb_request_clear(rb_state *s) {
     rb_request *q=&s->current->request;
