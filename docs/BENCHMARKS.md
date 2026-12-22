@@ -28,7 +28,17 @@ SIGPROF samples of each workload. It uses GNU `readelf` and `addr2line` to
 resolve sampled instruction pointers to source lines and inline frames.
 Compare candidate timings with the uninstrumented drivers.
 
+### Cached Fixnum operations (Linux x86-64)
+
+The repeated `wide` slowdown in the preceding comparison motivated a trial that classifies public Integer targets when filling the weak cache. Against `086fb27`, the new guard removes the two method pointer reads from a successful arithmetic hit. GCC 14.2.0 Release produced `ruby-steady-profile` binaries with SHA-256 prefixes `b54aa6fb6226` and `b74cc20aed62`. All seven checksums and fast arithmetic hit counts matched after two warmups. In particular `wide` still executed 600,021 VM steps with 400,001 fast hits. No workload recorded a cache collision.
+
+The additional 256 bytes of state bring published boot memory to 96,442 requested and 100,400 usable bytes. This changes the allocation threshold for starting collection. In one invocation, collections went from 135 to 133 in `calls`, 302 to 299 in `records` and 281 to 278 in `numeric`. In `ivars` positive allocator calls went from 30,858 to 30,859. The stripped CLI remains 260,480 bytes and `.text` fell by 192 bytes.
+
 ### Simple frame entry and small Hash tables (Linux x86-64)
+
+The [four pairs against `69082cb`](https://github.com/anaesthetic-dev/librubycore/actions/runs/51012253499) measured −10.79% CPU in `calls`, −4.88% in `records`, −7.59% in `numeric` and −3.20% in `ivars`. All four pairs regressed in `wide` (+3.40%) and `leaves` (+0.99%). The change in `numeric_while` was +0.51% with mixed signs. The same run measured elapsed ratios of 1.442× and 1.644× against mruby 3.3.0 in `calls` and `records`, respectively. CRuby 3.4.1 with JIT disabled yielded ratios of 3.002× and 2.356×.
+
+Both revisions reuse the same compiled String object when a method returns a plain text literal twice. In an identity Hash the two return values occupy one entry in Core and two in CRuby 3.4.1. Both produce two entries for freshly concatenated Strings. The `records` workload checks key contents and its reduction. Its timing does not establish parity in literal allocation or identity.
 
 Compare `69082cb` with the same workloads after changing simple frame entry, result publication and ordered Hash storage. GCC 14.2.0 Release produced `ruby-steady-profile` binaries with SHA-256 prefixes `b87b12e40fcb` and `b54aa6fb6226`. Each row covers one checked invocation after two warmups. The [GitHub comparison](../benchmarks/README.md#compare-speed-on-github-actions) times uninstrumented binaries separately.
 

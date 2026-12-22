@@ -192,6 +192,9 @@ static void guard_cache_pair(void) {
 #endif
     CHECK(lookup_execute(s,code[2],&result)==RB_OK && result==rb_fixnum(8));
     CHECK(pair[0].code==code[2]);
+#if RB_FAST_FIXNUM
+    CHECK(s->fixnum_op[index&~1u]==B_INTEGER_MUL);
+#endif
 #if RB_CALL_CACHE_SIZE>1
     CHECK(lookup_execute(s,code[index&1u],&result)==RB_OK && result==rb_fixnum(index&1u ? 6 : 5));
     CHECK(pair[1].code==code[index&1u] && pair[0].code==code[2]);
@@ -199,6 +202,15 @@ static void guard_cache_pair(void) {
     rb_lookup_changed(s);
     CHECK(lookup_execute(s,code[1],&result)==RB_OK && result==rb_fixnum(6));
     CHECK(s->call_cache[index].epoch==s->lookup_epoch && s->call_cache[index].code==code[1]);
+#if RB_FAST_FIXNUM
+    CHECK(s->fixnum_op[index]==B_ADD);
+    /* Keep exactly the same code, PC and selector across a target change.
+     * The first invocation refills the slot and the second tests the hit. */
+    lookup_eval(&scope,"class Integer; def +(x); 17; end; end",NULL);
+    CHECK(lookup_execute(s,code[1],&result)==RB_OK && result==rb_fixnum(17));
+    CHECK(s->call_cache[index].code==code[1] && !s->fixnum_op[index]);
+    CHECK(lookup_execute(s,code[1],&result)==RB_OK && result==rb_fixnum(17));
+#endif
     lookup_collect(s,&t);
     CHECK(!pair[0].epoch && !pair[RB_CACHE_OTHER].epoch && !s->cache_victim[index>>4]);
     lookup_close(&t,&scope);

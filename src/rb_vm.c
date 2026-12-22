@@ -326,11 +326,6 @@ static rb_value constant_lookup(rb_state *s, rb_cref *cref, rb_value name) {
 }
 
 #if RB_FAST_FIXNUM
-static int fixnum_primitive(unsigned id) {
-    return id==B_ADD || id==B_SUB || id==B_INTEGER_MUL || id==B_INTEGER_DIVIDE || id==B_MOD || id==B_MODULO ||
-        (id>=B_INTEGER_EQUAL && id<=B_GREATER_EQUAL);
-}
-
 static rb_value fixnum_result(unsigned id, rb_value left, rb_value right) {
     int64_t x=rb_fixnum_get(left), y=rb_fixnum_get(right), z;
     if (id==B_ADD || id==B_SUB) {
@@ -371,7 +366,7 @@ static rb_value fixnum_result(unsigned id, rb_value left, rb_value right) {
  * Misses leave the evaluated request and every frame/transfer untouched. */
 static int immediate_call(rb_state *s, rb_method *m, const rb_request *q) {
     rb_fiber *f=s->current; unsigned id=m->builtin_id; rb_value result;
-    if (m->code || !fixnum_primitive(id)) return 0;
+    if (m->code || !rb_fixnum_primitive(id)) return 0;
     if (!f->frame_count || q->destination>=f->value_count || q->argc!=1 ||
         q->args_base>=f->value_count || q->block!=RB_NIL || rb_keyword_count(q->keywords) ||
         !rb_is_fixnum(q->receiver) || !rb_is_fixnum(f->values[q->args_base]) ||
@@ -392,20 +387,22 @@ static rb_value guarded_send(rb_state *s, const rb_frame *r, rb_value selector,
                              uint32_t flags, uint32_t offset, rb_value left, rb_value right,
                              const rb_call_cache **resolved) {
     const rb_call_cache *cache;
+    uint32_t index, id;
     rb_value result;
     if (!rb_is_fixnum(left) || !rb_is_fixnum(right)) return DECLINE(SG_OPERANDS);
     if (s->gc.phase==RB_GC_SWEEP) return DECLINE(SG_SWEEP);
     if (s->next_identity==UINT64_MAX) return DECLINE(SG_SERIAL);
     /* Keep only the primary way in the arithmetic loop. Paired lookup
      * remains available on the ordinary send path below. */
-    cache=&s->call_cache[rb_site_index(r->code,offset)];
+    index=rb_site_index(r->code,offset);
+    cache=&s->call_cache[index];
     if (cache->epoch!=s->lookup_epoch) return DECLINE(cache->epoch ? SG_STALE : SG_KEY);
     if (cache->call_flags!=(flags|RB_CACHE_SITE) || cache->code!=r->code || cache->pc!=r->pc-4 ||
-        cache->selector!=selector || cache->cref!=r->cref || cache->klass!=(rb_class *)rb_header_of(s->core[RB_CORE_INTEGER]))
+        cache->selector!=selector || cache->cref!=r->cref)
         return DECLINE(SG_KEY);
-    if (!cache->body || cache->entry->visibility || cache->body->code || !fixnum_primitive(cache->body->builtin_id))
-        return DECLINE(SG_TARGET);
-    result=fixnum_result(cache->body->builtin_id,left,right);
+    id=s->fixnum_op[index];
+    if (!id) return DECLINE(SG_TARGET);
+    result=fixnum_result(id,left,right);
     RB_CACHE_EVENT(s,RB_CACHE_HIT);
     if (result!=RB_UNDEF) {
         ++s->next_identity;
@@ -415,7 +412,7 @@ static rb_value guarded_send(rb_state *s, const rb_frame *r, rb_value selector,
         *resolved=cache;
         RB_CACHE_EVENT(s,RB_FAST_MISS);
     }
-    RB_SEND_BODY(s,r,selector,result!=RB_UNDEF ? SG_INLINE : SG_RESULT,cache->body->builtin_id);
+    RB_SEND_BODY(s,r,selector,result!=RB_UNDEF ? SG_INLINE : SG_RESULT,id);
     return result;
 }
 #undef DECLINE

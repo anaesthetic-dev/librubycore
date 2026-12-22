@@ -108,6 +108,13 @@ static inline int rb_accepts_keywords(const rb_parameters *p) {
 _Static_assert(sizeof(rb_site)==16 && sizeof(rb_class_site)==16,"metadata record width");
 typedef struct rb_native_entry { rb_native_function function; void *context; } rb_native_entry;
 #include "rb_core.h"
+#if RB_FAST_FIXNUM
+_Static_assert(B_NUMBER_LAST<=UINT8_MAX,"cached Fixnum operation width");
+static inline int rb_fixnum_primitive(unsigned id) {
+    return id==B_ADD || id==B_SUB || id==B_INTEGER_MUL || id==B_INTEGER_DIVIDE || id==B_MOD || id==B_MODULO ||
+        (id>=B_INTEGER_EQUAL && id<=B_GREATER_EQUAL);
+}
+#endif
 #include "rb_prelude.h"
 _Static_assert((unsigned)B_MISSING_DRIVER < (unsigned)B_CORE_FIRST,"basic builtin ID range");
 _Static_assert((unsigned)B_CORE_LAST <= (unsigned)B_NATIVE, "builtin ID ranges");
@@ -186,10 +193,6 @@ enum { RB_FAST_STR_KEY = 1u, RB_FAST_INT_KEY = 2u, RB_FAST_HASH_DEFAULT = 4u,
 uint32_t rb_fast_flags(rb_state *s);
 enum { RB_CACHE_HIT, RB_CACHE_MISS, RB_CACHE_BYPASS, RB_CACHE_COLLISION,
        RB_CACHE_INVALIDATE, RB_CACHE_CLEAR, RB_CACHE_WRAP, RB_FAST_HIT, RB_FAST_MISS, RB_CACHE_EVENTS };
-#ifndef RB_FAST_FIXNUM
-#define RB_FAST_FIXNUM 1
-#endif
-_Static_assert(RB_FAST_FIXNUM==0 || RB_FAST_FIXNUM==1,"Fixnum invocation candidate switch");
 #ifdef RB_MEASURE_LOOKUP
 void rb_measure_lookup(rb_state *s, unsigned event);
 #define RB_CACHE_EVENT(s,event) rb_measure_lookup(s,event)

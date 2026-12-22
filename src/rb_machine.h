@@ -280,6 +280,10 @@ typedef struct rb_request {
 
 /* Weak, state-local dispatch observations. No entry is read or populated during
  * sweep; all entries are cleared before the first object can be freed. */
+#ifndef RB_FAST_FIXNUM
+#define RB_FAST_FIXNUM 1
+#endif
+_Static_assert(RB_FAST_FIXNUM==0 || RB_FAST_FIXNUM==1,"Fixnum invocation candidate switch");
 #ifndef RB_CALL_CACHE_SIZE
 #define RB_CALL_CACHE_SIZE 256
 #endif
@@ -385,6 +389,9 @@ struct rb_state {
 #endif
     uint64_t fast_epoch;
     uint32_t fast_flags, next_site, next_class_id; /* Wrapping placement counters. */
+#if RB_CALL_CACHE_SIZE && RB_FAST_FIXNUM
+    uint8_t fixnum_op[RB_CALL_CACHE_SIZE]; /* Valid only with the matching weak entry. */
+#endif
 };
 
 /* Must never allocate, collect, execute Ruby, or invoke an allocator callback. */

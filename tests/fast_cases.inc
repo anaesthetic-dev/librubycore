@@ -1,4 +1,9 @@
 FAST_CASE("p=proc {|a,b|a+b}; p.call(1,2); class Integer; alias_method(:saved,'+'); def +(x); 31; end; end; p.call(1,2)==31 && 1.saved(2)==3")
+FAST_CASE("class Integer; alias_method(:calc,'+'); end; class Mix; def calc(n); n*5; end; end; "
+          "p=proc {|a,b| a.calc(b)}; a=[p.call(4,2),p.call(4,2),p.call(Mix.new,2),p.call(4,3)]; "
+          "class Integer; alias_method(:calc,'-'); end; b=[p.call(4,2),p.call(4,3)]; "
+          "class Integer; private(:calc); end; err=begin; p.call(4,2); false; rescue NoMethodError; true; end; "
+          "class Integer; public(:calc); end; gc; a==[6,6,10,7] && b==[2,1] && err && p.call(8,3)==5")
 FAST_CASE("p=proc {|a,b|a-b}; p.call(7,2); class Integer; def -(x); 31; end; end; p.call(7,2)==31")
 FAST_CASE("p=proc {|a,b|a<b}; p.call(1,2); class Integer; def <(x); 31; end; end; p.call(1,2)==31")
 FAST_CASE("p=proc {|a,b|a+b}; p.call(1,2); class Integer; private('+'); end; a=begin; p.call(1,2); false; rescue NoMethodError; true; end; a && 1.send('+',2)==3")
