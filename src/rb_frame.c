@@ -490,7 +490,6 @@ static int fast_construct(rb_state *s, rb_fiber *f, rb_value receiver,
     }
     rb_gc_link(s,object,&klass->h); object->klass=klass;
     ++s->next_identity;
-    rb_request_clear(s);
     if (!frame) {
         rb_call_store(s,f,destination,rb_heap_value(object));
         return 3;
@@ -507,7 +506,6 @@ static int finish_leaf(rb_state *s, rb_fiber *f, unsigned id, rb_value receiver,
     int fast=rb_leaf_call(s,id,receiver,args,call,&out,&effects);
     if (fast<=0) return fast;
     ++s->next_identity;
-    rb_request_clear(s);
     rb_call_store(s,f,destination,out);
     return effects & RB_E_ALLOCATE ? 3 : 2;
 }
@@ -556,7 +554,6 @@ int rb_fast_send_site(rb_state *s, rb_fiber *f, const rb_frame *caller, rb_site 
     if (site.flags&2u) block=f->values[args+site.argc-1];
     if (!rb_fast_push_method(s,cache->body,cache->origin,receiver,block,site.flags,
                              args,site.argc-((site.flags&2u)!=0),destination)) return 0;
-    rb_request_clear(s);
     RB_CACHE_EVENT(s,RB_CACHE_HIT);
     return 1;
 }

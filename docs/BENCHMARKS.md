@@ -28,6 +28,24 @@ SIGPROF samples of each workload. It uses GNU `readelf` and `addr2line` to
 resolve sampled instruction pointers to source lines and inline frames.
 Compare candidate timings with the uninstrumented drivers.
 
+### Request cleanup at dispatch boundaries (Linux x86-64)
+
+The [four hosted pairs for `d3b689f`](https://github.com/anaesthetic-dev/librubycore/actions/runs/51162778669) measured −10.63% CPU on `numeric`, −10.42% on `calls`, −6.76% on `records`, −6.68% on `ivars`, −5.39% on `numeric_while`, −3.71% on `leaves` and −1.59% on `wide` against `44b95b7`. Only `wide` had a slower pair. Median elapsed time on Core, mruby 3.3.0 and CRuby 3.4.1 without JIT was 67.85, 50.52 and 24.01 ms for `calls` and 82.93, 60.67 and 40.53 ms for `records`.
+
+The next change moves request cleanup to VM entry and the point where setup consumes a published request. Independent counters in `rb_vm.c` and `rb_frame.c` recorded the number of calls to `rb_request_clear` for one warmed invocation. They exclude API and Fiber teardown. The instrumented drivers check results and GC counts only.
+
+| Workload | Clears at `d3b689f` | Clears after |
+|---|---:|---:|
+| `numeric` | 8,299,995 | 43,256 |
+| `numeric_while` | 4,650,002 | 2 |
+| `calls` | 2,327,995 | 16,984 |
+| `records` | 1,899,995 | 50,920 |
+| `ivars` | 420,854 | 5,112 |
+| `wide` | 400,003 | 3 |
+| `leaves` | 810,003 | 2 |
+
+All seven GCC 14.2.0 Release profiles have identical checksums and event counts (`ruby-steady-profile` SHA-256 prefixes `652795c5a64d` and `f5a71ef0b9ac`). The C reference fixture checks the request roots at the first poll and after a warmed addition at instruction 64. The local CLI occupies 282,856 bytes before stripping and 264,576 after stripping. Its text section shrank by 256 bytes to 203,355 bytes. Read-only data remains 25,189 bytes and published boot memory remains 95,932 requested and 99,904 usable bytes.
+
 ### Frame entry and single-argument yield (Linux x86-64)
 
 The [four hosted pairs for `44b95b7`](https://github.com/anaesthetic-dev/librubycore/actions/runs/51161362987) measured −3.32% CPU on `records` against `5ed77eb`. All four pairs improved. The remaining medians were +2.09% on `calls`, +3.70% on `numeric`, +6.26% on `numeric_while`, +2.99% on `ivars`, +3.91% on `wide` and +1.51% on `leaves`. The maximum wall/CPU ratio rounded to 1.00. In the interpreter comparison, Core took 1.396× mruby's time in `records` and 1.399× in `calls`.

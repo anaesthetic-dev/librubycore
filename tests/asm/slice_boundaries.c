@@ -69,10 +69,11 @@ uint64_t rb_measure_gc_begin(rb_state *s) {
     if (watching) {
         rb_fiber *f=s->current; rb_frame *r=&f->frames[f->frame_count-1];
         unsigned i; printf("poll %" PRIu64 " %u %u phase=%u",s->instructions-initial,f->frame_count,r->pc,s->gc.phase);
-        if (add_poll.serial && f->frame_count==1 && r->pc==256) {
+        if (add_poll.serial && f->frame_count==1 && (r->pc==0 || r->pc==256)) {
             rb_request *q=&f->request;
-            CHECK(s->instructions-initial==64 && s->next_identity==add_poll.serial+1 && f->values[r->base+2]==add_poll.result);
             CHECK(q->receiver==RB_NIL && q->block==RB_NIL && q->selector==RB_NIL && q->keywords==RB_UNDEF && !q->lookup_origin && !q->argc);
+            if (!r->pc) CHECK(s->instructions==initial && s->next_identity==add_poll.serial);
+            else CHECK(s->instructions-initial==64 && s->next_identity==add_poll.serial+1 && f->values[r->base+2]==add_poll.result);
             ++add_poll.visits;
         }
         for (i=0;i<r->nslot && i<4;++i) {

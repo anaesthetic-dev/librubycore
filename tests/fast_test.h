@@ -27,6 +27,30 @@ static void fast_semantics(void) {
     printf("fast dispatch: %zu mutation/coercion/keyword/block/native/suspended cases, production/stress passed\n",
         sizeof(cases)/sizeof(*cases));
 }
+static void fast_request_roots(void) {
+    lookup_tracker t={0}; rb_handle_scope scope; rb_state *s=lookup_open(&t,&scope);
+    rb_code *plain=lookup_compile(&scope,"42"),*sum=lookup_compile(&scope,"40+2");
+    rb_target home={0,0}; rb_value result,obj=s->core[RB_CORE_OBJECT];
+    rb_request *q=&s->current->request; rb_step step;
+    rb_ancestor *origin=((rb_class *)rb_header_of(obj))->lookup_head;
+    /* Even an entry with no sends must release an interrupted packet. */
+    CHECK(rb_push_code(s,plain,NULL,NULL,s->core[RB_CORE_TOP_SELF],home,0,0,RB_NO_INDEX)==RB_OK);
+    rb_root_store(s,&q->receiver,obj); rb_root_store(s,&q->selector,obj);
+    rb_root_store(s,&q->block,obj); rb_root_store(s,&q->keywords,obj);
+    rb_gc_link(s,&s->current->h,&origin->h); q->lookup_origin=origin; q->argc=7;
+    CHECK(rb_run(s,0,&result)==RB_OK && result==rb_fixnum(42));
+    CHECK(q->receiver==RB_NIL && q->selector==RB_NIL && q->block==RB_NIL &&
+          q->keywords==RB_UNDEF && !q->lookup_origin && !q->argc);
+    /* Single stepping publishes a real packet. Keep it rooted until setup. */
+    CHECK(rb_push_code(s,sum,NULL,NULL,s->core[RB_CORE_TOP_SELF],home,0,0,RB_NO_INDEX)==RB_OK);
+    do { step=rb_vm_step(s); } while (step==RB_STEP_DISPATCH);
+    CHECK(step==RB_STEP_CALL && q->receiver==rb_fixnum(40) && q->argc==1);
+    lookup_collect(s,&t);
+    CHECK(rb_is_symbol(q->selector) && rb_start_call(s)==RB_OK);
+    CHECK(q->receiver==RB_NIL && q->selector==RB_NIL && !q->argc);
+    CHECK(rb_run(s,0,&result)==RB_OK && result==rb_fixnum(42));
+    lookup_close(&t,&scope);
+}
 static void fast_boundaries(void) {
     static const int64_t values[]={RB_FIX_MIN,RB_FIX_MIN+1,-2147483648LL,-1,0,1,2147483647, RB_FIX_MAX-1,RB_FIX_MAX};
     static const char *const operators[]={"+","-","==","<","<=",">",">="};
@@ -48,6 +72,8 @@ static void fast_boundaries(void) {
         q->args_base=destination; q->argc=1; q->destination=destination; q->call_flags=0; q->lookup_origin=NULL;
         serial=s->next_identity; if (fits) t.fail_at=calls+1;
         CHECK(rb_start_call(s)==RB_OK); CHECK(s->next_identity==serial+1);
+        CHECK(q->receiver==RB_NIL && q->selector==RB_NIL && q->block==RB_NIL &&
+              q->keywords==RB_UNDEF && !q->lookup_origin && !q->argc);
         CHECK(s->current->frame_count==(RB_FAST_FIXNUM && fits ? 1u : 2u));
         if (s->current->frame_count==2) CHECK(rb_run(s,1,&result)==RB_OK);
         result=s->current->values[destination]; t.fail_at=0;
@@ -67,7 +93,8 @@ static void fast_boundaries(void) {
         q->args_base=q->destination=destination; q->argc=1; q->call_flags=0;
         serial=s->next_identity; s->next_identity=UINT64_MAX;
         CHECK(rb_start_call(s)==RB_LIMIT && s->current->frame_count==1 && s->current->values[destination]==rb_fixnum(2));
-        CHECK(q->receiver==RB_NIL && q->selector==RB_NIL && q->keywords==RB_UNDEF && !q->lookup_origin);
+        CHECK(q->receiver==RB_NIL && q->selector==RB_NIL && q->block==RB_NIL &&
+              q->keywords==RB_UNDEF && !q->lookup_origin && !q->argc);
         s->next_identity=serial; rb_request_clear(s);
     }
     CHECK(rb_run(s,0,&result)==RB_OK && result==rb_fixnum(7)); lookup_close(&t,&scope);
@@ -206,7 +233,7 @@ static void fast_leaf_guards(void) {
 }
 #endif
 static void fast_tests(void) {
-    fast_semantics(); fast_boundaries(); fast_failures();
+    fast_semantics(); fast_request_roots(); fast_boundaries(); fast_failures();
 #if RB_FAST_FIXNUM && RB_CALL_CACHE_SIZE
     fast_constructor_guards();
 #endif

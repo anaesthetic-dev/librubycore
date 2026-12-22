@@ -1,5 +1,5 @@
-/* One SEND as the 64th instruction. The next real poll must see its result,
- * released request roots, next PC and exactly one consumed invocation serial.
+/* One SEND as the 64th instruction. The first poll must see no stale roots.
+ * The next poll sees its result, next PC and exactly one consumed serial.
  * The second encoding uses an alias *to* addition and a 16-bit receiver. */
 static void send_edges(rb_handle_scope *scope) {
     enum { WARM, MAXIMUM, MINIMUM, CANCEL, PROMOTE, DENIED, EXHAUSTED, RECOVER, SWEEPING };
@@ -58,7 +58,7 @@ static void send_edges(rb_handle_scope *scope) {
 #endif
 #endif
             watching=0; s->heap_limit=limit;
-            if (trace) {CHECK(add_poll.visits==1 && polls==2 && s->instructions-initial==65); add_poll.serial=0;}
+            if (trace) {CHECK(add_poll.visits==2 && polls==2 && s->instructions-initial==65); add_poll.serial=0;}
             if (i==EXHAUSTED) {
                 CHECK(status==RB_EXCEPTION && s->next_identity==UINT64_MAX && rb_type(s->pending_error,RB_T_EXCEPTION) &&
                       rb_header_of(s->pending_error)->klass==(rb_class *)rb_header_of(s->core[RB_CORE_RANGE_ERROR]));

@@ -374,7 +374,7 @@ static int immediate_call(rb_state *s, rb_method *m, const rb_request *q) {
     result=fixnum_result(id,q->receiver,f->values[q->args_base]);
     if (result==RB_UNDEF) goto fallback;
     ++s->next_identity; /* Even an unmaterialized invocation consumes its serial. */
-    rb_call_store(s,f,q->destination,result); rb_request_clear(s); /* Fixnum or boolean. */
+    rb_call_store(s,f,q->destination,result); /* Fixnum or boolean. */
     RB_CACHE_EVENT(s,RB_FAST_HIT); return 1;
 fallback:
     RB_CACHE_EVENT(s,RB_FAST_MISS); return 0;
@@ -406,7 +406,6 @@ static rb_value guarded_send(rb_state *s, const rb_frame *r, rb_value selector,
     RB_CACHE_EVENT(s,RB_CACHE_HIT);
     if (result!=RB_UNDEF) {
         ++s->next_identity;
-        rb_request_clear(s);
         RB_CACHE_EVENT(s,RB_FAST_HIT);
     } else {
         *resolved=cache;
@@ -501,10 +500,7 @@ static rb_status prepare_call(rb_state *s, int site, const rb_call_cache *resolv
      * target. Never bypass B_CALL for API entry or block forwarding. */
     if (site && (m->code || m->builtin_id==B_CALL) && q.keywords==RB_UNDEF &&
         !(q.call_flags&~(3u|RB_CALL_LITERAL)) &&
-        rb_fast_push_method(s,m,origin,q.receiver,q.block,q.call_flags,q.args_base,q.argc,q.destination)) {
-        rb_request_clear(s);
-        return RB_OK;
-    }
+        rb_fast_push_method(s,m,origin,q.receiver,q.block,q.call_flags,q.args_base,q.argc,q.destination)) return RB_OK;
 #if RB_FAST_FIXNUM
     if (!resolved && immediate_call(s,m,&q)) return RB_OK;
     if (!m->code && f->frame_count && q.destination<f->value_count && q.block==RB_NIL &&
@@ -516,7 +512,6 @@ static rb_status prepare_call(rb_state *s, int site, const rb_call_cache *resolv
         if (fast>0) {
             ++s->next_identity;
             rb_call_store(s,f,q.destination,result);
-            rb_request_clear(s);
             return RB_OK;
         }
     }
@@ -569,7 +564,6 @@ static rb_status prepare_call(rb_state *s, int site, const rb_call_cache *resolv
             p->break_home.fiber = f->identity; p->break_home.invocation = r->invocation;
         }
     }
-    rb_request_clear(s);
     return RB_OK;
 }
 
@@ -578,7 +572,9 @@ static rb_status start_call(rb_state *s, int site, const rb_call_cache *resolved
     uint32_t callers=s->current->frame_count;
 #endif
     rb_status status=prepare_call(s,site,resolved);
-    if (status!=RB_OK) rb_request_clear(s);
+    /* A published packet owns its roots through lookup and setup. No
+     * success or failure path may carry them into the next dispatch. */
+    rb_request_clear(s);
     if (site) RB_SEND_SETUP(s,callers,status);
     return status;
 }
@@ -1020,6 +1016,9 @@ static rb_step vm_exec(rb_state *s, int single, uint32_t limit) {
     rb_value value;
     rb_status status;
 reload_frame:
+    assert(single || (f->request.receiver==RB_NIL && f->request.selector==RB_NIL &&
+        f->request.block==RB_NIL && f->request.keywords==RB_UNDEF &&
+        !f->request.argc && !f->request.lookup_origin));
     r = &f->frames[f->frame_count-1];
     if (r->flags & RB_F_BUILTIN) {
         if (!single) { rb_gc_poll(s); ++s->instructions; }
@@ -1639,6 +1638,11 @@ rb_step rb_vm_step(rb_state *s) {
 rb_status rb_run(rb_state *s, uint32_t boundary, rb_value *out) {
     rb_fiber *entry_fiber = s->current;
     rb_step step = RB_STEP_DISPATCH;
+    /* Entry owns a frame. Discard roots left by interrupted setup before
+     * the first poll. Only a CALL or SEND can publish another request, and
+     * start_call consumes it before execution resumes. Cached hits never
+     * populate the packet. */
+    rb_request_clear(s);
     for (;;) {
         rb_fiber *f = s->current;
         uint32_t limit = f == entry_fiber ? boundary : 0;

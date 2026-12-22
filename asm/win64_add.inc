@@ -92,15 +92,8 @@
     cmp qword ptr [r12 + RB_ASM_STATE_SERIAL], -1
     je .Lexit
 
-    /* Same commit as guarded_send: one serial, rb_request_clear, and only
-     * an immediate destination store. No poll can see a partial commit. */
+    /* Dispatch enters with an empty request. A hit publishes one serial
+     * and the immediate result, just like guarded_send. */
     inc qword ptr [r12 + RB_ASM_STATE_SERIAL]
-    mov rcx, [r12 + RB_ASM_STATE_CURRENT]
-    mov qword ptr [rcx + RB_ASM_REQ_RECV], RB_ASM_NIL
-    mov qword ptr [rcx + RB_ASM_REQ_SEL], RB_ASM_NIL
-    mov qword ptr [rcx + RB_ASM_REQ_BLOCK], RB_ASM_NIL
-    mov qword ptr [rcx + RB_ASM_REQ_KEYS], RB_ASM_UNDEF
-    mov dword ptr [rcx + RB_ASM_REQ_ARGC], 0
-    mov qword ptr [rcx + RB_ASM_REQ_ORIGIN], 0
     mov rbx, [rsi + RB_ASM_CODE_WORDS]
     jmp .Lstore
