@@ -591,13 +591,15 @@ static rb_step construct(rb_state *s, rb_index frame, rb_value self) {
     rb_frame *r = &f->frames[frame];
     uint32_t base = r->base, argc = r->argc;
     rb_header *o;
-    rb_class *at;
+    rb_class *at, *klass;
     unsigned i;
     rb_value initialize;
     if (!rb_type(self, RB_T_CLASS)) {
         return vm_error(s,RB_CORE_TYPE_ERROR, "constructor receiver must be a class");
     }
-    for (at = (rb_class *)rb_header_of(self); at && rb_heap_value(at)!=s->core[RB_CORE_RANGE] && rb_heap_value(at)!=s->core[RB_CORE_HASH]; at=at->superclass) {}
+    klass=(rb_class *)rb_header_of(self);
+    if (klass->flags & RB_PLAIN_INSTANCES) goto plain;
+    for (at=klass; at && rb_heap_value(at)!=s->core[RB_CORE_RANGE] && rb_heap_value(at)!=s->core[RB_CORE_HASH]; at=at->superclass) {}
     if (at && rb_heap_value(at)==s->core[RB_CORE_RANGE]) {
         rb_range *range=(rb_range *)rb_object_new(s,RB_T_RANGE,sizeof(*range),RB_CORE_RANGE);
         if (!range) return failed(s,RB_OOM);
@@ -606,21 +608,23 @@ static rb_step construct(rb_state *s, rb_index frame, rb_value self) {
         rb_value hash = rb_hash_new(s);
         if (hash == RB_UNDEF) return failed(s, RB_OOM);
         o = rb_header_of(hash);
-    } else if (exception_class(s, (rb_class *)rb_header_of(self))) {
+    } else if (exception_class(s,klass)) {
         rb_exception *e = (rb_exception *)rb_object_new(s, RB_T_EXCEPTION, sizeof(*e), RB_CORE_COUNT);
         if (!e) return failed(s, RB_OOM);
         e->message = e->backtrace = e->cause = e->result = RB_NIL; o = &e->h;
     } else {
-        for (at = (rb_class *)rb_header_of(self); at; at = at->superclass) {
+        for (at=klass; at; at=at->superclass) {
             for (i=0; i<RB_CORE_TOP_SELF; ++i)
                 if (i!=RB_CORE_OBJECT && i!=RB_CORE_BASIC_OBJECT && rb_heap_value(at)==s->core[i]) {
                     return vm_error(s,RB_CORE_TYPE_ERROR,"constructor not available in this slice");
                 }
         }
+        klass->flags|=RB_PLAIN_INSTANCES;
+plain:
         o = rb_object_new(s, RB_T_OBJECT, sizeof(*o), RB_CORE_COUNT);
         if (!o) return raised(s);
     }
-    rb_gc_link(s, o, rb_header_of(self)); o->klass = (rb_class *)rb_header_of(self);
+    rb_gc_link(s,o,&klass->h); o->klass=klass;
     rb_root_store(s, &f->values[base+argc], rb_heap_value(o));
     initialize = rb_is_symbol(s->core[RB_CORE_INITIALIZE_SELECTOR]) ?
         s->core[RB_CORE_INITIALIZE_SELECTOR] : rb_intern(s, "initialize", 10);
@@ -1410,12 +1414,12 @@ dispatch:
     case OP_FINISH:
         value = f->values[base+a];
         if (single || f->frame_count-1<=limit || r->handler!=RB_NO_INDEX || r->destination>=base ||
-            (r->flags & ~(unsigned)RB_F_LAMBDA)!=(RB_F_BYTECODE|RB_F_LAZY_ENV) || f->transfer.kind!=RB_X_NONE)
+            (r->flags & ~(unsigned)(RB_F_LAMBDA|RB_F_CONSTRUCT))!=(RB_F_BYTECODE|RB_F_LAZY_ENV) || f->transfer.kind!=RB_X_NONE)
             return returned(s, value);
         /* A lazy frame has no open cells of its own. Publish into the caller
          * before shrinking the roots and polling at its next instruction. */
         --f->frame_count;
-        rb_call_store(s,f,r->destination,value);
+        rb_call_store(s,f,r->destination,(r->flags & RB_F_CONSTRUCT) ? r->self : value);
         f->value_count=base; f->cont_count=r->unwind_base;
         goto reload_frame;
     case OP_RETURN: {
@@ -1743,6 +1747,7 @@ rb_status rb_run(rb_state *s, uint32_t boundary, rb_value *out) {
             }
             f->value_count = r.base; f->cont_count = r.unwind_base; --f->frame_count;
             if (targeted && r.invocation == t.target.invocation) {
+                if (r.flags & RB_F_CONSTRUCT) t.value=r.self;
                 if (r.destination != RB_NO_INDEX) rb_call_store(s,f,r.destination,t.value);
                 if (f->frame_count == limit) {
                     /* Keep the value in the transfer root until the child

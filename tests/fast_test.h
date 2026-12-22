@@ -93,6 +93,55 @@ static void fast_failures(void) {
     }
     printf("fast leaf/overflow/ensure allocation-failure sweep: %zu points passed\n",total);
 }
+#if RB_FAST_FIXNUM && RB_CALL_CACHE_SIZE
+static void fast_constructor_guards(void) {
+    lookup_tracker t={0}; rb_handle_scope scope; rb_state *s=lookup_open(&t,&scope);
+    rb_fiber *f=s->current; rb_site site; rb_target home={0,0};
+    rb_code *code; rb_value result,klass,object; uint32_t pc,offset,dst,slots;
+    rb_method *entry; rb_ancestor *origin; rb_request request={0};
+    uint64_t serial; size_t calls;
+    s->flags &= ~RB_STRESS;
+    lookup_eval(&scope,"class Direct; def initialize(n); @n=n; return n; end; end; Direct.new(0)",NULL);
+    klass=rb_heap_value(lookup_class(s,"Direct"));
+    code=lookup_compile(&scope,"Direct.new(7)");
+    lookup_collect(s,&t);
+    CHECK(lookup_execute(s,code,&result)==RB_OK && rb_type(result,RB_T_OBJECT));
+    for (pc=0;pc<code->word_count;pc+=4) if (rb_code_word(code,pc)==OP_SEND) break;
+    CHECK(pc<code->word_count);
+    offset=rb_code_word(code,pc+3); dst=rb_code_word(code,pc+1);
+    memcpy(&site,code->metadata+offset,sizeof(site));
+    CHECK(rb_push_code(s,code,NULL,NULL,s->core[RB_CORE_TOP_SELF],home,0,0,RB_NO_INDEX)==RB_OK);
+    CHECK(rb_stack_reserve(s,64,4,4)==RB_OK);
+    f->frames[0].pc=pc+4; f->values[site.args]=rb_fixnum(7);
+    /* In a one-entry build, the private initialize lookup displaced new. */
+    request.selector=code->constants[site.selector]; request.call_flags=site.flags;
+    CHECK(rb_call_lookup_site(s,rb_lookup_class(s,klass),&request,&entry,&origin,f->frames));
+    slots=f->value_count; calls=t.calls; serial=s->next_identity;
+    s->next_identity=UINT64_MAX-1;
+    CHECK(!rb_fast_send_site(s,f,f->frames,site,offset,klass,site.args,dst));
+    CHECK(t.calls==calls && s->next_identity==UINT64_MAX-1);
+    s->next_identity=serial; t.fail_at=calls+1;
+    CHECK(rb_fast_send_site(s,f,f->frames,site,offset,klass,site.args,dst)==-1);
+    CHECK(f->frame_count==1 && !f->cont_count && f->value_count==slots && s->next_identity==serial+1);
+    CHECK(s->pending_error==s->core[RB_CORE_OOM] && f->values[site.args]==rb_fixnum(7));
+    t.fail_at=0; s->pending_error=RB_NIL; s->gc.debt=4096; rb_gc_step(s,1);
+    CHECK(rb_gc_marking(s));
+    CHECK(rb_fast_send_site(s,f,f->frames,site,offset,klass,site.args,dst)==1);
+    CHECK(f->frame_count==2 && !f->cont_count && s->next_identity==serial+3);
+    CHECK(f->frames[1].flags & RB_F_CONSTRUCT);
+    object=f->frames[1].self; lookup_collect(s,&t);
+    CHECK(rb_type(object,RB_T_OBJECT) && rb_heap_value(rb_class_of(s,object))==klass);
+#if RB_IVAR_SHAPES
+    CHECK(rb_header_of(object)->ivars==(rb_table *)rb_header_of(object));
+    CHECK(!rb_shape_count(rb_header_of(object)->ivars));
+#else
+    CHECK(!rb_header_of(object)->ivars);
+#endif
+    CHECK(rb_run(s,0,&result)==RB_OK && result==object);
+    CHECK(rb_ivar_get(result,rb_intern(s,"@n",2))==rb_fixnum(7));
+    lookup_close(&t,&scope);
+}
+#endif
 #if RB_FAST_FIXNUM
 static void fast_leaf_guards(void) {
     lookup_tracker t={0}; rb_handle_scope scope; rb_state *s=lookup_open(&t,&scope);
@@ -121,6 +170,9 @@ static void fast_leaf_guards(void) {
 #endif
 static void fast_tests(void) {
     fast_semantics(); fast_boundaries(); fast_failures();
+#if RB_FAST_FIXNUM && RB_CALL_CACHE_SIZE
+    fast_constructor_guards();
+#endif
 #if RB_FAST_FIXNUM
     fast_leaf_guards();
 #endif

@@ -50,7 +50,7 @@ static int region_valid(const rb_code *c, uint32_t id) {
 rb_status rb_code_seal(rb_state *s, rb_code *c, enum rb_code_origin origin) {
     uint32_t pc,i,line=0,redo=RB_NO_INDEX,n=c->word_count; const uint32_t *w=c->words;
     rb_parameters params; rb_status status;
-    int simple_parameters=0;
+    int simple_parameters=0, initial_ivar=0;
     if (!w || !n || (n&3u) || (c->flags&C_WORD_MASK) || !c->register_count || c->local_count>c->register_count ||
         (c->constant_count && !c->constants) || (c->local_count && !c->local_names) ||
         c->unwind_reserve!=c->handler_count || (c->handler_count && !c->handlers) ||
@@ -68,7 +68,7 @@ rb_status rb_code_seal(rb_state *s, rb_code *c, enum rb_code_origin origin) {
             !rb_type(c->constants[i],RB_T_CODE) || rb_code_flags((rb_code *)rb_header_of(c->constants[i]))) goto invalid;
     } else {
         if (origin!=RB_SEAL_SOURCE || (c->flags&C_RAW_ARGS)) goto invalid;
-        c->h.flags &= (uint8_t)(UINT8_MAX ^ RB_CODE_SIMPLE_PARAMETERS);
+        c->h.flags &= (uint8_t)(UINT8_MAX ^ (RB_CODE_SIMPLE_PARAMETERS|RB_CODE_INITIAL_IVAR));
         status=rb_parameters_read(s,c,&params); if (status!=RB_OK) return status;
         /* Only a positional prefix and an optional final &block can bind
          * without running argument conversion or reserving unwind state. */
@@ -80,6 +80,15 @@ rb_status rb_code_seal(rb_state *s, rb_code *c, enum rb_code_origin origin) {
                     for (i=0;i<params.pre;++i) if (rb_parameter_at(c,i).local!=i) break;
                     simple_parameters=i==params.pre;
                 }
+            }
+        }
+        /* A fresh self will need ivar storage before any branch, call or
+         * escape. Inspect only the straight-line prefix of a simple method. */
+        if (simple_parameters && (c->flags&C_METHOD)) {
+            for (i=0;i<n;i+=4) {
+                if (w[i]==OP_CONST || w[i]==OP_MOVE || w[i]==OP_SELF || (w[i]==OP_GET && !w[i+2])) continue;
+                initial_ivar=w[i]==OP_IVAR_SET;
+                break;
             }
         }
         for (i=0;i<c->handler_count;++i) if (!region_valid(c,i)) goto invalid;
@@ -154,6 +163,7 @@ rb_status rb_code_seal(rb_state *s, rb_code *c, enum rb_code_origin origin) {
         c->site_base=s->next_site;
         s->next_site+=c->metadata_bytes/sizeof(rb_site);
         if (simple_parameters) c->h.flags |= RB_CODE_SIMPLE_PARAMETERS;
+        if (initial_ivar) c->h.flags |= RB_CODE_INITIAL_IVAR;
     }
     return status;
 invalid:

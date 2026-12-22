@@ -28,6 +28,24 @@ SIGPROF samples of each workload. It uses GNU `readelf` and `addr2line` to
 resolve sampled instruction pointers to source lines and inline frames.
 Compare candidate timings with the uninstrumented drivers.
 
+### Direct construction and inline instance variables (Linux x86-64)
+
+The baseline is `534cd05` using GCC 14.2.0 Release. The local profiling drivers have SHA-256 prefixes `87d7426884a8` and `e60c458eaeca`. Both executed `benchmarks/ivars.rb` with two warmups and six measured invocations, checking 450,314,970 every time. The table gives totals for the six invocations. The counters measure work independently of timing on the shared development machine.
+
+| Counter | Baseline | Direct construction with inline storage |
+| --- | ---: | ---: |
+| Instances constructed | 180,000 | 180,000 |
+| Builtin frames for `Class#new` | 180,000 | 4,033 |
+| Parameter reads | 181,386 | 5,460 |
+| Positive allocator calls | 360,090 | 184,123 |
+| VM steps | 7,561,524 | 7,033,664 |
+| Completed GC cycles | 18 | 21 |
+| GC work units | 5,404,038 | 4,506,055 |
+
+A separate single-invocation experiment isolated the allocation change. With direct initializer entry alone the allocator still received 60,015 positive calls and GC work rose from 843,907 units to 1,053,829. Sharing the object and table header brought these down to 30,859 calls and 693,769 units. The collector still uses the same debt policy. More frequent cycles can coincide with less total work as the live graph shrinks.
+
+The local CLI grew from 274,272 to 278,368 bytes, or 256,384 to 260,480 stripped. The text section grew from 196,042 to 197,283 bytes and read-only data stayed at 25,700. Published boot memory stayed at 96,306 requested and 100,696 usable bytes. Peak boot memory was 106,007 requested and 111,104 usable bytes. The image remains 10,990 bytes. The [GitHub workflow](../benchmarks/README.md#compare-speed-on-github-actions) measures uninstrumented comparisons separately.
+
 ### Register operands and constant loads (Linux x86-64)
 
 The baseline is the declarative leaf build frozen before the compiler change. The two uninstrumented Release drivers have SHA-256 prefixes `b22016eb8868` and `71c3c1dc10db`. Both use GCC 14.2.0, 256 cache entries and the same seven sources. Each uses its own generated RBCP v2 image. Local measurements are under `out/p3-h4/`.

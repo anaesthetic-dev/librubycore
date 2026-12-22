@@ -124,6 +124,8 @@ typedef struct rb_exception {
     rb_header h;
     rb_value message, backtrace, cause, result; /* StopIteration result or private KeyError [receiver,key]. */
 } rb_exception;
+/* Learned by the ordinary allocator. The superclass chain is immutable. */
+enum { RB_PLAIN_INSTANCES = 1u };
 struct rb_class {
     rb_header h;
     rb_class *superclass;
@@ -229,7 +231,8 @@ typedef struct rb_binding {
 enum rb_frame_flags {
     RB_F_BYTECODE = 1u, RB_F_BUILTIN = 2u, RB_F_ENSURE = 4u,
     RB_F_LAMBDA = 8u, RB_F_API_BOUNDARY = 16u, RB_F_RESCUE = 32u, RB_F_HASH_ITERATION = 64u,
-    RB_F_LAZY_ENV = 128u /* Frame borrows the lexical outer until own materialization. */
+    RB_F_LAZY_ENV = 128u, /* Frame borrows the lexical outer until own materialization. */
+    RB_F_CONSTRUCT = 256u /* On successful initialize, return the allocated self. */
 };
 typedef struct rb_frame {
     uint64_t invocation;

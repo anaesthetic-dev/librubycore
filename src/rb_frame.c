@@ -399,21 +399,9 @@ int rb_fast_push_proc(rb_state *s, rb_fiber *f, rb_proc *proc, uint32_t args,
     return simple_proc(s,f,proc,args,argc,destination,1);
 }
 
-int rb_fast_push_method(rb_state *s, rb_method *method, rb_ancestor *origin,
-                        rb_value receiver, rb_value block, uint32_t flags,
-                        uint32_t args, uint32_t argc, uint32_t destination) {
-    rb_fiber *f=s->current;
-    rb_frame *frame;
+static void publish_method(rb_state *s, rb_fiber *f, rb_frame *frame, rb_method *method,
+                           rb_ancestor *origin, rb_value receiver, rb_value block, uint32_t flags) {
     rb_code *code=method->code;
-    if (!code) {
-        /* Proc#call consumes both invocation serials even when the builtin
-         * frame is elided. Exhaustion must fail at the same logical entry. */
-        if (method->builtin_id!=B_CALL || (flags&2u) || !rb_type(receiver,RB_T_PROC)) return 0;
-        return simple_proc(s,f,(rb_proc *)rb_header_of(receiver),args,argc,destination,2);
-    }
-    if (!(code->h.flags&RB_CODE_SIMPLE_PARAMETERS) || argc!=simple_arity(code)) return 0;
-    frame=simple_frame(s,f,code,args,argc,destination,1);
-    if (!frame) return 0;
     frame->cref=code->cref;
     frame->method=method;
     frame->lookup_origin=origin;
@@ -429,13 +417,85 @@ int rb_fast_push_method(rb_state *s, rb_method *method, rb_ancestor *origin,
             proc->break_home.invocation=frame->invocation;
         }
     }
-    if (code->flags&C_ARGMAP) f->values[frame->base+argc]=block;
+    if (code->flags&C_ARGMAP) f->values[frame->base+frame->argc]=block;
     publish_frame(s,f,frame);
+}
+
+int rb_fast_push_method(rb_state *s, rb_method *method, rb_ancestor *origin,
+                        rb_value receiver, rb_value block, uint32_t flags,
+                        uint32_t args, uint32_t argc, uint32_t destination) {
+    rb_fiber *f=s->current;
+    rb_frame *frame;
+    rb_code *code=method->code;
+    if (!code) {
+        /* Proc#call consumes both invocation serials even when the builtin
+         * frame is elided. Exhaustion must fail at the same logical entry. */
+        if (method->builtin_id!=B_CALL || (flags&2u) || !rb_type(receiver,RB_T_PROC)) return 0;
+        return simple_proc(s,f,(rb_proc *)rb_header_of(receiver),args,argc,destination,2);
+    }
+    if (!(code->h.flags&RB_CODE_SIMPLE_PARAMETERS) || argc!=simple_arity(code)) return 0;
+    frame=simple_frame(s,f,code,args,argc,destination,1);
+    if (!frame) return 0;
+    publish_method(s,f,frame,method,origin,receiver,block,flags);
     return 1;
 }
 
 #if RB_CALL_CACHE_SIZE
 #if RB_FAST_FIXNUM
+/* The site already selected Class#new. Resolve private initialize on the
+ * actual class every time, including aliases and prepends. Only a plain
+ * allocation with no forwarded block can omit the constructor's break home. */
+static int fast_construct(rb_state *s, rb_fiber *f, rb_value receiver,
+                          uint32_t args, uint32_t argc, uint32_t destination) {
+    rb_class *klass;
+    rb_ancestor *origin;
+    rb_method *method;
+    rb_frame *frame=NULL;
+    rb_header *object;
+    rb_value selector=s->core[RB_CORE_INITIALIZE_SELECTOR];
+    if (!rb_type(receiver,RB_T_CLASS) || s->next_identity>UINT64_MAX-2 || !rb_is_symbol(selector)) return 0;
+    klass=(rb_class *)rb_header_of(receiver);
+    if (!(klass->flags & RB_PLAIN_INSTANCES)) return 0;
+    origin=klass->lookup_head;
+    method=rb_lookup_chain(&origin,selector);
+    method=rb_method_body(method,&origin);
+    if (!method) return 0;
+    if (method->code) {
+        rb_code *code=method->code;
+        if (!(code->h.flags & RB_CODE_SIMPLE_PARAMETERS) || argc!=simple_arity(code)) return 0;
+        frame=simple_frame(s,f,code,args,argc,destination,1);
+        if (!frame) return 0;
+    } else {
+        if (method->builtin_id!=B_INITIALIZE || argc) return 0;
+        ++s->next_identity;
+    }
+    /* All guards have passed. Only new has consumed a serial so far.
+     * Allocation cannot poll or relocate the unpublished frame. */
+    if (frame && (frame->code->h.flags & RB_CODE_INITIAL_IVAR) && s->shapes) {
+        /* One header owns the object and the table payload. The first
+         * assignment still runs the ordinary shaped/dictionary store. */
+        rb_table *table=(rb_table *)rb_object_new(s,RB_T_OBJECT,sizeof(*table),RB_CORE_COUNT);
+        if (!table) return -1;
+        object=&table->h;
+        object->flags|=RB_TABLE_SHAPED;
+        object->ivars=table;
+    } else {
+        object=rb_object_new(s,RB_T_OBJECT,sizeof(*object),RB_CORE_COUNT);
+        if (!object) return -1;
+    }
+    rb_gc_link(s,object,&klass->h); object->klass=klass;
+    ++s->next_identity;
+    rb_request_clear(s);
+    if (!frame) {
+        rb_call_store(s,f,destination,rb_heap_value(object));
+        return 3;
+    }
+    frame->invocation=s->next_identity;
+    frame->flags|=RB_F_CONSTRUCT;
+    publish_method(s,f,frame,method,origin,rb_heap_value(object),RB_NIL,4u);
+    return 1;
+}
+
 static int finish_leaf(rb_state *s, rb_fiber *f, unsigned id, rb_value receiver,
                        uint32_t args, uint32_t argc, uint32_t destination) {
     rb_value out; uint32_t effects;
@@ -466,7 +526,9 @@ int rb_fast_send_site(rb_state *s, rb_fiber *f, const rb_frame *caller, rb_site 
 #if RB_FAST_FIXNUM
         int fast;
         if (site.flags & ~1u) return 0;
-        fast=finish_leaf(s,f,cache->body->builtin_id,receiver,args,site.argc,destination);
+        fast=cache->body->builtin_id==B_NEW ?
+            fast_construct(s,f,receiver,args,site.argc,destination) :
+            finish_leaf(s,f,cache->body->builtin_id,receiver,args,site.argc,destination);
         if (fast>0) RB_CACHE_EVENT(s,RB_CACHE_HIT);
         return fast;
 #else

@@ -36,6 +36,9 @@ enum { C_SPARE_WORDS=1u<<25, C_SPARE_CONSTANTS=1u<<26, C_SPARE_LOCALS=1u<<27,
 /* RB_T_CODE header bit, derived from the code tree; never an image field. */
 #define RB_CODE_REDO_CATCH 4u
 #define RB_CODE_SIMPLE_PARAMETERS 16u
+#define RB_CODE_INITIAL_IVAR 32u
+_Static_assert(!(RB_CODE_INITIAL_IVAR & (RB_GC_QUEUED | RB_OBJ_FROZEN | RB_CODE_REDO_CATCH | RB_CODE_SIMPLE_PARAMETERS)),
+               "initial ivar flag");
 _Static_assert(!(RB_CODE_SIMPLE_PARAMETERS & (RB_GC_QUEUED | RB_OBJ_FROZEN | RB_CODE_REDO_CATCH)),
                "simple parameter flag");
 static inline size_t rb_code_capacity(size_t count) {

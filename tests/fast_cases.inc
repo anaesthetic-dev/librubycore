@@ -161,4 +161,27 @@ FAST_CASE("def loop_cells; i=0; run=true; b=binding; while run; i=i+1; "
           "loop_cells==[3,false]")
 FAST_CASE("x=8; v=binding; if x; x=x+1; end; if false; guard_counter(1); else; guard_counter(1); end; "
           "v.eval('x')==9 && guard_counter(0)==1")
+FAST_CASE("class Built; def initialize(x); @x=x; return 99; end; def read; @x; end; end; "
+          "def build(k,x); k.new(x); end; a=build(Built,1); b=build(Built,2); "
+          "class Other < Built; def initialize(x); super(x+5); 77; end; end; "
+          "c=build(Other,3); d=build(Other,4); e=build(Built,5); "
+          "class Built; def initialize(x); @x=x*2; end; end; f=build(Built,6); g=build(Built,7); "
+          "def Built.new(x); guard_counter(1); x; end; "
+          "[a.read,b.read,c.read,d.read,e.read,f.read,g.read,build(Built,8)]==[1,2,8,9,5,12,14,8] && guard_counter(0)==1")
+FAST_CASE("class BuildCell; def initialize(x); @b=binding; return x; end; def read; @b.eval('x'); end; end; "
+          "def build(x); BuildCell.new(x); end; build(0); obj=build('keep'); gc; "
+          "a=begin; BuildCell.new; false; rescue ArgumentError; true; end; "
+          "class BuildCell; def initialize(x); raise 'fail' if x==2; end; end; "
+          "b=build(1); err=begin; b=build(2); false; rescue RuntimeError; true; end; "
+          "obj.read=='keep' && a && err && b.class==BuildCell")
+FAST_CASE("class Paused; def initialize(x); @x=Fiber.yield(x) if x>0; 0; end; def read; @x; end; end; "
+          "def make(x); Paused.new(x); end; make(0); f=Fiber.new {make(7)}; "
+          "v=f.resume; gc; r=f.resume('ok'); v==7 && r.read=='ok'")
+FAST_CASE("class Packet; def initialize(x,&b); @n=x; yield(x) if b; end; def read; @n; end; end; "
+          "def packet(x); Packet.new(x); end; packet(0); p=packet(3); "
+          "q=Packet.new(4) {|n| break n+1}; class Packet; def initialize(k:); @n=k; end; end; "
+          "a=Packet.new(k:6); b=Packet.new(k:7); [p.read,q,a.read,b.read]==[3,5,6,7]")
+FAST_CASE("def fresh(k); k.new; end; a=fresh(Object); b=fresh(Object); "
+          "h=fresh(Hash); v=fresh(Hash); h[:a]=1; a!=b && h[:a]==1 && v.empty? && "
+          "(begin; fresh(Integer); false; rescue TypeError; true; end)")
 FAST_CASE("p=proc {|a,b|a+b}; p.call(1,2); warm=p.call(1,2); n=p.call(1,fast_replace()); warm==3 && n==31 && guard_counter(0)==0")

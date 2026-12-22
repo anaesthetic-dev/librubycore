@@ -73,6 +73,17 @@ void rb_root_store(rb_state *s, rb_value *slot, rb_value v) {
     *slot = v;
 }
 
+/* A plain instance with inline ivars keeps its Ruby type even after
+ * conversion to pairs. Its payload follows the same scan and release rules
+ * as a standalone table. The self edge is already marked on entry. */
+static unsigned storage_type(const rb_header *h) {
+    if (h->type==RB_T_OBJECT && (h->flags & (RB_TABLE_SHAPED|RB_TABLE_PAIRS))) {
+        assert(h->ivars==(const rb_table *)h);
+        return RB_T_TABLE;
+    }
+    return h->type;
+}
+
 /* Return one outgoing edge. Scan cursors never point into resizable storage. */
 static rb_value edge(rb_header *h, uint64_t *cursor, int *done) {
     uint64_t n = (*cursor)++;
@@ -82,7 +93,7 @@ static rb_value edge(rb_header *h, uint64_t *cursor, int *done) {
     else if (n == 1) p = (rb_header *)h->ivars;
     else {
         n -= 2;
-        switch (h->type) {
+        switch (storage_type(h)) {
         case RB_T_RANGE: {
             rb_range *r=(rb_range *)h; if (!n) return r->first; if (n==1) return r->last; *done=1; break;
         }
@@ -249,7 +260,7 @@ static rb_value edge(rb_header *h, uint64_t *cursor, int *done) {
 
 void rb_object_free(rb_state *s, rb_header *h) {
 #define FREE(p, n) do { if (p) rb_mem(s, (p), (n), 0); } while (0)
-    switch (h->type) {
+    switch (storage_type(h)) {
     case RB_T_STRING: { rb_string *v = (rb_string *)h;
         if (!(v->flags & RB_STR_STATIC_BYTES)) { FREE(v->bytes, v->capacity); }
         break; }
