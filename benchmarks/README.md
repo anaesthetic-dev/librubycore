@@ -17,9 +17,11 @@ a branch such as `bench/phase-3` runs `steady` followed by `interpreters`
 on the same host with the same candidate binary.
 Ordinary pushes and pull requests keep the existing Native CI workflow.
 
-The default run compares `9b858f1` (A) with the selected commit (B). The
-baseline and candidate fields also accept branch names, tags and commit IDs
-available in the repository. Leave candidate blank to use the selected commit.
+Manual runs default to `9b858f1` (A) and the selected commit (B). The baseline
+and candidate fields also accept branch names, tags and commit IDs available
+in the repository. Leave candidate blank to use the selected commit.
+Regular updates to an existing `bench/**` branch compare the previous remote
+tip to the new tip. New branches and force pushes use `9b858f1` as A.
 Both builds use GCC Release on one Ubuntu x86-64 runner. Measurements run
 sequentially on one CPU.
 

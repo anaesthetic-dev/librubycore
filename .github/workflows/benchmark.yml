@@ -34,7 +34,8 @@ jobs:
       CC: gcc
       MODE: ${{ inputs.mode || 'steady' }}
       COMPARE_INTERPRETERS: ${{ github.event_name == 'push' || inputs.mode == 'interpreters' }}
-      BASELINE: ${{ inputs.baseline || '9b858f1' }}
+      # Measure the full change since the last push on an existing benchmark branch.
+      BASELINE: ${{ inputs.baseline || (github.event_name == 'push' && !github.event.created && !github.event.forced && github.event.before) || '9b858f1' }}
       CANDIDATE: ${{ inputs.candidate || github.sha }}
       WORKLOADS: ${{ inputs.workloads || 'all' }}
     steps:
