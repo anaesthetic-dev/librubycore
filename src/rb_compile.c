@@ -14,7 +14,7 @@ typedef struct parser {
     rb_handle_scope roots;
     const char *source;
     size_t size, position, start, length, heredoc_line, heredoc_end;
-    int token, quote;
+    int token, quote, frozen_strings;
     unsigned depth;
     rb_status status;
     uint64_t integer;
@@ -478,6 +478,20 @@ static unsigned register_mask(unsigned op,uint32_t d) {
              op==OP_ARG_CONVERT || op==OP_ARG_CHECK || op==OP_ARG_APPEND || op==OP_KEY_MERGE) mask = 3u;
     return mask;
 }
+/* Only a direct text literal has a private constant here. An assignment,
+ * interpolation or local read must keep its own value and identity. */
+static int freeze_text(compiler *c, uint32_t end, uint32_t reg) {
+    rb_code *b=c->code; rb_state *s=c->p->s;
+    uint32_t *w=b->words; rb_value v; const rb_string *text;
+    if (end<4 || w[end-4]!=OP_CONST || w[end-3]!=reg) return 0;
+    v=b->constants[w[end-2]];
+    if (!rb_type(v,RB_T_STRING) || (rb_header_of(v)->flags&RB_OBJ_FROZEN)) return 0;
+    text=(const rb_string *)rb_header_of(v);
+    v=rb_frozen_string(s,text,rb_hash_string_code(text));
+    if (v==RB_UNDEF) { c->p->status=RB_OOM; return 0; }
+    rb_gc_store(s,&b->h,&b->constants[w[end-2]],v);
+    return 1;
+}
 #include "rb_operands.inc"
 static void finish(compiler *c,uint32_t body_pc) {
     uint32_t i, j;
@@ -522,7 +536,7 @@ static void finish(compiler *c,uint32_t body_pc) {
     }
     b->register_count = b->local_count + c->temps;
     if (b->word_count>=16 && b->words[0]==OP_CONST && !c->has_query) {
-        c->p->status=fold_operands(c->p->s,b);
+        c->p->status=fold_operands(c);
         if (c->p->status!=RB_OK) return;
     }
     c->p->status=rb_code_seal(c->p->s,b,RB_SEAL_SOURCE);
@@ -940,6 +954,7 @@ static uint32_t hash_body(compiler *c, int close, uint32_t first_key) {
         } else if (hash_label(p)) label_pair(c,close,&run);
         else {
             uint32_t key=first_key==RB_NO_INDEX ? expression(c,0) : first_key;
+            if (p->status==RB_OK) freeze_text(c,c->code->word_count,key);
             first_key=RB_NO_INDEX; expect(p,T_ARROW); newlines(p); queue_pair(c,&run,key,expression(c,0));
         }
         if (run.count==HASH_BATCH) keyword_pairs(c,&hash,&init,&run,0);
@@ -1015,6 +1030,7 @@ static uint32_t arguments(compiler *c, uint32_t recv, uint32_t selector, uint32_
             if (key || splat) value=converted_argument(c,value,key ? 2u : 0u);
             if (key) merge_keywords(c,&keywords,&key_init,value);
             else if (take(p,T_ARROW)) {
+                if (p->status==RB_OK) freeze_text(c,c->code->word_count,value);
                 newlines(p); queue_pair(c,&pairs,value,expression(c,0));
             } else {
                 if (keywords || pairs.first) error(p,"positional argument after keywords");
@@ -1039,7 +1055,11 @@ next_argument:
         if (!assignable) error(p, "invalid index assignment position");
         if (keywords) error(p,"keywords are not allowed in index assignment");
         if (p->token==T_OP_ASSIGN) rhs=update_rhs(c,invocation(c,recv,selector,args,count,flags),&skip);
-        else { next(p); newlines(p); rhs = expression(c, 0); }
+        else {
+            if (p->status==RB_OK && !flags && count==1 && !c->query && !(p->s->flags&RB_COMPILE_PRELUDE) &&
+                freeze_text(c,c->code->word_count,args[0])) flags=RB_ARGS_TEXT;
+            next(p); newlines(p); rhs = expression(c, 0);
+        }
         if (count == 128) error(p, "argument limit exceeded");
         else if (flags & RB_ARGS_PACKED) {
             emit(c,OP_ARG_APPEND,vector,rhs,0);
@@ -1878,6 +1898,7 @@ rb_status rb_compile_named(rb_state *s,rb_value source,rb_binding *binding,rb_va
         rb_scope_close(&p.roots); return status;
     }
     text = (rb_string *)rb_header_of(source); p.source = (const char *)text->bytes; p.size = text->length;
+    string_directives(&p);
     c.code = new_code(&p);
     if (c.code) {
         /* Snapshot visible Binding names even if this source never reads them:

@@ -28,7 +28,25 @@ SIGPROF samples of each workload. It uses GNU `readelf` and `addr2line` to
 resolve sampled instruction pointers to source lines and inline frames.
 Compare candidate timings with the uninstrumented drivers.
 
+### String literal identity and frozen Hash keys (Linux x86-64)
+
+In `a77b200`, two calls to `def key; 'abc'; end` supplied one key to a Hash using `compare_by_identity`. Fresh mutable literals now supply two, in agreement with CRuby 3.4.1. An ordinary Hash still has one entry for the two equal keys. The semantic probes cover repeated evaluations, literal and dynamic keys, frozen literals, interpolation, callbacks, redefinition during assignment and Fiber suspension.
+
+The GCC 14.2.0 Release profile below uses one `records` invocation after two warmups. The `ruby-steady-profile` SHA-256 prefixes are `b74cc20aed62` and `3fdabc07c3da`. Both runs returned 165370. An independent allocation counter classified positive calls by object type.
+
+| Measure | `a77b200` | Fresh literals and shared frozen keys |
+|---|---:|---:|
+| String allocations | 192,000 | 134,578 |
+| Positive allocator calls | 280,015 | 222,593 |
+| Collections | 299 | 266 |
+| GC work units | 2,638,847 | 2,239,128 |
+| VM steps | 5,150,808 | 5,145,289 |
+
+All seven workload checksums matched and the profile recorded zero cache collisions. Changes in collection timing also shifted the fallback counts in `calls` and `ivars`. The local stripped CLI occupies 264,576 bytes. Published boot memory is 96,728 requested and 100,704 usable bytes. The generated prelude remains byte-identical. All four local timing pairs exceeded the wall/CPU contention threshold during development. Use the hosted comparison for timing.
+
 ### Cached Fixnum operations (Linux x86-64)
+
+The [four hosted pairs for `a77b200`](https://github.com/anaesthetic-dev/librubycore/actions/runs/51094320485) measured −6.88% CPU on `wide`, −6.01% on `numeric_while`, −2.80% on `leaves`, −1.12% on `records` and −0.52% on `calls` against `086fb27`. These are quick comparisons.
 
 The repeated `wide` slowdown in the preceding comparison motivated a trial that classifies public Integer targets when filling the weak cache. Against `086fb27`, the new guard removes the two method pointer reads from a successful arithmetic hit. GCC 14.2.0 Release produced `ruby-steady-profile` binaries with SHA-256 prefixes `b54aa6fb6226` and `b74cc20aed62`. All seven checksums and fast arithmetic hit counts matched after two warmups. In particular `wide` still executed 600,021 VM steps with 400,001 fast hits. No workload recorded a cache collision.
 

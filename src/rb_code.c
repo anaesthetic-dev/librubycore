@@ -111,6 +111,8 @@ rb_status rb_code_seal(rb_state *s, rb_code *c, enum rb_code_origin origin) {
                 memcpy(&site,c->metadata+d,sizeof(site));
                 if (site.selector>=c->constant_count || site.args>c->register_count ||
                     site.argc>c->register_count-site.args) goto invalid;
+                if ((site.flags&RB_ARGS_TEXT) && (site.flags!=RB_ARGS_TEXT || !site.argc || site.argc>2 ||
+                    site.args<c->local_count)) goto invalid;
                 /* A local argument borrows the fresh result slot if its
                  * frame has cells. Other packets own a temporary window. */
                 if (site.argc && site.args<c->local_count &&

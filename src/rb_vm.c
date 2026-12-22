@@ -1075,7 +1075,13 @@ dispatch:
         goto next;
     case OP_CONST:
         if (a>=r->nslot || b>=code->constant_count) return vm_error(s,RB_CORE_RUNTIME_ERROR,"invalid constant operand");
-        value = code->constants[b]; break;
+        value=code->constants[b];
+        if (rb_type(value,RB_T_STRING) && !(rb_header_of(value)->flags & RB_OBJ_FROZEN)) {
+            value=rb_string_copy(s,(const rb_string *)rb_header_of(value));
+            if (value==RB_UNDEF) return failed(s,RB_OOM);
+            goto store_and_poll;
+        }
+        break;
     case OP_CASE_NEXT: {
         rb_array *list; int64_t i;
         if (a>=r->nslot || r->nslot-a<3 || b>=r->nslot || c || !rb_is_fixnum(f->values[base+a]) || !rb_type(f->values[base+b],RB_T_ARRAY)) return vm_error(s,RB_CORE_RUNTIME_ERROR,"invalid when list");
@@ -1291,6 +1297,16 @@ dispatch:
             }
         }
 #endif
+        if (site.flags & RB_ARGS_TEXT) {
+            /* A miss, a Ruby override or a single step must see a fresh
+             * mutable String. The other operands are already evaluated. */
+            if (site.flags!=RB_ARGS_TEXT || !count || count>2 || !rb_type(f->values[args],RB_T_STRING))
+                return vm_error(s,RB_CORE_RUNTIME_ERROR,"invalid literal argument");
+            value=rb_string_copy(s,(const rb_string *)rb_header_of(f->values[args]));
+            if (value==RB_UNDEF) return failed(s,RB_OOM);
+            rb_register_store(s,f,args,value);
+            site.flags=0;
+        }
         block=site.flags & 2u ? f->values[args+site.argc-1] : RB_NIL;
         keywords=site.flags & RB_ARGS_KEYWORDS ? f->values[args+count] : RB_UNDEF;
         if (site.flags & RB_ARGS_PACKED) {

@@ -210,4 +210,59 @@ FAST_CASE("class OuterText; class Inner; end; end; a='ab'; i=0; while i<8; a=a+a
 FAST_CASE("def take(a,close); x=nil; if close; b=binding; end; x=a.pop; "
           "if close; b.eval('x'); else; x; end; end; "
           "a=['old','new']; take(a,false)=='new' && take(a,true)=='old' && a.empty?")
-FAST_CASE("p=proc {|a,b|a+b}; p.call(1,2); warm=p.call(1,2); n=p.call(1,fast_replace()); warm==3 && n==31 && guard_counter(0)==0")
+REENTRY_CASE("p=proc {|a,b|a+b}; p.call(1,2); warm=p.call(1,2); n=p.call(1,fast_replace()); warm==3 && n==31 && guard_counter(0)==0")
+FAST_CASE("def text; 'abc'; end; a=text; b=text; keys={}.compare_by_identity; keys[a]=1; keys[b]=2; "
+          "a==b && a.equal?(a) && a.equal?(b)==false && a.equal?('abc')==false && "
+          "a.frozen? ==false && b.frozen? ==false && keys.size==2 && keys[text]==nil")
+FAST_CASE("class String; def mark(n); @n=n; end; def mark_value; @n; end; end; "
+          "fn=-> { 'keep' }; a=fn.call; a.mark(42); gc; b=fn.call; "
+          "a.mark_value==42 && b.mark_value==nil && b.frozen? ==false")
+FAST_CASE("def put(h,v); h['name']=v; end; def get(h); h['name']; end; "
+          "normal={}; put(normal,1); put(normal,2); get(normal); get(normal); "
+          "h={}.compare_by_identity; put(h,3); put(h,4); "
+          "h.size==2 && get(h)==nil && h.keys[0].frozen? ==false && h.keys[1].frozen? ==false && "
+          "get(normal)==2 && normal.keys[0].frozen?")
+FAST_CASE("def get(h); h['missing']; end; normal={}; get(normal); get(normal); "
+          "seen={}.compare_by_identity; m=Hash.new {|h,k| seen[k]=1; k}; "
+          "a=get(m); b=get(m); gc; c=get(m); seen.size==3 && a.frozen? ==false && b.frozen? ==false && c.frozen? ==false")
+FAST_CASE("def get(h); h['x']; end; h={'x'=>1}; get(h); get(h); "
+          "class Hash; def [](k); guard_counter(1); k; end; end; "
+          "a=get(h); b=get(h); seen={}.compare_by_identity; seen[a]=1; seen[b]=2; "
+          "seen.size==2 && a.frozen? ==false && b.frozen? ==false && guard_counter(0)==2")
+FAST_CASE("def add(x); x+'suffix'; end; add('a'); add('b'); "
+          "class String; def +(k); guard_counter(1); k; end; end; "
+          "a=add('x'); b=add('y'); seen={}.compare_by_identity; seen[a]=1; seen[b]=2; "
+          "seen.size==2 && a.frozen? ==false && b.frozen? ==false && guard_counter(0)==2")
+FAST_CASE("h={}; a=(h[(x='abc')]=1); b={(y='def')=>2}; "
+          "a==1 && x.frozen? ==false && y.frozen? ==false && h.keys[0].frozen? && b.keys[0].frozen?")
+FAST_CASE("def key; {'name'=>42}.keys[0]; end; def put(h); h['name']=1; end; "
+          "seen={}.compare_by_identity; a=key; seen[a]=1; gc; h={}; j={}; put(h); put(j); "
+          "seen[key]=2; seen[{'name'=>2}.keys[0]]=3; seen[h.keys[0]]=4; seen[j.keys[0]]=5; "
+          "err=begin; a.singleton_class; false; rescue TypeError; true; end; "
+          "seen.size==1 && seen[a]==5 && a.frozen? && err")
+FAST_CASE("def save(h,fn); h['k']=fn.call; end; fn=-> { 1 }; h={}; save(h,fn); save(h,fn); "
+          "class Hash; def change; def self.[]=(k,v); guard_counter(1); @key=k; end; end; "
+          "def key; @key; end; end; "
+          "rhs=-> { guard_counter(1); h.change; 42 }; result=save(h,rhs); a=h.key; "
+          "save(h,fn); b=h.key; ids={}.compare_by_identity; ids[a]=1; ids[b]=1; "
+          "a.frozen? ==false && b.frozen? ==false && result==42 && ids.size==2 && guard_counter(0)==3")
+FAST_CASE("def keep(a); a.push('abc'); end; a=[]; keep(a); keep(a); keep(a); "
+          "h={}.compare_by_identity; a.each {|v| h[v]=1}; "
+          "f=Fiber.new {2.times { Fiber.yield('abc') }}; h[f.resume]=1; gc; h[f.resume]=1; "
+          "h.size==5 && a[0].frozen? ==false && a[2].frozen? ==false")
+FAST_CASE("# frozen_string_literal: true\n"
+          "def text; 'abc'; end; def dynamic; \"a#{'b'}c\"; end; "
+          "a=text; b=text; keys={}.compare_by_identity; keys[a]=1; keys[b]=2; keys['abc']=3; "
+          "keys[{'abc'=>7}.keys[0]]=4; keys[dynamic]=5; keys[dynamic]=6; "
+          "a.frozen? && a.equal?(b) && a.equal?('abc') && dynamic.equal?(dynamic)==false && "
+          "dynamic.frozen? ==false && keys.size==3 && keys[a]==4")
+FAST_CASE("#!/usr/bin/env ruby\n# -*- encoding: utf-8; frozen-string-literal: TRUE -*-\n"
+          "s='abc'; s.frozen? && eval(\"'abc'\").frozen? ==false")
+FAST_CASE("# frozen_string_literal: true\n# frozen_string_literal: false\n"
+          "x=1\n# frozen_string_literal: true\n'abc'.frozen? ==false")
+FAST_CASE("def put(h); h['abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz"
+          "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz"
+          "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz"
+          "abcdefghijklmnopqrstuvwxyz']=1; end; "
+          "a={}; b={}; put(a); gc; put(b); ids={}.compare_by_identity; "
+          "ids[a.keys[0]]=1; ids[b.keys[0]]=2; ids.size==1 && b.keys[0].bytesize==260")

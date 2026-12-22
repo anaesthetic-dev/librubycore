@@ -199,15 +199,21 @@ _Static_assert(FAMILY_COUNT<=UINT8_MAX,"leaf family width");
 #define GROUP(group,rows) rows
 #define M(owner,id,text)
 #define SMALL 4
-#define L(owner,id,text,n,family) [B_##id]={FAMILY_##family, (n)==SMALL ? 15u : 1u<<(n)},
+enum { LEAF_TEXT=16u };
+#define BORROW_TEXT(n) (LEAF_TEXT|(n))
+#define L(owner,id,text,n,family) [B_##id]={FAMILY_##family, (n)==SMALL ? 15u : ((n)&LEAF_TEXT)|(1u<<((n)&3u))},
 static const struct { uint8_t family,arities; } leaves[B_CORE_LAST]={
 #include "rb_boot_methods.def"
 };
 #undef L
+#undef BORROW_TEXT
 #undef SMALL
 #undef M
 #undef GROUP
 
+int rb_leaf_borrows_text(unsigned id) {
+    return id<B_CORE_LAST && (leaves[id].arities & LEAF_TEXT);
+}
 int rb_leaf_call(rb_state *s, unsigned id, rb_value self, uint32_t args,
                  uint32_t argc, rb_value *out, uint32_t *effects) {
     const rb_value *argv;

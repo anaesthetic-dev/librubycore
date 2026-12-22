@@ -516,18 +516,20 @@ int rb_fast_send_site(rb_state *s, rb_fiber *f, const rb_frame *caller, rb_site 
     if (site.flags==RB_CALL_HASH_STORE)
         return finish_leaf(s,f,B_HASH_SET,receiver,args,site.argc,destination);
 #endif
-    if (s->gc.phase==RB_GC_SWEEP || (site.flags & ~(3u|RB_CALL_LITERAL))) return 0;
+    if (s->gc.phase==RB_GC_SWEEP || (site.flags & ~(3u|RB_CALL_LITERAL|RB_ARGS_TEXT))) return 0;
     /* Ordinary heap receivers already carry the lookup class, including
      * singletons. Class receivers may inherit a singleton lookup host. */
     klass=rb_is_heap(receiver) && rb_header_of(receiver)->type!=RB_T_CLASS ?
         rb_header_of(receiver)->klass : rb_lookup_class(s,receiver);
-    cache=rb_call_site_slot(s,caller,offset,klass,site.flags,caller->code->constants[site.selector]);
+    cache=rb_call_site_slot(s,caller,offset,klass,site.flags & ~RB_ARGS_TEXT,caller->code->constants[site.selector]);
     if (!cache || !cache->body || (cache->entry->visibility &&
         !(cache->entry->visibility==1 && (site.flags&1u)))) return 0;
     if (!cache->body->code && cache->body->builtin_id!=B_CALL) {
 #if RB_FAST_FIXNUM
         int fast;
-        if (site.flags & ~1u) return 0;
+        if (site.flags==RB_ARGS_TEXT) {
+            if (!rb_leaf_borrows_text(cache->body->builtin_id)) return 0;
+        } else if (site.flags & ~1u) return 0;
         fast=cache->body->builtin_id==B_NEW ?
             fast_construct(s,f,receiver,args,site.argc,destination) :
             finish_leaf(s,f,cache->body->builtin_id,receiver,args,site.argc,destination);
@@ -537,6 +539,7 @@ int rb_fast_send_site(rb_state *s, rb_fiber *f, const rb_frame *caller, rb_site 
         return 0;
 #endif
     }
+    if (site.flags&RB_ARGS_TEXT) return 0;
     if (site.flags&2u) block=f->values[args+site.argc-1];
     if (!rb_fast_push_method(s,cache->body,cache->origin,receiver,block,site.flags,
                              args,site.argc-((site.flags&2u)!=0),destination)) return 0;

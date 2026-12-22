@@ -57,7 +57,8 @@ rb_status rb_singleton_class(rb_state *s, rb_value value, rb_class **out) {
     rb_class *old=rb_class_of(s,value);
     rb_status status;
     if (value==RB_NIL || value==RB_TRUE || value==RB_FALSE) { *out=old; return RB_OK; }
-    if (!rb_is_heap(value) || rb_type(value,RB_T_BIGINT) || rb_type(value,RB_T_FLOAT))
+    if (!rb_is_heap(value) || rb_type(value,RB_T_BIGINT) || rb_type(value,RB_T_FLOAT) ||
+        (rb_type(value,RB_T_STRING) && (((rb_string *)rb_header_of(value))->flags & RB_STR_INTERNED)))
         return rb_fail(s,RB_CORE_TYPE_ERROR,"can't define singleton");
     if (old->attached==value) { *out=old; return rb_class_prepare(s,old); }
     for (;;) {

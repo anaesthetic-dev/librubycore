@@ -3,7 +3,8 @@
  * and contiguous selector bytes from the same rows. L also specifies the
  * accepted positional count and leaf family once per builtin ID. Other
  * selectors for that ID inherit the same guard, including Ruby aliases.
- * SMALL accepts zero to three operands. All other counts use full setup. */
+ * SMALL accepts zero to three operands. BORROW_TEXT(n) permits a frozen
+ * first argument only while the leaf reads bytes or stores a frozen key. */
 GROUP(EARLY,
     L(INTEGER,ADD,"+",1,number) L(INTEGER,SUB,"-",1,number) M(PROC,CALL,"call")
     M(OBJECT,LAMBDA,"lambda") M(OBJECT,PROC_FROM_BLOCK,"proc") L(PROC,PROC_LAMBDA_P,"lambda?",0,object)
@@ -32,10 +33,11 @@ GROUP(DISPATCH,
     M(BASIC_OBJECT,METHOD_ADDED,"singleton_method_removed") M(BASIC_OBJECT,METHOD_ADDED,"singleton_method_undefined")
 )
 GROUP(CORE,
-    L(BASIC_OBJECT,IDENTITY,"==",1,compare) L(BASIC_OBJECT,NOT_EQUAL,"!=",1,compare) L(OBJECT,FROZEN,"frozen?",0,object)
-    M(OBJECT,CASE_EQUAL,"===") M(INTEGER,INTEGER_EQUAL,"===") L(STRING,STRING_EQUAL,"===",1,string)
+    L(BASIC_OBJECT,IDENTITY,"==",1,compare) M(BASIC_OBJECT,IDENTITY,"equal?")
+    L(BASIC_OBJECT,NOT_EQUAL,"!=",1,compare) L(OBJECT,FROZEN,"frozen?",0,object)
+    M(OBJECT,CASE_EQUAL,"===") M(INTEGER,INTEGER_EQUAL,"===") L(STRING,STRING_EQUAL,"===",BORROW_TEXT(1),string)
     L(INTEGER,INTEGER_EQUAL,"==",1,compare) L(INTEGER,LESS,"<",1,compare) L(INTEGER,LESS_EQUAL,"<=",1,compare)
-    L(INTEGER,GREATER,">",1,compare) L(INTEGER,GREATER_EQUAL,">=",1,compare) L(STRING,STRING_ADD,"+",1,string)
+    L(INTEGER,GREATER,">",1,compare) L(INTEGER,GREATER_EQUAL,">=",1,compare) L(STRING,STRING_ADD,"+",BORROW_TEXT(1),string)
     M(STRING,STRING_EQUAL,"==") L(STRING,BYTESIZE,"bytesize",0,string) L(STRING,STRING_EMPTY,"empty?",0,string)
     L(ARRAY,ARRAY_PUSH,"push",SMALL,array) L(ARRAY,ARRAY_APPEND,"<<",1,array) L(ARRAY,ARRAY_POP,"pop",0,array)
     L(ARRAY,ARRAY_AT,"[]",1,array) L(ARRAY,ARRAY_SIZE,"length",0,array) M(ARRAY,ARRAY_SIZE,"size")
@@ -63,8 +65,8 @@ GROUP(KEYS,
     M(ARRAY,HASH_ARRAY,"hash") M(ARRAY,EQL_ARRAY,"eql?") M(HASH,HASH_CONTENT,"hash") M(HASH,EQL_HASH,"eql?") M(HASH,EQUAL_HASH,"==")
 )
 GROUP(HASH,
-    M(HASH,HASH_INIT,"initialize") L(HASH,HASH_GET,"[]",1,hash) L(HASH,HASH_SET,"[]=",2,hash) L(HASH,HASH_DELETE,"delete",1,hash)
-    L(HASH,HASH_KEY,"key?",1,hash) M(HASH,HASH_KEY,"include?") M(HASH,HASH_KEY,"has_key?") L(HASH,HASH_SIZE,"size",0,hash)
+    M(HASH,HASH_INIT,"initialize") L(HASH,HASH_GET,"[]",BORROW_TEXT(1),hash) L(HASH,HASH_SET,"[]=",BORROW_TEXT(2),hash) L(HASH,HASH_DELETE,"delete",BORROW_TEXT(1),hash)
+    L(HASH,HASH_KEY,"key?",BORROW_TEXT(1),hash) M(HASH,HASH_KEY,"include?") M(HASH,HASH_KEY,"has_key?") L(HASH,HASH_SIZE,"size",0,hash)
     M(HASH,HASH_SIZE,"length") L(HASH,HASH_EMPTY,"empty?",0,hash) M(HASH,HASH_KEYS,"keys") M(HASH,HASH_VALUES,"values")
     M(HASH,HASH_CLEAR,"clear") M(HASH,HASH_DEFAULT,"default") M(HASH,HASH_DEFAULT_PROC,"default_proc")
     M(HASH,HASH_EACH,"each") M(HASH,HASH_EACH,"each_pair") M(HASH,HASH_EACH_KEY,"each_key") M(HASH,HASH_EACH_VALUE,"each_value")

@@ -240,14 +240,9 @@ int rb_hash_leaf(rb_state *s, unsigned id, rb_value self, const rb_value *argv,
         if (t->capacity!=cap || t->bucket_count!=bc) *effects=RB_E_ALLOCATE;
     }
     if (kind==2 && !(rb_header_of(key)->flags & RB_OBJ_FROZEN)) {
-        const rb_string *source=(const rb_string *)rb_header_of(key);
-        rb_string *copy=rb_string_alloc(s,source->length);
-        if (!copy) return -1;
+        key=rb_frozen_string(s,(const rb_string *)rb_header_of(key),code);
+        if (key==RB_UNDEF) return -1;
         *effects=RB_E_ALLOCATE;
-        copy->encoding=source->encoding; copy->h.flags|=RB_OBJ_FROZEN;
-        if (source->length) memcpy(copy->bytes,source->bytes,source->length);
-        copy->length=source->length;
-        key=rb_heap_value(copy);
     }
     bucket=(uint32_t)(code & (t->bucket_count-1));
     e=&t->entries[t->used]; memset(e,0,sizeof(*e));
@@ -298,21 +293,9 @@ static rb_step hash_insert(rb_state *s, rb_index frame) {
     rb_status status;
     if (h->iterators) return rb_builtin_error(s,RB_CORE_RUNTIME_ERROR,"can't add a new key into hash during iteration");
     if (!(h->flags & RB_HASH_IDENTITY) && rb_type(key,RB_T_STRING) && !(rb_header_of(key)->flags & RB_OBJ_FROZEN)) {
-        rb_string *source=(rb_string *)rb_header_of(key), *copy; uint32_t end,i;
-        if (c->stage!=4) {
-            copy=rb_string_alloc(s,source->length);
-            if (!copy) return rb_builtin_fail(s,RB_OOM);
-            rb_root_store(s,&f->values[slot+5],rb_heap_value(copy));
-            rb_gc_link(s,&copy->h,(rb_header *)source->h.klass); copy->h.klass=source->h.klass;
-            copy->encoding=source->encoding; copy->h.flags|=RB_OBJ_FROZEN;
-            c->stage=4;
-        }
-        copy=(rb_string *)rb_header_of(f->values[slot+5]);
-        end=source->length-copy->length>256 ? copy->length+256 : source->length;
-        for (i=copy->length;i<end;++i) copy->bytes[i]=source->bytes[i];
-        copy->length=end;
-        if (end<source->length) return RB_STEP_DISPATCH;
-        key=f->values[slot+5];
+        key=rb_string_key_step(s,(const rb_string *)rb_header_of(key),c,&f->values[slot+5]);
+        if (key==RB_UNDEF) return rb_builtin_fail(s,RB_OOM);
+        if (key==RB_NIL) return RB_STEP_DISPATCH;
     }
     if (!t) {
         t=rb_table_new(s,RB_TABLE_HASH); if (!t) return rb_builtin_fail(s,RB_OOM);

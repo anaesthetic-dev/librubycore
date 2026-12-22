@@ -71,8 +71,13 @@ typedef struct rb_string {
 enum rb_encoding_id { RB_ENC_BINARY, RB_ENC_US_ASCII, RB_ENC_UTF8 };
 enum rb_string_flags {
     RB_STR_VALID_UNKNOWN = 0u, RB_STR_VALID = 1u, RB_STR_INVALID = 2u,
-    RB_STR_STATIC_BYTES = 4u, RB_STR_EMBEDDED = 8u
+    RB_STR_STATIC_BYTES = 4u, RB_STR_EMBEDDED = 8u, RB_STR_INTERNED = 16u
 };
+typedef struct rb_fstring {
+    rb_string text;
+    uint64_t hash;
+    struct rb_fstring *next, **prev; /* Weak bucket links, never traced. */
+} rb_fstring;
 typedef struct rb_array {
     rb_header h;
     rb_value *items;
@@ -392,6 +397,8 @@ struct rb_state {
 #if RB_CALL_CACHE_SIZE && RB_FAST_FIXNUM
     uint8_t fixnum_op[RB_CALL_CACHE_SIZE]; /* Valid only with the matching weak entry. */
 #endif
+    rb_fstring **fstrings;
+    uint32_t fstring_count, fstring_capacity;
 };
 
 /* Must never allocate, collect, execute Ruby, or invoke an allocator callback. */

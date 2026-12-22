@@ -1,5 +1,45 @@
 /* Literal compiler; all embedded expressions use the enclosing compiler and
  * its parse-order local table. Offsets refer to the rooted source String. */
+static int horizontal(char c) { return c==' ' || c=='\t' || c=='\r'; }
+static int directive_token(const char *s,size_t *pos,size_t end,const char *token) {
+    size_t i=*pos;
+    while (i<end && horizontal(s[i])) ++i;
+    while (*token) {
+        if (i==end) return 0;
+        unsigned char ch=(unsigned char)s[i++];
+        if ((ch=='-' ? '_' : upper(ch) ? ch+'a'-'A' : ch)!=*token++) return 0;
+    }
+    while (i<end && horizontal(s[i])) ++i;
+    *pos=i; return 1;
+}
+static void string_directives(parser *p) {
+    const char *s=p->source;
+    size_t i=0;
+    /* Only leading comment lines participate. Leave the lexer position
+     * untouched so locations and heredoc offsets still refer to the source. */
+    while (i<p->size) {
+        size_t a,b;
+        int emacs;
+        while (i<p->size && (horizontal(s[i]) || s[i]=='\n')) ++i;
+        if (i==p->size || s[i++]!='#') break;
+        while (i<p->size && horizontal(s[i])) ++i;
+        a=i;
+        while (i<p->size && s[i]!='\n') ++i;
+        b=i;
+        while (b>a && horizontal(s[b-1])) --b;
+        emacs=b-a>=6 && !memcmp(s+a,"-*-",3) && !memcmp(s+b-3,"-*-",3);
+        if (emacs) { a+=3; b-=3; }
+        while (a<b) {
+            size_t at=a;
+            while (a<b && (!emacs || s[a]!=';')) ++a;
+            if (directive_token(s,&at,a,"frozen_string_literal") && directive_token(s,&at,a,":")) {
+                if (directive_token(s,&at,a,"true")) { if (at==a) p->frozen_strings=1; }
+                else if (directive_token(s,&at,a,"false") && at==a) p->frozen_strings=0;
+            }
+            if (a<b) ++a;
+        }
+    }
+}
 static int hex_digit(unsigned char ch) {
     return digit(ch) ? ch-'0' : ch>='a' && ch<='f' ? ch-'a'+10 : ch>='A' && ch<='F' ? ch-'A'+10 : -1;
 }
@@ -66,7 +106,15 @@ static uint32_t text_body(compiler *c,size_t from,size_t end,int quote,int label
         tail=emit(c,OP_MOVE,tail,text,0); ++count;
     }
     if (p->status!=RB_OK) return 0;
-    if (!count) return literal(c,text_piece(p,from,end,quote,label,indent));
+    if (!count) {
+        rb_value value=text_piece(p,from,end,quote,label,indent);
+        if (p->status==RB_OK && !label && p->frozen_strings) {
+            const rb_string *text=(const rb_string *)rb_header_of(value);
+            value=rb_frozen_string(p->s,text,rb_hash_string_code(text));
+            if (value==RB_UNDEF) p->status=RB_OOM;
+        }
+        return literal(c,value);
+    }
     if (from!=end) { uint32_t piece=literal(c,text_piece(p,from,end,quote,0,indent));tail=emit(c,OP_MOVE,tail,piece,0);++count; }
     base=temporaries(c,count); result=temp(c);
     if (p->status==RB_OK) for (j=count;j;--j) {uint32_t *dst=&c->code->words[tail+1];tail=*dst;*dst=base+j-1;}

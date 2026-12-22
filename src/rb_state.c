@@ -58,12 +58,12 @@ rb_status rb_handle_get(rb_handle_scope *scope, rb_handle h, rb_value *out) {
 /* The nonmoving object owns short payloads in its allocation. Bound the
  * bytes zeroed by rb_object_new to one leaf concatenation. Resumable
  * copies publish length as they progress, independently of capacity. */
-rb_string *rb_string_alloc(rb_state *s, uint32_t capacity) {
+static rb_string *string_alloc(rb_state *s, uint32_t capacity, size_t header) {
     uint32_t extra=capacity<=512 ? capacity : 0;
-    rb_string *v=(rb_string *)rb_object_new(s,RB_T_STRING,sizeof(*v)+extra,RB_CORE_STRING);
+    rb_string *v=(rb_string *)rb_object_new(s,RB_T_STRING,header+extra,RB_CORE_STRING);
     if (!v) return NULL;
     if (extra) {
-        v->bytes=(unsigned char *)(v+1);
+        v->bytes=(unsigned char *)v+header;
         v->flags=RB_STR_EMBEDDED;
     } else if (capacity) {
         v->bytes=rb_mem(s,NULL,0,capacity);
@@ -71,6 +71,9 @@ rb_string *rb_string_alloc(rb_state *s, uint32_t capacity) {
     }
     v->encoding=RB_ENC_UTF8; v->capacity=capacity;
     return v;
+}
+rb_string *rb_string_alloc(rb_state *s, uint32_t capacity) {
+    return string_alloc(s,capacity,sizeof(rb_string));
 }
 rb_value rb_string_new(rb_state *s, const char *bytes, size_t size) {
     rb_string *v;
@@ -80,6 +83,14 @@ rb_value rb_string_new(rb_state *s, const char *bytes, size_t size) {
     if (size) memcpy(v->bytes,bytes,size);
     v->length=(uint32_t)size;
     return rb_heap_value(v);
+}
+rb_value rb_string_copy(rb_state *s, const rb_string *source) {
+    rb_value copy=rb_string_new(s,(const char *)source->bytes,source->length);
+    if (copy!=RB_UNDEF) ((rb_string *)rb_header_of(copy))->encoding=source->encoding;
+    return copy;
+}
+rb_fstring *rb_fstring_alloc(rb_state *s, uint32_t capacity) {
+    return (rb_fstring *)string_alloc(s,capacity,sizeof(rb_fstring));
 }
 rb_status rb_fail(rb_state *s, unsigned error, const char *message) {
     rb_exception *e = (rb_exception *)rb_object_new(s, RB_T_EXCEPTION, sizeof(*e), error);

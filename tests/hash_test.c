@@ -202,6 +202,53 @@ static void ht_callbacks(void) {
     ht_number(&scope,"f.resume",&b,42); ht_number(&scope,"h[:paused]",&b,42);
     ht_close(&t,&scope);
 }
+static void ht_frozen_keys(void) {
+    ht_tracker t={0}; rb_handle_scope scope,keys; rb_state *s=ht_open(&t,&scope);
+    rb_handle first; rb_value key,again; uint32_t i;
+    ht_collect(s,&t); HT(!s->fstring_count);
+    {
+        rb_handle source=ht_root(&scope,rb_string_new(s,"sweep",5));
+        rb_string *text=(rb_string *)rb_header_of(ht_value(&scope,source));
+        uint64_t hash=rb_hash_string_code(text);
+        t.deny=t.calls+2;
+        HT(rb_frozen_string(s,text,hash)==RB_UNDEF && !s->fstrings);
+        t.deny=0; s->pending_error=RB_NIL;
+        key=rb_frozen_string(s,text,hash); HT(key!=RB_UNDEF);
+        /* An unswept white entry must never be handed to a new caller. */
+        do { rb_gc_step(s,1); } while (s->gc.phase!=RB_GC_SWEEP);
+        again=rb_frozen_string(s,text,hash);
+        HT(again!=RB_UNDEF && again!=key && s->fstring_count==2);
+        (void)ht_root(&scope,again); ht_collect(s,&t);
+        HT(s->fstring_count==1 && rb_frozen_string(s,text,hash)==again);
+        HT(rb_scope_close(&scope)==RB_OK); ht_collect(s,&t);
+        HT(!s->fstring_count && rb_scope_open(s,&scope)==RB_OK);
+    }
+    first=ht_eval(&scope,"{'keep'=>0}.keys[0]",NULL);
+    key=ht_value(&scope,first);
+    HT(rb_scope_open(s,&keys)==RB_OK);
+    for (i=1;i<=64;++i) {
+        char bytes[2]={'k',(char)i};
+        rb_string *text=(rb_string *)rb_header_of(rb_string_new(s,bytes,sizeof(bytes)));
+        uint64_t hash=rb_hash_string_code(text);
+        if (s->fstring_count==s->fstring_capacity) {
+            /* Deny bucket growth after allocating the unpublished String. */
+            t.deny=t.calls+2;
+            HT(rb_frozen_string(s,text,hash)==RB_UNDEF && s->pending_error==s->core[RB_CORE_OOM]);
+            t.deny=0; s->pending_error=RB_NIL;
+            HT(s->fstring_count==i);
+        }
+        again=rb_frozen_string(s,text,hash); HT(again!=RB_UNDEF);
+        (void)ht_root(&keys,again);
+        HT(rb_frozen_string(s,text,hash)==again);
+    }
+    ht_collect(s,&t); HT(s->fstring_count==65);
+    HT(rb_scope_close(&keys)==RB_OK);
+    ht_collect(s,&t); HT(s->fstring_count==1);
+    HT(ht_value(&scope,ht_eval(&scope,"h={}; h['keep']=1; h.keys[0]",NULL))==key);
+    HT(rb_scope_close(&scope)==RB_OK); ht_collect(s,&t);
+    HT(!s->fstring_count && !s->fstrings && !s->fstring_capacity);
+    rb_close(s); HT(!t.bytes);
+}
 static size_t ht_fault(size_t fail) {
     ht_tracker t={0}; rb_handle_scope scope; rb_state *s=ht_open(&t,&scope);
     rb_handle b,p,out; size_t start,calls; rb_status status;
@@ -224,7 +271,7 @@ static size_t ht_fault(size_t fail) {
     ht_collect(s,&t); ht_close(&t,&scope); return calls;
 }
 void rb_test_hash(void) {
-    size_t i,count; ht_semantics(); ht_storage(); ht_growth(); ht_callbacks(); count=ht_fault(0);
+    size_t i,count; ht_semantics(); ht_storage(); ht_growth(); ht_callbacks(); ht_frozen_keys(); count=ht_fault(0);
     for (i=1;i<=count;++i) (void)ht_fault(i);
     printf("Hash callbacks/defaults, key equality/hash, mutation/reentry, retained Fiber/Binding, and %zu persistent OOM checks: passed\n",count);
 }

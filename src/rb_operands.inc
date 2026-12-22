@@ -17,7 +17,8 @@ static uint32_t lift_scalar(prologue *p,rb_code *b,const uint32_t *load) {
     memcpy(p->loads[p->count++],load,sizeof(*p->loads));
     return load[1];
 }
-static rb_status fold_operands(rb_state *s, rb_code *b) {
+static rb_status fold_operands(compiler *c) {
+    rb_state *s=c->p->s; rb_code *b=c->code;
     uint32_t i,j,n=b->word_count,slots=b->register_count,*w=b->words,*map,*refs;
     uint32_t used=0;
     prologue p;
@@ -117,6 +118,11 @@ static rb_status fold_operands(rb_state *s, rb_code *b) {
                 }
                 if (*operand!=r) refs[r]=RB_NO_INDEX;
                 load[0]=OP_COUNT;
+            }
+            if (site.argc && !site.flags && !map[i/4] && refs[site.args]==2 &&
+                !(s->flags&RB_COMPILE_PRELUDE)) {
+                if (freeze_text(c,i,site.args)) site.flags=RB_ARGS_TEXT;
+                if (c->p->status!=RB_OK) { rb_mem(s,map,bytes,0); return c->p->status; }
             }
             memcpy(b->metadata+ins[3],&site,sizeof(site));
             /* A borrowed local argument may need the result register as a

@@ -108,7 +108,9 @@ Use Windows x64 to qualify a materially faster interpreter without JIT before po
 
 **C11 simple frames and small Hash tables.** The [Linux counters](BENCHMARKS.md#simple-frame-entry-and-small-hash-tables-linux-x86-64) show 19.07% fewer positive allocator calls and 4.94% less GC work in `records`. Simple entries reuse the sealed constant prefix and initialize every frame field once. Check CPU time separately in `calls`, where the VM step count stays constant. Track the 72 bytes retained by tables that grow past two entries.
 
-**C11 cached Fixnum operations.** The [guard trial](BENCHMARKS.md#cached-fixnum-operations-linux-x86-64) classifies the public Integer body on each cache fill. The byte per slot is valid only under the original epoch and site guards. Keep measuring `wide` and `leaves` alongside the heavier workloads. Track literal String identity separately before claiming equivalent allocation work in `records`.
+**C11 cached Fixnum operations.** The [guard trial](BENCHMARKS.md#cached-fixnum-operations-linux-x86-64) classifies the public Integer body on each cache fill. The byte per slot is valid only under the original epoch and site guards. Keep measuring `wide` and `leaves` alongside the heavier workloads.
+
+**C11 String literal identity.** The [records profile](BENCHMARKS.md#string-literal-identity-and-frozen-hash-keys-linux-x86-64) includes fresh mutable literals and weakly shared frozen Hash keys. Keep the distinction observable through `equal?`, identity Hashes, default hooks and redefined methods. A leaf may borrow a private literal only when its declaration and runtime guards permit it.
 
 **System V ABI fixture.** A small native Linux x64 fixture can proceed when it enables useful profiling or resolves a question about the C/Assembly boundary. Check target offsets, stack alignment, callee-saved registers, ELF unwind through a reentrant callback, relocation and partial reserve failure against C. Passing this fixture qualifies the ABI boundary. The full executor ports follow the performance checkpoint.
 

@@ -83,6 +83,9 @@ enum { RB_PROBE_CALL, RB_PROBE_IMPLICIT, RB_PROBE_CONST, RB_PROBE_AT, RB_PROBE_Y
 #define RB_CALL_TO_HASH 16384u
 #define RB_CALL_TO_ARY 32768u
 #define RB_CALL_HASH_PAIRS 65536u
+/* A source-only send can borrow the first literal argument until a miss.
+ * Clear this flag before lookup or publishing a Ruby request. */
+#define RB_ARGS_TEXT 131072u
 /* OP_ARG_APPEND mode 2: append one ordinary Hash only when it has entries. */
 #define RB_APPEND_NONEMPTY_HASH 2u
 enum { RB_PROC_LAMBDA = 1u };
@@ -140,6 +143,10 @@ rb_step rb_builtin_fail(rb_state *s, rb_status status);
 rb_step rb_builtin_error(rb_state *s, unsigned klass, const char *message);
 rb_string *rb_string_alloc(rb_state *s, uint32_t capacity);
 rb_value rb_string_new(rb_state *s, const char *bytes, size_t size);
+rb_value rb_string_copy(rb_state *s, const rb_string *source);
+rb_fstring *rb_fstring_alloc(rb_state *s, uint32_t capacity);
+rb_value rb_string_key_step(rb_state *s, const rb_string *source, rb_cont *c, rb_value *slot);
+rb_value rb_frozen_string(rb_state *s, const rb_string *source, uint64_t hash);
 rb_value rb_intern(rb_state *s, const char *bytes, size_t size);
 rb_table *rb_table_new(rb_state *s, unsigned storage);
 static inline size_t rb_hash_buffer_bytes(uint32_t capacity) {

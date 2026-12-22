@@ -6,9 +6,11 @@ static rb_status fast_replace(rb_handle_scope *scope, rb_handle self, uint32_t a
     rb_collect(s); return rb_eval(scope,source,strlen(source),NULL,out);
 }
 static void fast_semantics(void) {
-    static const char *const cases[]={
-#define FAST_CASE(source) source,
+    static const struct { const char *source; unsigned reentries; } cases[]={
+#define FAST_CASE(source) {source,0},
+#define REENTRY_CASE(source) {source,1},
 #include "fast_cases.inc"
+#undef REENTRY_CASE
 #undef FAST_CASE
     };
     size_t i; unsigned stress;
@@ -18,8 +20,8 @@ static void fast_semantics(void) {
         CHECK(rb_define(s,(rb_class *)rb_header_of(s->core[RB_CORE_OBJECT]),rb_intern(s,"gc",2),NULL,B_GC)==RB_OK);
         CHECK(rb_define_native(s,"guard_counter",guard_counter,&count)==RB_OK);
         CHECK(rb_define_native(s,"fast_replace",fast_replace,&reentries)==RB_OK);
-        CHECK(lookup_value(&scope,lookup_eval(&scope,cases[i],NULL))==RB_TRUE);
-        CHECK(reentries==(unsigned)(i+1==sizeof(cases)/sizeof(*cases)));
+        CHECK(lookup_value(&scope,lookup_eval(&scope,cases[i].source,NULL))==RB_TRUE);
+        CHECK(reentries==cases[i].reentries);
         lookup_collect(s,&t); lookup_close(&t,&scope);
     }
     printf("fast dispatch: %zu mutation/coercion/keyword/block/native/suspended cases, production/stress passed\n",

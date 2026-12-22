@@ -262,6 +262,15 @@ void rb_object_free(rb_state *s, rb_header *h) {
 #define FREE(p, n) do { if (p) rb_mem(s, (p), (n), 0); } while (0)
     switch (storage_type(h)) {
     case RB_T_STRING: { rb_string *v = (rb_string *)h;
+        if (v->flags & RB_STR_INTERNED) {
+            rb_fstring *entry=(rb_fstring *)v;
+            *entry->prev=entry->next;
+            if (entry->next) entry->next->prev=entry->prev;
+            if (!--s->fstring_count) {
+                FREE(s->fstrings,(size_t)s->fstring_capacity*sizeof(*s->fstrings));
+                s->fstrings=NULL; s->fstring_capacity=0;
+            }
+        }
         if (!(v->flags & (RB_STR_STATIC_BYTES|RB_STR_EMBEDDED))) { FREE(v->bytes, v->capacity); }
         break; }
     case RB_T_BIGINT: { rb_bigint *v = (rb_bigint *)h;

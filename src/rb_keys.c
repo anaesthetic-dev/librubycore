@@ -17,6 +17,7 @@ uint64_t rb_hash_symbol_code(rb_value value) {
 }
 uint64_t rb_hash_string_code(const rb_string *a) {
     uint64_t hash=mix(13,a->length); unsigned high=0; uint32_t i;
+    if (a->flags & RB_STR_INTERNED) return ((const rb_fstring *)a)->hash;
     for (i=0;i<a->length;++i) {
         unsigned char byte=a->bytes[i];
         if (byte>=128) high=1;
@@ -24,6 +25,81 @@ uint64_t rb_hash_string_code(const rb_string *a) {
     }
     hash=mix(hash,high ? a->encoding : 0);
     return (hash ^ (hash>>32)) & (uint64_t)RB_FIX_MAX;
+}
+static void link_fstring(rb_fstring **buckets, uint32_t capacity, rb_fstring *v) {
+    v->prev=&buckets[v->hash & (capacity-1)];
+    v->next=*v->prev; *v->prev=v;
+    if (v->next) v->next->prev=&v->next;
+}
+/* Canonical plain frozen keys. Buckets own no Ruby references. A sweep
+ * unlinks a dead entry in constant time, even after a table resize. */
+static rb_value intern_key(rb_state *s, const rb_string *source, uint64_t hash, rb_fstring *copy) {
+    uint32_t cap=s->fstring_capacity,n=source->length,i;
+    rb_fstring *v;
+    if (cap) for (v=s->fstrings[hash & (cap-1)];v;v=v->next) {
+        if (s->gc.phase==RB_GC_SWEEP && v->text.h.epoch!=s->gc.epoch) continue;
+        if (v->hash==hash && v->text.encoding==source->encoding && v->text.length==n &&
+            (!n || !memcmp(v->text.bytes,source->bytes,n))) {
+            rb_publish(s,&v->text.h);
+            return rb_heap_value(v);
+        }
+    }
+    v=copy ? copy : rb_fstring_alloc(s,n);
+    if (!v) return RB_UNDEF;
+    if (s->fstring_count==cap && cap<=UINT32_MAX/2) {
+        uint32_t size=cap ? cap*2 : 16;
+        rb_fstring **buckets=rb_mem(s,NULL,0,(size_t)size*sizeof(*buckets));
+        if (!buckets) return RB_UNDEF;
+        memset(buckets,0,(size_t)size*sizeof(*buckets));
+        for (i=0;i<cap;++i) {
+            rb_fstring *entry=s->fstrings[i];
+            while (entry) {
+                rb_fstring *next=entry->next;
+                link_fstring(buckets,size,entry); entry=next;
+            }
+        }
+        if (cap) rb_mem(s,s->fstrings,(size_t)cap*sizeof(*buckets),0);
+        s->fstrings=buckets; s->fstring_capacity=cap=size;
+    }
+    if (!copy && n) memcpy(v->text.bytes,source->bytes,n);
+    v->text.length=n; v->text.encoding=source->encoding; v->hash=hash;
+    v->text.h.flags|=RB_OBJ_FROZEN; v->text.flags|=RB_STR_INTERNED;
+    link_fstring(s->fstrings,cap,v); ++s->fstring_count;
+    return rb_heap_value(v);
+}
+
+rb_value rb_frozen_string(rb_state *s, const rb_string *source, uint64_t hash) {
+    return intern_key(s,source,hash,NULL);
+}
+/* The Hash probe is complete. Reuse its cursor and child slot to hash
+ * each copied chunk independently of a possibly overridden String#hash.
+ * Publish the candidate only after the final chunk, checking for a live
+ * canonical key again at that point. Subclasses keep their own class. */
+rb_value rb_string_key_step(rb_state *s, const rb_string *source, rb_cont *c, rb_value *slot) {
+    int plain=source->h.klass==(rb_class *)rb_header_of(s->core[RB_CORE_STRING]);
+    rb_string *copy;
+    uint32_t i,end;
+    if (c->stage!=4) {
+        if (plain && source->length<=256) return rb_frozen_string(s,source,rb_hash_string_code(source));
+        copy=plain ? (rb_string *)rb_fstring_alloc(s,source->length) : rb_string_alloc(s,source->length);
+        if (!copy) return RB_UNDEF;
+        rb_root_store(s,slot,rb_heap_value(copy));
+        rb_gc_link(s,&copy->h,(rb_header *)source->h.klass); copy->h.klass=source->h.klass;
+        copy->encoding=source->encoding; copy->h.flags|=RB_OBJ_FROZEN;
+        c->cursor=mix(13,source->length); c->child_destination=0; c->stage=4;
+    }
+    copy=(rb_string *)rb_header_of(*slot);
+    end=source->length-copy->length>256 ? copy->length+256 : source->length;
+    for (i=copy->length;i<end;++i) {
+        unsigned char byte=copy->bytes[i]=source->bytes[i];
+        if (byte>=128) c->child_destination=source->encoding;
+        c->cursor=mix(c->cursor,byte);
+    }
+    copy->length=end;
+    if (end<source->length) return RB_NIL;
+    if (!plain) return *slot;
+    c->cursor=mix(c->cursor,c->child_destination);
+    return intern_key(s,copy,(c->cursor^(c->cursor>>32)) & (uint64_t)RB_FIX_MAX,(rb_fstring *)copy);
 }
 int rb_eql_string(const rb_string *a, const rb_string *b) {
     unsigned high=0; uint32_t i;
