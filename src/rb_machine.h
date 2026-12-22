@@ -71,7 +71,7 @@ typedef struct rb_string {
 enum rb_encoding_id { RB_ENC_BINARY, RB_ENC_US_ASCII, RB_ENC_UTF8 };
 enum rb_string_flags {
     RB_STR_VALID_UNKNOWN = 0u, RB_STR_VALID = 1u, RB_STR_INVALID = 2u,
-    RB_STR_STATIC_BYTES = 4u
+    RB_STR_STATIC_BYTES = 4u, RB_STR_EMBEDDED = 8u
 };
 typedef struct rb_array {
     rb_header h;

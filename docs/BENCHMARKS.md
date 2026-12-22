@@ -28,6 +28,20 @@ SIGPROF samples of each workload. It uses GNU `readelf` and `addr2line` to
 resolve sampled instruction pointers to source lines and inline frames.
 Compare candidate timings with the uninstrumented drivers.
 
+### Argument windows and short strings (Linux x86-64)
+
+Compare `c902391` with consecutive argument windows, direct exits from terminal conditional arms, checked block forwarding and embedded short strings. GCC 14.2.0 Release produced `ruby-steady-profile` binaries with SHA-256 prefixes `e60c458eaeca` and `634f0181a0f0`. Each row covers one checked invocation after two warmups. These are work counters. The [GitHub workflow](../benchmarks/README.md#compare-speed-on-github-actions) measures elapsed and CPU time in separate uninstrumented binaries.
+
+| Workload | VM steps before | VM steps after | Change | GC units before | GC units after | Positive allocator calls before → after |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `numeric` | 27,924,867 | 21,974,263 | −21.31% | 2,200,481 | 1,875,425 | 150,015 → 150,015 |
+| `calls` | 8,385,319 | 6,489,836 | −22.60% | 932,711 | 901,594 | 72,015 → 72,015 |
+| `records` | 6,082,865 | 5,157,511 | −15.21% | 2,850,737 | 2,775,869 | 538,015 → 346,015 |
+
+The first two workloads executed zero `MOVE` instructions, down from 4,124,996 and 1,499,996. They still entered 1,250,000 and 696,000 Ruby method and Proc frames respectively. A separate build with only the compiler and block changes still made 538,015 positive allocator calls in `records`. Storing short payloads with their String objects removed 192,000 calls (35.69%) with the same VM steps and GC units. All seven workloads matched their checksums with zero call cache collisions.
+
+The stripped CLI remained at 260,480 bytes. Its text section changed from 197,283 to 197,301 bytes and read-only data from 25,700 to 25,604. The v2 prelude image shrank from 10,990 to 10,891 bytes. Published boot memory fell from 96,306 to 96,214 requested bytes and from 100,696 to 100,176 usable bytes. The candidate peaked at 105,915 requested and 110,352 usable bytes during boot.
+
 ### Direct construction and inline instance variables (Linux x86-64)
 
 The baseline is `534cd05` using GCC 14.2.0 Release. The local profiling drivers have SHA-256 prefixes `87d7426884a8` and `e60c458eaeca`. Both executed `benchmarks/ivars.rb` with two warmups and six measured invocations, checking 450,314,970 every time. The table gives totals for the six invocations. The counters measure work independently of timing on the shared development machine.

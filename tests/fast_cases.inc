@@ -184,4 +184,22 @@ FAST_CASE("class Packet; def initialize(x,&b); @n=x; yield(x) if b; end; def rea
 FAST_CASE("def fresh(k); k.new; end; a=fresh(Object); b=fresh(Object); "
           "h=fresh(Hash); v=fresh(Hash); h[:a]=1; a!=b && h[:a]==1 && v.empty? && "
           "(begin; fresh(Integer); false; rescue TypeError; true; end)")
+FAST_CASE("def pair(a,b,&p); if p; yield(a,b); else; a-b; end; end; "
+          "def relay(x,y,&p); pair(x,y,&p); end; "
+          "x=8; ref=binding; sum=proc {|a,b| a+b}; "
+          "a=relay(x,x=3,&sum); b=relay(x,x=2,&nil); "
+          "c=relay(x,ref.eval('x=40'),&sum); d=relay(4,5){|i,j| break i*j}; "
+          "[a,b,c,d,x]==[11,1,42,20,40]")
+FAST_CASE("class Deferred; def to_proc; guard_counter(1); Fiber.yield(9); proc {|a,b| a*10+b}; end; end; "
+          "class BadProc; def to_proc; guard_counter(1); nil; end; end; "
+          "def invoke(a,b); yield(a,b); end; def relay(p); invoke(4,2,&p); end; "
+          "relay(proc {|i,j| i+j}); f=Fiber.new {relay(Deferred.new)}; n=f.resume; gc; v=f.resume; "
+          "bad=begin; relay(BadProc.new); false; rescue TypeError; true; end; "
+          "n==9 && v==42 && bad && guard_counter(0)==2")
+FAST_CASE("def choose(x); if x<0; 9; elsif x>0; if x==1; guard_counter(1); x; else; 42; end; end; end; "
+          "def keep(x); begin; if x; 5; else; 7; end; ensure; guard_counter(1); end; end; "
+          "[choose(-1),choose(0),choose(1),choose(3),keep(true),keep(false)]==[9,nil,1,42,5,7] && guard_counter(0)==3")
+FAST_CASE("class OuterText; class Inner; end; end; a='ab'; i=0; while i<8; a=a+a; i=i+1; end; "
+          "b=a+'!'; h={a=>17,b=>25}; gc; OuterText::Inner.name=='OuterText::Inner' && "
+          "a.bytesize==512 && b.bytesize==513 && h[a]+h[b]==42 && h.keys[0].frozen? && h.keys[1].frozen?")
 FAST_CASE("p=proc {|a,b|a+b}; p.call(1,2); warm=p.call(1,2); n=p.call(1,fast_replace()); warm==3 && n==31 && guard_counter(0)==0")

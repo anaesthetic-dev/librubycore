@@ -606,7 +606,13 @@ static size_t g1_phase_fault(g1_fixture *c, int64_t *after) {
          * their allocation points in the same persistent-denial sweep. */
         rb_exception *e=(rb_exception *)rb_header_of(g1_value(&c->scope,result));
         G1_CHECK(rb_type(e->backtrace,RB_T_ARRAY));
-        G1_CHECK(c->tracker.stage_attempts[4]==3+2*((rb_array *)rb_header_of(e->backtrace))->length);
+        rb_array *trace=(rb_array *)rb_header_of(e->backtrace);
+        /* Exception, Array, slots and one allocation per short trace line. */
+        G1_CHECK(trace->length && c->tracker.stage_attempts[4]==3+trace->length);
+        for (i=0;i<trace->length;++i) {
+            G1_CHECK(rb_type(trace->items[i],RB_T_STRING));
+            G1_CHECK(((rb_string *)rb_header_of(trace->items[i]))->flags & RB_STR_EMBEDDED);
+        }
     }
     failure_stage = c->tracker.stage; c->tracker.stage = 0;
     g1_idle(c, roots + 1);

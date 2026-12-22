@@ -113,6 +113,40 @@ static void bc_single_argument(void) {
     BC(rb_push_code(s,c,NULL,NULL,s->core[RB_CORE_TOP_SELF],home,0,0,RB_NO_INDEX)==RB_OK);
     bc_result(s); bc_close(s,&t,&scope);
 }
+static void bc_forwarding(void) {
+    const char program[]="def pair(x,y,&b); yield(x,y); end; p=proc {|a,b|a+b}; pair(20,22,&p)";
+    bc_tracker t={0}; rb_handle_scope scope; rb_state *s=bc_open(&t,&scope);
+    rb_target home={0,0}; rb_handle keep; rb_code *c; rb_site site;
+    uint32_t pc,ins[4]; rb_value source=rb_string_new(s,program,sizeof(program)-1);
+    BC(source!=RB_UNDEF && rb_compile_text(s,source,NULL,&c)==RB_OK);
+    BC(rb_handle_push(&scope,rb_heap_value(c),&keep)==RB_OK && c->word_count>=24);
+    pc=c->word_count-8;
+    BC(rb_code_fetch(c,pc,ins) && ins[0]==OP_SEND);
+    memcpy(&site,c->metadata+ins[3],sizeof(site));
+    BC(site.argc==3 && (site.flags&2u) && site.args>=c->local_count);
+    BC(rb_code_fetch(c,pc-4,ins) && ins[0]==OP_ARG_CHECK && ins[1]==site.args+2 && ins[3]==1);
+    BC(rb_code_fetch(c,pc-8,ins) && ins[0]==OP_ARG_CONVERT && ins[1]==site.args+2 && ins[2]!=ins[1]);
+    BC(rb_push_code(s,c,NULL,NULL,s->core[RB_CORE_TOP_SELF],home,0,0,RB_NO_INDEX)==RB_OK);
+    bc_result(s);
+    /* A single step must leave even a matching check pending. A different
+     * check in a valid instruction slot must never be swallowed. */
+    for (pc=0;pc<2;++pc) {
+        rb_value result;
+        uint32_t words[]={OP_ARG_CONVERT,1,0,1, OP_ARG_CHECK,1,pc ? 2u : 0u,1, OP_FINISH,1,0,0};
+        c=bc_code(s,&scope,12,3,0); memcpy(c->words,words,sizeof(words));
+        BC(rb_code_seal(s,c,RB_SEAL_SOURCE)==RB_OK);
+        BC(rb_push_code(s,c,NULL,NULL,s->core[RB_CORE_TOP_SELF],home,0,0,RB_NO_INDEX)==RB_OK);
+        s->current->values[2]=rb_fixnum(7);
+        if (!pc) {
+            BC(rb_vm_step(s)==RB_STEP_DISPATCH && s->current->frames[0].pc==4);
+            BC(rb_run(s,0,&result)==RB_OK && result==RB_NIL);
+        } else {
+            BC(rb_run(s,0,&result)==RB_EXCEPTION && rb_type(s->pending_error,RB_T_EXCEPTION));
+            BC(rb_header_of(s->pending_error)->klass==(rb_class *)rb_header_of(s->core[RB_CORE_TYPE_ERROR]));
+        }
+    }
+    bc_close(s,&t,&scope);
+}
 static void bc_operands(void) {
     const char loop[]="i=0; x=0; while i<7; x=x+3; i=i+1; end; x+x";
     bc_tracker t={0}; rb_handle_scope scope; rb_state *s=bc_open(&t,&scope);
@@ -267,7 +301,7 @@ static void bc_parameters(void) {
 }
 static void rb_test_bytecode(void) {
     bc_storage(); bc_invalid_buffers(0); bc_invalid_buffers(1);
-    bc_single_argument(); bc_operands(); bc_execute(); bc_branches(); bc_seal(); bc_parameters();
+    bc_single_argument(); bc_forwarding(); bc_operands(); bc_execute(); bc_branches(); bc_seal(); bc_parameters();
     puts("Bytecode: ABC/AD and three WIDE forms, pack denial/recovery, wide registers/constants, forward/backward PCs, malformed extensions and invalid-PC recovery passed");
 }
 #undef BC

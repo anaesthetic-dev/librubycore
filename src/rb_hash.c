@@ -234,16 +234,12 @@ int rb_hash_leaf(rb_state *s, unsigned id, rb_value self, const rb_value *argv,
     }
     if (kind==2 && !(rb_header_of(key)->flags & RB_OBJ_FROZEN)) {
         const rb_string *source=(const rb_string *)rb_header_of(key);
-        rb_string *copy=(rb_string *)rb_object_new(s,RB_T_STRING,sizeof(*copy),RB_CORE_STRING);
+        rb_string *copy=rb_string_alloc(s,source->length);
         if (!copy) return -1;
         *effects=RB_E_ALLOCATE;
         copy->encoding=source->encoding; copy->h.flags|=RB_OBJ_FROZEN;
-        if (source->length) {
-            copy->bytes=rb_mem(s,NULL,0,source->length);
-            if (!copy->bytes) return -1;
-            memcpy(copy->bytes,source->bytes,source->length);
-            copy->length=copy->capacity=source->length;
-        }
+        if (source->length) memcpy(copy->bytes,source->bytes,source->length);
+        copy->length=source->length;
         key=rb_heap_value(copy);
     }
     bucket=(uint32_t)(code & (t->bucket_count-1));
@@ -297,16 +293,11 @@ static rb_step hash_insert(rb_state *s, rb_index frame) {
     if (!(h->flags & RB_HASH_IDENTITY) && rb_type(key,RB_T_STRING) && !(rb_header_of(key)->flags & RB_OBJ_FROZEN)) {
         rb_string *source=(rb_string *)rb_header_of(key), *copy; uint32_t end,i;
         if (c->stage!=4) {
-            copy=(rb_string *)rb_object_new(s,RB_T_STRING,sizeof(*copy),RB_CORE_STRING);
+            copy=rb_string_alloc(s,source->length);
             if (!copy) return rb_builtin_fail(s,RB_OOM);
             rb_root_store(s,&f->values[slot+5],rb_heap_value(copy));
             rb_gc_link(s,&copy->h,(rb_header *)source->h.klass); copy->h.klass=source->h.klass;
             copy->encoding=source->encoding; copy->h.flags|=RB_OBJ_FROZEN;
-            if (source->length) {
-                copy->bytes=rb_mem(s,NULL,0,source->length);
-                if (!copy->bytes) return rb_builtin_fail(s,RB_OOM);
-                copy->capacity=source->length;
-            }
             c->stage=4;
         }
         copy=(rb_string *)rb_header_of(f->values[slot+5]);

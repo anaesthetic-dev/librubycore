@@ -55,17 +55,30 @@ rb_status rb_handle_get(rb_handle_scope *scope, rb_handle h, rb_value *out) {
     return RB_OK;
 }
 
+/* The nonmoving object owns short payloads in its allocation. Bound the
+ * bytes zeroed by rb_object_new to one leaf concatenation. Resumable
+ * copies publish length as they progress, independently of capacity. */
+rb_string *rb_string_alloc(rb_state *s, uint32_t capacity) {
+    uint32_t extra=capacity<=512 ? capacity : 0;
+    rb_string *v=(rb_string *)rb_object_new(s,RB_T_STRING,sizeof(*v)+extra,RB_CORE_STRING);
+    if (!v) return NULL;
+    if (extra) {
+        v->bytes=(unsigned char *)(v+1);
+        v->flags=RB_STR_EMBEDDED;
+    } else if (capacity) {
+        v->bytes=rb_mem(s,NULL,0,capacity);
+        if (!v->bytes) return NULL;
+    }
+    v->encoding=RB_ENC_UTF8; v->capacity=capacity;
+    return v;
+}
 rb_value rb_string_new(rb_state *s, const char *bytes, size_t size) {
     rb_string *v;
     if (size > UINT32_MAX) return RB_UNDEF;
-    v = (rb_string *)rb_object_new(s, RB_T_STRING, sizeof(*v), RB_CORE_STRING);
+    v=rb_string_alloc(s,(uint32_t)size);
     if (!v) return RB_UNDEF;
-    if (size) {
-        v->bytes = rb_mem(s, NULL, 0, size);
-        if (!v->bytes) return RB_UNDEF;
-        memcpy(v->bytes, bytes, size);
-    }
-    v->length = v->capacity = (uint32_t)size; v->encoding = RB_ENC_UTF8;
+    if (size) memcpy(v->bytes,bytes,size);
+    v->length=(uint32_t)size;
     return rb_heap_value(v);
 }
 rb_status rb_fail(rb_state *s, unsigned error, const char *message) {

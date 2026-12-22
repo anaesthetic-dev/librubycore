@@ -51,6 +51,23 @@ static void gb_production(void) {
     rb_handle_scope scope; rb_array *ring; rb_handle keep; uint64_t cycles; unsigned i,j;
     size_t baseline,peak=0; uint64_t longest=0,since=0; char bytes[4096];
     memset(bytes,'g',sizeof(bytes)); GB(rb_open(&config,&s)==RB_OK); GB(rb_scope_open(s,&scope)==RB_OK);
+    /* The allocation count changes at the leaf concatenation limit, but
+     * requested storage and reclamation stay exact on either side. */
+    rb_collect(s); baseline=t.bytes;
+    for (i=511;i<=513;++i) {
+        size_t calls=t.positive;
+        rb_value v=rb_string_new(s,bytes,i); rb_string *str;
+        GB(rb_type(v,RB_T_STRING)); str=(rb_string *)rb_header_of(v);
+        GB(t.positive-calls==(i<=512 ? 1u : 2u) && t.bytes==baseline+sizeof(*str)+i);
+        GB(str->length==i && str->capacity==i && !memcmp(str->bytes,bytes,i));
+        rb_collect(s); GB(t.bytes==baseline);
+    }
+    s->heap_limit=baseline+sizeof(rb_string);
+    GB(rb_string_new(s,bytes,512)==RB_UNDEF && t.bytes==baseline);
+    GB(rb_string_new(s,bytes,513)==RB_UNDEF && t.bytes==baseline+sizeof(rb_string));
+    GB(s->pending_error==s->core[RB_CORE_OOM]);
+    s->heap_limit=8u*1024u*1024u;
+    rb_root_store(s,&s->pending_error,RB_NIL); rb_collect(s); GB(t.bytes==baseline);
     ring=(rb_array *)rb_object_new(s,RB_T_ARRAY,sizeof(*ring),RB_CORE_ARRAY); GB(ring);
     keep=gb_root(&scope,rb_heap_value(ring)); (void)keep;
     ring->items=rb_mem(s,NULL,0,512*sizeof(*ring->items)); GB(ring->items);

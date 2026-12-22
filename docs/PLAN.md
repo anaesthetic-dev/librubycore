@@ -102,6 +102,8 @@ Use Windows x64 to qualify a materially faster interpreter without JIT before po
 
 **C11 object construction.** A warmed plain `Class#new` can transfer its result through a simple initializer frame. An unconditional initial ivar write allows the instance and its table to share storage. The [local counters](BENCHMARKS.md#direct-construction-and-inline-instance-variables-linux-x86-64) show 48.87% fewer positive allocator calls and 16.62% less GC work over six `ivars` invocations. Track elapsed time and the higher collection count independently.
 
+**C11 argument windows and short strings.** The [Linux counters](BENCHMARKS.md#argument-windows-and-short-strings-linux-x86-64) show 15.21% to 22.60% fewer VM steps in `records`, `numeric` and `calls` after reusing consecutive argument registers, simplifying terminal branches and accepting already converted blocks. Embedded String payloads removed 35.69% of positive allocator calls in `records`. Keep the original operand and resumable check for user conversions. The stripped CLI remains 260,480 bytes and the published boot heap uses 100,176 usable bytes.
+
 **System V ABI fixture.** A small native Linux x64 fixture can proceed when it enables useful profiling or resolves a question about the C/Assembly boundary. Check target offsets, stack alignment, callee-saved registers, ELF unwind through a reentrant callback, relocation and partial reserve failure against C. Passing this fixture qualifies the ABI boundary. The full executor ports follow the performance checkpoint.
 
 ## Phase 4 — full interpreter profile

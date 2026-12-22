@@ -794,9 +794,12 @@ static uint32_t invocation(compiler *c, uint32_t receiver, uint32_t selector, ui
         return invocation(c,receiver,selector,packed,2+((flags & 2u)!=0),
             (flags & ~RB_SUPER_FORWARD)|RB_ARGS_PACKED|RB_ARGS_KEYWORDS);
     }
-    /* One evaluated temporary is already a contiguous argument window.
-     * defined? still uses the argument MOVEs to find operand dependencies. */
-    bool direct = argc==1 && (!(flags & ~1u) || flags==RB_META_YIELD) && !c->query && (args[0] & TEMP);
+    /* Evaluated temporaries already in argument order form a stable window.
+     * defined? uses the MOVEs to discover dependencies. Packed and keyword
+     * packets keep their own scratch space. */
+    bool direct=argc && !c->query && (!(flags & ~(3u|RB_CALL_LITERAL)) || flags==RB_META_YIELD) &&
+        (args[0]&TEMP);
+    for (i=1;direct && i<argc;++i) direct=args[i]==args[0]+i;
     base=direct ? args[0] : temporaries(c,argc); result=temp(c);
     if (!direct) for (i = 0; i < argc; ++i) emit(c, OP_MOVE, base + i, args[i], 0);
     site.selector = selector; site.args = base; site.argc = argc; site.flags = flags;
@@ -840,8 +843,11 @@ static void pack_arguments(compiler *c, uint32_t *args, uint32_t *count, uint32_
     for (i=0;i<*count;++i) emit(c,OP_MOVE,base+i,args[i],0);
     emit(c,OP_ARRAY,*vector,base,*count); *count=1; args[0]=*vector; *flags|=RB_ARGS_PACKED;
 }
+static uint32_t convert_into(compiler *c, uint32_t result, uint32_t value, unsigned kind) {
+    emit(c,OP_ARG_CONVERT,result,value,kind); emit(c,OP_ARG_CHECK,result,value,kind); return result;
+}
 static uint32_t converted_argument(compiler *c, uint32_t value, unsigned kind) {
-    uint32_t result=temp(c); emit(c,OP_ARG_CONVERT,result,value,kind); emit(c,OP_ARG_CHECK,result,value,kind); return result;
+    return convert_into(c,temp(c),value,kind);
 }
 static void mutable_keywords(compiler *c, uint32_t *keywords, uint32_t *init) {
     if (!*keywords) { *keywords=temp(c); emit(c,OP_HASH,*keywords,0,0); }
@@ -994,6 +1000,9 @@ static uint32_t arguments(compiler *c, uint32_t recv, uint32_t selector, uint32_
                 block_arg=converted_argument(c,hidden_argument(c,"&"),1); flags|=2u; newlines(p); break;
             }
             if (splat) pack_arguments(c,args,&count,&vector,&flags);
+            /* Reserve the final argument before compiling &expr. Retain the
+             * original operand separately across a suspending to_proc. */
+            if (block) block_arg=temp(c);
             if (!key && !splat && !block && hash_label(p)) {
                 label_pair(c,close,&pairs);
                 goto next_argument;
@@ -1002,8 +1011,8 @@ static uint32_t arguments(compiler *c, uint32_t recv, uint32_t selector, uint32_
                 value=hidden_argument(c,key ? "**" : splat ? "*" : "&");
             else value=expression(c,0);
             if (!block && (key || splat || p->token!=T_ARROW)) query_add(c,&pairs.deps,value);
-            if (key || splat || block) value=converted_argument(c,value,key ? 2u : (unsigned)block);
-            if (block) { block_arg=value; flags|=2u; if (!command) newlines(p); break; }
+            if (block) { convert_into(c,block_arg,value,1); flags|=2u; if (!command) newlines(p); break; }
+            if (key || splat) value=converted_argument(c,value,key ? 2u : 0u);
             if (key) merge_keywords(c,&keywords,&key_init,value);
             else if (take(p,T_ARROW)) {
                 newlines(p); queue_pair(c,&pairs,value,expression(c,0));

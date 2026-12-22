@@ -110,6 +110,17 @@ static rb_status fold_operands(rb_state *s, rb_code *b) {
             }
         }
     }
+    /* A terminal conditional arm can finish with its own value. Walk
+     * backwards so nested arms can use an already simplified exit. Keep
+     * the shared FINISH for other paths, including an implicit nil arm. */
+    if (!b->handler_count) for (i=n-8;i;i-=4) {
+        uint32_t next=i+4;
+        if (w[i]!=OP_MOVE || w[i+1]<b->local_count) continue;
+        if (w[next]==OP_JUMP && w[next+2]>next) next=w[next+2];
+        if (w[next]!=OP_FINISH || w[next+1]!=w[i+1]) continue;
+        w[i]=OP_FINISH; w[i+1]=w[i+2]; w[i+2]=0;
+        if (next!=i+4 && !map[i/4+1]) w[i+4]=OP_COUNT;
+    }
     /* Reuse the two scratch arrays for the final PC and register maps.
      * Keep the leading nil at PC zero as the checked block redo entry. */
     for (i=0;i<=slots;++i) {

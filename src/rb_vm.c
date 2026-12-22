@@ -937,21 +937,19 @@ static rb_step enter_class(rb_state *s, uint32_t destination, rb_class_site site
             rb_name *part = (rb_name *)s->symbols[rb_symbol_index(name)].name;
             rb_string *prefix = scope != object && rb_type(scope->name, RB_T_STRING) ?
                 (rb_string *)rb_header_of(scope->name) : NULL;
-            rb_value full = rb_string_new(s, (const char *)part->bytes, part->length);
+            size_t offset=prefix ? (size_t)prefix->length+2 : 0;
+            size_t length=offset+part->length;
             rb_string *text;
-            if (full == RB_UNDEF) return failed(s, RB_OOM);
-            rb_gc_store(s, &klass->h, &klass->name, full); text = (rb_string *)rb_header_of(full);
+            if (length>UINT32_MAX) return failed(s,RB_LIMIT);
+            text=rb_string_alloc(s,(uint32_t)length);
+            if (!text) return failed(s,RB_OOM);
             if (prefix) {
-                size_t length = (size_t)prefix->length+2+part->length;
-                unsigned char *bytes;
-                if (length > UINT32_MAX) return failed(s, RB_LIMIT);
-                bytes = rb_mem(s, text->bytes, text->capacity, length);
-                if (!bytes) return failed(s, RB_OOM);
-                text->bytes = bytes; text->length = text->capacity = (uint32_t)length;
-                memcpy(bytes, prefix->bytes, prefix->length); memcpy(bytes+prefix->length, "::", 2);
-                memcpy(bytes+prefix->length+2, part->bytes, part->length);
+                if (prefix->length) memcpy(text->bytes,prefix->bytes,prefix->length);
+                memcpy(text->bytes+prefix->length,"::",2);
             }
-            text->h.flags|=RB_OBJ_FROZEN;
+            if (part->length) memcpy(text->bytes+offset,part->bytes,part->length);
+            text->length=(uint32_t)length; text->h.flags|=RB_OBJ_FROZEN;
+            rb_gc_store(s,&klass->h,&klass->name,rb_heap_value(text));
         }
         if (!scope->constants) {
             rb_table *table = rb_table_new(s,RB_TABLE_PAIRS);
@@ -1168,10 +1166,10 @@ dispatch:
         if (a>=r->nslot || b>r->nslot || c>r->nslot-b) return vm_error(s,RB_CORE_RUNTIME_ERROR,"invalid string window");
         for (i=0;i<c;++i) { rb_value v=f->values[base+b+i]; if (!rb_type(v,RB_T_STRING)) return vm_error(s,RB_CORE_TYPE_ERROR,"String required");
             uint32_t n=((rb_string *)rb_header_of(v))->length; if (n>UINT32_MAX-total) return failed(s,RB_LIMIT); total+=n; }
-        value=rb_string_new(s,"",0); if (value==RB_UNDEF) return failed(s,RB_OOM); out=(rb_string *)rb_header_of(value);
-        if (total) { out->bytes=rb_mem(s,NULL,0,total); if (!out->bytes) return failed(s,RB_OOM); out->length=out->capacity=total; }
+        out=rb_string_alloc(s,total); if (!out) return failed(s,RB_OOM);
         for (i=0;i<c;++i) { rb_string *part=(rb_string *)rb_header_of(f->values[base+b+i]);
             if (part->length) { memcpy(out->bytes+at,part->bytes,part->length); at+=part->length; } }
+        out->length=total; value=rb_heap_value(out);
         goto store_and_poll;
     }
     case OP_MOVE:
@@ -1375,7 +1373,17 @@ dispatch:
         f->request.call_flags=RB_CALL_SUPER | 4u | (site.flags & RB_CALL_LITERAL); return RB_STEP_CALL;
     }
     case OP_PATTERN: goto next; /* b is the body entry used by redo. */
-    case OP_AUTOSPLIT: case OP_PART: case OP_DEFAULT: case OP_DECOMPOSE: case OP_ARG_CONVERT: case OP_ARG_CHECK: case OP_ARG_APPEND: case OP_FORWARD:
+    case OP_ARG_CONVERT:
+        /* A forwarded Proc or nil is already checked. Only consume the
+         * matching ABC check, keeping both steps for tracing and stress. */
+        if (!single && c==1 && form==RB_FETCH_COMPACT && !(s->flags&RB_STRESS) &&
+            a<r->nslot && b<r->nslot && r->pc<code->word_count &&
+            code->words[r->pc/4]==(OP_ARG_CHECK | a<<8 | b<<16 | 1u<<24)) {
+            value=f->values[base+b];
+            if (value==RB_NIL || rb_type(value,RB_T_PROC)) { r->pc+=4; break; }
+        }
+        /* fall through */
+    case OP_AUTOSPLIT: case OP_PART: case OP_DEFAULT: case OP_DECOMPOSE: case OP_ARG_CHECK: case OP_ARG_APPEND: case OP_FORWARD:
     case OP_KEY_DEFAULT: case OP_KEY_MERGE: case OP_KEY_FORWARD: {
         rb_step step = rb_argument_step(s,f->frame_count-1,op,a,b,c);
         if (step != RB_STEP_DISPATCH) return step;

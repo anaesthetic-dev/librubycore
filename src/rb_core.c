@@ -303,16 +303,11 @@ static rb_step string_operation(rb_state *s, rb_index frame, unsigned id) {
             return id == B_STRING_EQUAL ? rb_builtin_return(s, RB_FALSE) :
                 rb_builtin_error(s, RB_CORE_ENCODING_ERROR, "incompatible string encodings");
         if (id == B_STRING_EQUAL) return rb_builtin_return(s, RB_TRUE);
-        result = (rb_string *)rb_object_new(s, RB_T_STRING, sizeof(*result), RB_CORE_STRING);
+        result = rb_string_alloc(s,left->length+right->length);
         if (!result) return rb_builtin_fail(s,RB_OOM);
         rb_root_store(s, &f->values[slot+3], rb_heap_value(result));
         result->encoding = !left->length || (left->encoding != right->encoding && (c->flags & 2)) ?
             right->encoding : left->encoding;
-        result->capacity = left->length+right->length;
-        if (result->capacity) {
-            result->bytes = rb_mem(s, NULL, 0, result->capacity);
-            if (!result->bytes) { result->capacity = 0; return rb_builtin_fail(s,RB_OOM); }
-        }
         c->cursor = 0; c->stage = 11;
     }
     result = (rb_string *)rb_header_of(f->values[slot+3]);
@@ -498,17 +493,16 @@ frozen: return rb_builtin_error(s,RB_CORE_FROZEN_ERROR,"can't modify frozen Arra
 
 rb_value rb_object_text(rb_state *s,rb_value object) {
     rb_class *klass=rb_class_of(s,object); rb_string *name=NULL; char tail[32]; int n;
-    rb_value v; rb_string *str; size_t len;
+    rb_string *str; size_t len;
     while (klass && !rb_type(klass->name,RB_T_STRING)) klass=klass->superclass;
     if (klass) name=(rb_string *)rb_header_of(klass->name);
     n=snprintf(tail,sizeof(tail),":0x%" PRIx64 ">",object); if (n<0 || (size_t)n>=sizeof(tail)) return RB_UNDEF;
     len=2+(name ? name->length : 6u)+(size_t)n;
     if (len>UINT32_MAX) return RB_UNDEF;
-    v=rb_string_new(s,"",0); if (v==RB_UNDEF) return v;
-    str=(rb_string *)rb_header_of(v); str->bytes=rb_mem(s,NULL,0,len); if (!str->bytes) return RB_UNDEF;
-    str->length=str->capacity=(uint32_t)len; memcpy(str->bytes,"#<",2);
+    str=rb_string_alloc(s,(uint32_t)len); if (!str) return RB_UNDEF;
+    str->length=(uint32_t)len; memcpy(str->bytes,"#<",2);
     if (name) memcpy(str->bytes+2,name->bytes,name->length); else memcpy(str->bytes+2,"Object",6);
-    memcpy(str->bytes+len-(size_t)n,tail,(size_t)n); return v;
+    memcpy(str->bytes+len-(size_t)n,tail,(size_t)n); return rb_heap_value(str);
 }
 static rb_value basic_text(rb_state *s,rb_value v) {
     char buf[64]; int n; uint64_t bits;

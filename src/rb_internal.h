@@ -131,6 +131,7 @@ rb_status rb_fail(rb_state *s, unsigned error, const char *message);
 rb_step rb_builtin_return(rb_state *s, rb_value value);
 rb_step rb_builtin_fail(rb_state *s, rb_status status);
 rb_step rb_builtin_error(rb_state *s, unsigned klass, const char *message);
+rb_string *rb_string_alloc(rb_state *s, uint32_t capacity);
 rb_value rb_string_new(rb_state *s, const char *bytes, size_t size);
 rb_value rb_intern(rb_state *s, const char *bytes, size_t size);
 rb_table *rb_table_new(rb_state *s, unsigned storage);

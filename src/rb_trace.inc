@@ -5,7 +5,7 @@
 static rb_value trace_line(rb_state *s,const rb_frame *r,const rb_frame *location) {
     const char *path="(eval)",*owner=NULL,*label="<main>"; size_t pn=6,on=0,ln=6;
     rb_code *code=location->code; uint32_t pc=location->pc>=4 ? location->pc-4 : 0,i,best=0;
-    int64_t line=1; char number[48]; int n; rb_value value; rb_string *str; unsigned char *p; size_t bytes;
+    int64_t line=1; char number[48]; int n; rb_string *str; unsigned char *p; size_t bytes;
     if (code && code->linemap_offset) for (i=code->linemap_offset-1;i+sizeof(rb_site)<=code->metadata_bytes;i+=sizeof(rb_site)) {
         rb_site m; memcpy(&m,code->metadata+i,sizeof(m));
         if ((m.flags & ~RB_LINE_FILE)==RB_META_LINE && m.selector>=best && m.selector<=pc) {
@@ -28,12 +28,11 @@ static rb_value trace_line(rb_state *s,const rb_frame *r,const rb_frame *locatio
     } else if (r->code && (r->code->flags & C_PROC)) {label="block";ln=5;}
     n=snprintf(number,sizeof(number),":%" PRId64 ":in '",line); if (n<0 || (size_t)n>=sizeof(number)) return RB_UNDEF;
     bytes=pn+(size_t)n+on+(owner!=NULL)+ln+1; if (bytes>UINT32_MAX) return RB_UNDEF;
-    value=rb_string_new(s,"",0); if (value==RB_UNDEF) return value;
-    str=(rb_string *)rb_header_of(value); p=rb_mem(s,NULL,0,bytes);if (!p) return RB_UNDEF;
-    str->bytes=p;str->length=str->capacity=(uint32_t)bytes;
+    str=rb_string_alloc(s,(uint32_t)bytes); if (!str) return RB_UNDEF;
+    p=str->bytes; str->length=(uint32_t)bytes;
     if (pn) {memcpy(p,path,pn);p+=pn;} memcpy(p,number,(size_t)n);p+=n;
     if (owner) {memcpy(p,owner,on);p+=on;*p++='#';} memcpy(p,label,ln);p[ln]='\'';
-    return value;
+    return rb_heap_value(str);
 }
 static int capture_trace(rb_state *s,rb_exception *e) {
     rb_fiber *f=s->current; uint32_t i; rb_array *a=(rb_array *)rb_object_new(s,RB_T_ARRAY,sizeof(*a),RB_CORE_ARRAY);

@@ -87,18 +87,14 @@ LEAF(string) {
     if (left->length>256 || right->length>256) return 0;
     if (id==B_STRING_EQUAL) { *out=boolean(rb_eql_string(left,right)); return 1; }
     if (left->encoding!=right->encoding) return 0;
-    result=(rb_string *)rb_object_new(s,RB_T_STRING,sizeof(*result),RB_CORE_STRING);
+    total=left->length+right->length;
+    result=rb_string_alloc(s,total);
     if (!result) return -1;
     *effects=RB_E_ALLOCATE;
     result->encoding=left->encoding;
-    total=left->length+right->length;
-    if (total) {
-        result->bytes=rb_mem(s,NULL,0,total);
-        if (!result->bytes) return -1;
-        if (left->length) memcpy(result->bytes,left->bytes,left->length);
-        if (right->length) memcpy(result->bytes+left->length,right->bytes,right->length);
-        result->length=result->capacity=total;
-    }
+    if (left->length) memcpy(result->bytes,left->bytes,left->length);
+    if (right->length) memcpy(result->bytes+left->length,right->bytes,right->length);
+    result->length=total;
     *out=rb_heap_value(result); return 1;
 }
 

@@ -195,12 +195,15 @@ static void bf_metadata(void) {
         "before; if false then before=1; elsif before then arm=2; else arm; end; "
         "reader=proc { || unless before then inner=3 else before end }; late=4; tail=5; before");
     rb_collect(f.s); rb_collect(f.s);
-    BF_CHECK(bf_validate(f.s, code) == 6 && rb_code_flags(code) == 0 && code->local_count == 5);
+    /* Two nonterminal arms still jump to the join. The nested unless
+     * finishes each arm directly, leaving just its conditional branch. */
+    BF_CHECK(bf_validate(f.s, code) == 5 && rb_code_flags(code) == 0 && code->local_count == 5);
     BF_CHECK(bf_sends(f.s, code, "before") == 1 && bf_sends(f.s, code, "arm") == 0);
     for (i = 0; i < code->constant_count; ++i) if (rb_type(code->constants[i], RB_T_CODE)) {
         child = (rb_code *)rb_header_of(code->constants[i]); ++children;
     }
     BF_CHECK(children == 1 && child && rb_code_flags(child) == (C_PROC | C_BLOCK) && child->local_count == 1);
+    BF_CHECK(bf_validate(f.s, child)==1);
     BF_CHECK(bf_symbol(f.s, child->local_names[0], "inner") && bf_sends(f.s, child, "before") == 0);
     for (i = 0; i < child->word_count; i += 4) if (rb_code_word(child,i) == OP_GET) {
         BF_CHECK(rb_code_word(child,i+2) == 1 && rb_code_word(child,i+3) == 0); ++captures;
