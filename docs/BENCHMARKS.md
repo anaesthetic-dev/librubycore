@@ -28,6 +28,21 @@ SIGPROF samples of each workload. It uses GNU `readelf` and `addr2line` to
 resolve sampled instruction pointers to source lines and inline frames.
 Compare candidate timings with the uninstrumented drivers.
 
+### Simple frame entry and small Hash tables (Linux x86-64)
+
+Compare `69082cb` with the same workloads after changing simple frame entry, result publication and ordered Hash storage. GCC 14.2.0 Release produced `ruby-steady-profile` binaries with SHA-256 prefixes `b87b12e40fcb` and `b54aa6fb6226`. Each row covers one checked invocation after two warmups. The [GitHub comparison](../benchmarks/README.md#compare-speed-on-github-actions) times uninstrumented binaries separately.
+
+| Workload | Positive allocator calls | Collections | GC work units | Direct Ruby entries | VM steps |
+|---|---:|---:|---:|---:|---:|
+| `calls` | 72,015 → 72,015 | 135 → 135 | 901,594 → 901,594 | 692,075 → 692,075 | 6,489,836 → 6,489,836 |
+| `records` | 346,015 → 280,015 | 328 → 302 | 2,777,544 → 2,640,245 | 209,267 → 209,838 | 5,151,788 → 5,150,867 |
+
+In `calls` the same 692,075 direct entries now initialize each 152-byte frame without clearing it first. Sealing validates the leading constant loads once per code object. The count fits in the existing 136-byte code header. The instruction and frame counts alone cannot measure the CPU effect.
+
+In `records` the 32,000 two-key rows and 1,000 totals tables account for 66,000 fewer positive allocator calls (−19.07%). GC work fell 4.94%. An ordered table with one or two inserted entries now requests 152 bytes in one allocation, down from 224 bytes in three. A table that grows beyond two entries retains 72 bytes of inline storage until it is replaced or collected. Large copies and rehashes avoid that extra storage. The table size excludes the Hash object and keys.
+
+The local stripped CLI remains 260,480 bytes, with 127 more bytes of `.text`. Published boot memory remains 96,186 requested and 100,144 usable bytes. The 10,856-byte v2 prelude image is byte-identical.
+
 ### Short-circuit tests and leaf returns (Linux x86-64)
 
 The [four pairs against `c902391`](https://github.com/anaesthetic-dev/librubycore/actions/runs/51008322550) measured median paired CPU changes of −13.91% for `numeric`, −10.42% for `calls` and −6.40% for `records`. The same run found a +4.87% regression on `leaves` in `6cda3e7`. All four pairs slowed down there. The event counters for that workload were unchanged.

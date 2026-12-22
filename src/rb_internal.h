@@ -135,6 +135,9 @@ rb_string *rb_string_alloc(rb_state *s, uint32_t capacity);
 rb_value rb_string_new(rb_state *s, const char *bytes, size_t size);
 rb_value rb_intern(rb_state *s, const char *bytes, size_t size);
 rb_table *rb_table_new(rb_state *s, unsigned storage);
+static inline size_t rb_hash_buffer_bytes(uint32_t capacity) {
+    return (size_t)capacity*(sizeof(rb_entry)+sizeof(uint32_t));
+}
 rb_status rb_pairs_reserve(rb_state *s, rb_table *table, uint32_t need);
 rb_value rb_table_get(rb_table *t, rb_value key);
 rb_status rb_table_set(rb_state *s, rb_table *t, rb_value key, rb_value value);
@@ -300,7 +303,9 @@ static inline void rb_register_store(rb_state *s, rb_fiber *f, rb_index slot, rb
  * the destination against the surviving caller at publication time. */
 static inline void rb_call_store(rb_state *s,rb_fiber *f,uint32_t dst,rb_value value) {
     rb_frame *r=f->frame_count ? &f->frames[f->frame_count-1] : NULL;
-    if (r && r->code && dst-r->base<r->code->local_count)
+    if (r && (r->flags&RB_F_LAZY_ENV) && s->gc.phase==RB_GC_IDLE)
+        f->values[dst]=value;
+    else if (r && r->code && dst-r->base<r->code->local_count)
         rb_local_set(s,f->frame_count-1,dst-r->base,value);
     else rb_root_store(s,&f->values[dst],value);
 }

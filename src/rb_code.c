@@ -162,7 +162,18 @@ rb_status rb_code_seal(rb_state *s, rb_code *c, enum rb_code_origin origin) {
          * objects. Unsigned wrap can only create a placement conflict. */
         c->site_base=s->next_site;
         s->next_site+=c->metadata_bytes/sizeof(rb_site);
-        if (simple_parameters) c->h.flags |= RB_CODE_SIMPLE_PARAMETERS;
+        if (simple_parameters) {
+            /* Only ABC loads of untraced immediates into temporaries may
+             * run during frame initialization. Derive this after packing,
+             * including for images with a mixture of compact and WIDE slots. */
+            for (i=0;i<n/4 && i<32;++i) {
+                uint32_t head=c->words[i],slot=(head>>8)&255u,k=head>>16;
+                if ((head&255u)!=OP_CONST || slot<c->local_count || slot>=c->register_count ||
+                    k>=c->constant_count || rb_is_heap(c->constants[k]) || rb_is_symbol(c->constants[k])) break;
+            }
+            c->seed_count=i;
+            c->h.flags |= RB_CODE_SIMPLE_PARAMETERS;
+        }
         if (initial_ivar) c->h.flags |= RB_CODE_INITIAL_IVAR;
     }
     return status;

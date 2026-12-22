@@ -271,10 +271,7 @@ void rb_object_free(rb_state *s, rb_header *h) {
     case RB_T_TABLE: { rb_table *v = (rb_table *)h;
         if (h->flags & RB_TABLE_SHAPED) rb_shape_release(v->shape);
         else if (h->flags & RB_TABLE_PAIRS) { FREE(v->pairs, (size_t)v->capacity * sizeof(*v->pairs)); }
-        else {
-            FREE(v->entries, (size_t)v->capacity * sizeof(*v->entries));
-            FREE(v->buckets, (size_t)v->bucket_count * sizeof(*v->buckets));
-        }
+        else if (v->capacity>RB_HASH_INLINE) { FREE(v->entries,rb_hash_buffer_bytes(v->capacity)); }
         break; }
     case RB_T_CODE: { rb_code *v = (rb_code *)h;
         FREE(v->words, rb_code_bytes(v));

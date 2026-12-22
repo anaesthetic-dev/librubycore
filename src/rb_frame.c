@@ -307,7 +307,8 @@ static rb_frame *simple_frame(rb_state *s, rb_fiber *f, rb_code *code,
     if (s->gc.phase==RB_GC_SWEEP || s->next_identity>UINT64_MAX-identities ||
         f->frame_count==f->frame_capacity || code->register_count>f->value_capacity-base) return NULL;
     r=&f->frames[f->frame_count];
-    memset(r,0,sizeof(*r));
+    /* Each publisher fills its own context and homes before the slot
+     * becomes visible. Do not clear the entire frame just to rewrite it. */
     s->next_identity+=identities;
     r->invocation=s->next_identity;
     r->previous=f->frame_count-1;
@@ -322,17 +323,12 @@ static rb_frame *simple_frame(rb_state *s, rb_fiber *f, rb_code *code,
     r->keywords=RB_UNDEF;
     for (i=0;i<argc;++i) f->values[base+i]=f->values[args+i];
     for (;i<r->nslot;++i) f->values[base+i]=RB_NIL;
-    /* Seed the compact, untraced part of the constant prologue while
-     * initializing the frame. Keep the logical loads for redo, ordinary
-     * entry, stress polling, WIDE and images. Never consume header code. */
-    if (!(s->flags&RB_STRESS) && (code->flags&C_WORD_MASK)) {
-        for (i=0;i<code->word_count/4 && i<32;++i) {
-            uint32_t h=code->words[i],a=(h>>8)&255u,k=h>>16;
-            rb_value v;
-            if ((h&255u)!=OP_CONST || k>=code->constant_count || a<code->local_count || a>=r->nslot) break;
-            v=code->constants[k];
-            if (rb_is_heap(v) || rb_is_symbol(v)) break;
-            f->values[base+a]=v;
+    /* Sealing checked the prefix. Redo and stress still dispatch the loads. */
+    r->pc=0;
+    if (!(s->flags&RB_STRESS)) {
+        for (i=0;i<code->seed_count;++i) {
+            uint32_t h=code->words[i];
+            f->values[base+((h>>8)&255u)]=code->constants[h>>16];
         }
         r->pc=i*4;
     }
@@ -379,6 +375,7 @@ static int simple_proc(rb_state *s, rb_fiber *f, rb_proc *proc, uint32_t args,
     if (!r) return 0;
     r->env=proc->env;
     r->cref=proc->cref;
+    r->method=NULL; r->lookup_origin=NULL; r->call_flags=0;
     r->self=proc->self;
     r->block=proc->block;
     if (proc->flags&RB_PROC_LAMBDA) {
@@ -402,6 +399,8 @@ int rb_fast_push_proc(rb_state *s, rb_fiber *f, rb_proc *proc, uint32_t args,
 static void publish_method(rb_state *s, rb_fiber *f, rb_frame *frame, rb_method *method,
                            rb_ancestor *origin, rb_value receiver, rb_value block, uint32_t flags) {
     rb_code *code=method->code;
+    frame->env=NULL;
+    frame->break_home=(rb_target){0,0};
     frame->cref=code->cref;
     frame->method=method;
     frame->lookup_origin=origin;
@@ -503,11 +502,7 @@ static int finish_leaf(rb_state *s, rb_fiber *f, unsigned id, rb_value receiver,
     if (fast<=0) return fast;
     ++s->next_identity;
     rb_request_clear(s);
-    /* Leaf handlers cannot reenter Ruby. A lazy caller still owns every
-     * local register, even if its outer environment has captured cells. */
-    if (s->gc.phase==RB_GC_IDLE && (f->frames[f->frame_count-1].flags&RB_F_LAZY_ENV))
-        f->values[destination]=out;
-    else rb_call_store(s,f,destination,out);
+    rb_call_store(s,f,destination,out);
     return effects & RB_E_ALLOCATE ? 3 : 2;
 }
 #endif

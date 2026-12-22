@@ -64,29 +64,39 @@ static void bucket_delete(rb_table *t, uint32_t i) {
     }
     e->state=0; --t->live; ++t->mutation; e->key=e->value=RB_NIL;
 }
+/* One allocation holds entries followed by the bucket tails. Keep the
+ * table object stable across growth: suspended probes retain its identity.
+ * There is no poll or fallible step between moving and rebuilding rings. */
+static int hash_buffer(rb_state *s, rb_table *t, uint32_t cap) {
+    int external=t->capacity>RB_HASH_INLINE;
+    rb_entry *entries=rb_mem(s,external ? t->entries : NULL,
+        external ? rb_hash_buffer_bytes(t->capacity) : 0,rb_hash_buffer_bytes(cap));
+    if (!entries) return 0;
+    if (!external && t->used) memcpy(entries,t->entries,(size_t)t->used*sizeof(*entries));
+    t->entries=entries; t->buckets=(uint32_t *)(entries+cap);
+    t->capacity=t->bucket_count=cap;
+    return 1;
+}
+static rb_table *hash_table(rb_state *s, uint32_t cap) {
+    rb_table *t;
+    if (cap==RB_HASH_INLINE) return rb_table_new(s,RB_TABLE_HASH);
+    /* Large copies and resumable rebuilds initialize their own buckets. */
+    t=(rb_table *)rb_object_new(s,RB_T_TABLE,sizeof(*t),RB_CORE_COUNT);
+    if (!t || !hash_buffer(s,t,cap)) return NULL;
+    return t;
+}
 static rb_status hash_reserve(rb_state *s, rb_table *t) {
-    uint32_t cap=t->capacity, count, *buckets, i;
-    rb_entry *entries;
-    if (t->used==cap) {
-        if (cap>UINT32_MAX/2) return RB_LIMIT;
-        cap=cap ? cap*2 : 4;
-        entries=rb_mem(s,t->entries,(size_t)t->capacity*sizeof(*entries),(size_t)cap*sizeof(*entries));
-        if (!entries) return RB_OOM;
-        t->entries=entries; t->capacity=cap;
-    }
-    if (t->bucket_count>=cap) return RB_OK;
-    count=cap;
-    buckets=rb_mem(s,NULL,0,(size_t)count*sizeof(*buckets));
-    if (!buckets) return RB_OOM;
-    /* No callback/safepoint between rebuilding chains and publishing buckets.
-     * A failed allocation leaves the old logical table and chains intact. */
-    for (i=0;i<count;++i) buckets[i]=RB_NO_INDEX;
+    uint32_t cap=t->capacity,i;
+    if (t->used<cap) return RB_OK;
+    if (cap>UINT32_MAX/2) return RB_LIMIT;
+    cap*=2;
+    if (!hash_buffer(s,t,cap)) return RB_OOM;
+    memset(t->buckets,0xff,(size_t)cap*sizeof(*t->buckets));
     for (i=0;i<t->used;++i) if (t->entries[i].state) {
-        uint32_t bucket=(uint32_t)(t->entries[i].hash & (count-1));
-        bucket_append(t->entries,&buckets[bucket],i);
+        uint32_t bucket=(uint32_t)(t->entries[i].hash & (cap-1));
+        bucket_append(t->entries,&t->buckets[bucket],i);
     }
-    if (t->buckets) rb_mem(s,t->buckets,(size_t)t->bucket_count*sizeof(*buckets),0);
-    t->buckets=buckets; t->bucket_count=count; return RB_OK;
+    return RB_OK;
 }
 /* Storage copies preserve cached hashes, subclass/defaults and identity mode.
  * No Ruby callback or safepoint occurs before the caller roots the result. */
@@ -98,12 +108,9 @@ rb_value rb_hash_copy(rb_state *s, rb_value value) {
     rb_gc_store(s,&to->h,&to->default_value,from->default_value);
     rb_gc_store(s,&to->h,&to->default_proc,from->default_proc);
     a=from->table; if (!a || !a->live) return result;
-    b=rb_table_new(s,RB_TABLE_HASH); if (!b) return RB_UNDEF;
+    b=hash_table(s,a->capacity); if (!b) return RB_UNDEF;
     rb_gc_link(s,&to->h,&b->h); to->table=b;
-    b->entries=rb_mem(s,NULL,0,(size_t)a->capacity*sizeof(*b->entries)); if (!b->entries) return RB_UNDEF;
-    b->capacity=a->capacity;
-    b->buckets=rb_mem(s,NULL,0,(size_t)a->bucket_count*sizeof(*b->buckets)); if (!b->buckets) return RB_UNDEF;
-    b->bucket_count=a->bucket_count; memcpy(b->buckets,a->buckets,(size_t)a->bucket_count*sizeof(*b->buckets));
+    memcpy(b->buckets,a->buckets,(size_t)a->bucket_count*sizeof(*b->buckets));
     for (i=0;i<a->used;++i) {
         b->entries[i]=a->entries[i];
         rb_gc_store(s,&b->h,&b->entries[i].key,a->entries[i].key);
@@ -399,14 +406,9 @@ static rb_step hash_rebuild(rb_state *s, rb_index frame, unsigned id) {
         while (cap<source->live) { if (cap>UINT32_MAX/2) return hash_fail(s,RB_LIMIT); cap*=2; }
         ++h->iterators; r->flags|=RB_F_HASH_ITERATION;
         rb_root_store(s,&f->values[slot+3],rb_heap_value(source));
-        dest=rb_table_new(s,RB_TABLE_HASH); if (!dest) return rb_builtin_fail(s,RB_OOM);
+        dest=hash_table(s,cap); if (!dest) return rb_builtin_fail(s,RB_OOM);
         rb_root_store(s,&f->values[slot+6],rb_heap_value(dest));
-        dest->entries=rb_mem(s,NULL,0,(size_t)cap*sizeof(*dest->entries));
-        if (!dest->entries) return rb_builtin_fail(s,RB_OOM);
-        dest->capacity=cap;
-        dest->buckets=rb_mem(s,NULL,0,(size_t)cap*sizeof(*dest->buckets));
-        if (!dest->buckets) return rb_builtin_fail(s,RB_OOM);
-        dest->bucket_count=cap; c->stage=11;
+        c->stage=11;
     }
     source=(rb_table *)rb_header_of(f->values[slot+3]); dest=(rb_table *)rb_header_of(f->values[slot+6]);
     if (c->stage==11) {

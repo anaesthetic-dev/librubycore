@@ -106,6 +106,8 @@ Use Windows x64 to qualify a materially faster interpreter without JIT before po
 
 **C11 short-circuit tests and leaf returns.** The [follow-up](BENCHMARKS.md#short-circuit-tests-and-leaf-returns-linux-x86-64) targets the repeated slowdown in `leaves`. Branch-only logical expressions can skip result copies. Leaf calls retain lookup guards and use direct register publication only in a lazy caller with an idle collector.
 
+**C11 simple frames and small Hash tables.** The [Linux counters](BENCHMARKS.md#simple-frame-entry-and-small-hash-tables-linux-x86-64) show 19.07% fewer positive allocator calls and 4.94% less GC work in `records`. Simple entries reuse the sealed constant prefix and initialize every frame field once. Check CPU time separately in `calls`, where the VM step count stays constant. Track the 72 bytes retained by tables that grow past two entries.
+
 **System V ABI fixture.** A small native Linux x64 fixture can proceed when it enables useful profiling or resolves a question about the C/Assembly boundary. Check target offsets, stack alignment, callee-saved registers, ELF unwind through a reentrant callback, relocation and partial reserve failure against C. Passing this fixture qualifies the ABI boundary. The full executor ports follow the performance checkpoint.
 
 ## Phase 4 — full interpreter profile

@@ -238,7 +238,10 @@ static void le_fast_proc(void) {
     serial=s->next_identity; t.no_positive=1;
     GF_CHECK(!rb_fast_push_proc(s,f,&proc,0,0,1) && s->next_identity==serial);
     f->values[0]=rb_heap_value(arg); proc.self=rb_heap_value(self);
+    memset(&f->frames[1],0xcd,sizeof(rb_frame));
     GF_CHECK(rb_fast_push_proc(s,f,&proc,0,1,1));
+    GF_CHECK(!f->frames[1].method && !f->frames[1].lookup_origin && !f->frames[1].call_flags);
+    GF_CHECK(!f->frames[1].pc && !f->frames[1].env && !f->frames[1].cref);
     GF_CHECK((f->h.flags&RB_FIBER_REMEMBERED) && self->epoch==s->gc.epoch);
     GF_CHECK(f->frames[1].return_home.invocation==serial+1 && f->frames[1].break_home.invocation==serial+1);
     f->values[0]=RB_NIL;

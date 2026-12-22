@@ -143,8 +143,16 @@ rb_value rb_intern(rb_state *s, const char *bytes, size_t size) {
 }
 
 rb_table *rb_table_new(rb_state *s, unsigned storage) {
-    rb_table *t=(rb_table *)rb_object_new(s,RB_T_TABLE,sizeof(*t),RB_CORE_COUNT);
-    if (t && storage==RB_TABLE_PAIRS) { t->h.flags|=RB_TABLE_PAIRS; t->pairs=NULL; }
+    size_t extra=storage==RB_TABLE_HASH ? rb_hash_buffer_bytes(RB_HASH_INLINE) : 0;
+    rb_table *t=(rb_table *)rb_object_new(s,RB_T_TABLE,sizeof(*t)+extra,RB_CORE_COUNT);
+    if (!t) return NULL;
+    if (storage==RB_TABLE_PAIRS) { t->h.flags|=RB_TABLE_PAIRS; t->pairs=NULL; }
+    else {
+        assert(storage==RB_TABLE_HASH);
+        t->capacity=t->bucket_count=RB_HASH_INLINE;
+        t->entries=(rb_entry *)(t+1); t->buckets=(uint32_t *)(t->entries+RB_HASH_INLINE);
+        memset(t->buckets,0xff,RB_HASH_INLINE*sizeof(*t->buckets));
+    }
     return t;
 }
 rb_status rb_pairs_reserve(rb_state *s, rb_table *t, uint32_t need) {

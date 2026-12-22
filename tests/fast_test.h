@@ -126,9 +126,11 @@ static void fast_constructor_guards(void) {
     CHECK(s->pending_error==s->core[RB_CORE_OOM] && f->values[site.args]==rb_fixnum(7));
     t.fail_at=0; s->pending_error=RB_NIL; s->gc.debt=4096; rb_gc_step(s,1);
     CHECK(rb_gc_marking(s));
+    memset(&f->frames[1],0xcd,sizeof(rb_frame));
     CHECK(rb_fast_send_site(s,f,f->frames,site,offset,klass,site.args,dst)==1);
     CHECK(f->frame_count==2 && !f->cont_count && s->next_identity==serial+3);
     CHECK(f->frames[1].flags & RB_F_CONSTRUCT);
+    CHECK(!f->frames[1].env && !f->frames[1].break_home.invocation && !f->frames[1].break_home.fiber);
     object=f->frames[1].self; lookup_collect(s,&t);
     CHECK(rb_type(object,RB_T_OBJECT) && rb_heap_value(rb_class_of(s,object))==klass);
 #if RB_IVAR_SHAPES

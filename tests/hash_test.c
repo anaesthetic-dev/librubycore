@@ -106,6 +106,47 @@ static rb_handle ht_float(rb_handle_scope *scope, uint64_t bits) {
     }
     return ht_root(scope,v);
 }
+static void ht_growth(void) {
+    ht_tracker t={0}; rb_handle_scope scope; rb_state *s=ht_open(&t,&scope);
+    rb_handle owner=ht_eval(&scope,"{}",NULL), keys[5], copy;
+    rb_hash *h=(rb_hash *)rb_header_of(ht_value(&scope,owner));
+    rb_table *table; size_t calls,bytes; unsigned i,j;
+    for (i=0;i<5;++i) keys[i]=ht_root(&scope,rb_intern(s,&"abcde"[i],1));
+    calls=t.calls; bytes=t.bytes;
+    for (i=0;i<2;++i)
+        HT(rb_hash_symbol_set(s,h,ht_value(&scope,keys[i]),rb_fixnum(i))==RB_OK);
+    table=h->table;
+    HT(t.calls==calls+1 && t.bytes==bytes+sizeof(*table)+rb_hash_buffer_bytes(2));
+    HT(table->capacity==2 && table->entries==(rb_entry *)(table+1));
+    /* Deny both the first spill and a moving resize. Each failure must
+     * leave the old capacity, rings, serial and ordered keys intact. */
+    for (;i<5;++i) {
+        if (i==2 || i==4) {
+            rb_entry *entries=table->entries; uint32_t *buckets=table->buckets;
+            uint64_t serial=table->mutation;
+            copy=ht_root(&scope,rb_hash_copy(s,ht_value(&scope,owner)));
+            t.deny=t.calls+1;
+            HT(rb_hash_symbol_set(s,h,ht_value(&scope,keys[i]),rb_fixnum(i))==RB_OOM);
+            HT(t.calls==t.deny && s->pending_error==s->core[RB_CORE_OOM]);
+            rb_root_store(s,&s->pending_error,RB_NIL); ht_collect(s,&t); t.deny=0;
+            HT(h->table==table && table->entries==entries && table->buckets==buckets);
+            HT(table->mutation==serial && table->capacity==i && table->used==i);
+            for (j=0;j<i;++j) {
+                HT(ht_value(&scope,ht_call(&scope,owner,"[]",1,&keys[j]))==rb_fixnum(j));
+                HT(ht_value(&scope,ht_call(&scope,copy,"[]",1,&keys[j]))==rb_fixnum(j));
+            }
+        }
+        calls=t.calls;
+        HT(rb_hash_symbol_set(s,h,ht_value(&scope,keys[i]),rb_fixnum(i))==RB_OK);
+        HT(t.calls-calls==(i==2 || i==4) && h->table==table && table->used==i+1);
+    }
+    ht_collect(s,&t);
+    for (i=0;i<5;++i) {
+        HT(table->entries[i].key==ht_value(&scope,keys[i]));
+        HT(ht_value(&scope,ht_call(&scope,owner,"[]",1,&keys[i]))==rb_fixnum(i));
+    }
+    ht_close(&t,&scope);
+}
 static void ht_storage(void) {
     ht_tracker t={0}; rb_handle_scope scope; rb_state *s=ht_open(&t,&scope);
     rb_handle h=ht_eval(&scope,"{}",NULL), args[2], key, out, keys; rb_hash *hash; rb_string *str; unsigned i;
@@ -183,7 +224,7 @@ static size_t ht_fault(size_t fail) {
     ht_collect(s,&t); ht_close(&t,&scope); return calls;
 }
 void rb_test_hash(void) {
-    size_t i,count; ht_semantics(); ht_storage(); ht_callbacks(); count=ht_fault(0);
+    size_t i,count; ht_semantics(); ht_storage(); ht_growth(); ht_callbacks(); count=ht_fault(0);
     for (i=1;i<=count;++i) (void)ht_fault(i);
     printf("Hash callbacks/defaults, key equality/hash, mutation/reentry, retained Fiber/Binding, and %zu persistent OOM checks: passed\n",count);
 }

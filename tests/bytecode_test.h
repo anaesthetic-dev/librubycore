@@ -185,6 +185,29 @@ static void bc_operands(void) {
     BC(rb_push_code(s,c,NULL,NULL,s->core[RB_CORE_TOP_SELF],home,0,0,RB_NO_INDEX)==RB_OK);
     bc_result(s); bc_close(s,&t,&scope);
 }
+static void bc_simple_prefix(void) {
+    static const uint32_t words[]={OP_CONST,0,0,0, OP_CONST,1,1,0, OP_CONST,2,2,0, OP_FINISH,2,0,0};
+    bc_tracker t={0}; rb_handle_scope scope; rb_state *s=bc_open(&t,&scope);
+    rb_code *outer=bc_code(s,&scope,4,1,0),*code=bc_code(s,&scope,16,3,3);
+    rb_fiber *f=s->current; rb_proc proc={0}; rb_target home={0,0}; unsigned stress;
+    outer->words[0]=OP_FINISH;
+    memcpy(code->words,words,sizeof(words)); code->flags=C_PROC;
+    code->constants[0]=rb_fixnum(41); code->constants[1]=rb_intern(s,"seed",4);
+    BC(rb_is_symbol(code->constants[1]) && rb_code_seal(s,code,RB_SEAL_SOURCE)==RB_OK);
+    BC(code->seed_count==(RB_CODE_FORCE_WIDE ? 0u : 1u));
+    BC(rb_stack_reserve(s,8,4,4)==RB_OK);
+    proc.code=code; proc.self=proc.block=RB_NIL;
+    for (stress=0;stress<2;++stress) {
+        uint32_t count=stress ? 0 : code->seed_count;
+        if (stress) s->flags|=RB_STRESS;
+        BC(rb_push_code(s,outer,NULL,NULL,s->core[RB_CORE_TOP_SELF],home,0,0,RB_NO_INDEX)==RB_OK);
+        BC(rb_fast_push_proc(s,f,&proc,0,0,0));
+        BC(f->frames[1].pc==count*4 && f->values[1]==(count ? rb_fixnum(41) : RB_NIL));
+        BC(f->values[2]==RB_NIL && f->values[3]==RB_NIL);
+        bc_result(s);
+    }
+    bc_close(s,&t,&scope);
+}
 static void bc_execute(void) {
     static const uint32_t slots[]={255,256,65535,65536}; size_t n;
     for (n=0;n<sizeof(slots)/sizeof(*slots);++n) {
@@ -301,7 +324,7 @@ static void bc_parameters(void) {
 }
 static void rb_test_bytecode(void) {
     bc_storage(); bc_invalid_buffers(0); bc_invalid_buffers(1);
-    bc_single_argument(); bc_forwarding(); bc_operands(); bc_execute(); bc_branches(); bc_seal(); bc_parameters();
+    bc_single_argument(); bc_forwarding(); bc_operands(); bc_simple_prefix(); bc_execute(); bc_branches(); bc_seal(); bc_parameters();
     puts("Bytecode: ABC/AD and three WIDE forms, pack denial/recovery, wide registers/constants, forward/backward PCs, malformed extensions and invalid-PC recovery passed");
 }
 #undef BC

@@ -85,9 +85,10 @@ typedef struct rb_entry {
     uint32_t next, state;
 } rb_entry;
 typedef struct rb_name_pair { rb_value key, value; } rb_name_pair;
-/* Set at creation, before either buffer exists. A Hash can have entries but
- * no buckets after a failed reserve, so NULL buckets cannot identify pairs. */
+/* Set at creation. Name pairs, shaped objects and Hash tables have
+ * distinct storage and destruction rules. */
 enum { RB_TABLE_HASH=0, RB_TABLE_PAIRS=4u, RB_TABLE_SHAPED=8u }; /* private table header flags */
+enum { RB_HASH_INLINE=2 }; /* First ordered entries and bucket tails live after rb_table. */
 enum { RB_SHAPE_FIELDS=4, RB_SHAPE_LIMIT=64 };
 struct rb_shape {
     rb_shape *parent;
@@ -181,6 +182,7 @@ struct rb_code {
     uint32_t handler_count, metadata_bytes, argmap_offset, linemap_offset;
     uint32_t unwind_reserve, flags;
     uint32_t site_base; /* Placement only. Never serialized or used as identity. */
+    uint32_t seed_count; /* Checked compact immediate loads at simple entry. */
 };
 struct rb_method {
     rb_header h;
