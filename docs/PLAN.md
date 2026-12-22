@@ -116,6 +116,8 @@ Use Windows x64 to qualify a materially faster interpreter without JIT before po
 
 **C11 String addition.** The [private intermediate String trial](BENCHMARKS.md#private-intermediate-strings-linux-x86-64) removes 47,036 String allocations per warmed `records` invocation. Keep separate method lookups, preserve the identity of every observable result and revoke private ownership before handing a receiver to Ruby. The source compiler and resolved leaf must both authorize reuse. The v2 image stays unchanged.
 
+**C11 frame entry and yield.** The [frame entry trial](BENCHMARKS.md#frame-entry-and-single-argument-yield-linux-x86-64) moves repeated receiver loads into the sealed prefix and removes redundant conditional initialization in forward-only methods. A plain single-argument `yield` reads a depth-zero local directly or takes a snapshot of its cell. Stress, redo and slow frame entry retain the explicit receiver load.
+
 **System V ABI fixture.** A small native Linux x64 fixture can proceed when it enables useful profiling or resolves a question about the C/Assembly boundary. Check target offsets, stack alignment, callee-saved registers, ELF unwind through a reentrant callback, relocation and partial reserve failure against C. Passing this fixture qualifies the ABI boundary. The full executor ports follow the performance checkpoint.
 
 ## Phase 4 — full interpreter profile

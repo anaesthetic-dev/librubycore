@@ -91,6 +91,16 @@ enum { RB_PROBE_CALL, RB_PROBE_IMPLICIT, RB_PROBE_CONST, RB_PROBE_AT, RB_PROBE_Y
 #define RB_TEXT_PRODUCE 262144u
 #define RB_TEXT_CONSUME 524288u
 #define RB_TEXT_CHAIN (RB_TEXT_PRODUCE|RB_TEXT_CONSUME)
+/* A single borrowed local can use the result slot as a snapshot if its
+ * cell becomes authoritative. Packed and keyword windows stay in temps. */
+static inline int rb_yield_window(rb_site site, uint32_t slots, uint32_t locals, uint32_t dest) {
+    uint32_t extra=(site.flags&RB_ARGS_KEYWORDS)!=0;
+    return (site.flags&~(RB_ARGS_PACKED|RB_ARGS_KEYWORDS))==RB_META_YIELD &&
+        site.args<=slots && site.argc<=slots-site.args && site.argc>=extra &&
+        (!(site.flags&RB_ARGS_PACKED) || site.argc==extra+1) &&
+        (!site.argc || site.args>=locals ||
+         (site.flags==RB_META_YIELD && site.argc==1 && dest>=locals));
+}
 /* OP_ARG_APPEND mode 2: append one ordinary Hash only when it has entries. */
 #define RB_APPEND_NONEMPTY_HASH 2u
 enum { RB_PROC_LAMBDA = 1u };

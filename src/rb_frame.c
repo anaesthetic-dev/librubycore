@@ -326,7 +326,7 @@ static rb_frame *simple_frame(rb_state *s, rb_fiber *f, rb_code *code,
     /* Sealing checked the prefix. Redo and stress still dispatch the loads. */
     r->pc=0;
     if (!(s->flags&RB_STRESS)) {
-        for (i=0;i<code->seed_count;++i) {
+        for (i=code->seed_start;i<code->seed_count;++i) {
             uint32_t h=code->words[i];
             f->values[base+((h>>8)&255u)]=code->constants[h>>16];
         }
@@ -337,6 +337,12 @@ static rb_frame *simple_frame(rb_state *s, rb_fiber *f, rb_code *code,
 
 static void publish_frame(rb_state *s, rb_fiber *f, rb_frame *r) {
     uint32_t i;
+    /* Constructors only know self here. The frame's self barrier below
+     * shades both copies. Stress and redo execute the explicit SELF. */
+    if (r->pc && r->code->seed_self) {
+        f->values[r->base+r->code->seed_self-1]=r->self;
+        r->pc+=4;
+    }
     f->value_count+=r->nslot;
     ++f->frame_count;
     RB_PROFILE(RB_PROF_FRAME,r->code->flags & (C_METHOD|C_PROC));

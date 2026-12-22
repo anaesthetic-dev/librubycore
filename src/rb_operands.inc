@@ -33,6 +33,7 @@ static rb_status fold_operands(compiler *c) {
     rb_state *s=c->p->s; rb_code *b=c->code;
     uint32_t i,j,n=b->word_count,slots=b->register_count,*w=b->words,*map,*refs;
     uint32_t used=0;
+    int fresh=(b->flags&C_METHOD) && !b->handler_count;
     prologue p;
     p.count=0;
     size_t bytes=(n/4+slots+1)*sizeof(*map);
@@ -44,6 +45,7 @@ static rb_status fold_operands(compiler *c) {
         unsigned mask=register_mask(w[i],w[i+3]);
         if (pc_operand(w+i)) {
             if (w[i+2]>=n || (w[i+2]&3u)) goto invalid;
+            if (w[i+2]<=i) fresh=0;
             ++map[w[i+2]/4];
         }
         for (j=0;j<3;++j) if (mask&(1u<<j)) {
@@ -107,6 +109,14 @@ static rb_status fold_operands(compiler *c) {
                 if (reg!=a) refs[a]=RB_NO_INDEX;
                 ins[1]=reg; w[i-4]=OP_COUNT;
             }
+        } else if (ins[0]==OP_YIELD && !map[i/4] && w[i-4]==OP_GET &&
+                   !w[i-2] && refs[w[i-3]]==2) {
+            rb_site site;
+            memcpy(&site,b->metadata+ins[2],sizeof(site));
+            if (site.flags==RB_META_YIELD && site.argc==1 && site.args==w[i-3]) {
+                refs[site.args]=RB_NO_INDEX; w[i-4]=OP_COUNT;
+                site.args=w[i-1]; memcpy(b->metadata+ins[2],&site,sizeof(site));
+            }
         } else if (ins[0]==OP_SEND) {
             rb_site site;
             memcpy(&site,b->metadata+ins[3],sizeof(site));
@@ -164,16 +174,30 @@ static rb_status fold_operands(compiler *c) {
      * point counts are dead, so a tagged PC needs no extra scratch array. */
     {
         const uint32_t def=TEMP>>1; /* Builder PCs occupy at most 22 bits. */
-        uint32_t start=4;
+        uint32_t start=4,self=RB_NO_INDEX;
         for (i=4;i<n;i+=4) {
             uint32_t op=w[i],a=w[i+1],r=w[i+2];
             if (map[i/4]) start=i;
+            /* A conditional's MOVE destination starts at nil in a fresh,
+             * forward-only method. Keep explicit literals and transfer
+             * operands. Blocks may redo and handlers may revisit code. */
+            if (fresh && op==OP_CONST && a>=b->local_count && (refs[a]&TEMP) && b->constants[r]==RB_NIL) {
+                w[i]=OP_COUNT; continue;
+            }
             if ((op==OP_MOVE || op==OP_SEND) && r>=b->local_count &&
                 (refs[r]&(TEMP|def))==def && (refs[r]^def)>=start) {
                 uint32_t pc=refs[r]^def;
                 if (op==OP_MOVE && a>r) {
                     w[pc+1]=a;
                     refs[r]=RB_NO_INDEX; w[i]=OP_COUNT;
+                } else if (op==OP_SEND && w[pc]==OP_SELF && (b->flags&(C_METHOD|C_PROC)) &&
+                           (self!=RB_NO_INDEX || p.count<sizeof(p.loads)/sizeof(*p.loads))) {
+                    /* All receiver reads observe the same frame self, even
+                     * across calls. Keep the load for slow entry and redo. */
+                    if (self==RB_NO_INDEX) {
+                        memcpy(p.loads[p.count++],w+pc,sizeof(*p.loads)); self=r;
+                    } else { w[i+2]=self; refs[r]=RB_NO_INDEX; }
+                    w[pc]=OP_COUNT;
                 } else if (op==OP_SEND && w[pc]==OP_SEND && !(s->flags&RB_COMPILE_PRELUDE))
                     text_chain(b,w[pc+3],w[i+3]);
             }

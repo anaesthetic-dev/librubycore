@@ -1344,14 +1344,17 @@ dispatch:
         }
         memcpy(&site, code->metadata+b, sizeof(site));
         extra=(site.flags & RB_ARGS_KEYWORDS)!=0;
-        if ((site.flags & ~(RB_ARGS_PACKED | RB_ARGS_KEYWORDS)) != RB_META_YIELD || site.args > r->nslot ||
-            site.argc > r->nslot-site.args || site.argc<extra || ((site.flags & RB_ARGS_PACKED) && site.argc!=extra+1)) {
+        if (!rb_yield_window(site,r->nslot,code->local_count,a)) {
             return vm_error(s,RB_CORE_RUNTIME_ERROR, "invalid yield argument window");
         }
         if (!rb_type(r->block, RB_T_PROC)) {
             return vm_error(s,RB_CORE_LOCAL_JUMP_ERROR, "no block given");
         }
         args=base+site.args; count=site.argc-extra;
+        if (count && site.args<code->local_count && !direct_local(r)) {
+            args=base+a;
+            rb_register_store(s,f,args,rb_local_get(s,f->frame_count-1,site.args));
+        }
         if (!single && site.flags==RB_META_YIELD &&
             rb_fast_push_proc(s,f,(rb_proc *)rb_header_of(block),args,count,base+a)) {
             goto reload_frame;

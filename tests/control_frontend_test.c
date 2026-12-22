@@ -133,7 +133,8 @@ static void control_validate(rb_state *s, rb_code *code) {
             CONTROL_CHECK(rb_code_word(code,pc+1) < code->register_count);
             CONTROL_CHECK(site.args <= code->register_count);
             if (site.args < code->local_count) {
-                CONTROL_CHECK(op == OP_SEND && site.argc == 1 && !(site.flags & ~1u));
+                CONTROL_CHECK(site.argc == 1);
+                CONTROL_CHECK(op == OP_SEND ? !(site.flags & ~(1u|RB_TEXT_CHAIN)) : site.flags == RB_META_YIELD);
                 CONTROL_CHECK(rb_code_word(code,pc+1) >= code->local_count);
             }
             CONTROL_CHECK(site.argc <= code->register_count - site.args);
@@ -190,10 +191,10 @@ static void control_nil_operand(rb_code *code, unsigned op) {
 static void control_metadata(void) {
     control_tracker t = {0}; rb_handle_scope scope; rb_state *s = control_open(&t, &scope);
     rb_code *code, *method, *plain, *block;
-    uint32_t pc; unsigned zero = 0, two = 0;
+    uint32_t pc; unsigned zero = 0, one = 0, two = 0;
     code = control_compile(&scope,
         "outer=5; plain=proc { next }; "
-        "def control_method(arg); before; value=yield(arg,later=2); yield; yield(); after=3; return; end; "
+        "def control_method(arg); before; value=yield(arg,later=2); yield(arg); yield; yield(); after=3; return; end; "
         "control_method(outer) { |a,b| begin; break a+b; ensure; outer=9; end }; "
         "Fiber.yield(outer); Fiber.current.alive?; tail=1", NULL);
     rb_collect(s); rb_collect(s); control_validate(s, code);
@@ -213,9 +214,10 @@ static void control_metadata(void) {
     for (pc = 0; pc < method->word_count; pc += 4) if (rb_code_word(method,pc) == OP_YIELD) {
         rb_site site = control_site(method, pc);
         if (site.argc == 0) ++zero;
+        else if (site.argc == 1) { CONTROL_CHECK(site.args == 0); ++one; }
         else { CONTROL_CHECK(site.argc == 2); ++two; }
     }
-    CONTROL_CHECK(zero == 2 && two == 1);
+    CONTROL_CHECK(zero == 2 && one == 1 && two == 1);
     control_nil_operand(method, OP_RETURN);
     control_close(&t, &scope);
 }

@@ -181,6 +181,35 @@ static void bc_text_chain(void) {
     BC(i==sizeof(flags)/sizeof(*flags));
     bc_close(s,&t,&scope);
 }
+static void bc_local_yield(void) {
+    const char program[]="def pick(x); ping; ping; if x; yield(x); end; end; "
+                         "def ping; 1; end; pick(42) {|v| v}";
+    bc_tracker t={0}; rb_handle_scope scope; rb_state *s=bc_open(&t,&scope);
+    rb_value source=rb_string_new(s,program,sizeof(program)-1); rb_target home={0,0};
+    rb_handle keep; rb_code *outer,*c=NULL; uint32_t i,w[4],self=0,yields=0;
+    BC(source!=RB_UNDEF && rb_compile_text(s,source,NULL,&outer)==RB_OK);
+    BC(rb_handle_push(&scope,rb_heap_value(outer),&keep)==RB_OK);
+    for (i=0;i<outer->constant_count;++i) if (rb_type(outer->constants[i],RB_T_CODE)) {
+        c=(rb_code *)rb_header_of(outer->constants[i]); break;
+    }
+    BC(c && (c->flags&C_METHOD) && c->local_count==1);
+    for (i=0;i<c->word_count;i+=4) {
+        BC(rb_code_fetch(c,i,w) && w[0]!=OP_GET);
+        if (w[0]==OP_CONST) BC(i==0 && c->constants[w[2]]==RB_NIL);
+        if (w[0]==OP_SELF) { BC(!self && w[1]>=c->local_count); self=w[1]+1; }
+        if (w[0]==OP_SEND) BC(self && w[2]+1==self);
+        if (w[0]==OP_YIELD) {
+            rb_site site;
+            memcpy(&site,c->metadata+w[2],sizeof(site));
+            BC(site.flags==RB_META_YIELD && site.argc==1 && !site.args && w[1]>=c->local_count);
+            ++yields;
+        }
+    }
+    BC(yields==1 && self && c->seed_self==(RB_CODE_FORCE_WIDE ? 0 : self));
+    BC(c->seed_start==c->seed_count && c->seed_count==(RB_CODE_FORCE_WIDE ? 0 : 1));
+    BC(rb_push_code(s,outer,NULL,NULL,s->core[RB_CORE_TOP_SELF],home,0,0,RB_NO_INDEX)==RB_OK);
+    bc_result(s); bc_close(s,&t,&scope);
+}
 static void bc_forwarding(void) {
     const char program[]="def pair(x,y,&b); yield(x,y); end; p=proc {|a,b|a+b}; pair(20,22,&p)";
     bc_tracker t={0}; rb_handle_scope scope; rb_state *s=bc_open(&t,&scope);
@@ -329,7 +358,7 @@ static void bc_seal(void) {
     static const uint32_t bad[][4]={
         {OP_BRANCH_FALSE,0,1,0},{OP_BRANCH_TRUE,0,16,0},{OP_JUMP,0,UINT32_MAX-3,0},
         {OP_PATTERN,0,4,0},{OP_LOOP_CONTROL,0,4,RB_X_REDO},{OP_ENTER,0,0,0},{OP_SEND,0,0,0},
-        {OP_UNIT,0,0,0},{OP_ENUM_DRIVE,0,0,0},{OP_ENUM_YIELD,0,0,0},{OP_COUNT,0,0,0}
+        {OP_UNIT,0,0,0},{OP_ENUM_DRIVE,0,0,0},{OP_ENUM_YIELD,0,0,0},{OP_YIELD,0,0,0},{OP_COUNT,0,0,0}
     };
     bc_tracker t={0}; rb_handle_scope scope; rb_state *s=bc_open(&t,&scope); rb_target home={0,0};
     rb_code *c=bc_code(s,&scope,16,1,1); uint32_t *owner=c->words,i; rb_site m={16,1,0,RB_META_LINE};
@@ -388,11 +417,29 @@ static void bc_parameters(void) {
     BC(rb_code_seal(s,c,RB_SEAL_SOURCE)==RB_OK);
     BC(c->h.flags&RB_CODE_SIMPLE_PARAMETERS);
     BC(rb_parameters_read(s,c,&signature)==RB_OK && signature.pre==1 && signature.block==1);
+    {
+        rb_site site={0,0,1,RB_META_YIELD};
+        c=bc_code(s,&scope,8,2,0);
+        c->words[0]=OP_YIELD; c->words[4]=OP_FINISH;
+        c->local_names=rb_mem(s,NULL,0,sizeof(rb_value));
+        c->metadata=rb_mem(s,NULL,0,sizeof(site)); BC(c->local_names && c->metadata);
+        c->local_count=1; c->local_names[0]=RB_NIL; c->metadata_bytes=sizeof(site);
+        memcpy(c->metadata,&site,sizeof(site));
+        /* A local argument needs one distinct temporary for a cell read. */
+        BC(rb_code_seal(s,c,RB_SEAL_SOURCE)==RB_EXCEPTION);
+        rb_root_store(s,&s->pending_error,RB_NIL);
+        c->words[1]=1; site.flags|=RB_ARGS_PACKED; memcpy(c->metadata,&site,sizeof(site));
+        BC(rb_code_seal(s,c,RB_SEAL_SOURCE)==RB_EXCEPTION);
+        rb_root_store(s,&s->pending_error,RB_NIL);
+        site.flags=RB_META_YIELD; memcpy(c->metadata,&site,sizeof(site));
+        BC(rb_code_seal(s,c,RB_SEAL_SOURCE)==RB_OK);
+    }
     bc_close(s,&t,&scope);
 }
 static void rb_test_bytecode(void) {
     bc_storage(); bc_mixed_fetch(); bc_invalid_buffers(0); bc_invalid_buffers(1);
-    bc_single_argument(); bc_argument_windows(); bc_text_chain(); bc_forwarding(); bc_operands(); bc_simple_prefix();
+    bc_single_argument(); bc_argument_windows(); bc_text_chain(); bc_local_yield();
+    bc_forwarding(); bc_operands(); bc_simple_prefix();
     bc_execute(); bc_branches(); bc_seal(); bc_parameters();
     puts("Bytecode: ABC/AD and three WIDE forms, pack denial/recovery, wide registers/constants, forward/backward PCs, malformed extensions and invalid-PC recovery passed");
 }

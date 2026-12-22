@@ -28,6 +28,20 @@ SIGPROF samples of each workload. It uses GNU `readelf` and `addr2line` to
 resolve sampled instruction pointers to source lines and inline frames.
 Compare candidate timings with the uninstrumented drivers.
 
+### Frame entry and single-argument yield (Linux x86-64)
+
+The [four hosted pairs for `44b95b7`](https://github.com/anaesthetic-dev/librubycore/actions/runs/51161362987) measured −3.32% CPU on `records` against `5ed77eb`. All four pairs improved. The remaining medians were +2.09% on `calls`, +3.70% on `numeric`, +6.26% on `numeric_while`, +2.99% on `ivars`, +3.91% on `wide` and +1.51% on `leaves`. The maximum wall/CPU ratio rounded to 1.00. In the interpreter comparison, Core took 1.396× mruby's time in `records` and 1.399× in `calls`.
+
+This trial shares receiver loads, avoids redundant nil initialization for conditional results and passes single local arguments directly to blocks. GCC 14.2.0 Release, one invocation after two warmups, with `ruby-steady-profile` SHA-256 prefixes `6f71e9ad5b95` and `652795c5a64d`. All seven checksums matched.
+
+| Workload | SELF dispatches before → after | VM steps at `44b95b7` | VM steps after | Change |
+|---|---:|---:|---:|---:|
+| `calls` | 491,999 → 2,805 | 6,490,024 | 5,580,561 | −14.01% |
+| `numeric` | 824,999 → 3,544 | 21,974,646 | 19,478,418 | −11.36% |
+| `records` | 143,999 → 3,674 | 4,813,488 | 4,384,348 | −8.92% |
+
+In `records`, positive allocator calls increased from 175,946 to 176,325 and collections from 228 to 241. GC work units decreased from 1,910,931 to 1,854,363. The v2 prelude shrank from 10,023 to 9,957 bytes. The local CLI occupies 282,888 bytes before stripping and 264,576 after stripping, including 203,611 bytes of text and 25,189 bytes of read-only data. Published boot memory is 95,932 requested and 99,904 usable bytes. The local timing trials exceeded 1.15 wall/CPU.
+
 ### Private intermediate Strings (Linux x86-64)
 
 The [four hosted pairs for `5ed77eb`](https://github.com/anaesthetic-dev/librubycore/actions/runs/51107558315) measured −35.62% CPU on `wide` against `3a9c8e8`. Every pair improved by at least 34.9%. The other medians were −1.06% on `numeric_while`, −0.28% on `records`, +0.47% on `numeric`, +1.39% on `leaves`, +1.83% on `calls` and +3.10% on `ivars`. All four `calls` pairs were slower. The six interpreter rounds put `records` at 72.83 ms on Core, 50.51 ms on mruby 3.3.0 and 38.84 ms on CRuby 3.4.1 without JIT.

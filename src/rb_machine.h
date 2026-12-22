@@ -187,7 +187,8 @@ struct rb_code {
     uint32_t handler_count, metadata_bytes, argmap_offset, linemap_offset;
     uint32_t unwind_reserve, flags;
     uint32_t site_base; /* Placement only. Never serialized or used as identity. */
-    uint32_t seed_count; /* Checked compact immediate loads at simple entry. */
+    uint8_t seed_start, seed_count; /* Compact loads in [start,count) at simple entry. */
+    uint16_t seed_self; /* One plus the trailing SELF destination, or zero. */
 };
 struct rb_method {
     rb_header h;

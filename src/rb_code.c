@@ -104,6 +104,13 @@ rb_status rb_code_seal(rb_state *s, rb_code *c, enum rb_code_origin origin) {
             uint32_t op=w[pc],a=w[pc+1],b=w[pc+2],d=w[pc+3];
             if (op>=OP_COUNT || op==OP_ENUM_DRIVE || op==OP_ENUM_YIELD || op==OP_UNIT) goto invalid;
             switch (op) {
+            case OP_YIELD: {
+                rb_site site;
+                if (d || a>=c->register_count || b%sizeof(site) || b>=c->metadata_bytes) goto invalid;
+                memcpy(&site,c->metadata+b,sizeof(site));
+                if (!rb_yield_window(site,c->register_count,c->local_count,a)) goto invalid;
+                break;
+            }
             case OP_SEND: {
                 rb_site site;
                 if (a>=c->register_count || b>=c->register_count || d%sizeof(site) ||
@@ -180,7 +187,15 @@ rb_status rb_code_seal(rb_state *s, rb_code *c, enum rb_code_origin origin) {
                 if ((head&255u)!=OP_CONST || slot<c->local_count || slot>=c->register_count ||
                     k>=c->constant_count || rb_is_heap(c->constants[k]) || rb_is_symbol(c->constants[k])) break;
             }
-            c->seed_count=i;
+            /* A fresh frame already contains nil in every temporary. A
+             * trailing SELF is filled only after choosing the receiver. */
+            c->seed_start=i && c->constants[c->words[0]>>16]==RB_NIL;
+            c->seed_count=(uint8_t)i;
+            c->seed_self=0;
+            if (i && i<n/4 && (c->words[i]&~0xff00u)==OP_SELF) {
+                uint32_t slot=c->words[i]>>8;
+                if (slot>=c->local_count && slot<c->register_count) c->seed_self=(uint16_t)(slot+1);
+            }
             c->h.flags |= RB_CODE_SIMPLE_PARAMETERS;
         }
         if (initial_ivar) c->h.flags |= RB_CODE_INITIAL_IVAR;

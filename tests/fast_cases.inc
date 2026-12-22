@@ -305,3 +305,20 @@ FAST_CASE("class TextPart; def to_str; guard_counter(1); Fiber.yield(7); 'tail';
 FAST_CASE("def lookup(h); h['a']['b']; end; h={'a'=>{'b'=>42}}; lookup(h); lookup(h); gc; "
           "seen={}.compare_by_identity; h['a']=Hash.new {|t,k| seen[k]=1; k}; "
           "a=lookup(h); b=lookup(h); a=='b' && b=='b' && seen.size==2 && b.frozen? ==false")
+FAST_CASE("def give(x); view=binding; view.eval('x=x+1'); a=yield(x); "
+          "view.eval('x=x+2'); [a,yield(x),x]; end; "
+          "give(1) {|n| n*2}; give(2) {|n| n*2}; give(3) {|n| gc; n*2}==[8,12,6]")
+FAST_CASE("def pair(x); view=binding; view.eval('x=[11,22]'); yield(x); end; "
+          "def nested(x); view=binding; view.eval('x=9'); yield(x); end; "
+          "pair(0) {|a,b| a+b}; a=pair(1) {|a,b| a*10+b}; "
+          "f=Fiber.new {nested(5) {|n| Fiber.yield(n); n+3}}; b=f.resume; gc; "
+          "a==132 && b==9 && f.resume==12")
+FAST_CASE("class Step; def initialize(v); write(v); end; def write(v); @v=v; end; "
+          "def read; @v; end; def total(other); read+other.read+read; end; "
+          "def later; -> {read+read}; end; end; "
+          "a=Step.new(3); b=Step.new(7); c=Step.new(11); a.total(b); b.total(c); "
+          "fn=c.later; gc; a.total(c)==17 && b.total(a)==17 && fn.call==22")
+FAST_CASE("def when_true(x); if x; 7; end; end; def run(x); yield(x); end; "
+          "a=when_true(true); b=when_true(false); i=0; "
+          "c=run(4) {|v| i=i+1; n=if i==1; v; end; redo if i==1; n}; "
+          "a==7 && b==nil && i==2 && c==nil")
