@@ -33,6 +33,12 @@ static int check_values(void) {
     if (rb_fixnum(RB_FIX_MIN) != UINT64_C(0x8000000000000001) ||
         rb_fixnum(RB_FIX_MAX) != UINT64_C(0x7fffffffffffffff) ||
         rb_fixnum(-1) != UINT64_MAX || rb_fixnum(0) != 1) return 9;
+    /* Exercise each magnitude bit and its negative complement. */
+    for (i = 0; i < 62; ++i) {
+        int64_t n = (int64_t)(UINT64_C(1) << i);
+        if (rb_fixnum_get(rb_fixnum(n)) != n ||
+            rb_fixnum_get(rb_fixnum(-n - 1)) != -n - 1) return 11;
+    }
     if (!rb_try_flonum_bits(UINT64_C(0x3ff0000000000000), &v) ||
         v != UINT64_C(0x3fc0000000000002)) return 10;
     for (sign = 0; sign < 2; ++sign) {

@@ -122,6 +122,8 @@ Use Windows x64 to qualify a materially faster interpreter without JIT before po
 
 **Local send results.** The [single-local argument trial](BENCHMARKS.md#single-local-arguments-and-results-linux-x86-64) folds a following assignment into the send when a dead temporary is available to preserve a captured argument. Verify exceptions, callbacks, suspension and writes through a live Binding. Keep the RBCP v2 operand restrictions.
 
+**Tagged integers.** The [Fixnum decoder](BENCHMARKS.md#decoding-tagged-integers-linux-x86-64) clears the low tag and divides an even signed value by two. Preserve all 63 payload bits and the existing overflow and promotion rules.
+
 **System V ABI fixture.** A small native Linux x64 fixture can proceed when it enables useful profiling or resolves a question about the C/Assembly boundary. Check target offsets, stack alignment, callee-saved registers, ELF unwind through a reentrant callback, relocation and partial reserve failure against C. Passing this fixture qualifies the ABI boundary. The full executor ports follow the performance checkpoint.
 
 ## Phase 4 — full interpreter profile

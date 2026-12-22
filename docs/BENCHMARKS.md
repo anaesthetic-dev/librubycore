@@ -28,9 +28,19 @@ SIGPROF samples of each workload. It uses GNU `readelf` and `addr2line` to
 resolve sampled instruction pointers to source lines and inline frames.
 Compare candidate timings with the uninstrumented drivers.
 
+### Decoding tagged integers (Linux x86-64)
+
+The [four hosted pairs for `935f184`](https://github.com/anaesthetic-dev/librubycore/actions/runs/51165326932) measured −5.79% CPU on `numeric_while`, −4.51% on `numeric`, −3.48% on `calls`, −3.14% on `wide` and −2.54% on `records` against `8c04102`. All four pairs favored the candidate in each of those workloads. The two mixed results were −0.24% on `ivars` and +0.24% on `leaves`. In the separate six-round interpreter comparison, Core took 1.283× mruby's time on `calls` and 1.263× on `records`.
+
+Clearing the low tag bit gives the signed representation of twice the Fixnum. Exact division by two compiled to one arithmetic shift in standalone x86-64 probes with GCC 14.2 and Clang 19. Both compilers agreed with the previous decoder on ten million deterministic bit patterns under undefined behavior checks. The machine test covers every single magnitude bit, its negative complement and the endpoints.
+
+Against `935f184`, all seven local Release profiles have the same results and event counts (profile SHA-256 prefixes `69fb2b75eded` and `fc486006562f`). GCC reduced `fixnum_result` from 710 to 401 bytes and the CLI text section from 203,374 to 202,862 bytes. The file remains 282,856 bytes before stripping and 264,576 after. Published boot memory remains 95,932 requested and 99,904 usable bytes.
+
 ### Single local arguments and results (Linux x86-64)
 
 The [four hosted pairs for `8c04102`](https://github.com/anaesthetic-dev/librubycore/actions/runs/51163945005) illustrate the limits of counting stores. Despite 99.27% fewer request clears in `calls`, median paired CPU time increased 1.19% there and 0.98% on `records` against `d3b689f`. All four pairs were slower on both. The other CPU deltas were −4.04% on `wide`, −3.37% on `leaves`, −0.61% on `numeric_while`, −0.22% on `ivars` and +2.55% on `numeric`.
+
+A [separate verified comparison](https://github.com/anaesthetic-dev/librubycore/actions/runs/51165055673) accepted eight A/A pairs and eight A/B pairs for each heavy workload. The A/A changes were −0.98% on `calls` and +0.53% on `records`. In A/B, `calls` rose 0.35% with four pairs favoring the candidate. `records` rose 1.36% with all eight favoring the baseline. Neither workload qualified for a gain.
 
 The next change removes a separate `OP_SET` for a plain send whose argument and destination are both locals. A captured argument survives callbacks and Fiber suspension in an unused temporary. The GCC 14.2.0 Release profiles below compare a warmed invocation against `8c04102` (profile SHA-256 prefixes `f5a71ef0b9ac` and `69fb2b75eded`). All seven checksums match.
 

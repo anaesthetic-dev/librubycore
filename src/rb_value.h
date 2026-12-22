@@ -40,10 +40,10 @@ static inline rb_value rb_fixnum(int64_t n) {
     return ((uint64_t)n << 1) | UINT64_C(1);
 }
 static inline int64_t rb_fixnum_get(rb_value v) {
-    uint64_t p = v >> 1;
-    return (p & (UINT64_C(1) << 62))
-        ? -INT64_C(1) - (int64_t)((~p) & UINT64_C(0x7fffffffffffffff))
-        : (int64_t)p;
+    /* Clearing the tag gives the two's-complement bits of 2*n. The
+     * division is exact even for INT64_MIN, with no signed shift. */
+    const union { uint64_t bits; int64_t twice; } n = {v & ~UINT64_C(1)};
+    return n.twice / 2;
 }
 static inline rb_value rb_heap_value(void *p) {
     /* Precondition: non-null, allocator-owned, >=8-byte-aligned object base. */
