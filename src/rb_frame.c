@@ -539,6 +539,27 @@ RB_NOINLINE rb_frame *rb_fast_push_sblock(rb_state *s, rb_fiber *f, const rb_fra
     return r;
 }
 
+rb_step rb_push_iter_block(rb_state *s, uint32_t frame, uint32_t args, uint32_t argc, uint32_t destination) {
+    rb_fiber *f = s->current;
+    rb_frame *r = &f->frames[frame];
+    rb_status status;
+    if (rb_is_sblock(r->block)) {
+        if (!(s->flags & RB_STRESS) && rb_fast_push_sblock(s, f, r, args, argc, destination))
+            return RB_STEP_DISPATCH;
+        {
+            rb_value real_proc;
+            status = rb_materialize_sblock(s, f, r->block, r->break_home, &real_proc);
+            if (status != RB_OK) return rb_builtin_fail(s, status);
+            r = &f->frames[frame];
+            rb_gc_store(s, &f->h, &r->block, real_proc);
+        }
+    }
+    status = rb_push_proc(s, (rb_proc *)rb_header_of(r->block), argc, args, destination);
+    if (status == RB_OK) return RB_STEP_DISPATCH;
+    if (status == RB_LIMIT) return rb_builtin_error(s, RB_CORE_RANGE_ERROR, "iterator resource limit exceeded");
+    return rb_builtin_fail(s, status);
+}
+
 static RB_ALWAYS_INLINE void publish_method(rb_state *s, rb_fiber *f, rb_frame *frame, rb_method *method,
                            rb_ancestor *origin, rb_value receiver, rb_value block, uint32_t flags) {
     rb_code *code=method->code;
@@ -709,36 +730,149 @@ static inline int finish_leaf(rb_state *s, rb_fiber *f, const rb_frame *caller, 
     return effects & RB_E_ALLOCATE ? 3 : 2;
 }
 
-static RB_NOINLINE int fast_array_each(rb_state *s, rb_fiber *f, const rb_frame *caller,
-                                       rb_method *body, rb_ancestor *origin, rb_value receiver,
-                                       uint32_t args, uint32_t argc, uint32_t flags,
-                                       uint32_t destination) {
+static RB_NOINLINE int fast_core_iter(rb_state *s, rb_fiber *f, const rb_frame *caller,
+                                      rb_method *body, rb_ancestor *origin, rb_value receiver,
+                                      uint32_t args, uint32_t argc, uint32_t flags,
+                                      uint32_t destination) {
+    unsigned id = body->builtin_id;
     rb_value blk;
-    rb_array *arr;
-    uint32_t cidx, cbase;
+    uint32_t cidx, cbase, nslot = 2, yargs, yargc = 1, ydst;
+    uint32_t fflags = RB_F_BUILTIN;
     rb_frame *er, *br;
     rb_cont *ec;
-    if (!(flags & 2u) || (flags & ~(3u|RB_CALL_LITERAL)) || argc!=1 ||
-        !rb_type(receiver,RB_T_ARRAY) || (s->flags & RB_STRESS)) return 0;
+    rb_hash *iter_hash = NULL;
+    if (!(flags & 2u) || (flags & ~(3u|RB_CALL_LITERAL)) || argc!=1 || (s->flags & RB_STRESS)) return 0;
     blk=f->values[args];
     if (!rb_is_sblock(blk)) return 0;
-    arr=(rb_array *)rb_header_of(receiver);
-    if (!arr->length) {
-        ++s->next_identity;
-        f->values[args]=RB_NIL;
-        if (RB_LIKELY(rb_direct_local(caller))) rb_register_store(s,f,destination,receiver);
-        else rb_call_store(s,f,destination,receiver);
-        RB_PROFILE(RB_PROF_BUILTIN,B_EACH);
-        return 2;
+    if (id==B_EACH || id==B_ARRAY_MAP) {
+        rb_array *arr, *res = NULL;
+        if (!rb_type(receiver,RB_T_ARRAY)) return 0;
+        arr=(rb_array *)rb_header_of(receiver);
+        if (!arr->length) {
+            rb_value out = receiver;
+            if (id==B_ARRAY_MAP) {
+                res=(rb_array *)rb_object_new(s,RB_T_ARRAY,sizeof(*res),RB_CORE_ARRAY);
+                if (!res) return -1;
+                out=rb_heap_value(res);
+            }
+            ++s->next_identity;
+            f->values[args]=RB_NIL;
+            if (RB_LIKELY(rb_direct_local(caller))) rb_register_store(s,f,destination,out);
+            else rb_call_store(s,f,destination,out);
+            RB_PROFILE(RB_PROF_BUILTIN,id);
+            return id==B_ARRAY_MAP ? 3 : 2;
+        }
+        nslot = id==B_ARRAY_MAP ? 3u : 2u;
+        if (f->frame_count+1>=f->frame_capacity || f->value_count+nslot>f->value_capacity ||
+            f->cont_count>=f->cont_capacity || s->next_identity>=UINT64_MAX-1) return 0;
+        if (id==B_ARRAY_MAP) {
+            rb_status st;
+            if (rb_sblock_arity(f,blk)>1) return 0;
+            res=(rb_array *)rb_object_new(s,RB_T_ARRAY,sizeof(*res),RB_CORE_ARRAY);
+            if (!res) return -1;
+            st=rb_array_reserve(s,res,arr->length);
+            if (st!=RB_OK) return st==RB_OOM ? -1 : 0;
+        }
+        cidx=f->cont_count; cbase=f->value_count;
+        ec=&f->continuations[cidx];
+        memset(ec,0,sizeof(*ec)); ec->pending.value=RB_NIL; ec->stage=1;
+        f->values[cbase]=arr->items[0];
+        f->values[cbase+1]=RB_NIL;
+        if (id==B_ARRAY_MAP) f->values[cbase+2]=rb_heap_value(res);
+        yargs=cbase; ydst=cbase+1;
+    } else if (id==B_TIMES) {
+        int64_t n;
+        if (!rb_is_fixnum(receiver) || !(rb_fast_flags(s) & RB_FAST_INT_LT)) return 0;
+        n=rb_fixnum_get(receiver);
+        if (n<=0) {
+            ++s->next_identity;
+            f->values[args]=RB_NIL;
+            if (RB_LIKELY(rb_direct_local(caller))) rb_register_store(s,f,destination,receiver);
+            else rb_call_store(s,f,destination,receiver);
+            RB_PROFILE(RB_PROF_BUILTIN,B_TIMES);
+            return 2;
+        }
+        nslot=4;
+        if (f->frame_count+1>=f->frame_capacity || f->value_count+4>f->value_capacity ||
+            f->cont_count>=f->cont_capacity || s->next_identity>=UINT64_MAX-1) return 0;
+        cidx=f->cont_count; cbase=f->value_count;
+        ec=&f->continuations[cidx];
+        memset(ec,0,sizeof(*ec)); ec->pending.value=RB_NIL; ec->stage=1; ec->flags=1; ec->limit=(uint64_t)n;
+        f->values[cbase]=rb_fixnum(0);
+        f->values[cbase+1]=f->values[cbase+2]=f->values[cbase+3]=RB_NIL;
+        yargs=cbase; ydst=cbase+1;
+    } else if (id==B_RANGE_EACH) {
+        rb_range *rng;
+        int64_t cur, end_v = 0;
+        if (!rb_type(receiver,RB_T_RANGE)) return 0;
+        rng=(rb_range *)rb_header_of(receiver);
+        if (!rb_is_fixnum(rng->first) || (rng->last!=RB_NIL && !rb_is_fixnum(rng->last))) return 0;
+        cur=rb_fixnum_get(rng->first);
+        if (rng->last!=RB_NIL) {
+            end_v=rb_fixnum_get(rng->last);
+            if (rng->exclusive ? cur>=end_v : cur>end_v) {
+                ++s->next_identity;
+                f->values[args]=RB_NIL;
+                if (RB_LIKELY(rb_direct_local(caller))) rb_register_store(s,f,destination,receiver);
+                else rb_call_store(s,f,destination,receiver);
+                RB_PROFILE(RB_PROF_BUILTIN,B_RANGE_EACH);
+                return 2;
+            }
+        }
+        nslot=2;
+        if (f->frame_count+1>=f->frame_capacity || f->value_count+2>f->value_capacity ||
+            f->cont_count>=f->cont_capacity || s->next_identity>=UINT64_MAX-1) return 0;
+        cidx=f->cont_count; cbase=f->value_count;
+        ec=&f->continuations[cidx];
+        memset(ec,0,sizeof(*ec)); ec->pending.value=RB_NIL; ec->stage=1;
+        ec->cursor=(uint64_t)cur; ec->limit=(uint64_t)end_v;
+        ec->flags=rng->last==RB_NIL ? 2u : (rng->exclusive ? 1u : 0u);
+        f->values[cbase]=rng->first; f->values[cbase+1]=RB_NIL;
+        yargs=cbase; ydst=cbase+1;
+    } else {
+        rb_hash *h; rb_table *t; uint32_t cur = 0, limit_scan;
+        if (!rb_type(receiver,RB_T_HASH)) return 0;
+        h=(rb_hash *)rb_header_of(receiver); t=h->table;
+        if (!t || !t->live) {
+            ++s->next_identity;
+            f->values[args]=RB_NIL;
+            if (RB_LIKELY(rb_direct_local(caller))) rb_register_store(s,f,destination,receiver);
+            else rb_call_store(s,f,destination,receiver);
+            RB_PROFILE(RB_PROF_BUILTIN,id);
+            return 2;
+        }
+        if (h->iterators==UINT32_MAX) return 0;
+        if (id==B_HASH_EACH) {
+            yargc=rb_sblock_arity(f,blk);
+            if (yargc!=2 && yargc!=0) return 0;
+        }
+        limit_scan = t->used < 64u ? t->used : 64u;
+        while (cur<limit_scan && !t->entries[cur].state) ++cur;
+        if (cur>=limit_scan) return 0;
+        nslot=4;
+        if (f->frame_count+1>=f->frame_capacity || f->value_count+4>f->value_capacity ||
+            f->cont_count>=f->cont_capacity || s->next_identity>=UINT64_MAX-1) return 0;
+        cidx=f->cont_count; cbase=f->value_count;
+        ec=&f->continuations[cidx];
+        memset(ec,0,sizeof(*ec)); ec->pending.value=RB_NIL; ec->stage=10; ec->cursor=cur+1;
+        f->values[cbase]=RB_NIL;
+        if (id==B_HASH_EACH) {
+            f->values[cbase+1]=yargc ? t->entries[cur].key : RB_NIL;
+            f->values[cbase+2]=yargc ? t->entries[cur].value : RB_NIL;
+        } else {
+            f->values[cbase+1]=id==B_HASH_EACH_KEY ? t->entries[cur].key : t->entries[cur].value;
+            f->values[cbase+2]=RB_NIL;
+        }
+        f->values[cbase+3]=rb_heap_value(t);
+        yargs=cbase+1; ydst=cbase;
+        fflags=RB_F_BUILTIN|RB_F_HASH_ITERATION;
+        iter_hash=h;
     }
-    if (f->frame_count+1>=f->frame_capacity || f->value_count+2>f->value_capacity ||
-        f->cont_count>=f->cont_capacity || s->next_identity>=UINT64_MAX-1) return 0;
-    cidx=f->cont_count; cbase=f->value_count;
-    er=&f->frames[f->frame_count]; ec=&f->continuations[cidx];
+    er=&f->frames[f->frame_count];
     memset(er,0,sizeof(*er));
     er->invocation=++s->next_identity;
     er->previous=f->frame_count-1;
-    er->base=cbase; er->nslot=2; er->flags=RB_F_BUILTIN;
+    er->base=cbase; er->nslot=nslot; er->flags=fflags;
     er->handler=RB_NO_INDEX; er->destination=destination;
     er->unwind_base=cidx; er->continuation=cidx;
     er->self=receiver; er->block=blk; er->keywords=RB_UNDEF;
@@ -749,25 +883,29 @@ static RB_NOINLINE int fast_array_each(rb_state *s, rb_fiber *f, const rb_frame 
     } else {
         er->break_home=caller->break_home;
     }
-    memset(ec,0,sizeof(*ec)); ec->pending.value=RB_NIL; ec->stage=1;
-    f->values[cbase]=arr->items[0];
-    f->values[cbase+1]=RB_NIL;
-    ++f->cont_count; ++f->frame_count; f->value_count+=2;
-    br=rb_fast_push_sblock(s,f,er,cbase,1,cbase+1);
+    if (iter_hash) ++iter_hash->iterators;
+    ++f->cont_count; ++f->frame_count; f->value_count+=nslot;
+    br=rb_fast_push_sblock(s,f,er,yargs,yargc,ydst);
     if (RB_UNLIKELY(!br)) {
-        f->values[cbase]=RB_NIL;
-        --f->cont_count; --f->frame_count; f->value_count-=2;
+        uint32_t i;
+        if (iter_hash) --iter_hash->iterators;
+        for (i=0;i<nslot;++i) f->values[cbase+i]=RB_NIL;
+        --f->cont_count; --f->frame_count; f->value_count-=nslot;
         --s->next_identity;
         return 0;
     }
     if (RB_UNLIKELY(rb_gc_marking(s))) {
+        uint32_t i;
         rb_gc_link(s,&f->h,&body->h);
         rb_gc_link(s,&f->h,(rb_header *)origin);
         rb_gc_shade_value(s,receiver);
-        rb_gc_shade_value(s,arr->items[0]);
+        for (i=0;i<nslot;++i) {
+            rb_value v=f->values[cbase+i];
+            if (rb_is_heap(v) || rb_is_symbol(v)) rb_gc_shade_value(s,v);
+        }
     }
     f->values[args]=RB_NIL;
-    RB_PROFILE(RB_PROF_BUILTIN,B_EACH);
+    RB_PROFILE(RB_PROF_BUILTIN,id);
     return 1;
 }
 #endif
@@ -988,8 +1126,10 @@ int rb_fast_send_site(rb_state *s, const rb_frame *caller, uint32_t ordinal,
         if (body->builtin_id==B_NEW) {
             if (flags & ~1u) return 0;
             fast=fast_construct(s,f,receiver,args,site.argc,destination);
-        } else if (body->builtin_id==B_EACH) {
-            fast=fast_array_each(s,f,caller,body,cache->origin,receiver,args,site.argc,flags,destination);
+        } else if (body->builtin_id==B_EACH || body->builtin_id==B_ARRAY_MAP ||
+                   body->builtin_id==B_TIMES || body->builtin_id==B_RANGE_EACH ||
+                   (body->builtin_id>=B_HASH_EACH && body->builtin_id<=B_HASH_EACH_VALUE)) {
+            fast=fast_core_iter(s,f,caller,body,cache->origin,receiver,args,site.argc,flags,destination);
         } else {
             if (flags & ~(1u|RB_ARGS_TEXT|RB_TEXT_CHAIN)) return 0;
             fast=finish_leaf(s,f,caller,body->builtin_id,receiver,args,(rb_leaf_args){site.argc,flags},destination);

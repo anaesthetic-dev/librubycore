@@ -361,7 +361,7 @@ static rb_step array_equal(rb_state *s, rb_index frame) {
     return core_send(s, frame, a->items[c->cursor], "==", b->items[c->cursor], 1, 1, 0);
 }
 
-static rb_status array_space(rb_state *s, rb_array *a, uint32_t needed) {
+rb_status rb_array_reserve(rb_state *s, rb_array *a, uint32_t needed) {
     uint32_t cap=a->capacity ? a->capacity : 4; rb_value *items;
     if (needed<=a->capacity) return RB_OK;
     while (cap<needed) { if (cap>UINT32_MAX/2) { cap=needed; break; } cap*=2; }
@@ -373,7 +373,7 @@ static rb_status array_space(rb_state *s, rb_array *a, uint32_t needed) {
 rb_status rb_array_append(rb_state *s, rb_array *a, rb_value value) {
     rb_status status;
     if (a->length==UINT32_MAX) return RB_LIMIT;
-    status=array_space(s,a,a->length+1);
+    status=rb_array_reserve(s,a,a->length+1);
     if (status!=RB_OK) return status;
     rb_gc_store(s,&a->h,&a->items[a->length],value);
     ++a->length;
@@ -476,7 +476,7 @@ normalized:
         return rb_builtin_error(s,RB_CORE_INDEX_ERROR,"index too large for array");
     if (a->h.flags & RB_OBJ_FROZEN) goto frozen;
     if (a->mutation==UINT64_MAX) return core_fail(s,RB_LIMIT);
-    status=array_space(s,a,(uint32_t)n+1); if (status!=RB_OK) return core_fail(s,status);
+    status=rb_array_reserve(s,a,(uint32_t)n+1); if (status!=RB_OK) return core_fail(s,status);
     c->limit=(uint32_t)n; c->cursor=a->length; c->stage=RB_STORE_FILL;
 fill: {
         uint64_t end=c->cursor+128; if (end>c->limit) end=c->limit;
@@ -603,6 +603,182 @@ rb_step rb_core_step(rb_state *s, rb_index frame, unsigned id) {
         }
         return status==RB_OK ? rb_builtin_return(s,v) : core_fail(s,status);
     }
+    if (id==B_INTEGER_SUCC) {
+        rb_value v;
+        if (argc) goto arity;
+        v=rb_integer_add(s,self,rb_fixnum(1),0);
+        return v==RB_UNDEF ? rb_builtin_fail(s,RB_OOM) : rb_builtin_return(s,v);
+    }
+    if (id==B_TIMES) {
+        if (argc) goto arity;
+        if (!rb_type(r->block,RB_T_PROC) && !rb_is_sblock(r->block)) {
+            rb_value limit=rb_integer_order(self,rb_fixnum(0))==rb_fixnum(-1) ? rb_fixnum(0) : self;
+            rb_value e=rb_enumerator_new(s,self,r->method->selector,RB_NIL,limit,RB_ENUM_FIXED_SIZE);
+            return e==RB_UNDEF ? rb_builtin_fail(s,RB_OOM) : rb_builtin_return(s,e);
+        }
+        if (c->stage==3) {
+            if (!rb_truthy(f->values[base])) return rb_builtin_return(s,self);
+            goto times_yield;
+        }
+        if (!c->stage) {
+            f->values[base+2]=rb_fixnum(0);
+            if (rb_is_fixnum(self) && (rb_fast_flags(s) & RB_FAST_INT_LT)) {
+                int64_t n=rb_fixnum_get(self);
+                if (n<=0) return rb_builtin_return(s,self);
+                c->flags=1; c->cursor=0; c->limit=(uint64_t)n;
+            }
+        } else if (c->stage==1) {
+            if (c->flags==1) {
+                ++c->cursor;
+                f->values[base+2]=rb_fixnum((int64_t)c->cursor);
+            } else {
+                rb_value nxt=rb_integer_add(s,f->values[base+2],rb_fixnum(1),0);
+                if (nxt==RB_UNDEF) return rb_builtin_fail(s,RB_OOM);
+                rb_root_store(s,&f->values[base+2],nxt);
+            }
+        }
+        if (rb_fast_flags(s) & RB_FAST_INT_LT) {
+            if (c->flags==1) {
+                if (c->cursor>=c->limit) return rb_builtin_return(s,self);
+            } else if (rb_integer_order(f->values[base+2],self)!=rb_fixnum(-1)) {
+                return rb_builtin_return(s,self);
+            }
+        } else {
+            c->flags=0;
+            return core_send(s,frame,f->values[base+2],"<",self,1,3,0);
+        }
+    times_yield:
+        rb_root_store(s,&f->values[base],f->values[base+2]);
+        c->stage=1;
+        return rb_push_iter_block(s,frame,base,1,base+1);
+    }
+    if (id==B_RANGE_EACH) {
+        rb_range *range;
+        if (argc) goto arity;
+        if (!rb_type(self,RB_T_RANGE)) return rb_builtin_error(s,RB_CORE_TYPE_ERROR,"Range required");
+        if (!rb_type(r->block,RB_T_PROC) && !rb_is_sblock(r->block)) {
+            rb_value e;
+            if (!rb_type(s->core[RB_CORE_RANGE_SIZE_CODE],RB_T_CODE))
+                return rb_builtin_error(s,RB_CORE_RUNTIME_ERROR,"missing range size helper");
+            e=rb_enumerator_new(s,self,r->method->selector,RB_NIL,RB_NIL,RB_ENUM_RANGE_SIZE);
+            return e==RB_UNDEF ? rb_builtin_fail(s,RB_OOM) : rb_builtin_return(s,e);
+        }
+        if (c->stage==9) return rb_builtin_return(s,f->values[base+1]);
+        range=(rb_range *)rb_header_of(self);
+        if (!c->stage) {
+            rb_value first=range->first, last=range->last;
+            int int_first=rb_is_fixnum(first) || rb_type(first,RB_T_BIGINT);
+            int int_last=last==RB_NIL || rb_is_fixnum(last) || rb_type(last,RB_T_BIGINT);
+            if (!int_first || !int_last) {
+                rb_target home={0,0}, bh;
+                rb_value blk;
+                rb_status st;
+                if (!rb_type(s->core[RB_CORE_RANGE_EACH_CODE],RB_T_CODE))
+                    return rb_builtin_error(s,RB_CORE_RUNTIME_ERROR,"missing range iterator helper");
+                if (rb_is_sblock(r->block)) {
+                    rb_value real_proc;
+                    st=rb_materialize_sblock(s,f,r->block,r->break_home,&real_proc);
+                    if (st!=RB_OK) return core_fail(s,st);
+                    r=&f->frames[frame];
+                    rb_gc_store(s,&f->h,&r->block,real_proc);
+                }
+                blk=r->block; bh=r->break_home;
+                st=rb_push_code(s,(rb_code *)rb_header_of(s->core[RB_CORE_RANGE_EACH_CODE]),
+                                NULL,NULL,self,home,0,0,base+1);
+                if (st!=RB_OK) return core_fail(s,st);
+                {
+                    rb_frame *child=&f->frames[f->frame_count-1];
+                    rb_gc_store(s,&f->h,&child->block,blk);
+                    child->break_home=bh;
+                }
+                f->continuations[f->frames[frame].continuation].stage=9;
+                return RB_STEP_DISPATCH;
+            }
+            rb_root_store(s,&f->values[base],first);
+            if (rb_is_fixnum(first) && (last==RB_NIL || rb_is_fixnum(last))) {
+                int64_t cur=rb_fixnum_get(first);
+                if (last!=RB_NIL) {
+                    int64_t end_v=rb_fixnum_get(last);
+                    if (range->exclusive ? cur>=end_v : cur>end_v) return rb_builtin_return(s,self);
+                    c->flags=range->exclusive ? 1u : 0u;
+                    c->limit=(uint64_t)end_v;
+                } else {
+                    c->flags=2u;
+                }
+                c->cursor=(uint64_t)cur;
+            } else {
+                c->flags=4u;
+                if (last!=RB_NIL) {
+                    rb_value ord=rb_integer_order(first,last);
+                    if (ord==rb_fixnum(1) || (range->exclusive && ord==rb_fixnum(0)))
+                        return rb_builtin_return(s,self);
+                }
+            }
+            c->stage=1;
+            return rb_push_iter_block(s,frame,base,1,base+1);
+        }
+        if (!(c->flags & 4u)) {
+            int64_t cur=(int64_t)c->cursor;
+            if (c->flags & 2u) {
+                if (cur<RB_FIX_MAX) {
+                    ++cur; c->cursor=(uint64_t)cur;
+                    f->values[base]=rb_fixnum(cur);
+                    return rb_push_iter_block(s,frame,base,1,base+1);
+                }
+                c->flags=4u;
+            } else {
+                int64_t end_v=(int64_t)c->limit;
+                if ((c->flags & 1u) ? (cur+1>=end_v) : (cur>=end_v))
+                    return rb_builtin_return(s,self);
+                ++cur; c->cursor=(uint64_t)cur;
+                f->values[base]=rb_fixnum(cur);
+                return rb_push_iter_block(s,frame,base,1,base+1);
+            }
+        }
+        {
+            rb_value nxt=rb_integer_add(s,f->values[base],rb_fixnum(1),0);
+            if (nxt==RB_UNDEF) return rb_builtin_fail(s,RB_OOM);
+            rb_root_store(s,&f->values[base],nxt);
+            if (range->last!=RB_NIL) {
+                rb_value ord=rb_integer_order(nxt,range->last);
+                if (ord==rb_fixnum(1) || (range->exclusive && ord==rb_fixnum(0)))
+                    return rb_builtin_return(s,self);
+            }
+            return rb_push_iter_block(s,frame,base,1,base+1);
+        }
+    }
+    if (id==B_ARRAY_MAP) {
+        rb_array *a, *res;
+        if (argc) goto arity;
+        if (!rb_type(self,RB_T_ARRAY)) return rb_builtin_error(s,RB_CORE_TYPE_ERROR,"Array required");
+        if (!rb_type(r->block,RB_T_PROC) && !rb_is_sblock(r->block)) {
+            rb_value e=rb_enumerator_new(s,self,r->method->selector,RB_NIL,RB_NIL,RB_ENUM_ARRAY_SIZE);
+            return e==RB_UNDEF ? rb_builtin_fail(s,RB_OOM) : rb_builtin_return(s,e);
+        }
+        a=(rb_array *)rb_header_of(self);
+        if (!c->stage) {
+            res=(rb_array *)rb_object_new(s,RB_T_ARRAY,sizeof(*res),RB_CORE_ARRAY);
+            if (!res) return rb_builtin_fail(s,RB_OOM);
+            rb_root_store(s,&f->values[base+2],rb_heap_value(res));
+            if (a->length) {
+                rb_status st=rb_array_reserve(s,res,a->length);
+                if (st!=RB_OK) return core_fail(s,st);
+            }
+            if (!a->length) return rb_builtin_return(s,f->values[base+2]);
+            c->cursor=0; c->stage=1;
+            rb_root_store(s,&f->values[base],a->items[0]);
+            return rb_push_iter_block(s,frame,base,1,base+1);
+        }
+        res=(rb_array *)rb_header_of(f->values[base+2]);
+        {
+            rb_status st=rb_array_append(s,res,f->values[base+1]);
+            if (st!=RB_OK) return core_fail(s,st);
+        }
+        ++c->cursor;
+        if (c->cursor>=a->length) return rb_builtin_return(s,f->values[base+2]);
+        rb_root_store(s,&f->values[base],a->items[c->cursor]);
+        return rb_push_iter_block(s,frame,base,1,base+1);
+    }
     if (id>=B_RANGE_INIT && id<=B_RANGE_EXCLUSIVE) {
         rb_range *range;
         if (!rb_type(self,RB_T_RANGE)) return rb_builtin_error(s,RB_CORE_TYPE_ERROR,"Range required");
@@ -670,7 +846,7 @@ rb_step rb_core_step(rb_state *s, rb_index frame, unsigned id) {
         if (argc) {
             uint32_t needed, i; rb_status status;
             if (argc > UINT32_MAX-a->length) return core_fail(s, RB_LIMIT);
-            needed=a->length+argc; status=array_space(s,a,needed); if (status!=RB_OK) return core_fail(s,status);
+            needed=a->length+argc; status=rb_array_reserve(s,a,needed); if (status!=RB_OK) return core_fail(s,status);
             uint32_t end = argc-(uint32_t)c->cursor > 128 ? (uint32_t)c->cursor+128 : argc;
             for (i = (uint32_t)c->cursor; i < end; ++i)
                 rb_gc_store(s, &a->h, &a->items[a->length+i], f->values[base+i]);

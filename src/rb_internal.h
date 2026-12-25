@@ -241,6 +241,7 @@ static inline size_t rb_hash_buffer_bytes(uint32_t capacity) {
 rb_status rb_pairs_reserve(rb_state *s, rb_table *table, uint32_t need);
 rb_value rb_table_get(rb_table *t, rb_value key);
 rb_status rb_table_set(rb_state *s, rb_table *t, rb_value key, rb_value value);
+rb_status rb_array_reserve(rb_state *s, rb_array *array, uint32_t needed);
 rb_status rb_array_append(rb_state *s, rb_array *array, rb_value value);
 rb_value rb_ivar_get(rb_value receiver, rb_value name);
 bool rb_ivar_name(const rb_state *s, rb_value value);
@@ -303,7 +304,7 @@ static inline const rb_call_cache *rb_call_site_slot(const rb_state *s, const rb
 void rb_call_cache_clear(rb_state *s);
 void rb_quick_epoch_bump(rb_state *s);
 enum { RB_FAST_STR_KEY = 1u, RB_FAST_INT_KEY = 2u, RB_FAST_HASH_DEFAULT = 4u,
-       RB_FAST_NIL_EQ = 8u, RB_FAST_INT_EQ = 16u, RB_FAST_BOOL_EQ = 32u };
+       RB_FAST_NIL_EQ = 8u, RB_FAST_INT_EQ = 16u, RB_FAST_BOOL_EQ = 32u, RB_FAST_INT_LT = 64u };
 uint32_t rb_fast_flags_refresh(rb_state *s);
 static RB_ALWAYS_INLINE uint32_t rb_fast_flags(rb_state *s) {
 #if RB_FAST_FIXNUM
@@ -368,6 +369,7 @@ rb_frame *rb_fast_push_sblock(rb_state *s, rb_fiber *f, const rb_frame *caller,
                               uint32_t args, uint32_t argc, uint32_t destination);
 rb_status rb_materialize_sblock(rb_state *s, rb_fiber *f, rb_value sblock,
                                 rb_target break_home, rb_value *out);
+rb_step rb_push_iter_block(rb_state *s, uint32_t frame, uint32_t args, uint32_t argc, uint32_t destination);
 int rb_fast_push_method(rb_state *s, rb_method *method, rb_ancestor *origin,
                         rb_value receiver, rb_value block, uint32_t flags,
                         uint32_t args, uint32_t argc, uint32_t destination);
@@ -440,6 +442,11 @@ static inline void rb_register_store(rb_state *s, rb_fiber *f, rb_index slot, rb
 }
 static inline int rb_direct_local(const rb_frame *r) {
     return (r->flags & RB_F_LAZY_ENV) || !r->env || !r->env->cells;
+}
+static inline uint32_t rb_sblock_arity(const rb_fiber *f, rb_value sblock) {
+    const rb_frame *owner = &f->frames[rb_sblock_frame(sblock)];
+    const rb_code *bcode = (const rb_code *)rb_header_of(owner->code->constants[rb_sblock_const(sblock)]);
+    return (bcode->flags & 0xffffu) - ((bcode->flags & C_ARGMAP) != 0);
 }
 /* A callee can close the caller's locals by capturing a Binding. Resolve
  * the destination against the surviving caller at publication time. */

@@ -61,11 +61,10 @@ static int code_can_borrow_block(const rb_code *c, const rb_parameters *params) 
             if (w[pc + 3] || (off % sizeof(site)) || off >= c->metadata_bytes) return 0;
             memcpy(&site, c->metadata + off, sizeof(site));
             switch (site.selector) {
-            case P_BLOCK_GIVEN: case P_SAME: case P_INTEGER_ADD: case P_INTEGER_ORDER:
-            case P_ARRAY_PART: case P_ARRAY_APPEND: case P_RANGE_PART: case P_RANGE_COUNT:
+            case P_BLOCK_GIVEN: case P_SAME: case P_INTEGER_ORDER:
+            case P_ARRAY_APPEND: case P_RANGE_PART: case P_RANGE_COUNT:
             case P_HASH_SIZE: case P_ARGUMENT_COUNT:
-            case P_ENUMERATOR: case P_RECEIVER_ENUMERATOR: case P_FIXED_ENUMERATOR:
-            case P_ARRAY_ENUMERATOR: case P_RANGE_ENUMERATOR:
+            case P_ENUMERATOR: case P_RECEIVER_ENUMERATOR:
                 break;
             default:
                 return 0;
@@ -156,7 +155,7 @@ static int code_can_borrow_block(const rb_code *c, const rb_parameters *params) 
 rb_status rb_code_seal(rb_state *s, rb_code *c, enum rb_code_origin origin) {
     uint32_t pc,i,line=0,redo=RB_NO_INDEX,n=c->word_count; const uint32_t *w=c->words;
     rb_parameters params; rb_status status;
-    int simple_parameters=0, initial_ivar=0, block_borrow=0;
+    int simple_parameters=0, initial_ivar=0, block_borrow=0, has_autosplit=0;
     if (!w || !n || (n&3u) || (c->flags&C_WORD_MASK) || !c->register_count || c->local_count>c->register_count ||
         (c->constant_count && !c->constants) || (c->local_count && !c->local_names) ||
         c->unwind_reserve!=c->handler_count || (c->handler_count && !c->handlers) ||
@@ -177,8 +176,17 @@ rb_status rb_code_seal(rb_state *s, rb_code *c, enum rb_code_origin origin) {
         c->h.flags &= (uint8_t)(UINT8_MAX ^ (RB_CODE_SEALED|RB_CODE_SIMPLE_PARAMETERS|RB_CODE_INITIAL_IVAR|RB_CODE_BLOCK_BORROW));
         status=rb_parameters_read(s,c,&params); if (status!=RB_OK) return status;
         /* Only a positional prefix and an optional final &block can bind
-         * without running argument conversion or reserving unwind state. */
-        if (!c->unwind_reserve && !(c->flags&(C_DECOMPOSE|C_FOR)) && w[0]!=OP_AUTOSPLIT) {
+         * without running argument conversion or reserving unwind state.
+         * Pure multi-arg blocks start with OP_DECOMPOSE or OP_AUTOSPLIT,
+         * both no-ops when argc != 1; simple_proc and rb_fast_push_sblock
+         * always decline argc == 1 when positional > 1. */
+        has_autosplit = (c->flags & C_BLOCK) && ((c->flags & 0xffffu) > 1) &&
+            ((w[0]==OP_AUTOSPLIT && !(c->flags & C_DECOMPOSE) &&
+              w[1]>=c->local_count && w[1]<c->register_count && c->register_count-w[1]>=2 && !w[2] && !w[3]) ||
+             (w[0]==OP_DECOMPOSE && (c->flags & C_DECOMPOSE) && !(c->flags & C_ARGMAP) &&
+              w[1]==c->local_count && !w[2] && !w[3]));
+        if (!c->unwind_reserve && !(c->flags & C_FOR) &&
+            ((!(c->flags & C_DECOMPOSE) && w[0]!=OP_AUTOSPLIT) || has_autosplit)) {
             unsigned kind=c->flags & (C_METHOD|C_PROC|C_CLASS);
             if (kind==C_METHOD || kind==C_PROC) {
                 if (!(c->flags&C_ARGMAP)) simple_parameters=1;
@@ -309,14 +317,15 @@ rb_status rb_code_seal(rb_state *s, rb_code *c, enum rb_code_origin origin) {
             /* Only ABC loads of untraced immediates into temporaries may
              * run during frame initialization. Derive this after packing,
              * including for images with a mixture of compact and WIDE slots. */
-            for (i=0;i<n/4 && i<32;++i) {
+            uint32_t base_i = has_autosplit ? 1u : 0u;
+            for (i=base_i;i<n/4 && i<32;++i) {
                 uint32_t head=c->words[i],slot=(head>>8)&255u,k=head>>16;
                 if ((head&255u)!=OP_CONST || slot<c->local_count || slot>=c->register_count ||
                     k>=c->constant_count || rb_is_heap(c->constants[k]) || rb_is_symbol(c->constants[k])) break;
             }
             /* A fresh frame already contains nil in every temporary. A
              * trailing SELF is filled only after choosing the receiver. */
-            c->seed_start=i && c->constants[c->words[0]>>16]==RB_NIL;
+            c->seed_start=(uint8_t)(base_i + (i>base_i && c->constants[c->words[base_i]>>16]==RB_NIL));
             c->seed_count=(uint8_t)i;
             c->seed_self=0;
             if (i && i<n/4 && (c->words[i]&~0xff00u)==OP_SELF) {

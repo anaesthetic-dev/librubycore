@@ -50,21 +50,12 @@ rb_step rb_primitive_step(rb_state *s, uint32_t frame, uint32_t destination, uin
     case P_BLOCK_GIVEN:
         if (count) goto invalid;
         value=r->block!=RB_NIL ? RB_TRUE : RB_FALSE; break;
-    case P_ENUMERATOR: case P_RECEIVER_ENUMERATOR: case P_FIXED_ENUMERATOR: case P_ARRAY_ENUMERATOR:
-    case P_RANGE_ENUMERATOR: {
-        rb_array *args; uint32_t i; rb_value size=RB_NIL;
-        unsigned flags=site.selector==P_RECEIVER_ENUMERATOR ? RB_ENUM_RECEIVER_SIZE :
-                       site.selector==P_FIXED_ENUMERATOR ? RB_ENUM_FIXED_SIZE :
-                       site.selector==P_ARRAY_ENUMERATOR ? RB_ENUM_ARRAY_SIZE :
-                       site.selector==P_RANGE_ENUMERATOR ? RB_ENUM_RANGE_SIZE : 0u;
+    case P_ENUMERATOR: case P_RECEIVER_ENUMERATOR: {
+        rb_array *args; uint32_t i;
+        unsigned flags=site.selector==P_RECEIVER_ENUMERATOR ? RB_ENUM_RECEIVER_SIZE : 0u;
         /* Read positional arguments from their authoritative cells, retaining
          * omitted versus explicit nil arguments. */
-        if (count!=(unsigned)(flags==RB_ENUM_FIXED_SIZE) ||
-            !r->method || r->argc>r->code->local_count) goto invalid;
-        if (flags==RB_ENUM_ARRAY_SIZE && !rb_type(r->self,RB_T_ARRAY)) goto invalid;
-        if (flags==RB_ENUM_RANGE_SIZE && (!rb_type(r->self,RB_T_RANGE) ||
-            !rb_type(s->core[RB_CORE_RANGE_SIZE_CODE],RB_T_CODE))) goto invalid;
-        if (count) size=f->values[base];
+        if (count || !r->method || r->argc>r->code->local_count) goto invalid;
         if (r->argc) {
             args=(rb_array *)rb_object_new(s,RB_T_ARRAY,sizeof(*args),RB_CORE_ARRAY);
             if (!args) return rb_builtin_fail(s,RB_OOM);
@@ -75,7 +66,7 @@ rb_step rb_primitive_step(rb_state *s, uint32_t frame, uint32_t destination, uin
             for (i=0;i<r->argc;++i) rb_gc_store(s,&args->h,&args->items[args->length++],rb_local_get(s,frame,i));
             value=rb_heap_value(args);
         }
-        value=rb_enumerator_new(s,r->self,r->method->selector,value,size,flags);
+        value=rb_enumerator_new(s,r->self,r->method->selector,value,RB_NIL,flags);
         if (value==RB_UNDEF) return rb_builtin_fail(s,RB_OOM);
         break;
     }
@@ -104,28 +95,9 @@ rb_step rb_primitive_step(rb_state *s, uint32_t frame, uint32_t destination, uin
         status=rb_array_append(s,(rb_array *)rb_header_of(f->values[base]),f->values[base+1]);
         if (status!=RB_OK) return primitive_fail(s,status);
         break;
-    case P_ARRAY_PART: {
-        rb_array *array;
-        rb_value index;
-        if (count!=2 || !rb_type(f->values[base],RB_T_ARRAY)) goto invalid;
-        array=(rb_array *)rb_header_of(f->values[base]); index=f->values[base+1];
-        if (index==RB_NIL) value=rb_fixnum(array->length);
-        else {
-            int64_t at;
-            if (!rb_is_fixnum(index)) goto invalid;
-            at=rb_fixnum_get(index);
-            if (at>=0 && (uint64_t)at<array->length) value=array->items[at];
-        }
-        break;
-    }
     case P_INTEGER_ORDER:
         if (count!=2) goto invalid;
         value=rb_integer_order(f->values[base],f->values[base+1]);
-        break;
-    case P_INTEGER_ADD:
-        if (count!=2) goto invalid;
-        value=rb_integer_add(s,f->values[base],f->values[base+1],0);
-        if (value==RB_UNDEF) return rb_builtin_fail(s,RB_EXCEPTION);
         break;
     case P_COMPARISON_ACTIVE:
         if (count!=1 || !r->code->local_count) goto invalid;
@@ -175,19 +147,20 @@ rb_step rb_primitive_step(rb_state *s, uint32_t frame, uint32_t destination, uin
         f->request.selector=RB_NIL; f->request.keywords=RB_UNDEF;
         f->request.args_base=base; f->request.argc=0; f->request.destination=destination;
         f->request.call_flags=RB_CALL_HASH_PAIRS | (site.flags & RB_CALL_LITERAL); return RB_STEP_CALL;
-    case P_REGISTER_COMPARE: case P_REGISTER_RANGE_SIZE: {
+    case P_REGISTER_COMPARE: case P_REGISTER_RANGE_SIZE: case P_REGISTER_RANGE_EACH: {
         rb_class *owner;
         rb_value method,selector=f->values[base];
+        unsigned target = site.selector==P_REGISTER_COMPARE ? RB_CORE_COMPARE_CODE :
+                          site.selector==P_REGISTER_RANGE_SIZE ? RB_CORE_RANGE_SIZE_CODE : RB_CORE_RANGE_EACH_CODE;
         if (count!=1 || !(r->code->flags & C_CLASS) || !rb_is_symbol(selector) ||
             (!rb_type(r->self,RB_T_MODULE) && !rb_type(r->self,RB_T_CLASS))) goto invalid;
         owner=(rb_class *)rb_header_of(r->self);
         method=rb_table_get(owner->methods,selector);
         if (!rb_type(method,RB_T_METHOD) || !((rb_method *)rb_header_of(method))->code) goto invalid;
-        rb_root_store(s,&s->core[site.selector==P_REGISTER_COMPARE ? RB_CORE_COMPARE_CODE : RB_CORE_RANGE_SIZE_CODE],
-            rb_heap_value(((rb_method *)rb_header_of(method))->code));
-        /* The comparison helper is absent from language lookup. The original
+        rb_root_store(s,&s->core[target],rb_heap_value(((rb_method *)rb_header_of(method))->code));
+        /* Private helpers are absent from language lookup. The original
          * Range#size remains public and its compiled body is also used by each.size. */
-        if (site.selector==P_REGISTER_COMPARE) {
+        if (site.selector==P_REGISTER_COMPARE || site.selector==P_REGISTER_RANGE_EACH) {
             status=rb_method_mutate(s,owner,selector,RB_NIL,B_REMOVE_METHOD);
             if (status!=RB_OK) return primitive_fail(s,status);
         }

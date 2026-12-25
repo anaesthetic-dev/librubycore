@@ -1109,11 +1109,11 @@ static uint32_t number_literal(compiler *c, int negative) {
 static int primitive_name(parser *p) {
     static const char *const names[]={"__core_block_given__","__core_enumerator__","__core_pack__",
         "__core_yield_packet__","__core_same__","__core_send__","__core_alias__","__core_array_append__",
-        "__core_receiver_enumerator__","__core_fixed_enumerator__","__core_integer_order__",
-        "__core_integer_add__","__core_comparison_active__","__core_argument_count__","__core_range_part__",
-        "__core_array_enumerator__","__core_array_part__","__core_hash_pairs__",
-        "__core_range_enumerator__","__core_range_count__","__core_hash_size__",
-        "__core_register_compare__","__core_register_range_size__","__core_comparison_order__"};
+        "__core_receiver_enumerator__","__core_integer_order__",
+        "__core_comparison_active__","__core_argument_count__","__core_range_part__",
+        "__core_hash_pairs__","__core_range_count__","__core_hash_size__",
+        "__core_register_compare__","__core_register_range_size__",
+        "__core_register_range_each__","__core_comparison_order__"};
     _Static_assert(sizeof(names)/sizeof(*names)==P_COUNT,"prelude primitive names");
     unsigned i;
     if (p->s->flags & RB_COMPILE_PRELUDE)

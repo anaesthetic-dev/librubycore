@@ -60,7 +60,7 @@ LEAF(array) {
     assert(id==B_ARRAY_APPEND || id==B_ARRAY_PUSH);
     if (argc>UINT32_MAX-a->length) return 0;
     cap=a->capacity;
-    if (array_space(s,a,a->length+argc)!=RB_OK) return -1;
+    if (rb_array_reserve(s,a,a->length+argc)!=RB_OK) return -1;
     if (cap!=a->capacity) *effects=RB_E_ALLOCATE;
     for (i=0;i<argc;++i) rb_gc_store_fast(s,&a->h,&a->items[a->length+i],argv[i]);
     a->length+=argc; if (argc) ++a->mutation;
@@ -173,6 +173,9 @@ LEAF(number) {
     } else if (id==B_NEG) {
         if (!rb_is_fixnum(self) || rb_fixnum_get(self)==RB_FIX_MIN) return 0;
         *out=rb_fixnum(-rb_fixnum_get(self)); return 1;
+    } else if (id==B_INTEGER_SUCC) {
+        if (!rb_is_fixnum(self) || rb_fixnum_get(self)==RB_FIX_MAX) return 0;
+        *out=rb_fixnum(rb_fixnum_get(self)+1); return 1;
     } else if (id==B_TO_FLOAT) {
         double x;
         if (rb_float_bits(self,&bits)) { *out=self; return 1; }

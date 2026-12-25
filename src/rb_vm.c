@@ -502,7 +502,11 @@ static rb_status prepare_call(rb_state *s, int site, const rb_call_cache *resolv
     if (rb_is_sblock(q.block) &&
         (q.keywords != RB_UNDEF ||
          (m->code ? !(m->code->h.flags & RB_CODE_BLOCK_BORROW)
-                  : !(m->builtin_id == B_EACH && !q.argc && rb_type(q.receiver, RB_T_ARRAY))))) {
+                  : !( !q.argc && (
+                        ((m->builtin_id == B_EACH || m->builtin_id == B_ARRAY_MAP) && rb_type(q.receiver, RB_T_ARRAY)) ||
+                        (m->builtin_id == B_TIMES && (rb_is_fixnum(q.receiver) || rb_type(q.receiver, RB_T_BIGINT))) ||
+                        (m->builtin_id == B_RANGE_EACH && rb_type(q.receiver, RB_T_RANGE)) ||
+                        (m->builtin_id >= B_HASH_EACH && m->builtin_id <= B_HASH_EACH_VALUE && rb_type(q.receiver, RB_T_HASH))))))) {
         rb_target bh = (q.call_flags & RB_CALL_LITERAL) ? (rb_target){0, 0} : f->frames[f->frame_count - 1].break_home;
         status = rb_materialize_sblock(s, f, q.block, bh, &q.block);
         if (status != RB_OK) return status;
@@ -845,20 +849,7 @@ rb_step rb_builtin_step(rb_state *s, rb_index frame) {
         if (c->cursor >= a->length) return returned(s, self);
         rb_root_store(s, &f->values[base], a->items[c->cursor]);
         c->stage = 1;
-        if (rb_is_sblock(r->block)) {
-            if (!(s->flags & RB_STRESS) && rb_fast_push_sblock(s, f, r, base, 1, base+1))
-                return RB_STEP_DISPATCH;
-            {
-                rb_value real_proc;
-                status = rb_materialize_sblock(s, f, r->block, r->break_home, &real_proc);
-                if (status != RB_OK) return failed(s, status);
-                r = &f->frames[frame];
-                rb_gc_store(s, &f->h, &r->block, real_proc);
-            }
-        }
-        status = rb_push_proc(s, (rb_proc *)rb_header_of(r->block), 1, base, base+1);
-        if (status != RB_OK) return failed(s, status);
-        return RB_STEP_DISPATCH;
+        return rb_push_iter_block(s, frame, base, 1, base+1);
     }
     /* Exception.exception is a constructor entry, not a send to replaceable new. */
     if (id == B_NEW || id == B_EXCEPTION_BUILD) {
@@ -1741,29 +1732,138 @@ static RB_NOINLINE int vm_hash_delete_quick(rb_state *s, rb_value recv, const rb
 }
 #endif
 
-static RB_NOINLINE rb_frame *vm_each_next(rb_state *s, rb_fiber *f, rb_frame *caller, uint32_t limit) {
-    rb_cont *cont = &f->continuations[caller->continuation];
-    rb_array *arr = (rb_array *)rb_header_of(caller->self);
-    uint64_t next_cur = cont->cursor + 1u;
-    uint32_t cbase = caller->base;
-    if (RB_LIKELY(next_cur < arr->length)) {
-        rb_value item = arr->items[next_cur];
-        rb_frame *nr;
-        f->values[cbase] = item;
-        if (RB_UNLIKELY(rb_gc_marking(s) && (rb_is_heap(item) || rb_is_symbol(item))))
-            rb_gc_shade_value(s, item);
-        nr = rb_fast_push_sblock(s, f, caller, cbase, 1, cbase + 1);
-        if (RB_LIKELY(nr != NULL)) {
-            cont->cursor = next_cur;
-            return nr;
+static RB_NOINLINE rb_frame *vm_iter_next(rb_state *s, rb_fiber *f, rb_frame *caller, uint32_t limit) {
+    rb_method *m = caller->method;
+    rb_cont *cont;
+    uint32_t cbase, id;
+    rb_value eres;
+    rb_hash *done_hash = NULL;
+    if (RB_UNLIKELY(!m)) return NULL;
+    id = m->builtin_id;
+    cont = &f->continuations[caller->continuation];
+    cbase = caller->base;
+    if (id == B_EACH) {
+        rb_array *arr = (rb_array *)rb_header_of(caller->self);
+        uint64_t next_cur = cont->cursor + 1u;
+        if (RB_LIKELY(next_cur < arr->length)) {
+            rb_value item = arr->items[next_cur];
+            rb_frame *nr;
+            f->values[cbase] = item;
+            if (RB_UNLIKELY(rb_gc_marking(s) && (rb_is_heap(item) || rb_is_symbol(item))))
+                rb_gc_shade_value(s, item);
+            nr = rb_fast_push_sblock(s, f, caller, cbase, 1, cbase + 1);
+            if (RB_LIKELY(nr != NULL)) { cont->cursor = next_cur; return nr; }
+            return NULL;
         }
+        eres = caller->self;
+    } else if (id == B_ARRAY_MAP) {
+        rb_array *arr = (rb_array *)rb_header_of(caller->self);
+        rb_array *res = (rb_array *)rb_header_of(f->values[cbase + 2]);
+        rb_value val = f->values[cbase + 1];
+        uint64_t next_cur = cont->cursor + 1u;
+        if (RB_UNLIKELY(res->length >= res->capacity || res->mutation == UINT64_MAX)) return NULL;
+        if (RB_LIKELY(next_cur < arr->length)) {
+            rb_value item = arr->items[next_cur];
+            rb_frame *nr;
+            f->values[cbase] = item;
+            if (RB_UNLIKELY(rb_gc_marking(s) && (rb_is_heap(item) || rb_is_symbol(item))))
+                rb_gc_shade_value(s, item);
+            nr = rb_fast_push_sblock(s, f, caller, cbase, 1, cbase + 1);
+            if (RB_LIKELY(nr != NULL)) {
+                rb_gc_store_fast(s, &res->h, &res->items[res->length++], val);
+                ++res->mutation;
+                cont->cursor = next_cur;
+                return nr;
+            }
+            return NULL;
+        }
+        if (RB_UNLIKELY(f->frame_count - 1 <= limit || caller->handler != RB_NO_INDEX ||
+            caller->destination >= cbase)) return NULL;
+        rb_gc_store_fast(s, &res->h, &res->items[res->length++], val);
+        ++res->mutation;
+        eres = f->values[cbase + 2];
+    } else if (id == B_TIMES) {
+        uint64_t next_cur;
+        if (RB_UNLIKELY(cont->flags != 1 || !(rb_fast_flags(s) & RB_FAST_INT_LT))) return NULL;
+        next_cur = cont->cursor + 1u;
+        if (RB_LIKELY(next_cur < cont->limit)) {
+            rb_frame *nr;
+            f->values[cbase] = rb_fixnum((int64_t)next_cur);
+            nr = rb_fast_push_sblock(s, f, caller, cbase, 1, cbase + 1);
+            if (RB_LIKELY(nr != NULL)) { cont->cursor = next_cur; return nr; }
+            return NULL;
+        }
+        eres = caller->self;
+    } else if (id == B_RANGE_EACH) {
+        int64_t cur;
+        if (RB_UNLIKELY(cont->flags & 4u)) return NULL;
+        cur = (int64_t)cont->cursor;
+        if (RB_UNLIKELY(cont->flags & 2u)) {
+            if (RB_UNLIKELY(cur >= RB_FIX_MAX)) return NULL;
+        } else {
+            int64_t end_v = (int64_t)cont->limit;
+            if ((cont->flags & 1u) ? (cur + 1 >= end_v) : (cur >= end_v)) {
+                eres = caller->self;
+                goto iter_finish;
+            }
+        }
+        {
+            int64_t next_v = cur + 1;
+            rb_frame *nr;
+            f->values[cbase] = rb_fixnum(next_v);
+            nr = rb_fast_push_sblock(s, f, caller, cbase, 1, cbase + 1);
+            if (RB_LIKELY(nr != NULL)) { cont->cursor = (uint64_t)next_v; return nr; }
+            return NULL;
+        }
+    } else if (id >= B_HASH_EACH && id <= B_HASH_EACH_VALUE) {
+        rb_hash *h; rb_table *t;
+        uint32_t cur, limit_scan;
+        if (RB_UNLIKELY(caller->flags != (RB_F_BUILTIN | RB_F_HASH_ITERATION))) return NULL;
+        h = (rb_hash *)rb_header_of(caller->self);
+        t = h->table;
+        if (RB_UNLIKELY(!t || f->values[cbase + 3] != rb_heap_value(t))) {
+            done_hash = h; eres = caller->self;
+            goto iter_finish;
+        }
+        cur = (uint32_t)cont->cursor;
+        limit_scan = t->used - cur < 128u ? t->used : cur + 128u;
+        while (cur < limit_scan && !t->entries[cur].state) ++cur;
+        if (cur < limit_scan) {
+            const rb_entry *e = &t->entries[cur];
+            uint32_t yargc = 1;
+            rb_frame *nr;
+            if (id == B_HASH_EACH) {
+                yargc = rb_sblock_arity(f, caller->block);
+                if (RB_UNLIKELY(yargc != 2 && yargc != 0)) return NULL;
+                if (yargc == 2) {
+                    f->values[cbase + 1] = e->key;
+                    f->values[cbase + 2] = e->value;
+                    if (RB_UNLIKELY(rb_gc_marking(s))) {
+                        if (rb_is_heap(e->key) || rb_is_symbol(e->key)) rb_gc_shade_value(s, e->key);
+                        if (rb_is_heap(e->value) || rb_is_symbol(e->value)) rb_gc_shade_value(s, e->value);
+                    }
+                }
+            } else {
+                rb_value item = id == B_HASH_EACH_KEY ? e->key : e->value;
+                f->values[cbase + 1] = item;
+                if (RB_UNLIKELY(rb_gc_marking(s) && (rb_is_heap(item) || rb_is_symbol(item))))
+                    rb_gc_shade_value(s, item);
+            }
+            nr = rb_fast_push_sblock(s, f, caller, cbase + 1, yargc, cbase);
+            if (RB_LIKELY(nr != NULL)) { cont->cursor = cur + 1u; return nr; }
+            return NULL;
+        }
+        if (cur < t->used) return NULL;
+        done_hash = h; eres = caller->self;
+    } else {
         return NULL;
     }
+iter_finish:
     if (RB_LIKELY(f->frame_count - 1 > limit && caller->handler == RB_NO_INDEX &&
         caller->destination < cbase)) {
-        rb_value eres = caller->self;
         uint32_t edst = caller->destination;
         rb_frame *outer;
+        if (done_hash) --done_hash->iterators;
         --f->frame_count;
         f->value_count = cbase; f->cont_count = caller->unwind_base;
         outer = &f->frames[f->frame_count - 1];
@@ -1812,36 +1912,6 @@ static RB_NOINLINE int vm_fast_primitive(rb_state *s, const rb_frame *r, const r
             if (RB_LIKELY((l & rt) & UINT64_C(1))) {
                 int64_t ord = (int64_t)l < (int64_t)rt ? -1 : (int64_t)l > (int64_t)rt ? 1 : 0;
                 regs[a] = rb_fixnum(ord);
-                return 1;
-            }
-        }
-        return 0;
-    case P_INTEGER_ADD:
-        if (RB_LIKELY(count == 2)) {
-            rb_value l = av[0], rt = av[1];
-            if (RB_LIKELY((l & rt) & UINT64_C(1))) {
-                int64_t z;
-                if (RB_LIKELY(!__builtin_add_overflow((int64_t)l, (int64_t)(rt ^ UINT64_C(1)), &z))) {
-                    regs[a] = (rb_value)z;
-                    return 1;
-                }
-            }
-        }
-        return 0;
-    case P_ARRAY_PART:
-        if (RB_LIKELY(count == 2 && rb_type(av[0], RB_T_ARRAY))) {
-            const rb_array *arr = (const rb_array *)rb_header_of(av[0]);
-            rb_value idx = av[1];
-            if (idx == RB_NIL) {
-                regs[a] = rb_fixnum(arr->length);
-                return 1;
-            }
-            if (RB_LIKELY(rb_is_fixnum(idx))) {
-                int64_t at = rb_fixnum_get(idx);
-                rb_value val = (at >= 0 && (uint64_t)at < arr->length) ? arr->items[at] : RB_NIL;
-                regs[a] = val;
-                if (RB_UNLIKELY(rb_gc_marking(s) && (rb_is_heap(val) || rb_is_symbol(val))))
-                    vm_reg_barrier(s, r->base + a, val);
                 return 1;
             }
         }
@@ -3183,10 +3253,9 @@ L_op_finish: {
                 (caller->code->flags & C_WORD_MASK) && !(caller->pc & 3u))) {
                 VM_ENTER_FRAME(f, caller);
             }
-            if (RB_LIKELY(caller->flags == RB_F_BUILTIN && caller->method &&
-                caller->method->builtin_id == B_EACH && rb_is_sblock(caller->block) &&
+            if (RB_LIKELY((caller->flags & RB_F_BUILTIN) && rb_is_sblock(caller->block) &&
                 !(s->flags & RB_STRESS))) {
-                rb_frame *next = vm_each_next(s, f, caller, limit);
+                rb_frame *next = vm_iter_next(s, f, caller, limit);
                 if (RB_LIKELY(next != NULL)) {
                     VM_ENTER_FRAME(f, next);
                 }

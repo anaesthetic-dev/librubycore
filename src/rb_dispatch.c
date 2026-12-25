@@ -45,6 +45,8 @@ uint32_t rb_fast_flags_refresh(rb_state *s) {
         builtin_public(s,RB_CORE_TRUE_CLASS,RB_CORE_EQ_SELECTOR,B_IDENTITY) &&
         builtin_public(s,RB_CORE_FALSE_CLASS,RB_CORE_EQ_SELECTOR,B_IDENTITY))
         flags|=RB_FAST_BOOL_EQ;
+    if (builtin_public(s,RB_CORE_INTEGER,RB_CORE_LT_SELECTOR,B_LESS))
+        flags|=RB_FAST_INT_LT;
     s->fast_flags=flags;
     s->fast_epoch=s->lookup_epoch;
     return flags;

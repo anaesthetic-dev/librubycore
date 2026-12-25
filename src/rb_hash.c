@@ -340,8 +340,8 @@ static int hash_pair(rb_state *s, rb_value *root, const rb_entry *e) {
 static rb_step hash_each(rb_state *s, rb_index frame, unsigned id) {
     rb_fiber *f=s->current; rb_frame *r=&f->frames[frame]; rb_cont *c=&f->continuations[r->continuation];
     rb_hash *h=(rb_hash *)rb_header_of(r->self); rb_table *t=h->table;
-    uint32_t slot=r->base+r->argc,work=128; rb_value value; rb_status status;
-    if (!rb_type(r->block,RB_T_PROC)) {
+    uint32_t slot=r->base+r->argc,work=128; rb_value value;
+    if (!rb_type(r->block,RB_T_PROC) && !rb_is_sblock(r->block)) {
         value=rb_enumerator_new(s,r->self,r->method->selector,RB_NIL,RB_NIL,RB_ENUM_HASH_SIZE);
         return value==RB_UNDEF ? rb_builtin_fail(s,RB_OOM) : rb_builtin_return(s,value);
     }
@@ -358,10 +358,19 @@ static rb_step hash_each(rb_state *s, rb_index frame, unsigned id) {
         rb_entry *e=&t->entries[c->cursor++];
         if (!e->state) continue;
         if (id==B_HASH_EACH) {
+            if (rb_is_sblock(r->block) && !(s->flags & RB_STRESS)) {
+                uint32_t arity=rb_sblock_arity(f,r->block);
+                if (arity==2 || arity==0) {
+                    if (arity==2) {
+                        rb_root_store(s,&f->values[slot+1],e->key);
+                        rb_root_store(s,&f->values[slot+2],e->value);
+                    }
+                    if (rb_fast_push_sblock(s,f,r,slot+1,arity,slot)) return RB_STEP_DISPATCH;
+                }
+            }
             if (!hash_pair(s,&f->values[slot+1],e)) return rb_builtin_fail(s,RB_OOM);
         } else rb_root_store(s,&f->values[slot+1],id==B_HASH_EACH_KEY ? e->key : e->value);
-        status=rb_push_proc(s,(rb_proc *)rb_header_of(r->block),1,slot+1,slot);
-        return status==RB_OK ? RB_STEP_DISPATCH : hash_fail(s,status);
+        return rb_push_iter_block(s,frame,slot+1,1,slot);
     }
     return c->cursor<t->used ? RB_STEP_DISPATCH : rb_builtin_return(s,r->self);
 }
@@ -633,7 +642,7 @@ rb_status rb_hash_init(rb_state *s) {
     static const struct { unsigned root; const char *name; } selectors[]={
         {RB_CORE_HASH_SELECTOR,"hash"}, {RB_CORE_EQL_SELECTOR,"eql?"},
         {RB_CORE_DEFAULT_SELECTOR,"default"}, {RB_CORE_EQ_SELECTOR,"=="},
-        {RB_CORE_INITIALIZE_SELECTOR,"initialize"}
+        {RB_CORE_LT_SELECTOR,"<"}, {RB_CORE_INITIALIZE_SELECTOR,"initialize"}
     };
     rb_class *klass=(rb_class *)rb_header_of(s->core[RB_CORE_HASH]); rb_method *literal; rb_value selector; size_t i;
     rb_status installed=rb_install_methods(s,RB_BOOT_HASH); if (installed!=RB_OK) return installed;

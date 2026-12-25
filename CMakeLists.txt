@@ -31,8 +31,8 @@ if(rb_cache_remainder)
 endif()
 
 set(rb_input "${PROJECT_SOURCE_DIR}/prelude/enumerable.rb")
-set(rb_extra "${PROJECT_SOURCE_DIR}/prelude/array.rb" "${PROJECT_SOURCE_DIR}/prelude/comparable.rb"
-             "${PROJECT_SOURCE_DIR}/prelude/hash.rb" "${PROJECT_SOURCE_DIR}/prelude/integer.rb"
+set(rb_extra "${PROJECT_SOURCE_DIR}/prelude/comparable.rb"
+             "${PROJECT_SOURCE_DIR}/prelude/hash.rb"
              "${PROJECT_SOURCE_DIR}/prelude/range.rb")
 set(rb_snapshot "${PROJECT_SOURCE_DIR}/src/rb_prelude_data.c")
 set(rb_generated "${PROJECT_BINARY_DIR}/generated")
