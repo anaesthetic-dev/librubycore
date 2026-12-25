@@ -35,12 +35,15 @@ enum { C_SPARE_WORDS=1u<<25, C_SPARE_CONSTANTS=1u<<26, C_SPARE_LOCALS=1u<<27,
 #define RB_PARAMETER_LIMIT 128u
 /* RB_T_CODE header bit, derived from the code tree; never an image field. */
 #define RB_CODE_REDO_CATCH 4u
+#define RB_CODE_SEALED 8u
 #define RB_CODE_SIMPLE_PARAMETERS 16u
 #define RB_CODE_INITIAL_IVAR 32u
-_Static_assert(!(RB_CODE_INITIAL_IVAR & (RB_GC_QUEUED | RB_OBJ_FROZEN | RB_CODE_REDO_CATCH | RB_CODE_SIMPLE_PARAMETERS)),
+_Static_assert(!(RB_CODE_INITIAL_IVAR & (RB_GC_QUEUED | RB_OBJ_FROZEN | RB_CODE_REDO_CATCH | RB_CODE_SEALED | RB_CODE_SIMPLE_PARAMETERS)),
                "initial ivar flag");
-_Static_assert(!(RB_CODE_SIMPLE_PARAMETERS & (RB_GC_QUEUED | RB_OBJ_FROZEN | RB_CODE_REDO_CATCH)),
+_Static_assert(!(RB_CODE_SIMPLE_PARAMETERS & (RB_GC_QUEUED | RB_OBJ_FROZEN | RB_CODE_REDO_CATCH | RB_CODE_SEALED)),
                "simple parameter flag");
+_Static_assert(!(RB_CODE_SEALED & (RB_GC_QUEUED | RB_OBJ_FROZEN | RB_CODE_REDO_CATCH)),
+               "sealed code flag");
 static inline size_t rb_code_capacity(size_t count) {
     size_t capacity=8;
     if (!count) return 0;
@@ -127,10 +130,24 @@ _Static_assert(sizeof(rb_site)==16 && sizeof(rb_class_site)==16,"metadata record
 typedef struct rb_native_entry { rb_native_function function; void *context; } rb_native_entry;
 #include "rb_core.h"
 #if RB_FAST_FIXNUM
-_Static_assert(B_NUMBER_LAST<=UINT8_MAX,"cached Fixnum operation width");
-static inline int rb_fixnum_primitive(unsigned id) {
-    return id==B_ADD || id==B_SUB || id==B_INTEGER_MUL || id==B_INTEGER_DIVIDE || id==B_MOD || id==B_MODULO ||
-        (id>=B_INTEGER_EQUAL && id<=B_GREATER_EQUAL);
+enum {
+    RB_FOP_NONE, RB_FOP_ADD, RB_FOP_SUB, RB_FOP_MUL, RB_FOP_DIV, RB_FOP_MOD,
+    RB_FOP_EQ, RB_FOP_LT, RB_FOP_LE, RB_FOP_GT, RB_FOP_GE
+};
+static inline uint8_t rb_fixnum_op(unsigned id) {
+    switch (id) {
+    case B_ADD: return RB_FOP_ADD;
+    case B_SUB: return RB_FOP_SUB;
+    case B_INTEGER_MUL: return RB_FOP_MUL;
+    case B_INTEGER_DIVIDE: return RB_FOP_DIV;
+    case B_MOD: case B_MODULO: return RB_FOP_MOD;
+    case B_INTEGER_EQUAL: return RB_FOP_EQ;
+    case B_LESS: return RB_FOP_LT;
+    case B_LESS_EQUAL: return RB_FOP_LE;
+    case B_GREATER: return RB_FOP_GT;
+    case B_GREATER_EQUAL: return RB_FOP_GE;
+    default: return RB_FOP_NONE;
+    }
 }
 #endif
 #include "rb_prelude.h"

@@ -193,7 +193,7 @@ static void guard_cache_pair(void) {
     CHECK(lookup_execute(s,code[2],&result)==RB_OK && result==rb_fixnum(8));
     CHECK(pair[0].code==code[2]);
 #if RB_FAST_FIXNUM
-    CHECK(s->fixnum_op[index&~1u]==B_INTEGER_MUL);
+    CHECK(s->fixnum_op[index&~1u]==RB_FOP_MUL);
 #endif
 #if RB_CALL_CACHE_SIZE>1
     CHECK(lookup_execute(s,code[index&1u],&result)==RB_OK && result==rb_fixnum(index&1u ? 6 : 5));
@@ -203,7 +203,7 @@ static void guard_cache_pair(void) {
     CHECK(lookup_execute(s,code[1],&result)==RB_OK && result==rb_fixnum(6));
     CHECK(s->call_cache[index].epoch==s->lookup_epoch && s->call_cache[index].code==code[1]);
 #if RB_FAST_FIXNUM
-    CHECK(s->fixnum_op[index]==B_ADD);
+    CHECK(s->fixnum_op[index]==RB_FOP_ADD);
     /* Keep exactly the same code, PC and selector across a target change.
      * The first invocation refills the slot and the second tests the hit. */
     lookup_eval(&scope,"class Integer; def +(x); 17; end; end",NULL);

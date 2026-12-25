@@ -68,7 +68,7 @@ rb_status rb_code_seal(rb_state *s, rb_code *c, enum rb_code_origin origin) {
             !rb_type(c->constants[i],RB_T_CODE) || rb_code_flags((rb_code *)rb_header_of(c->constants[i]))) goto invalid;
     } else {
         if (origin!=RB_SEAL_SOURCE || (c->flags&C_RAW_ARGS)) goto invalid;
-        c->h.flags &= (uint8_t)(UINT8_MAX ^ (RB_CODE_SIMPLE_PARAMETERS|RB_CODE_INITIAL_IVAR));
+        c->h.flags &= (uint8_t)(UINT8_MAX ^ (RB_CODE_SEALED|RB_CODE_SIMPLE_PARAMETERS|RB_CODE_INITIAL_IVAR));
         status=rb_parameters_read(s,c,&params); if (status!=RB_OK) return status;
         /* Only a positional prefix and an optional final &block can bind
          * without running argument conversion or reserving unwind state. */
@@ -104,6 +104,18 @@ rb_status rb_code_seal(rb_state *s, rb_code *c, enum rb_code_origin origin) {
             uint32_t op=w[pc],a=w[pc+1],b=w[pc+2],d=w[pc+3];
             if (op>=OP_COUNT || op==OP_ENUM_DRIVE || op==OP_ENUM_YIELD || op==OP_UNIT) goto invalid;
             switch (op) {
+            case OP_CONST:
+                if (a>=c->register_count || b>=c->constant_count || d) goto invalid;
+                break;
+            case OP_MOVE:
+                if (a>=c->register_count || b>=c->register_count || d) goto invalid;
+                break;
+            case OP_GET: case OP_SET:
+                if (a>=c->register_count || (!b && d>=c->local_count)) goto invalid;
+                break;
+            case OP_SELF: case OP_FINISH:
+                if (a>=c->register_count || b || d) goto invalid;
+                break;
             case OP_YIELD: {
                 rb_site site;
                 if (d || a>=c->register_count || b%sizeof(site) || b>=c->metadata_bytes) goto invalid;
@@ -112,12 +124,14 @@ rb_status rb_code_seal(rb_state *s, rb_code *c, enum rb_code_origin origin) {
                 break;
             }
             case OP_SEND: {
-                rb_site site;
+                rb_site site; uint32_t extra;
                 if (a>=c->register_count || b>=c->register_count || d%sizeof(site) ||
                     d>=c->metadata_bytes) goto invalid;
                 memcpy(&site,c->metadata+d,sizeof(site));
+                extra=((site.flags & 2u)!=0)+((site.flags & RB_ARGS_KEYWORDS)!=0);
                 if (site.selector>=c->constant_count || site.args>c->register_count ||
-                    site.argc>c->register_count-site.args) goto invalid;
+                    site.argc>c->register_count-site.args || site.argc<extra ||
+                    ((site.flags & RB_ARGS_PACKED) && site.argc!=extra+1)) goto invalid;
                 if (site.flags&RB_TEXT_CHAIN) {
                     if (site.argc!=1 || (site.flags&~(RB_ARGS_TEXT|RB_TEXT_CHAIN)) ||
                         !(site.flags&(RB_ARGS_TEXT|RB_TEXT_CONSUME)) ||
@@ -182,6 +196,7 @@ rb_status rb_code_seal(rb_state *s, rb_code *c, enum rb_code_origin origin) {
          * objects. Unsigned wrap can only create a placement conflict. */
         c->site_base=s->next_site;
         s->next_site+=c->metadata_bytes/sizeof(rb_site);
+        if (origin==RB_SEAL_SOURCE) c->h.flags |= RB_CODE_SEALED;
         if (simple_parameters) {
             /* Only ABC loads of untraced immediates into temporaries may
              * run during frame initialization. Derive this after packing,

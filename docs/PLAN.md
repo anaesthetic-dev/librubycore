@@ -124,6 +124,8 @@ Use Windows x64 to qualify a materially faster interpreter without JIT before po
 
 **Tagged integers.** The [Fixnum decoder](BENCHMARKS.md#decoding-tagged-integers-linux-x86-64) clears the low tag and divides an even signed value by two. Preserve all 63 payload bits and the existing overflow and promotion rules.
 
+**Sealed loop and tagged Fixnum dispatch.** The [sealed VM loop trial](BENCHMARKS.md#sealed-bytecode-loop-and-direct-tagged-fixnum-operations-linux-x86-64) keeps instruction ordinals and frame tables live across same-frame dispatches, outlines cold opcodes, performs tagged Fixnum arithmetic/comparisons directly, and fuses comparison-branch pairs while preserving exact register writes, instruction counts and poll cadence. Unsealed buffers, single-step execution and Win64/counted slice builds retain the general loop.
+
 **System V ABI fixture.** A small native Linux x64 fixture can proceed when it enables useful profiling or resolves a question about the C/Assembly boundary. Check target offsets, stack alignment, callee-saved registers, ELF unwind through a reentrant callback, relocation and partial reserve failure against C. Passing this fixture qualifies the ABI boundary. The full executor ports follow the performance checkpoint.
 
 ## Phase 4 — full interpreter profile

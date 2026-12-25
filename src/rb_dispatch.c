@@ -111,8 +111,7 @@ static rb_method *call_lookup(rb_state *s, rb_class *klass, const rb_request *q,
         /* Cache the public Integer operation, including an alias's resolved
          * body. Every replacement writes a new tag before publishing epoch. */
         s->fixnum_op[cache-s->call_cache]=caller && klass==(rb_class *)rb_header_of(s->core[RB_CORE_INTEGER]) &&
-            body && !(*entry)->visibility && !body->code && rb_fixnum_primitive(body->builtin_id)
-            ? (uint8_t)body->builtin_id : 0;
+            body && !(*entry)->visibility && !body->code ? rb_fixnum_op(body->builtin_id) : 0;
 #endif
         cache->epoch=s->lookup_epoch;
     }

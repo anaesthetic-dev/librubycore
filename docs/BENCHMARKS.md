@@ -28,6 +28,14 @@ SIGPROF samples of each workload. It uses GNU `readelf` and `addr2line` to
 resolve sampled instruction pointers to source lines and inline frames.
 Compare candidate timings with the uninstrumented drivers.
 
+### Sealed bytecode loop and direct tagged Fixnum operations (Linux x86-64)
+
+The [six hosted rounds for `38339ae`](https://github.com/anaesthetic-dev/librubycore/actions/runs/51166411735) put Core at a geometric mean of 1.001× mruby 3.3.0 and 1.998× CRuby 3.4.1 without JIT. Across the seven workloads, Core trailed CRuby most on `wide` (3.610×), `ivars` (2.345×), `calls` (2.213×) and `numeric` (2.014×), with `records` at 1.536× and `leaves` at 1.666×.
+
+This change adds a sealed-code inner loop (`vm_run_loop`) that keeps the instruction ordinal, register base, directory pointer, constant pool, site table and countdown in locals, outlines cold opcodes and slow call paths, replaces sparse Fixnum primitive IDs with dense operation tags, computes tagged Fixnum comparisons and arithmetic directly (including a 32-bit unsigned path for small division/modulo), inlines depth-1 lazy-frame `OP_GET`/`OP_SET`, and fuses guarded Fixnum comparisons with an immediately following branch when no poll is due.
+
+All seven GCC 14.2.0 Release profiles retain identical checksums, VM step counts and GC work units against `38339ae` (`ruby-steady-profile` SHA-256 prefixes `fc486006562f` and `59a1163533bd`). Local CLI footprint is 291,216 bytes unstripped and 272,768 bytes stripped, with 208,238 bytes of `.text` and 26,053 bytes of `.rodata`. Published boot memory remains 95,932 requested and 99,904 usable bytes, and the v2 prelude remains 9,957 bytes. Release (13/13 CTests), forced WIDE, general (cache and fast Fixnum disabled) and GCC AddressSanitizer builds all passed.
+
 ### Decoding tagged integers (Linux x86-64)
 
 The [four hosted pairs for `935f184`](https://github.com/anaesthetic-dev/librubycore/actions/runs/51165326932) measured −5.79% CPU on `numeric_while`, −4.51% on `numeric`, −3.48% on `calls`, −3.14% on `wide` and −2.54% on `records` against `8c04102`. All four pairs favored the candidate in each of those workloads. The two mixed results were −0.24% on `ivars` and +0.24% on `leaves`. In the separate six-round interpreter comparison, Core took 1.283× mruby's time on `calls` and 1.263× on `records`.
