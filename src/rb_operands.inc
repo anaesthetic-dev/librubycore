@@ -8,11 +8,12 @@ static int pc_operand(const uint32_t *w) {
 /* Only single-use scalar temporaries qualify. Never lift mutable scratch
  * slots such as a case cursor or an interpolated string accumulator. */
 typedef struct prologue { uint32_t loads[32][4],count; } prologue;
-static uint32_t lift_scalar(prologue *p,rb_code *b,const uint32_t *load) {
+static uint32_t lift_scalar(prologue *p,rb_code *b,const uint32_t *load,int dedup) {
     uint32_t i;
     if ((!b->handler_count && !(b->flags & (C_METHOD|C_PROC))) ||
         rb_is_heap(b->constants[load[2]])) return RB_NO_INDEX;
-    for (i=0;i<p->count;++i) if (p->loads[i][2]==load[2]) return p->loads[i][1];
+    if (dedup) for (i=0;i<p->count;++i)
+        if (p->loads[i][0]==OP_CONST && p->loads[i][2]==load[2]) return p->loads[i][1];
     if (p->count==sizeof(p->loads)/sizeof(*p->loads)) return RB_NO_INDEX;
     memcpy(p->loads[p->count++],load,sizeof(*p->loads));
     return load[1];
@@ -34,24 +35,32 @@ static rb_status fold_operands(compiler *c) {
     uint32_t i,j,n=b->word_count,slots=b->register_count,*w=b->words,*map,*refs;
     uint32_t used=0;
     int scratch;
-    int fresh=(b->flags&C_METHOD) && !b->handler_count;
+    int fresh=(b->flags&(C_METHOD|C_PROC)) && !b->handler_count && !(b->h.flags&RB_CODE_REDO_CATCH);
+    int compact_ok=fresh && slots<=256;
+    uint8_t fresh_nil[256];
     prologue p;
     p.count=0;
     size_t bytes=(n/4+slots+1)*sizeof(*map);
     map=rb_mem(s,NULL,0,bytes);
     if (!map) return RB_OOM;
     memset(map,0,bytes); refs=map+n/4;
+    if (compact_ok) memset(fresh_nil,0,slots);
     /* The map first marks block entries. Nothing moves across a join. */
     for (i=0;i<n;i+=4) {
-        unsigned mask=register_mask(w[i],w[i+3]);
+        uint32_t op=w[i];
+        unsigned mask=register_mask(op,w[i+3]);
         if (pc_operand(w+i)) {
             if (w[i+2]>=n || (w[i+2]&3u)) goto invalid;
-            if (w[i+2]<=i) fresh=0;
+            if (w[i+2]<=i) { fresh=0; compact_ok=0; }
             ++map[w[i+2]/4];
         }
+        if (op==OP_LOOP_CONTROL || op==OP_OUTER_REDO) { fresh=0; compact_ok=0; }
+        if (op==OP_CASE_NEXT || op==OP_KEY_INIT || op==OP_FORWARD || op==OP_KEY_FORWARD ||
+            op==OP_AUTOSPLIT || op==OP_PROBE || op==OP_RANGE || op==OP_RANGE_COMPARE || op==OP_DECOMPOSE)
+            compact_ok=0;
         for (j=0;j<3;++j) if (mask&(1u<<j)) {
             if (w[i+1+j]>slots) goto invalid;
-            if (w[i]==OP_MOVE && !j) refs[w[i+1+j]]|=TEMP;
+            if (op==OP_MOVE && !j) refs[w[i+1+j]]|=TEMP;
             else ++refs[w[i+1+j]];
         }
     }
@@ -109,11 +118,31 @@ static rb_status fold_operands(compiler *c) {
             ins[1]=w[i-1]; w[i-4]=OP_COUNT; refs[a]=RB_NO_INDEX;
         } else if (ins[0]==OP_SET && i>=8 && !map[i/4] && w[i-4]==OP_CONST &&
                    w[i-3]==a && refs[a]==2) {
-            uint32_t reg=lift_scalar(&p,b,w+i-4);
+            uint32_t reg=lift_scalar(&p,b,w+i-4,1);
             if (reg!=RB_NO_INDEX) {
                 if (reg!=a) refs[a]=RB_NO_INDEX;
                 ins[1]=reg; w[i-4]=OP_COUNT;
             }
+        } else if (ins[0]==OP_IVAR_SET && !map[i/4]) {
+            if (w[i-4]==OP_GET && !w[i-2] && w[i-3]==a && refs[a]==2) {
+                ins[1]=w[i-1]; w[i-4]=OP_COUNT; refs[a]=RB_NO_INDEX;
+            } else if (i>=8 && w[i-4]==OP_CONST && w[i-3]==a &&
+                       (refs[a]==2 || (refs[a]==3 && i+4<n && !map[i/4+1] && w[i+4]==OP_FINISH && w[i+5]==a))) {
+                uint32_t reg=lift_scalar(&p,b,w+i-4,1);
+                if (reg!=RB_NO_INDEX) {
+                    if (reg!=a) {
+                        if (refs[a]==3) w[i+5]=reg;
+                        refs[a]=RB_NO_INDEX;
+                    }
+                    ins[1]=reg; w[i-4]=OP_COUNT;
+                }
+            }
+        } else if (ins[0]==OP_ARG_CONVERT && ins[3]==1 && i+4<n && !map[i/4] && !map[i/4+1] &&
+                   w[i-4]==OP_GET && !w[i-2] && w[i-3]==ins[2] &&
+                   w[i+4]==OP_ARG_CHECK && w[i+5]==a && w[i+6]==ins[2] && w[i+7]==1 &&
+                   refs[ins[2]]==3) {
+            refs[ins[2]]=RB_NO_INDEX; w[i-4]=OP_COUNT;
+            ins[2]=w[i+6]=w[i-1];
         } else if (ins[0]==OP_YIELD && !map[i/4] && w[i-4]==OP_GET &&
                    !w[i-2] && refs[w[i-3]]==2) {
             rb_site site;
@@ -125,38 +154,57 @@ static rb_status fold_operands(compiler *c) {
         } else if (ins[0]==OP_SEND) {
             rb_site site;
             memcpy(&site,b->metadata+ins[3],sizeof(site));
-            if ((site.flags&~1u) || site.argc>1) continue;
-            /* Only a second pure load may separate receiver and send.
-             * The argument and receiver must already have been evaluated. */
-            for (j=i;j>=8 && i-j<=4 && !map[j/4];j-=4) {
-                uint32_t *load=w+j-4,r=load[1],*operand;
-                if (load[0]!=OP_GET && load[0]!=OP_CONST) break;
-                if (r<b->local_count || refs[r]!=2) continue;
-                if (r==ins[2]) operand=ins+2;
-                else if (site.argc && r==site.args) operand=&site.args;
-                else continue;
-                if (load[0]==OP_GET) {
-                    if (load[2]) continue;
-                    *operand=load[3];
-                } else {
-                    uint32_t reg=lift_scalar(&p,b,load);
-                    if (reg==RB_NO_INDEX) continue;
-                    *operand=reg;
+            if (!(site.flags&~1u) && site.argc<=1) {
+                /* Only a second pure load may separate receiver and send.
+                 * The argument and receiver must already have been evaluated. */
+                for (j=i;j>=8 && i-j<=4 && !map[j/4];j-=4) {
+                    uint32_t *load=w+j-4,r=load[1];
+                    if (load[0]!=OP_GET && load[0]!=OP_CONST) break;
+                    if (r<b->local_count || refs[r]!=2) continue;
+                    if (r==ins[2]) {
+                        if (load[0]==OP_GET) {
+                            if (load[2]) continue;
+                            ins[2]=load[3]; refs[r]=RB_NO_INDEX; load[0]=OP_COUNT;
+                        } else {
+                            uint32_t reg=lift_scalar(&p,b,load,1);
+                            if (reg==RB_NO_INDEX) continue;
+                            if (reg!=r) refs[r]=RB_NO_INDEX;
+                            ins[2]=reg; load[0]=OP_COUNT;
+                        }
+                    } else if (site.argc && r==site.args) {
+                        if (load[0]==OP_GET) {
+                            if (load[2]) continue;
+                            site.args=load[3]; refs[r]=RB_NO_INDEX; load[0]=OP_COUNT;
+                        } else {
+                            uint32_t reg=lift_scalar(&p,b,load,1);
+                            if (reg==RB_NO_INDEX) continue;
+                            if (reg!=r) refs[r]=RB_NO_INDEX;
+                            site.args=reg; load[0]=OP_COUNT;
+                        }
+                    }
                 }
-                if (*operand!=r) refs[r]=RB_NO_INDEX;
-                load[0]=OP_COUNT;
-            }
-            if (site.argc && !site.flags && !map[i/4] && refs[site.args]==2 &&
-                !(s->flags&RB_COMPILE_PRELUDE)) {
-                if (freeze_text(c,i,site.args)) site.flags=RB_ARGS_TEXT;
-                if (c->p->status!=RB_OK) { rb_mem(s,map,bytes,0); return c->p->status; }
-            }
-            memcpy(b->metadata+ins[3],&site,sizeof(site));
-            /* A local argument needs a snapshot if its cell has closed.
-             * A direct local destination then needs a separate temporary. */
-            if (i+4<n && !map[i/4+1] && w[i+4]==OP_SET && w[i+5]==a && !w[i+6] &&
-                refs[a]==2 && (!site.argc || site.args>=b->local_count || scratch)) {
-                ins[1]=w[i+7]; refs[a]=RB_NO_INDEX; w[i+4]=OP_COUNT;
+                if (site.argc && !site.flags && !map[i/4] && refs[site.args]==2 &&
+                    !(s->flags&RB_COMPILE_PRELUDE)) {
+                    if (freeze_text(c,i,site.args)) site.flags=RB_ARGS_TEXT;
+                    if (c->p->status!=RB_OK) { rb_mem(s,map,bytes,0); return c->p->status; }
+                }
+                memcpy(b->metadata+ins[3],&site,sizeof(site));
+                /* A local argument needs a snapshot if its cell has closed.
+                 * A direct local destination then needs a separate temporary. */
+                if (i+4<n && !map[i/4+1] && w[i+4]==OP_SET && w[i+5]==a && !w[i+6] &&
+                    refs[a]==2 && (!site.argc || site.args>=b->local_count || scratch)) {
+                    ins[1]=w[i+7]; refs[a]=RB_NO_INDEX; w[i+4]=OP_COUNT;
+                }
+            } else if (site.argc>=2 && !(site.flags&(RB_ARGS_PACKED|RB_ARGS_KEYWORDS)) &&
+                       (b->handler_count || (b->flags&(C_METHOD|C_PROC)))) {
+                /* Lift single-use immediate constants feeding a multi-arg window
+                 * into their own prologue slot so loops and simple frames skip them. */
+                for (j=i;j>=8 && i-j<=32 && !map[j/4];j-=4) {
+                    uint32_t *load=w+j-4,r=load[1];
+                    if (load[0]==OP_CONST && r>=site.args && r<site.args+site.argc &&
+                        r>=b->local_count && refs[r]==2 && lift_scalar(&p,b,load,0)!=RB_NO_INDEX)
+                        load[0]=OP_COUNT;
+                }
             }
         }
     }
@@ -184,9 +232,9 @@ static rb_status fold_operands(compiler *c) {
             uint32_t op=w[i],a=w[i+1],r=w[i+2];
             if (map[i/4]) start=i;
             /* A conditional's MOVE destination starts at nil in a fresh,
-             * forward-only method. Keep explicit literals and transfer
-             * operands. Blocks may redo and handlers may revisit code. */
+             * forward-only method or redo-free block. Keep explicit literals. */
             if (fresh && op==OP_CONST && a>=b->local_count && (refs[a]&TEMP) && b->constants[r]==RB_NIL) {
+                if (compact_ok) fresh_nil[a]=1;
                 w[i]=OP_COUNT; continue;
             }
             if ((op==OP_MOVE || op==OP_SEND) && r>=b->local_count &&
@@ -195,6 +243,8 @@ static rb_status fold_operands(compiler *c) {
                 if (op==OP_MOVE && a>r) {
                     w[pc+1]=a;
                     refs[r]=RB_NO_INDEX; w[i]=OP_COUNT;
+                    if (w[pc]==OP_CONST && refs[a]==(TEMP|1u) && lift_scalar(&p,b,w+pc,0)!=RB_NO_INDEX)
+                        w[pc]=OP_COUNT;
                 } else if (op==OP_SEND && w[pc]==OP_SELF && (b->flags&(C_METHOD|C_PROC)) &&
                            (self!=RB_NO_INDEX || p.count<sizeof(p.loads)/sizeof(*p.loads))) {
                     /* All receiver reads observe the same frame self, even
@@ -211,13 +261,112 @@ static rb_status fold_operands(compiler *c) {
                 refs[a]=def|i;
         }
     }
+    /* Order prologue loads so untraced immediate constants precede OP_SELF
+     * and any Symbol loads follow it, maximizing seed_count and seed_self. */
+    if (p.count>1) {
+        uint32_t ordered[32][4], out=0;
+        for (i=0;i<p.count;++i)
+            if (p.loads[i][0]==OP_CONST && !rb_is_symbol(b->constants[p.loads[i][2]]))
+                memcpy(ordered[out++],p.loads[i],sizeof(*ordered));
+        for (i=0;i<p.count;++i)
+            if (p.loads[i][0]==OP_SELF)
+                memcpy(ordered[out++],p.loads[i],sizeof(*ordered));
+        for (i=0;i<p.count;++i)
+            if (p.loads[i][0]==OP_CONST && rb_is_symbol(b->constants[p.loads[i][2]]))
+                memcpy(ordered[out++],p.loads[i],sizeof(*ordered));
+        memcpy(p.loads,ordered,out*sizeof(*ordered));
+        p.count=out;
+    }
     /* Reuse the two scratch arrays for the final PC and register maps.
      * Keep the leading nil at PC zero as the checked block redo entry. */
-    for (i=0;i<=slots;++i) {
-        uint32_t live=refs[i]!=RB_NO_INDEX;
-        refs[i]=used; used+=live;
+    if (compact_ok && slots>b->local_count+1) {
+        uint32_t first[256], last[256], wend[256], busy[256];
+        uint32_t max_reg=b->local_count+1;
+        for (i=0;i<slots;++i) { first[i]=UINT32_MAX; last[i]=0; wend[i]=i+1; busy[i]=0; }
+        for (i=0;i<=b->local_count;++i) { first[i]=0; last[i]=n; }
+        for (i=0;i<p.count;++i) {
+            uint32_t r=p.loads[i][1];
+            first[r]=0; last[r]=n;
+        }
+        for (i=b->local_count+1;i<slots;++i) if (fresh_nil[i]) first[i]=0;
+        for (i=4;i<n;i+=4) {
+            uint32_t op=w[i];
+            unsigned mask;
+            if (op==OP_COUNT) continue;
+            mask=register_mask(op,w[i+3]);
+            for (j=0;j<3;++j) if (mask&(1u<<j)) {
+                uint32_t r=w[i+1+j];
+                if (i<first[r]) first[r]=i;
+                if (i>last[r]) last[r]=i;
+            }
+            if ((op==OP_ARRAY || op==OP_TEXT_JOIN) && w[i+3]) {
+                uint32_t start=w[i+2], end=start+w[i+3], k;
+                for (k=start;k<end;++k) {
+                    if (i<first[k]) first[k]=i;
+                    if (i>last[k]) last[k]=i;
+                }
+                if (end>wend[start]) wend[start]=end;
+            } else if (op==OP_SEND || op==OP_YIELD || op==OP_SUPER || op==OP_PRIMITIVE ||
+                       op==OP_DEF_EXT || op==OP_CLASS_EXT) {
+                rb_site site;
+                uint32_t off=op==OP_SEND ? w[i+3] : w[i+2];
+                memcpy(&site,b->metadata+off,sizeof(site));
+                if (site.flags & RB_META_SINGLE_DEF) {
+                    uint32_t r=site.args;
+                    if (i<first[r]) first[r]=i;
+                    if (i>last[r]) last[r]=i;
+                } else if (site.flags & RB_META_CLASS) {
+                    if (site.flags & (RB_CLASS_SUPER|RB_CLASS_SINGLETON)) {
+                        uint32_t r=site.argc;
+                        if (i<first[r]) first[r]=i;
+                        if (i>last[r]) last[r]=i;
+                    }
+                } else if (site.argc) {
+                    uint32_t start=site.args, end=start+site.argc, k;
+                    for (k=start;k<end;++k) {
+                        if (i<first[k]) first[k]=i;
+                        if (i>last[k]) last[k]=i;
+                    }
+                    if (site.argc>=2 && start>=b->local_count && end>wend[start]) wend[start]=end;
+                }
+            }
+        }
+        for (i=0;i<=b->local_count;++i) { refs[i]=i; busy[i]=UINT32_MAX; }
+        for (i=b->local_count+1;i<slots;) {
+            uint32_t end=wend[i], k;
+            for (k=i;k<end;++k) if (wend[k]>end) end=wend[k];
+            uint32_t len=end-i;
+            uint32_t gf=UINT32_MAX, gl=0;
+            for (k=i;k<end;++k) {
+                if (first[k]<gf) gf=first[k];
+                if (last[k]>gl) gl=last[k];
+            }
+            if (gf==UINT32_MAX) {
+                for (k=i;k<end;++k) refs[k]=b->local_count;
+            } else {
+                uint32_t slot, chosen=max_reg;
+                for (slot=b->local_count+1;slot+len<=256;++slot) {
+                    for (k=0;k<len;++k)
+                        if (busy[slot+k] && (gf==0 || busy[slot+k]>=gf)) break;
+                    if (k==len) { chosen=slot; break; }
+                }
+                for (k=0;k<len;++k) {
+                    refs[i+k]=chosen+k;
+                    busy[chosen+k]=gl==n ? UINT32_MAX : gl;
+                }
+                if (chosen+len>max_reg) max_reg=chosen+len;
+            }
+            i=end;
+        }
+        refs[slots]=max_reg;
+        b->register_count=max_reg;
+    } else {
+        for (i=0;i<=slots;++i) {
+            uint32_t live=refs[i]!=RB_NO_INDEX;
+            refs[i]=used; used+=live;
+        }
+        b->register_count=refs[slots];
     }
-    b->register_count=refs[slots];
     used=0;
     for (i=0;i<n;i+=4) {
         map[i/4]=used+(i ? p.count*4 : 0);
@@ -245,7 +394,11 @@ static rb_status fold_operands(compiler *c) {
             site.selector=map[site.selector/4];
         } else if (site.flags & RB_META_CLASS) {
             if (site.flags & (RB_CLASS_SUPER|RB_CLASS_SINGLETON)) site.argc=refs[site.argc];
-        } else if (!(site.flags & RB_META_PARAMETER)) site.args=refs[site.args];
+        } else if (site.flags & RB_META_SINGLE_DEF) {
+            site.args=refs[site.args];
+        } else if (!(site.flags & RB_META_PARAMETER)) {
+            site.args=site.argc ? refs[site.args] : b->local_count;
+        }
         memcpy(b->metadata+i,&site,sizeof(site));
     }
     rb_mem(s,map,bytes,0);

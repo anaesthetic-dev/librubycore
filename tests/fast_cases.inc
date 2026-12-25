@@ -332,3 +332,14 @@ FAST_CASE("def combine(a,b); view=binding; a=a+':'+b; b=a+b; [a,b]; end; "
           "combine('a','b'); combine('c','d'); combine('e','f')==['e:f','e:ff']")
 FAST_CASE("def work(x,y); view=binding; i=0; while i<4; x=x+y; y=y+x; i=i+1; end; "
           "[x,y,view.eval('x'),view.eval('y')]; end; work(1,1)==[34,55,34,55]")
+FAST_CASE("class BadBlock; def initialize(v); @v=v; end; def to_proc; @v.eval('b=nil'); nil; end; end; "
+          "class PauseBlock; def to_proc; Fiber.yield(9); ->(n){n+4}; end; end; "
+          "def call_blk(x,&b); if b; yield(x); else; -1; end; end; "
+          "def fwd(x,b); view=binding; begin; call_blk(x,&b); rescue TypeError; :type; end; end; "
+          "def fwd_mut(x); view=binding; b=BadBlock.new(view); begin; call_blk(x,&b); rescue TypeError; :type; end; end; "
+          "def fwd_pause(x,b); call_blk(x,&b); end; "
+          "f=Fiber.new { fwd_pause(5,PauseBlock.new) }; y=f.resume; gc; "
+          "fwd(3,nil)==-1 && fwd(3,->(n){n*2})==6 && fwd_mut(3)==:type && y==9 && f.resume==9")
+FAST_CASE("class CellIvar; def initialize(x,y); view=binding; view.eval('x=x+10; y=y+20'); "
+          "@x=x; @y=y; @k=7; end; def sum; @x+@y+@k; end; end; "
+          "CellIvar.new(1,2).sum==40 && CellIvar.new(3,4).sum==44")

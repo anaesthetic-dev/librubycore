@@ -442,12 +442,23 @@ rb_step rb_argument_step(rb_state *s, uint32_t frame, unsigned op, uint32_t a, u
         rb_root_store(s,&f->values[base+a+1],rb_fixnum((index/2+1)*2)); r->pc-=4; return RB_STEP_DISPATCH;
     }
     if (b>=r->nslot || c>(op==OP_ARG_APPEND ? 2u : 3u)) goto invalid;
-    value=f->values[base+b];
-    if (op==OP_ARG_CONVERT) return convert(s,value,base+a,(int)c);
+    value=(op==OP_ARG_CONVERT || op==OP_ARG_CHECK) && c==1 && b<r->code->local_count ?
+        rb_local_get(s,frame,b) : f->values[base+b];
+    if (op==OP_ARG_CONVERT) {
+        if (c==1) {
+            r->flags&=~RB_F_CONVERT_PROC;
+            if (value!=RB_NIL && !rb_type(value,RB_T_PROC)) r->flags|=RB_F_CONVERT_PROC;
+        }
+        return convert(s,value,base+a,(int)c);
+    }
     if (op==OP_ARG_CHECK) {
         rb_value converted=f->values[base+a];
         if (c==2) { if (!rb_type(converted,RB_T_HASH) && !(converted==value && (value==RB_NIL || value==RB_UNDEF))) goto conversion; }
-        else if (c==1) { if (!rb_type(converted,RB_T_PROC) && !(converted==RB_NIL && value==RB_NIL)) goto conversion; }
+        else if (c==1) {
+            unsigned called=r->flags & RB_F_CONVERT_PROC;
+            r->flags&=~RB_F_CONVERT_PROC;
+            if (!rb_type(converted,RB_T_PROC) && !(!called && converted==RB_NIL && value==RB_NIL)) goto conversion;
+        }
         else {
             if (converted!=RB_NIL && !rb_type(converted,RB_T_ARRAY)) goto conversion;
             if (converted==RB_NIL) {

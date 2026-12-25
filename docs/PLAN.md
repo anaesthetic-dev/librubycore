@@ -128,6 +128,8 @@ Use Windows x64 to qualify a materially faster interpreter without JIT before po
 
 **Fast sends, direct leaves and frame entry.** The [fast-send and leaf trial](BENCHMARKS.md#fast-send-abi-direct-leaf-switch-and-frame-barriers-linux-x86-64) passes site ordinals in six register arguments, inlines non-Class lookup, fast-flag checks and hot GC epoch barriers, dispatches leaf families via a direct `switch` without relocations, and caches stack pointers in `simple_frame` and lazy returns.
 
+**Register compaction and operand folding.** The [compiler compaction trial](BENCHMARKS.md#temporary-register-compaction-and-operand-folding-linux-x86-64) compacts live intervals of forward-only temporary registers (≤ 256 slots), folds locals into `OP_ARG_CONVERT` (with `RB_F_CONVERT_PROC`) and `OP_IVAR_SET`, lifts multi-arg immediate constants, omits conditional `nil` initialization in redo-free blocks, avoids idle polls on non-allocating ivar writes, and keeps `vm_run_loop` out-of-line from `rb_run`'s unwind state.
+
 **System V ABI fixture.** A small native Linux x64 fixture can proceed when it enables useful profiling or resolves a question about the C/Assembly boundary. Check target offsets, stack alignment, callee-saved registers, ELF unwind through a reentrant callback, relocation and partial reserve failure against C. Passing this fixture qualifies the ABI boundary. The full executor ports follow the performance checkpoint.
 
 ## Phase 4 — full interpreter profile

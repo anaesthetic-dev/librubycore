@@ -1116,6 +1116,16 @@ static RB_NOINLINE rb_step vm_yield_slow(rb_state *s, rb_fiber *f, rb_frame *r, 
     return RB_STEP_DISPATCH;
 }
 
+static RB_NOINLINE int vm_ivar_set_step(rb_state *s, rb_fiber *f, rb_frame *r, rb_code *code,
+                                        uint32_t a, uint32_t b) {
+    uint64_t debt = s->gc.debt;
+    rb_value val = a < code->local_count && !direct_local(r) ?
+        rb_local_get(s, f->frame_count - 1, a) : f->values[r->base + a];
+    rb_status status = rb_ivar_set(s, r->self, code->constants[b], val);
+    if (status != RB_OK) return -(int)status;
+    return s->gc.debt != debt ? 2 : 1;
+}
+
 static RB_NOINLINE rb_step vm_cold_op(rb_state *s, rb_fiber *f, rb_frame *r, rb_code *code,
                                       uint32_t op, uint32_t a, uint32_t b, uint32_t c, int *stay) {
     uint32_t base = r->base;
@@ -1598,7 +1608,8 @@ dispatch:
             value = c ? (value == RB_UNDEF ? RB_FALSE : RB_TRUE) : (value == RB_UNDEF ? RB_NIL : value);
             break;
         }
-        status = rb_ivar_set(s, r->self, code->constants[b], f->values[base + a]);
+        status = rb_ivar_set(s, r->self, code->constants[b],
+                             a < code->local_count && !direct_local(r) ? rb_local_get(s, f->frame_count - 1, a) : f->values[base + a]);
         if (status != RB_OK) return failed(s, status);
         countdown = 1;
         goto next;
@@ -1696,7 +1707,7 @@ dispatch:
         if (!single && c == 1 && form == RB_FETCH_COMPACT && !(s->flags & RB_STRESS) &&
             a < r->nslot && b < r->nslot && r->pc < code->word_count &&
             code->words[r->pc / 4] == (OP_ARG_CHECK | a << 8 | b << 16 | 1u << 24)) {
-            value = f->values[base + b];
+            value = b < code->local_count && !direct_local(r) ? rb_local_get(s, f->frame_count - 1, b) : f->values[base + b];
             if (value == RB_NIL || rb_type(value, RB_T_PROC)) { r->pc += 4; break; }
         }
 #endif
@@ -1705,7 +1716,7 @@ dispatch:
         value = f->values[base + a];
 #if defined(RB_WIN64_SLICE) || defined(RB_COUNT_SLICE)
         if (single || f->frame_count - 1 <= limit || r->handler != RB_NO_INDEX || r->destination >= base ||
-            (r->flags & ~(unsigned)(RB_F_LAMBDA | RB_F_CONSTRUCT)) != (RB_F_BYTECODE | RB_F_LAZY_ENV) ||
+            (r->flags & ~(unsigned)(RB_F_LAMBDA | RB_F_CONSTRUCT | RB_F_CONVERT_PROC)) != (RB_F_BYTECODE | RB_F_LAZY_ENV) ||
             f->transfer.kind != RB_X_NONE)
             return returned(s, value);
         --f->frame_count;
@@ -1735,7 +1746,7 @@ next:
 /* Fast sealed bytecode loop. Keeps ip (slot index), regs, directory words,
  * constants and site table live across same-frame instructions, spilling
  * r->pc only at polls, calls, errors and cold opcodes. */
-static rb_step vm_run_loop(rb_state *s, uint32_t limit) {
+static RB_NOINLINE rb_step vm_run_loop(rb_state *s, uint32_t limit) {
     rb_fiber *f = s->current;
     rb_frame *r;
     rb_code *code;
@@ -1996,7 +2007,7 @@ dispatch:
         case OP_FINISH:
             value = regs[a];
             if (f->frame_count - 1 <= limit || r->handler != RB_NO_INDEX || r->destination >= base ||
-                (r->flags & ~(unsigned)(RB_F_LAMBDA | RB_F_CONSTRUCT)) != (RB_F_BYTECODE | RB_F_LAZY_ENV) ||
+                (r->flags & ~(unsigned)(RB_F_LAMBDA | RB_F_CONSTRUCT | RB_F_CONVERT_PROC)) != (RB_F_BYTECODE | RB_F_LAZY_ENV) ||
                 f->transfer.kind != RB_X_NONE) {
                 r->pc = ip << 2;
                 return returned(s, value);
@@ -2037,16 +2048,17 @@ dispatch:
             value = c ? (value == RB_UNDEF ? RB_FALSE : RB_TRUE) : (value == RB_UNDEF ? RB_NIL : value);
             goto store;
         case OP_IVAR_SET: {
-            rb_status status;
+            int res;
             r->pc = ip << 2;
-            status = rb_ivar_set(s, r->self, constants[b], regs[a]);
-            if (status != RB_OK) return failed(s, status);
-            countdown = 1;
+            res = vm_ivar_set_step(s, f, r, code, a, b);
+            if (res <= 0) return failed(s, (rb_status)(-res));
+            if (res == 2) countdown = 1;
             goto dispatch;
         }
         case OP_ARG_CONVERT:
             if (c == 1 && (words[ip - 1] & 255u) < RB_I_PAIR && !(s->flags & RB_STRESS) &&
-                ip < end_ip && words[ip] == (OP_ARG_CHECK | a << 8 | b << 16 | 1u << 24)) {
+                ip < end_ip && words[ip] == (OP_ARG_CHECK | a << 8 | b << 16 | 1u << 24) &&
+                (b >= code->local_count || direct_local(r))) {
                 value = regs[b];
                 if (value == RB_NIL || rb_type(value, RB_T_PROC)) { ++ip; goto store; }
             }

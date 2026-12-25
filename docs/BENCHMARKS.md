@@ -28,6 +28,24 @@ SIGPROF samples of each workload. It uses GNU `readelf` and `addr2line` to
 resolve sampled instruction pointers to source lines and inline frames.
 Compare candidate timings with the uninstrumented drivers.
 
+### Temporary register compaction and operand folding (Linux x86-64)
+
+The [four hosted pairs for `95043b8`](https://github.com/anaesthetic-dev/librubycore/actions/runs/51708499415) measured −5.17% CPU on `leaves`, −4.80% on `numeric`, −4.07% on `wide`, −3.82% on `ivars`, −3.28% on `calls`, −1.01% on `numeric_while` and +0.91% on `records` against `205f350` (max wall/CPU 1.00; stripped GitHub CLI unchanged at 297,176 bytes). Across the six interpreter rounds, Core reached ~0.75× mruby 3.3.0 and ~1.59× CRuby 3.4.1 without JIT (`calls` 1.971×, `numeric` 1.667×, `records` 1.574×, `leaves` 1.522×, `wide` 1.283×, `numeric_while` 1.218×).
+
+This change adds forward-only temporary register live-interval compaction (for scopes ≤ 256 slots, leaving `wide` untouched at 268 slots), folds depth-0 locals directly into `OP_ARG_CONVERT`/`OP_ARG_CHECK` (guarded by `RB_F_CONVERT_PROC` so `to_proc` returning `nil` still raises `TypeError` if the local becomes `nil`) and `OP_IVAR_SET`, extends conditional `nil` omission to redo-free blocks, lifts immediate constants feeding `OP_IVAR_SET` and multi-argument windows, orders prologue loads to maximize `seed_count`/`seed_self`, skips `OP_IVAR_SET` polls when no allocation occurred, and marks `vm_run_loop` `RB_NOINLINE` to keep hot interpreter registers separate from `rb_run`'s unwind state.
+
+GCC 14.2.0 Release profiles (`ruby-steady-profile` SHA-256 prefixes `5abdb1a82bf2` and `9e32496cfcae`):
+
+| Workload | VM steps before → after | Δ steps | Notable frame/GC changes |
+|---|---:|---:|---|
+| `numeric` | 18,653,195 → 17,403,832 | −6.70% | `bench_span` 29 → 18 regs; `const[8]` drops 400K `nil` loads |
+| `calls` | 5,376,562 → 4,971,702 | −7.53% | 192K `OP_GET` + 192K `OP_CONST` removed |
+| `records` | 4,177,144 → 4,031,900 | −3.48% | `const[13]` 46 → 16 regs, `const[12]` 28 → 15, `const[15]` 19 → 9 |
+| `ivars` | 1,112,574 → 993,819 | −10.67% | `initialize` 9 → 5 ops; GC work units 700,993 → 361,480 (−48.4%) |
+| `leaves` | 1,350,027 → 1,320,028 | −2.22% | 30K `OP_CONST 0` lifted before loop |
+
+`numeric_while` (6,654,920) and `wide` (600,021) retain identical step counts. Local CLI is 295,216 bytes unstripped and 276,864 bytes stripped (`.text` 212,243, `.rodata` 26,117). Published boot memory is 95,924 requested and 99,904 usable bytes; regenerated v2 prelude is 9,959 bytes. All 13 CTests and variant syntax checks passed.
+
 ### Fast send ABI, direct leaf switch and frame barriers (Linux x86-64)
 
 The [four hosted pairs for `205f350`](https://github.com/anaesthetic-dev/librubycore/actions/runs/51706742372) measured −35.88% CPU on `wide`, −35.60% on `numeric_while`, −20.82% on `numeric`, −18.02% on `leaves`, −13.96% on `ivars`, −13.92% on `calls` and −10.82% on `records` against `38339ae`, with max wall/CPU 1.00 across all seven workloads. In the six interpreter rounds, Core reached 0.389× mruby on `wide`, 0.413× on `numeric_while`, 0.775× on `numeric`, 0.950× on `leaves`, 0.999× on `ivars`, 1.015× on `calls` and 1.093× on `records` (geometric mean ~0.75× mruby, ~1.67× CRuby without JIT; stripped GitHub CLI 297,176 bytes).
