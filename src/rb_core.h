@@ -36,7 +36,6 @@ enum { B_CORE_FIRST = 64, B_IDENTITY = B_CORE_FIRST, B_NOT_EQUAL,
 rb_value rb_object_text(rb_state *s,rb_value object);
 enum { RB_INDEX_PROBE, RB_INDEX_RESPONDED, RB_INDEX_CLAIMED, RB_INDEX_RESULT,
        RB_INDEX_SPECULATIVE, RB_STORE_FILL };
-int rb_leaf_borrows_text(unsigned id);
 int rb_leaf_call(rb_state *s, unsigned id, rb_value self, uint32_t args,
                  rb_leaf_args call, rb_value *out, uint32_t *effects);
 rb_step rb_core_step(rb_state *s, rb_index frame, unsigned id);

@@ -1,5 +1,11 @@
 #include "rb_internal.h"
 
+#ifdef RB_MEASURE_GC
+const uint8_t rb_gc_observed = 1;
+#else
+const uint8_t rb_gc_observed = 0;
+#endif
+
 void *rb_mem(rb_state *s, void *old, size_t before, size_t after) {
     void *p;
     if (after > before && (after - before > s->heap_limit ||
@@ -361,6 +367,10 @@ void rb_gc_step(rb_state *s, uint32_t budget) {
         if (g->debt < 4096 && !(s->flags & RB_STRESS)) return;
         assert(!g->remembered);
         g->debt = 0; g->epoch ^= 1; g->root_cursor = 0; g->phase = RB_GC_ROOTS;
+        if (s->shapes) {
+            uint32_t k;
+            for (k = 0; k < RB_SHAPE_LIMIT; ++k) s->shapes[k].mark_epoch = 0;
+        }
     }
     metric_inc(&g->metrics.steps);
     while (budget) {
@@ -446,41 +456,13 @@ void rb_gc_step(rb_state *s, uint32_t budget) {
                             need = 3; goto finish_black;
                         }
                         break;
-                    case RB_T_TABLE: {
-                        rb_table *t = (rb_table *)h;
-                        if (t->h.flags & RB_TABLE_SHAPED) {
-                            uint32_t count = rb_shape_count(t);
-                            need = 3 + 2 * count;
-                            if (budget >= need) {
-                                const rb_shape *sh; uint32_t k;
-                                shade_ptr(s, (rb_header *)h->klass);
-                                shade_ptr(s, (rb_header *)h->ivars);
-                                for (sh = t->shape; sh; sh = sh->parent) shade_val(s, sh->name);
-                                for (k = 0; k < count; ++k) shade_val(s, t->shaped_values[k]);
-                                goto finish_black;
-                            }
-                        } else if (t->used <= (UINT32_MAX - 3) / 2 && budget >= 3 + 2 * t->used) {
-                            uint32_t k, u = t->used;
-                            need = 3 + 2 * u;
+                    case RB_T_TABLE:
+                        if (budget >= 2) {
                             shade_ptr(s, (rb_header *)h->klass);
                             shade_ptr(s, (rb_header *)h->ivars);
-                            if (t->h.flags & RB_TABLE_PAIRS) {
-                                const rb_name_pair *pairs = t->pairs;
-                                for (k = 0; k < u; ++k) {
-                                    shade_val(s, pairs[k].key);
-                                    shade_val(s, pairs[k].value);
-                                }
-                            } else {
-                                const rb_entry *ent = t->entries;
-                                for (k = 0; k < u; ++k) if (ent[k].state) {
-                                    shade_val(s, ent[k].key);
-                                    shade_val(s, ent[k].value);
-                                }
-                            }
-                            goto finish_black;
+                            g->scan_cursor = 2; budget -= 2; edges += 2;
                         }
                         break;
-                    }
                     case RB_T_ARRAY:
                         if (budget >= 2) {
                             shade_ptr(s, (rb_header *)h->klass);
@@ -607,6 +589,51 @@ void rb_gc_step(rb_state *s, uint32_t budget) {
                     continue;
                 }
             scan_partial:
+                if (kind == RB_T_TABLE && g->scan_cursor >= 2) {
+                    rb_table *t = (rb_table *)h;
+                    uint64_t off = g->scan_cursor - 2;
+                    uint32_t total = (t->h.flags & RB_TABLE_SHAPED) ? rb_shape_count(t) : t->used;
+                    if (off >= 2 * (uint64_t)total) {
+                        h->color = RB_BLACK; g->active = NULL;
+                        --budget; ++trans;
+                        continue;
+                    }
+                    if (!(off & 1u) && budget >= 2) {
+                        uint32_t idx = (uint32_t)(off >> 1);
+                        uint32_t rem = total - idx;
+                        uint32_t take = (budget >> 1) < rem ? (budget >> 1) : rem;
+                        uint32_t k;
+                        if (t->h.flags & RB_TABLE_SHAPED) {
+                            if (t->shape && !t->shape->mark_epoch) {
+                                rb_shape *sh;
+                                for (sh = t->shape; sh && !sh->mark_epoch; sh = sh->parent) {
+                                    shade_symbol(s, sh->name);
+                                    sh->mark_epoch = 1;
+                                }
+                            }
+                            for (k = 0; k < take; ++k) shade_val(s, t->shaped_values[idx + k]);
+                        } else if (t->h.flags & RB_TABLE_PAIRS) {
+                            const rb_name_pair *pairs = t->pairs + idx;
+                            for (k = 0; k < take; ++k) {
+                                shade_val(s, pairs[k].key);
+                                shade_val(s, pairs[k].value);
+                            }
+                        } else {
+                            const rb_entry *ent = t->entries + idx;
+                            for (k = 0; k < take; ++k) if (ent[k].state) {
+                                shade_val(s, ent[k].key);
+                                shade_val(s, ent[k].value);
+                            }
+                        }
+                        g->scan_cursor += 2 * (uint64_t)take;
+                        budget -= 2 * take; edges += 2 * take;
+                        if (idx + take == total && budget) {
+                            h->color = RB_BLACK; g->active = NULL;
+                            --budget; ++trans;
+                        }
+                        continue;
+                    }
+                }
                 if (kind == RB_T_ARRAY && g->scan_cursor >= 2) {
                     rb_array *a = (rb_array *)h;
                     uint64_t idx = g->scan_cursor - 2;

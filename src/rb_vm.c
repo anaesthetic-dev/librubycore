@@ -306,23 +306,36 @@ static void env_set(rb_state *s, rb_frame *r, uint32_t depth, uint32_t slot, rb_
     else rb_root_store(s, &u->owner->values[u->slot], v);
 }
 static rb_value constant_lookup(rb_state *s, rb_cref *cref, rb_value name) {
+    rb_cref *key_cref = cref;
     rb_class *scope = cref ? cref->scope : (rb_class *)rb_header_of(s->core[RB_CORE_OBJECT]);
-    rb_value v; rb_ancestor *a;
+    rb_value v = RB_UNDEF; rb_ancestor *a;
     for (; cref; cref = cref->outer) {
         v = rb_table_get(cref->scope->constants, name);
-        if (v != RB_UNDEF) return v;
+        if (v != RB_UNDEF) goto found;
     }
     for (a=scope->lookup_head;a;a=rb_ancestor_next(a)) {
         v = rb_table_get(a->module->constants, name);
-        if (v != RB_UNDEF) return v;
+        if (v != RB_UNDEF) goto found;
     }
     if (scope->h.type==RB_T_MODULE) {
         rb_class *object=(rb_class *)rb_header_of(s->core[RB_CORE_OBJECT]);
         for (a=object->lookup_head;a;a=rb_ancestor_next(a)) {
-            v=rb_table_get(a->module->constants,name); if (v!=RB_UNDEF) return v;
+            v=rb_table_get(a->module->constants,name); if (v!=RB_UNDEF) goto found;
         }
     }
     return RB_UNDEF;
+found:
+#if RB_CALL_CACHE_SIZE
+    if (s->gc.phase != RB_GC_SWEEP) {
+        uint32_t idx = (rb_symbol_index(name) ^ (uint32_t)((uintptr_t)key_cref >> 5)) & (RB_CONST_CACHE_SIZE - 1);
+        rb_const_cache *cc = &s->const_cache[idx];
+        cc->cref = key_cref; cc->name = name; cc->value = v;
+        cc->epoch = s->lookup_epoch;
+    }
+#else
+    (void)key_cref;
+#endif
+    return v;
 }
 
 #if RB_FAST_FIXNUM
@@ -379,7 +392,7 @@ static inline rb_value fixnum_arith(unsigned fop, rb_value left, rb_value right)
         return rb_fix_fits(z) ? rb_fixnum(z) : RB_UNDEF;
 #endif
     }
-    {
+    if (fop == RB_FOP_MOD || fop == RB_FOP_DIV) {
         int64_t x = rb_fixnum_get(left), y = rb_fixnum_get(right), z;
         if (!y) return RB_UNDEF;
         if (fop == RB_FOP_MOD) {
@@ -395,6 +408,9 @@ static inline rb_value fixnum_arith(unsigned fop, rb_value left, rb_value right)
         if ((x < 0) != (y < 0) && x % y) --z;
         return rb_fix_fits(z) ? rb_fixnum(z) : RB_UNDEF;
     }
+    if (fop == RB_FOP_AND) return left & right;
+    if (fop == RB_FOP_OR) return left | right;
+    return (left ^ right) | UINT64_C(1);
 }
 
 static inline rb_value fixnum_result(unsigned fop, rb_value left, rb_value right) {
@@ -1773,13 +1789,11 @@ reload_frame:
     countdown = 1;
 dispatch:
     if (!--countdown) {
-#ifndef RB_MEASURE_GC
-        if (s->gc.phase == RB_GC_IDLE && !(s->flags & (RB_STRESS | RB_BOOT)) &&
+        if (!rb_gc_observed && s->gc.phase == RB_GC_IDLE &&
+            !(s->flags & (RB_STRESS | RB_BOOT)) &&
             (s->gc.debt < 4096 || s->gc.debt < (s->gc.allocated_bytes >> 2))) {
             s->gc.metrics.last_step = 0;
-        } else
-#endif
-        {
+        } else {
             r->pc = ip << 2;
             rb_gc_poll(s);
         }
@@ -1794,15 +1808,12 @@ dispatch:
     {
         uint32_t h = words[ip], op = h & 255u, a, b, c;
         rb_value value;
-        if (op < RB_I_AD) {
+        if (op < RB_I_PAIR) {
+            int ad = op >= RB_I_AD;
+            op -= ad ? RB_I_AD : 0u;
             a = (h >> 8) & 255u;
-            b = (h >> 16) & 255u;
-            c = h >> 24;
-        } else if (op < RB_I_PAIR) {
-            op -= RB_I_AD;
-            a = (h >> 8) & 255u;
-            b = h >> 16;
-            c = 0;
+            b = ad ? (h >> 16) : ((h >> 16) & 255u);
+            c = ad ? 0u : (h >> 24);
         } else {
             uint32_t at = h >> 8, extent;
             const uint32_t *tail;
@@ -2062,6 +2073,20 @@ dispatch:
             if (res <= 0) return failed(s, (rb_status)(-res));
             if (res == 2) countdown = 1;
             goto dispatch;
+        }
+        case OP_CONSTANT: {
+#if RB_CALL_CACHE_SIZE
+            rb_value name = constants[b];
+            if (s->gc.phase != RB_GC_SWEEP) {
+                uint32_t idx = (rb_symbol_index(name) ^ (uint32_t)((uintptr_t)r->cref >> 5)) & (RB_CONST_CACHE_SIZE - 1);
+                const rb_const_cache *cc = &s->const_cache[idx];
+                if (cc->epoch == s->lookup_epoch && cc->cref == r->cref && cc->name == name) {
+                    value = cc->value;
+                    goto store;
+                }
+            }
+#endif
+            goto cold_logical;
         }
         case OP_ARG_CONVERT:
             if (c == 1 && (words[ip - 1] & 255u) < RB_I_PAIR && !(s->flags & RB_STRESS) &&

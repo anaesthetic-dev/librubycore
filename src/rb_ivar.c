@@ -6,7 +6,10 @@ static const rb_shape *shape_find(const rb_shape *shape, rb_value name) {
 }
 
 void rb_shape_release(rb_shape *shape) {
-    while (shape && !--shape->references) shape=shape->parent;
+    while (shape && !--shape->references) {
+        shape->child_hint = 0;
+        shape = shape->parent;
+    }
 }
 
 bool rb_ivar_name(const rb_state *s, rb_value value) {
@@ -68,11 +71,21 @@ rb_status rb_ivars_copy(rb_state *s, rb_header *destination, rb_table *source) {
 static rb_shape *shape_transition(rb_state *s, rb_shape *parent, rb_value name) {
     rb_shape *vacant=NULL;
     uint32_t i;
+    uint8_t hint;
     if (!s->shapes) return NULL;
+    hint=parent ? parent->child_hint : s->root_shape_hint;
+    if (hint && hint<=RB_SHAPE_LIMIT) {
+        rb_shape *h=&s->shapes[hint-1];
+        if (h->references && h->parent==parent && h->name==name) return h;
+    }
     for (i=0;i<RB_SHAPE_LIMIT;++i) {
         rb_shape *shape=&s->shapes[i];
         if (shape->references) {
-            if (shape->parent==parent && shape->name==name) return shape;
+            if (shape->parent==parent && shape->name==name) {
+                if (parent) parent->child_hint=(uint8_t)(i+1);
+                else s->root_shape_hint=(uint8_t)(i+1);
+                return shape;
+            }
         } else if (!vacant) vacant=shape;
     }
     return vacant;
@@ -81,12 +94,17 @@ static rb_shape *shape_transition(rb_state *s, rb_shape *parent, rb_value name) 
 static void shape_append(rb_state *s, rb_table *table, rb_shape *shape, rb_value name, rb_value value) {
     rb_shape *parent=table->shape;
     uint32_t slot=rb_shape_count(table);
+    uint8_t idx=(uint8_t)((shape-s->shapes)+1);
     if (!shape->references) {
         shape->parent=parent;
         shape->name=name;
         shape->slot=slot;
+        shape->mark_epoch=0;
+        shape->child_hint=0;
         if (parent) ++parent->references;
     }
+    if (parent) parent->child_hint=idx;
+    else s->root_shape_hint=idx;
     ++shape->references;
     rb_shape_release(parent);
     rb_gc_store_fast(s,&table->h,&table->shaped_values[slot],value);

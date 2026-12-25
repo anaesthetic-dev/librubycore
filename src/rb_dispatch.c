@@ -3,6 +3,8 @@
 void rb_call_cache_clear(rb_state *s) {
 #if RB_CALL_CACHE_SIZE
     memset(s->call_cache,0,sizeof(s->call_cache));
+    memset(s->const_cache,0,sizeof(s->const_cache));
+    memset(s->init_cache,0,sizeof(s->init_cache));
     memset(s->cache_victim,0,sizeof(s->cache_victim));
 #else
     (void)s;

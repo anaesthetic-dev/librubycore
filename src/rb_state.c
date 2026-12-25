@@ -155,7 +155,7 @@ rb_value rb_intern(rb_state *s, const char *bytes, size_t size) {
 
 rb_table *rb_table_new(rb_state *s, unsigned storage) {
     size_t extra=storage==RB_TABLE_HASH ? rb_hash_buffer_bytes(RB_HASH_INLINE) : 0;
-    rb_table *t=(rb_table *)rb_object_new(s,RB_T_TABLE,sizeof(*t)+extra,RB_CORE_COUNT);
+    rb_table *t=(rb_table *)rb_object_alloc(s,RB_T_TABLE,sizeof(*t)+extra,sizeof(*t),RB_CORE_COUNT);
     if (!t) return NULL;
     if (storage==RB_TABLE_PAIRS) { t->h.flags|=RB_TABLE_PAIRS; t->pairs=NULL; }
     else {

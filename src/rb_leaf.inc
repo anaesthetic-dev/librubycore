@@ -216,13 +216,12 @@ static const struct { uint8_t family,arities; } leaves[B_CORE_LAST]={
 #undef M
 #undef GROUP
 
-int rb_leaf_borrows_text(unsigned id) {
-    return id<B_CORE_LAST && (leaves[id].arities & LEAF_TEXT);
-}
 int rb_leaf_call(rb_state *s, unsigned id, rb_value self, uint32_t args,
                  rb_leaf_args call, rb_value *out, uint32_t *effects) {
-    const rb_value *argv; uint32_t argc=call.argc;
-    if (id>=B_CORE_LAST || argc>3 || !(leaves[id].arities & (1u<<argc))) return 0;
+    const rb_value *argv; uint32_t argc=call.argc; uint8_t arities;
+    if (id>=B_CORE_LAST || argc>3) return 0;
+    arities=leaves[id].arities;
+    if (!(arities & (1u<<argc)) || ((call.flags & RB_ARGS_TEXT) && !(arities & LEAF_TEXT))) return 0;
     argv=argc ? s->current->values+args : NULL;
     *effects=0;
     switch (leaves[id].family) {

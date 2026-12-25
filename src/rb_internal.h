@@ -140,6 +140,7 @@ typedef struct rb_native_entry { rb_native_function function; void *context; } r
 #if RB_FAST_FIXNUM
 enum {
     RB_FOP_NONE, RB_FOP_ADD, RB_FOP_SUB, RB_FOP_MUL, RB_FOP_DIV, RB_FOP_MOD,
+    RB_FOP_AND, RB_FOP_OR, RB_FOP_XOR,
     RB_FOP_EQ, RB_FOP_LT, RB_FOP_LE, RB_FOP_GT, RB_FOP_GE
 };
 static inline uint8_t rb_fixnum_op(unsigned id) {
@@ -149,6 +150,9 @@ static inline uint8_t rb_fixnum_op(unsigned id) {
     case B_INTEGER_MUL: return RB_FOP_MUL;
     case B_INTEGER_DIVIDE: return RB_FOP_DIV;
     case B_MOD: case B_MODULO: return RB_FOP_MOD;
+    case B_BIT_AND: return RB_FOP_AND;
+    case B_BIT_OR: return RB_FOP_OR;
+    case B_BIT_XOR: return RB_FOP_XOR;
     case B_INTEGER_EQUAL: return RB_FOP_EQ;
     case B_LESS: return RB_FOP_LT;
     case B_LESS_EQUAL: return RB_FOP_LE;
@@ -175,6 +179,7 @@ void *rb_mem(rb_state *s, void *old, size_t before, size_t after);
 rb_header *rb_object_new(rb_state *s, uint8_t type, size_t bytes, unsigned klass);
 rb_header *rb_object_alloc(rb_state *s, uint8_t type, size_t bytes, size_t zero_bytes, unsigned klass);
 void rb_object_free(rb_state *s, rb_header *h);
+extern const uint8_t rb_gc_observed;
 void rb_gc_poll(rb_state *s);
 void rb_stack_trim(rb_state *s, rb_fiber *fiber);
 rb_status rb_fail(rb_state *s, unsigned error, const char *message);

@@ -100,6 +100,8 @@ struct rb_shape {
     rb_value name;
     uint64_t references; /* Owners and child shapes; zero means reusable. */
     uint32_t slot;
+    uint8_t mark_epoch;  /* Reset on cycle start; skips redundant Symbol shading. */
+    uint8_t child_hint;  /* 1-based index into s->shapes[] for last child transition. */
 };
 struct rb_table {
     rb_header h;
@@ -312,6 +314,19 @@ typedef struct rb_call_cache {
     union { uint32_t kind, pc; };
 } rb_call_cache;
 
+enum { RB_CONST_CACHE_SIZE = 16, RB_INIT_CACHE_SIZE = 8 };
+typedef struct rb_const_cache {
+    uint64_t epoch;
+    rb_cref *cref;
+    rb_value name, value;
+} rb_const_cache;
+typedef struct rb_init_cache {
+    uint64_t epoch;
+    rb_class *klass;
+    rb_method *method;
+    rb_ancestor *origin;
+} rb_init_cache;
+
 enum rb_fiber_status { RB_FIBER_NEW, RB_FIBER_RUNNING, RB_FIBER_SUSPENDED, RB_FIBER_DEAD };
 enum { RB_FIBER_REMEMBERED = 4u }; /* Private Fiber header flag. */
 struct rb_fiber {
@@ -393,6 +408,8 @@ struct rb_state {
     uint32_t native_count, native_capacity;
 #if RB_CALL_CACHE_SIZE
     rb_call_cache call_cache[RB_CALL_CACHE_SIZE];
+    rb_const_cache const_cache[RB_CONST_CACHE_SIZE];
+    rb_init_cache init_cache[RB_INIT_CACHE_SIZE];
     uint8_t cache_victim[(RB_CALL_CACHE_SIZE+15)/16]; /* One bit per pair. */
 #endif
     uint64_t fast_epoch;
@@ -402,6 +419,7 @@ struct rb_state {
 #endif
     rb_fstring **fstrings;
     uint32_t fstring_count, fstring_capacity;
+    uint8_t root_shape_hint;
 };
 
 /* Must never allocate, collect, execute Ruby, or invoke an allocator callback. */

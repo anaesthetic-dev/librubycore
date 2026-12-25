@@ -301,18 +301,17 @@ static rb_status push_code(rb_state *s, rb_code *code, rb_env *outer, rb_binding
  * signature. The two windows cannot overlap. No poll or allocation until
  * the new frame, including the caller-specific fields, is published. */
 static rb_frame *simple_frame(rb_state *s, rb_fiber *f, rb_code *code,
-                              uint32_t args, uint32_t argc, uint32_t destination, unsigned identities) {
+                              uint32_t args, uint32_t argc, uint32_t destination) {
     uint32_t base=f->value_count, nslot=code->register_count, i;
     rb_value *dst;
     const rb_value *src;
     rb_frame *r;
-    if (s->gc.phase==RB_GC_SWEEP || s->next_identity>UINT64_MAX-identities ||
+    if (s->gc.phase==RB_GC_SWEEP || s->next_identity==UINT64_MAX ||
         f->frame_count==f->frame_capacity || nslot>f->value_capacity-base) return NULL;
     r=&f->frames[f->frame_count];
     /* Each publisher fills its own context and homes before the slot
      * becomes visible. Do not clear the entire frame just to rewrite it. */
-    s->next_identity+=identities;
-    r->invocation=s->next_identity;
+    r->invocation=++s->next_identity;
     r->previous=f->frame_count-1;
     r->code=code;
     r->base=r->arg_base=base;
@@ -382,11 +381,12 @@ static uint32_t simple_arity(const rb_code *code) {
 }
 
 static int simple_proc(rb_state *s, rb_fiber *f, rb_proc *proc, uint32_t args,
-                       uint32_t argc, uint32_t destination, unsigned identities) {
+                       uint32_t argc, uint32_t destination, int extra_id) {
     rb_code *code=proc->code;
     rb_frame *r;
     uint32_t positional;
     if (!code || !(code->h.flags&RB_CODE_SIMPLE_PARAMETERS)) return 0;
+    if (extra_id && s->next_identity>=UINT64_MAX-1) return 0;
     positional=simple_arity(code);
     if (proc->flags&RB_PROC_LAMBDA) {
         if (argc!=positional) return 0;
@@ -394,8 +394,9 @@ static int simple_proc(rb_state *s, rb_fiber *f, rb_proc *proc, uint32_t args,
         if (argc==1 && positional>1) return 0;
         if (argc>positional) argc=positional;
     }
-    r=simple_frame(s,f,code,args,argc,destination,identities);
+    r=simple_frame(s,f,code,args,argc,destination);
     if (!r) return 0;
+    if (extra_id) r->invocation=++s->next_identity;
     r->env=proc->env;
     r->cref=proc->cref;
     r->method=NULL; r->lookup_origin=NULL; r->call_flags=0;
@@ -416,7 +417,7 @@ static int simple_proc(rb_state *s, rb_fiber *f, rb_proc *proc, uint32_t args,
 
 int rb_fast_push_proc(rb_state *s, rb_fiber *f, rb_proc *proc, uint32_t args,
                       uint32_t argc, uint32_t destination) {
-    return simple_proc(s,f,proc,args,argc,destination,1);
+    return simple_proc(s,f,proc,args,argc,destination,0);
 }
 
 static void publish_method(rb_state *s, rb_fiber *f, rb_frame *frame, rb_method *method,
@@ -443,23 +444,28 @@ static void publish_method(rb_state *s, rb_fiber *f, rb_frame *frame, rb_method 
     publish_frame(s,f,frame);
 }
 
-int rb_fast_push_method(rb_state *s, rb_method *method, rb_ancestor *origin,
-                        rb_value receiver, rb_value block, uint32_t flags,
-                        uint32_t args, uint32_t argc, uint32_t destination) {
-    rb_fiber *f=s->current;
+static inline int push_method_fast(rb_state *s, rb_fiber *f, rb_method *method, rb_ancestor *origin,
+                                   rb_value receiver, rb_value block, uint32_t flags,
+                                   uint32_t args, uint32_t argc, uint32_t destination) {
     rb_frame *frame;
     rb_code *code=method->code;
     if (!code) {
         /* Proc#call consumes both invocation serials even when the builtin
          * frame is elided. Exhaustion must fail at the same logical entry. */
         if (method->builtin_id!=B_CALL || (flags&2u) || !rb_type(receiver,RB_T_PROC)) return 0;
-        return simple_proc(s,f,(rb_proc *)rb_header_of(receiver),args,argc,destination,2);
+        return simple_proc(s,f,(rb_proc *)rb_header_of(receiver),args,argc,destination,1);
     }
     if (!(code->h.flags&RB_CODE_SIMPLE_PARAMETERS) || argc!=simple_arity(code)) return 0;
-    frame=simple_frame(s,f,code,args,argc,destination,1);
+    frame=simple_frame(s,f,code,args,argc,destination);
     if (!frame) return 0;
     publish_method(s,f,frame,method,origin,receiver,block,flags);
     return 1;
+}
+
+int rb_fast_push_method(rb_state *s, rb_method *method, rb_ancestor *origin,
+                        rb_value receiver, rb_value block, uint32_t flags,
+                        uint32_t args, uint32_t argc, uint32_t destination) {
+    return push_method_fast(s,s->current,method,origin,receiver,block,flags,args,argc,destination);
 }
 
 #if RB_CALL_CACHE_SIZE
@@ -472,20 +478,29 @@ static int fast_construct(rb_state *s, rb_fiber *f, rb_value receiver,
     rb_class *klass;
     rb_ancestor *origin;
     rb_method *method;
+    rb_init_cache *ic;
     rb_frame *frame=NULL;
     rb_header *object;
-    rb_value selector=s->core[RB_CORE_INITIALIZE_SELECTOR];
-    if (!rb_type(receiver,RB_T_CLASS) || s->next_identity>UINT64_MAX-2 || !rb_is_symbol(selector)) return 0;
+    if (!rb_type(receiver,RB_T_CLASS) || s->next_identity>UINT64_MAX-2) return 0;
     klass=(rb_class *)rb_header_of(receiver);
     if (!(klass->flags & RB_PLAIN_INSTANCES)) return 0;
-    origin=klass->lookup_head;
-    method=rb_lookup_chain(&origin,selector);
-    method=rb_method_body(method,&origin);
+    ic=&s->init_cache[klass->cache_id & (RB_INIT_CACHE_SIZE-1)];
+    if (ic->epoch==s->lookup_epoch && ic->klass==klass) {
+        method=ic->method; origin=ic->origin;
+    } else {
+        rb_value selector=s->core[RB_CORE_INITIALIZE_SELECTOR];
+        if (!rb_is_symbol(selector)) return 0;
+        origin=klass->lookup_head;
+        method=rb_lookup_chain(&origin,selector);
+        method=rb_method_body(method,&origin);
+        ic->klass=klass; ic->method=method; ic->origin=origin;
+        ic->epoch=s->lookup_epoch;
+    }
     if (!method) return 0;
     if (method->code) {
         rb_code *code=method->code;
         if (!(code->h.flags & RB_CODE_SIMPLE_PARAMETERS) || argc!=simple_arity(code)) return 0;
-        frame=simple_frame(s,f,code,args,argc,destination,1);
+        frame=simple_frame(s,f,code,args,argc,destination);
         if (!frame) return 0;
     } else {
         if (method->builtin_id!=B_INITIALIZE || argc) return 0;
@@ -496,8 +511,9 @@ static int fast_construct(rb_state *s, rb_fiber *f, rb_value receiver,
     if (frame && (frame->code->h.flags & RB_CODE_INITIAL_IVAR) && s->shapes) {
         /* One header owns the object and the table payload. The first
          * assignment still runs the ordinary shaped/dictionary store. */
-        rb_table *table=(rb_table *)rb_object_new(s,RB_T_OBJECT,sizeof(*table),RB_CORE_COUNT);
+        rb_table *table=(rb_table *)rb_object_alloc(s,RB_T_OBJECT,sizeof(*table),sizeof(rb_header),RB_CORE_COUNT);
         if (!table) return -1;
+        table->shape=NULL;
         object=&table->h;
         object->flags|=RB_TABLE_SHAPED;
         object->ivars=table;
@@ -573,13 +589,13 @@ int rb_fast_send_site(rb_state *s, const rb_frame *caller, uint32_t ordinal,
     if (!body->code && body->builtin_id!=B_CALL) {
 #if RB_FAST_FIXNUM
         int fast;
-        if (flags & ~1u) {
-            if (flags & ~(RB_ARGS_TEXT|RB_TEXT_CHAIN)) return 0;
-            if ((flags&RB_ARGS_TEXT) && !rb_leaf_borrows_text(body->builtin_id)) return 0;
+        if (body->builtin_id==B_NEW) {
+            if (flags & ~1u) return 0;
+            fast=fast_construct(s,f,receiver,args,site.argc,destination);
+        } else {
+            if (flags & ~(1u|RB_ARGS_TEXT|RB_TEXT_CHAIN)) return 0;
+            fast=finish_leaf(s,f,caller,body->builtin_id,receiver,args,(rb_leaf_args){site.argc,flags},destination);
         }
-        fast=body->builtin_id==B_NEW ?
-            fast_construct(s,f,receiver,args,site.argc,destination) :
-            finish_leaf(s,f,caller,body->builtin_id,receiver,args,(rb_leaf_args){site.argc,flags},destination);
         if (fast>0) RB_CACHE_EVENT(s,RB_CACHE_HIT);
         return fast;
 #else
@@ -588,8 +604,8 @@ int rb_fast_send_site(rb_state *s, const rb_frame *caller, uint32_t ordinal,
     }
     if (flags&RB_ARGS_TEXT) return 0;
     if (flags&2u) block=f->values[args+site.argc-1];
-    if (!rb_fast_push_method(s,body,cache->origin,receiver,block,flags,
-                             args,site.argc-((flags&2u)!=0),destination)) return 0;
+    if (!push_method_fast(s,f,body,cache->origin,receiver,block,flags,
+                          args,site.argc-((flags&2u)!=0),destination)) return 0;
     RB_CACHE_EVENT(s,RB_CACHE_HIT);
     return 1;
 }
