@@ -137,6 +137,12 @@ static inline int rb_accepts_keywords(const rb_parameters *p) {
 _Static_assert(sizeof(rb_site)==16 && sizeof(rb_class_site)==16,"metadata record width");
 typedef struct rb_native_entry { rb_native_function function; void *context; } rb_native_entry;
 #include "rb_core.h"
+
+static inline int rb_eql_string_fast(const rb_string *a, const rb_string *b) {
+    if (a->length != b->length) return 0;
+    if (a->encoding == b->encoding) return !a->length || memcmp(a->bytes, b->bytes, a->length) == 0;
+    return rb_eql_string(a, b);
+}
 #if RB_FAST_FIXNUM
 enum {
     RB_FOP_NONE, RB_FOP_ADD, RB_FOP_SUB, RB_FOP_MUL, RB_FOP_DIV, RB_FOP_MOD,

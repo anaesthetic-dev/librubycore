@@ -45,11 +45,6 @@ uint64_t rb_hash_fixnum_code(rb_value value);
 uint64_t rb_hash_symbol_code(rb_value value);
 uint64_t rb_hash_string_code(const rb_string *value);
 int rb_eql_string(const rb_string *left, const rb_string *right);
-static inline int rb_eql_string_fast(const rb_string *a, const rb_string *b) {
-    if (a->length != b->length) return 0;
-    if (a->encoding == b->encoding) return !a->length || memcmp(a->bytes, b->bytes, a->length) == 0;
-    return rb_eql_string(a, b);
-}
 rb_status rb_hash_init(rb_state *s);
 rb_value rb_hash_new(rb_state *s);
 rb_value rb_hash_copy(rb_state *s, rb_value value);
