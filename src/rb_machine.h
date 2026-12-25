@@ -217,6 +217,7 @@ struct rb_code {
     rb_site_ic *ics; /* Lazy weak per-site IC table, valid only under ic_epoch. */
     uint32_t ic_count, ic_pad;
     uint32_t *orig_words; /* Snapshot of compact directory words prior to quickening. */
+    rb_value *init_regs; /* Pre-seeded register template for simple entry. */
 };
 struct rb_method {
     rb_header h;
@@ -396,7 +397,7 @@ typedef struct rb_enumerator {
 /* Scope records may live in host C frames; the GC sees only state-owned roots. */
 typedef struct rb_root_slot { rb_value value; uint64_t serial; } rb_root_slot;
 
-enum rb_gc_phase { RB_GC_IDLE, RB_GC_ROOTS, RB_GC_MARK, RB_GC_REMARK, RB_GC_SWEEP };
+enum rb_gc_phase { RB_GC_IDLE, RB_GC_SWEEP, RB_GC_ROOTS, RB_GC_MARK, RB_GC_REMARK };
 /* Work counters describe scanner steps, not elapsed pause bounds. Allocator
  * latency and work performed by the mutator/barriers are outside these units. */
 typedef struct rb_gc_metrics {
@@ -460,7 +461,7 @@ struct rb_state {
 #endif
     rb_fstring **fstrings;
     uint32_t fstring_count, fstring_capacity;
-    uint64_t shape_epoch, quick_epoch;
+    uint64_t shape_epoch, quick_epoch, active_quick_epoch;
     rb_ivar_cache ivar_cache[RB_IVAR_CACHE_SIZE];
     rb_ivar_set_cache ivar_set_cache[RB_IVAR_CACHE_SIZE];
     void *pools[8];
@@ -473,7 +474,7 @@ void rb_gc_shade(rb_state *s, rb_header *object);
 void rb_gc_shade_value(rb_state *s, rb_value value); /* Includes Symbol -> NAME. */
 void rb_gc_rescan(rb_state *s, rb_header *owner);
 static inline bool rb_gc_marking(const rb_state *s) {
-    return s->gc.phase >= RB_GC_ROOTS && s->gc.phase <= RB_GC_REMARK;
+    return s->gc.phase >= RB_GC_ROOTS;
 }
 /* Insertion barriers: a known nil, boolean, undef or Fixnum adds no edge.
  * A Symbol does: its table entry weakly references the NAME. */

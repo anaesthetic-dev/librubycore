@@ -343,6 +343,17 @@ rb_status rb_code_seal(rb_state *s, rb_code *c, enum rb_code_origin origin) {
             memcpy(copy,c->words,(size_t)n*sizeof(*copy));
             c->orig_words=copy;
         }
+        if (origin==RB_SEAL_SOURCE && !(s->flags & RB_BOOT) && simple_parameters &&
+            !c->init_regs && c->register_count && c->register_count<=256 && (c->flags & C_WORD_MASK)) {
+            rb_value *tpl=rb_mem(s,NULL,0,(size_t)c->register_count*sizeof(*tpl));
+            if (!tpl) return RB_OOM;
+            for (i=0;i<c->register_count;++i) tpl[i]=RB_NIL;
+            for (i=c->seed_start;i<c->seed_count;++i) {
+                uint32_t w=c->words[i];
+                tpl[(w>>8)&255u]=c->constants[w>>16];
+            }
+            c->init_regs=tpl;
+        }
     }
     return status;
 invalid:

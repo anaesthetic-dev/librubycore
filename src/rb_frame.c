@@ -329,15 +329,38 @@ static rb_status push_code(rb_state *s, rb_code *code, rb_env *outer, rb_binding
 /* Callers have validated the indexed argument window and the sealed
  * signature. The two windows cannot overlap. No poll or allocation until
  * the new frame, including the caller-specific fields, is published. */
-static RB_ALWAYS_INLINE rb_frame *simple_frame(rb_state *s, rb_fiber *f, rb_code *code,
+static RB_NOINLINE void simple_frame_init_cold(rb_state *s, rb_code *code, rb_frame *r,
+                                               rb_value *dst, uint32_t argc, uint32_t nslot) {
+    rb_value *p = dst + argc, *end = dst + nslot;
+    uint32_t i;
+    while (p + 4 <= end) {
+        p[0] = RB_NIL; p[1] = RB_NIL; p[2] = RB_NIL; p[3] = RB_NIL;
+        p += 4;
+    }
+    while (p < end) *p++ = RB_NIL;
+    r->pc = 0;
+    if (RB_LIKELY(!(s->flags & RB_STRESS))) {
+        uint32_t sc = code->seed_count;
+        if (sc) {
+            const uint32_t *w = code->words;
+            const rb_value *k = code->constants;
+            for (i = code->seed_start; i < sc; ++i) {
+                uint32_t h = w[i];
+                dst[(h >> 8) & 255u] = k[h >> 16];
+            }
+            r->pc = sc * 4;
+        }
+    }
+}
+
+static RB_ALWAYS_INLINE rb_frame *simple_frame_at(rb_state *s, rb_fiber *f, rb_frame *r, rb_code *code,
                               uint32_t args, uint32_t argc, uint32_t destination) {
-    uint32_t base=f->value_count, nslot=code->register_count, i;
+    uint32_t base=f->value_count, nslot=code->register_count;
     rb_value *dst;
     const rb_value *src;
-    rb_frame *r;
     if (RB_UNLIKELY(s->next_identity==UINT64_MAX ||
         f->frame_count==f->frame_capacity || nslot>f->value_capacity-base)) return NULL;
-    r=&f->frames[f->frame_count];
+    if (!r) r=&f->frames[f->frame_count];
     /* Each publisher fills its own context and homes before the slot
      * becomes visible. Do not clear the entire frame just to rewrite it. */
     r->invocation=++s->next_identity;
@@ -353,8 +376,8 @@ static RB_ALWAYS_INLINE rb_frame *simple_frame(rb_state *s, rb_fiber *f, rb_code
     r->keywords=RB_UNDEF;
     dst=f->values+base;
     src=f->values+args;
-    if (argc) {
-        if (RB_LIKELY(argc<=4)) {
+    if (RB_LIKELY(argc<=4)) {
+        if (RB_LIKELY(argc)) {
             dst[0]=src[0];
             if (argc>1) {
                 dst[1]=src[1];
@@ -363,33 +386,29 @@ static RB_ALWAYS_INLINE rb_frame *simple_frame(rb_state *s, rb_fiber *f, rb_code
                     if (argc>3) dst[3]=src[3];
                 }
             }
-        } else {
-            for (i=0;i<argc;++i) dst[i]=src[i];
         }
-    }
-    {
-        rb_value *p=dst+argc, *end=dst+nslot;
-        while (p+4<=end) {
-            p[0]=RB_NIL; p[1]=RB_NIL; p[2]=RB_NIL; p[3]=RB_NIL;
-            p+=4;
-        }
-        while (p<end) *p++=RB_NIL;
+    } else {
+        memcpy(dst,src,(size_t)argc*sizeof(rb_value));
     }
     /* Sealing checked the prefix. Redo and stress still dispatch the loads. */
-    r->pc=0;
-    if (RB_LIKELY(!(s->flags&RB_STRESS))) {
-        uint32_t sc=code->seed_count;
-        if (sc) {
-            const uint32_t *w=code->words;
-            const rb_value *k=code->constants;
-            for (i=code->seed_start;i<sc;++i) {
-                uint32_t h=w[i];
-                dst[(h>>8)&255u]=k[h>>16];
-            }
-            r->pc=sc*4;
+    if (RB_LIKELY(!(s->flags&RB_STRESS) && code->init_regs)) {
+        rb_value *p=dst+argc;
+        const rb_value *q=code->init_regs+argc;
+        uint32_t rem=nslot-argc;
+        while (rem>=4) {
+            memcpy(p,q,32);
+            p+=4; q+=4; rem-=4;
         }
+        while (rem--) *p++=*q++;
+        r->pc=(uint32_t)code->seed_count<<2;
+    } else {
+        simple_frame_init_cold(s,code,r,dst,argc,nslot);
     }
     return r;
+}
+static RB_ALWAYS_INLINE rb_frame *simple_frame(rb_state *s, rb_fiber *f, rb_code *code,
+                              uint32_t args, uint32_t argc, uint32_t destination) {
+    return simple_frame_at(s,f,NULL,code,args,argc,destination);
 }
 
 static RB_NOINLINE void publish_frame_mark(rb_state *s, rb_fiber *f, rb_frame *r) {
@@ -524,7 +543,7 @@ RB_NOINLINE rb_frame *rb_fast_push_sblock(rb_state *s, rb_fiber *f, const rb_fra
     positional = simple_arity(bcode);
     if (RB_UNLIKELY(argc == 1 && positional > 1)) return NULL;
     if (argc > positional) argc = positional;
-    r = simple_frame(s, f, bcode, args, argc, destination);
+    r = simple_frame_at(s, f, (rb_frame *)caller + 1, bcode, args, argc, destination);
     if (RB_UNLIKELY(!r)) return NULL;
     r->flags |= RB_F_LIVE_OUTER;
     r->outer_frame = owner_idx;
@@ -564,7 +583,6 @@ static RB_ALWAYS_INLINE void publish_method(rb_state *s, rb_fiber *f, rb_frame *
                            rb_ancestor *origin, rb_value receiver, rb_value block, uint32_t flags) {
     rb_code *code=method->code;
     frame->env=NULL;
-    frame->break_home=(rb_target){0,0};
     frame->cref=code->cref;
     frame->method=method;
     frame->lookup_origin=origin;
@@ -573,22 +591,27 @@ static RB_ALWAYS_INLINE void publish_method(rb_state *s, rb_fiber *f, rb_frame *
     frame->block=block;
     frame->return_home.fiber=f->identity;
     frame->return_home.invocation=frame->invocation;
-    if (RB_UNLIKELY(block!=RB_NIL)) {
-        if (rb_is_sblock(block)) {
+    if (block!=RB_NIL) {
+        if (RB_LIKELY(rb_is_sblock(block))) {
             if (flags & RB_CALL_LITERAL) {
                 frame->break_home.fiber=f->identity;
                 frame->break_home.invocation=frame->invocation;
             } else {
-                frame->break_home=f->frames[frame->previous].break_home;
+                frame->break_home=(frame-1)->break_home;
             }
-        } else if (rb_type(block,RB_T_PROC)) {
-            rb_proc *proc=(rb_proc *)rb_header_of(block);
-            if ((proc->code->flags&C_BLOCK) && !proc->break_home.invocation) {
-                proc->break_home.fiber=f->identity;
-                proc->break_home.invocation=frame->invocation;
+        } else {
+            frame->break_home=(rb_target){0,0};
+            if (rb_type(block,RB_T_PROC)) {
+                rb_proc *proc=(rb_proc *)rb_header_of(block);
+                if ((proc->code->flags&C_BLOCK) && !proc->break_home.invocation) {
+                    proc->break_home.fiber=f->identity;
+                    proc->break_home.invocation=frame->invocation;
+                }
             }
         }
         if (code->flags&C_ARGMAP) f->values[frame->base+frame->argc]=block;
+    } else {
+        frame->break_home=(rb_target){0,0};
     }
     publish_frame(s,f,frame);
 }
@@ -617,12 +640,23 @@ int rb_fast_push_method(rb_state *s, rb_method *method, rb_ancestor *origin,
     return push_method_fast(s,s->current,method,origin,receiver,block,flags,args,argc,destination);
 }
 
-RB_NOINLINE rb_frame *rb_quick_push_ruby(rb_state *s, rb_fiber *f, const rb_site_ic *ic,
-                       rb_value receiver, rb_value block, uint32_t flags,
-                       uint32_t args, uint32_t argc, uint32_t destination) {
-    rb_frame *frame=simple_frame(s,f,ic->target,args,argc,destination);
+RB_NOINLINE rb_frame *rb_quick_push_ruby(rb_state *s, rb_frame *caller, const rb_site_ic *ic,
+                       const rb_site *sp, rb_value receiver, uint32_t qa) {
+    rb_fiber *f=s->current;
+    uint32_t fl=sp->flags, argc=sp->argc, cbase=caller->base;
+    uint32_t arg_base=cbase+sp->args;
+    rb_value blk=RB_NIL;
+    rb_frame *frame;
+    if (fl & 2u) {
+        --argc;
+        blk=f->values[arg_base+argc];
+        if (RB_UNLIKELY(rb_is_sblock(blk) && !(ic->target->h.flags & RB_CODE_BLOCK_BORROW)))
+            return NULL;
+    }
+    frame=simple_frame_at(s,f,caller+1,ic->target,arg_base,argc,cbase+qa);
     if (RB_UNLIKELY(!frame)) return NULL;
-    publish_method(s,f,frame,ic->body,ic->origin,receiver,block,flags);
+    if ((fl & 2u) && rb_is_sblock(blk)) f->values[arg_base+argc]=RB_NIL;
+    publish_method(s,f,frame,ic->body,ic->origin,receiver,blk,fl);
     return frame;
 }
 
@@ -921,6 +955,7 @@ static RB_NOINLINE int fast_core_iter(rb_state *s, rb_fiber *f, const rb_frame *
 #if RB_THREADED_DISPATCH && RB_FAST_FIXNUM && !defined(RB_MEASURE_LOOKUP)
 static RB_NOINLINE int quicken_prepare(rb_state *s, rb_code *code) {
     uint32_t n=code->word_count>>2;
+    if (s->lookup_epoch==UINT64_MAX) return 0;
     if (!code->orig_words) {
         rb_value saved;
         uint32_t *copy;

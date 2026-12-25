@@ -24,6 +24,7 @@ void rb_lookup_changed(rb_state *s) {
         RB_CACHE_EVENT(s,RB_CACHE_WRAP); s->lookup_epoch=1;
     } else ++s->lookup_epoch;
     rb_quick_epoch_bump(s);
+    rb_sync_quick_epoch(s);
 }
 static rb_ancestor *occurrence(rb_state *s, rb_class *host, rb_class *module, rb_ancestor *source) {
     rb_ancestor *a=(rb_ancestor *)rb_object_new(s,RB_T_ANCESTOR,sizeof(*a),RB_CORE_COUNT);

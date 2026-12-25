@@ -349,7 +349,7 @@ rb_status rb_open(const rb_config *config, rb_state **out) {
     s->allocator = allocator; s->allocator_context = context;
     s->heap_limit = config && config->heap_limit ? config->heap_limit : SIZE_MAX;
     s->gc.allocated_bytes = sizeof(*s); s->gc.threshold = 4096; s->flags = RB_BOOT;
-    s->lookup_epoch = 1; s->shape_epoch = 1; s->quick_epoch = 1;
+    s->lookup_epoch = 1; s->shape_epoch = 1; s->quick_epoch = 1; s->active_quick_epoch = 1;
 #if !defined(RB_PROFILE_VM) && !defined(__SANITIZE_ADDRESS__)
 #if defined(__has_feature)
 #if !__has_feature(address_sanitizer)

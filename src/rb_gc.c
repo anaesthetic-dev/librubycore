@@ -464,7 +464,8 @@ void rb_object_free(rb_state *s, rb_header *h) {
         FREE(v->handlers, rb_code_storage(v,v->handler_count,sizeof(rb_handler),C_SPARE_HANDLERS));
         FREE(v->metadata, rb_code_storage(v,v->metadata_bytes,1,C_SPARE_METADATA));
         FREE(v->ics, (size_t)v->ic_count * sizeof(*v->ics));
-        FREE(v->orig_words, (size_t)(v->word_count >> 2) * sizeof(*v->orig_words)); break; }
+        FREE(v->orig_words, (size_t)(v->word_count >> 2) * sizeof(*v->orig_words));
+        FREE(v->init_regs, (size_t)v->register_count * sizeof(*v->init_regs)); break; }
     case RB_T_ENV: { rb_env *v = (rb_env *)h;
         FREE(v->cells, (size_t)v->nlocal * sizeof(rb_upvalue *)); break; }
     case RB_T_FIBER: { rb_fiber *v = (rb_fiber *)h;
@@ -590,6 +591,7 @@ void rb_gc_step(rb_state *s, uint32_t budget) {
                 metric_inc(&g->metrics.transitions);
                 g->phase = RB_GC_IDLE; ++s->collections;
                 g->threshold = next;
+                rb_sync_quick_epoch(s);
                 break;
             }
         } else if (g->overflow || g->recovery) {
@@ -938,6 +940,7 @@ void rb_gc_step(rb_state *s, uint32_t budget) {
                 metric_inc(&g->metrics.transitions);
                 rb_call_cache_clear(s);
                 g->phase = RB_GC_SWEEP; g->unswept = g->objects; g->objects = NULL;
+                s->active_quick_epoch = UINT64_MAX;
             }
         }
     }

@@ -347,6 +347,11 @@ rb_status rb_singleton_class(rb_state *s, rb_value value, rb_class **out);
 int rb_class_has(rb_class *klass, rb_class *module);
 rb_status rb_objects_init(rb_state *s);
 rb_step rb_object_step(rb_state *s, rb_index frame, unsigned id);
+static inline void rb_sync_quick_epoch(rb_state *s) {
+    s->active_quick_epoch = (!(s->flags & RB_STRESS) && s->gc.phase != RB_GC_SWEEP &&
+        s->lookup_epoch != UINT64_MAX && s->next_identity <= UINT64_MAX - 512)
+        ? s->lookup_epoch : UINT64_MAX;
+}
 void rb_lookup_changed(rb_state *s);
 rb_status rb_define(rb_state *s, rb_class *klass, rb_value name, rb_code *code, unsigned builtin);
 enum rb_boot_group { RB_BOOT_EARLY, RB_BOOT_OBJECTS, RB_BOOT_DISPATCH, RB_BOOT_CORE, RB_BOOT_KEYS, RB_BOOT_HASH, RB_BOOT_ENUM };
@@ -370,9 +375,8 @@ int rb_fast_push_proc(rb_state *s, rb_fiber *f, rb_proc *proc, uint32_t args,
                       uint32_t argc, uint32_t destination);
 rb_frame *rb_fast_push_proc_call(rb_state *s, rb_fiber *f, rb_proc *proc, uint32_t args,
                                  uint32_t argc, uint32_t destination);
-rb_frame *rb_quick_push_ruby(rb_state *s, rb_fiber *f, const rb_site_ic *ic,
-                             rb_value receiver, rb_value block, uint32_t flags,
-                             uint32_t args, uint32_t argc, uint32_t destination);
+rb_frame *rb_quick_push_ruby(rb_state *s, rb_frame *caller, const rb_site_ic *ic,
+                             const rb_site *sp, rb_value receiver, uint32_t qa);
 int rb_quick_push_new(rb_state *s, rb_fiber *f, const rb_site_ic *ic,
                       uint32_t args, uint32_t argc, uint32_t destination);
 int rb_string_add_quick(rb_state *s, rb_value self, rb_value other, uint32_t flags, rb_value *out);
