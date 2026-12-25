@@ -6,10 +6,106 @@ const uint8_t rb_gc_observed = 1;
 const uint8_t rb_gc_observed = 0;
 #endif
 
+static const uint16_t pool_sizes[8] = { 64, 80, 96, 112, 128, 160, 192, 256 };
+enum { RB_POOL_CAP = 512 };
+
+static inline int pool_class(size_t bytes) {
+    if (bytes <= 64) return 0;
+    if (bytes <= 128) return (int)((bytes - 49) >> 4);
+    if (bytes <= 160) return 5;
+    if (bytes <= 192) return 6;
+    if (bytes <= 256) return 7;
+    return -1;
+}
+
+void rb_pool_drain(rb_state *s) {
+    unsigned i;
+    for (i = 0; i < 8; ++i) {
+        void *p = s->pools[i];
+        while (p) {
+            void *next = *(void **)p;
+            free(p);
+            p = next;
+        }
+        s->pools[i] = NULL;
+        s->pool_count[i] = 0;
+    }
+}
+
+static RB_NOINLINE void *pool_malloc(rb_state *s, size_t size) {
+    void *p = malloc(size);
+    if (!p) {
+        rb_pool_drain(s);
+        p = malloc(size);
+    }
+    return p;
+}
+
+static inline void *pool_take(rb_state *s, int cls) {
+    void *p = s->pools[cls];
+    if (RB_LIKELY(p != NULL)) {
+        s->pools[cls] = *(void **)p;
+        --s->pool_count[cls];
+        return p;
+    }
+    return pool_malloc(s, pool_sizes[cls]);
+}
+
+static inline void pool_give(rb_state *s, void *p, int cls) {
+    if (RB_LIKELY(s->pool_count[cls] < RB_POOL_CAP)) {
+        *(void **)p = s->pools[cls];
+        s->pools[cls] = p;
+        ++s->pool_count[cls];
+    } else {
+        free(p);
+    }
+}
+
 void *rb_mem(rb_state *s, void *old, size_t before, size_t after) {
     void *p;
     if (after > before && (after - before > s->heap_limit ||
         s->gc.allocated_bytes > s->heap_limit - (after - before))) goto oom;
+    if (RB_LIKELY(s->fast_alloc)) {
+        if (!after) {
+            if (old) {
+                int cls = pool_class(before);
+                if (cls >= 0) pool_give(s, old, cls);
+                else free(old);
+            }
+            s->gc.allocated_bytes -= before;
+            return NULL;
+        }
+        if (!old) {
+            int cls = pool_class(after);
+            p = cls >= 0 ? pool_take(s, cls) : pool_malloc(s, after);
+            if (RB_UNLIKELY(!p)) goto oom;
+        } else {
+            int ocls = pool_class(before), ncls = pool_class(after);
+            if (ocls >= 0 && ocls == ncls) {
+                p = old;
+            } else if (ocls >= 0 || ncls >= 0) {
+                p = ncls >= 0 ? pool_take(s, ncls) : pool_malloc(s, after);
+                if (RB_UNLIKELY(!p)) goto oom;
+                if (before) memcpy(p, old, before < after ? before : after);
+                if (ocls >= 0) pool_give(s, old, ocls);
+                else free(old);
+            } else {
+                p = realloc(old, after);
+                if (RB_UNLIKELY(!p)) {
+                    rb_pool_drain(s);
+                    p = realloc(old, after);
+                    if (!p) goto oom;
+                }
+            }
+        }
+        s->gc.allocated_bytes = s->gc.allocated_bytes - before + after;
+        if (s->gc.allocated_bytes > s->peak_bytes) s->peak_bytes = (size_t)s->gc.allocated_bytes;
+        if (after > before) {
+            uint64_t added = after - before;
+            s->gc.debt = added > UINT64_MAX - s->gc.debt ? UINT64_MAX : s->gc.debt + added;
+        }
+        return p;
+    }
     s->flags |= RB_IN_ALLOCATOR;
     RB_PROFILE(RB_PROF_ALLOC,after!=0);
     p = s->allocator(s->allocator_context, old, before, after);
@@ -53,9 +149,26 @@ static RB_NOINLINE void shade_values(rb_state *s, const rb_value *vals, uint32_t
 
 rb_header *rb_object_alloc(rb_state *s, uint8_t type, size_t bytes, size_t zero_bytes, unsigned klass) {
     rb_header *h;
-    if (bytes > UINT32_MAX) return NULL;
-    h = rb_mem(s, NULL, 0, bytes);
-    if (!h) return NULL;
+    if (RB_UNLIKELY(bytes > UINT32_MAX)) return NULL;
+    if (RB_LIKELY(s->fast_alloc && bytes <= 256)) {
+        int cls;
+        if (RB_UNLIKELY(bytes > s->heap_limit || s->gc.allocated_bytes > s->heap_limit - bytes)) {
+            rb_root_store(s, &s->pending_error, s->core[RB_CORE_OOM]);
+            return NULL;
+        }
+        cls = pool_class(bytes);
+        h = (rb_header *)pool_take(s, cls);
+        if (RB_UNLIKELY(!h)) {
+            rb_root_store(s, &s->pending_error, s->core[RB_CORE_OOM]);
+            return NULL;
+        }
+        s->gc.allocated_bytes += bytes;
+        if (s->gc.allocated_bytes > s->peak_bytes) s->peak_bytes = (size_t)s->gc.allocated_bytes;
+        s->gc.debt = bytes > UINT64_MAX - s->gc.debt ? UINT64_MAX : s->gc.debt + bytes;
+    } else {
+        h = rb_mem(s, NULL, 0, bytes);
+        if (!h) return NULL;
+    }
     memset(h, 0, zero_bytes);
     h->bytes = (uint32_t)bytes; h->type = type;
     if (type==RB_T_CLASS || type==RB_T_MODULE) ((rb_class *)h)->cache_id=++s->next_class_id;
@@ -285,6 +398,13 @@ static RB_NOINLINE rb_value edge(rb_header *h, uint64_t *cursor, int *done) {
 }
 
 static inline void free_mem(rb_state *s, void *p, size_t bytes) {
+    if (RB_LIKELY(s->fast_alloc)) {
+        int cls = pool_class(bytes);
+        if (RB_LIKELY(cls >= 0)) pool_give(s, p, cls);
+        else free(p);
+        s->gc.allocated_bytes -= bytes;
+        return;
+    }
     s->flags |= RB_IN_ALLOCATOR;
     RB_PROFILE(RB_PROF_ALLOC, 0);
     s->allocator(s->allocator_context, p, bytes, 0);

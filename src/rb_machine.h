@@ -198,8 +198,9 @@ struct rb_code {
     uint32_t site_base; /* Placement only. Never serialized or used as identity. */
     uint8_t seed_start, seed_count; /* Compact loads in [start,count) at simple entry. */
     uint16_t seed_self; /* One plus the trailing SELF destination, or zero. */
-    uint64_t quick_epoch; /* Epoch authorizing in-place quickened tags and ics[]. */
-    rb_site_ic *ics; /* Lazy weak per-site IC table, valid only under quick_epoch. */
+    uint64_t quick_epoch; /* Lookup epoch authorizing zero-weak-pointer quickened tags. */
+    uint64_t ic_epoch; /* Sweep+lookup epoch authorizing weak ics[] entries. */
+    rb_site_ic *ics; /* Lazy weak per-site IC table, valid only under ic_epoch. */
     uint32_t ic_count, ic_pad;
 };
 struct rb_method {
@@ -345,6 +346,12 @@ typedef struct rb_ivar_cache {
     uint64_t epoch;
     uint32_t slot, reserved;
 } rb_ivar_cache;
+typedef struct rb_ivar_set_cache {
+    rb_shape *old_shape, *new_shape;
+    rb_value name;
+    uint64_t epoch;
+    uint32_t slot, reserved;
+} rb_ivar_set_cache;
 
 enum rb_fiber_status { RB_FIBER_NEW, RB_FIBER_RUNNING, RB_FIBER_SUSPENDED, RB_FIBER_DEAD };
 enum { RB_FIBER_REMEMBERED = 4u }; /* Private Fiber header flag. */
@@ -440,7 +447,10 @@ struct rb_state {
     uint32_t fstring_count, fstring_capacity;
     uint64_t shape_epoch, quick_epoch;
     rb_ivar_cache ivar_cache[RB_IVAR_CACHE_SIZE];
-    uint8_t root_shape_hint;
+    rb_ivar_set_cache ivar_set_cache[RB_IVAR_CACHE_SIZE];
+    void *pools[8];
+    uint16_t pool_count[8];
+    uint8_t root_shape_hint, fast_alloc;
 };
 
 /* Must never allocate, collect, execute Ruby, or invoke an allocator callback. */

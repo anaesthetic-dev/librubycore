@@ -499,11 +499,20 @@ static rb_status prepare_call(rb_state *s, int site, const rb_call_cache *resolv
         if (!m && selector_is(s,q.selector,"method_missing")) return rb_fail(s,RB_CORE_NO_METHOD_ERROR,"undefined method_missing");
         m=(rb_method *)rb_header_of(s->core[RB_CORE_MISSING_DRIVER]); origin=NULL; missing=1;
     }
+    if (rb_is_sblock(q.block) && (!m->code || !(m->code->h.flags & RB_CODE_BLOCK_BORROW) || q.keywords!=RB_UNDEF)) {
+        rb_target bh = (q.call_flags & RB_CALL_LITERAL) ? (rb_target){0, 0} : f->frames[f->frame_count - 1].break_home;
+        status = rb_materialize_sblock(s, f, q.block, bh, &q.block);
+        if (status != RB_OK) return status;
+        rb_root_store(s, &f->request.block, q.block);
+    }
     /* A cold or displaced SEND still has a resolved, visibility-checked
      * target. Never bypass B_CALL for API entry or block forwarding. */
     if (site && (m->code || m->builtin_id==B_CALL) && q.keywords==RB_UNDEF &&
         !(q.call_flags&~(3u|RB_CALL_LITERAL)) &&
-        rb_fast_push_method(s,m,origin,q.receiver,q.block,q.call_flags,q.args_base,q.argc,q.destination)) return RB_OK;
+        rb_fast_push_method(s,m,origin,q.receiver,q.block,q.call_flags,q.args_base,q.argc,q.destination)) {
+        if ((q.call_flags & 2u) && rb_is_sblock(q.block)) f->values[q.args_base + q.argc] = RB_NIL;
+        return RB_OK;
+    }
 #if RB_FAST_FIXNUM
     if (!resolved && immediate_call(s,m,&q)) return RB_OK;
     if (!m->code && f->frame_count && q.destination<f->value_count && q.block==RB_NIL &&
@@ -559,7 +568,14 @@ static rb_status prepare_call(rb_state *s, int site, const rb_call_cache *resolv
     rb_gc_store(s, &f->h, &r->block, q.block);
     rb_block_parameter(s,f->frame_count-1,q.block);
     rb_gc_store(s, &f->h, &r->keywords, q.keywords);
-    if (rb_type(q.block, RB_T_PROC)) {
+    if (rb_is_sblock(q.block)) {
+        if (q.call_flags & RB_CALL_LITERAL) {
+            r->break_home.fiber = f->identity; r->break_home.invocation = r->invocation;
+        } else {
+            r->break_home = f->frames[r->previous].break_home;
+        }
+        if (q.call_flags & 2u) f->values[q.args_base + q.argc] = RB_NIL;
+    } else if (rb_type(q.block, RB_T_PROC)) {
         rb_proc *p = (rb_proc *)rb_header_of(q.block);
         /* Only a newly attached literal gets a home. Forwarding, including
          * Class#new -> initialize, retains the original call's weak identity. */
@@ -1001,7 +1017,7 @@ static RB_NOINLINE rb_step vm_send_slow(rb_state *s, rb_fiber *f, rb_frame *r, r
         site.flags = 0;
     }
     block = site.flags & 2u ? f->values[args + site.argc - 1] : RB_NIL;
-    if (rb_is_sblock(block)) {
+    if (rb_is_sblock(block) && (single || (site.flags & (RB_ARGS_PACKED | RB_ARGS_KEYWORDS)))) {
         rb_target bh = (site.flags & RB_CALL_LITERAL) ? (rb_target){0, 0} : r->break_home;
         status = rb_materialize_sblock(s, f, block, bh, &block);
         if (status != RB_OK) return failed(s, status);
@@ -1609,10 +1625,37 @@ next:
 static RB_NOINLINE int vm_ivar_set_step(rb_state *s, rb_fiber *f, rb_frame *r, rb_code *code,
                                         uint32_t a, uint32_t b) {
     uint64_t debt = s->gc.debt;
+    rb_value self = r->self, name = code->constants[b];
     rb_value val = a < code->local_count && !rb_direct_local(r) ?
         rb_local_get(s, f->frame_count - 1, a) : f->values[r->base + a];
-    rb_status status = rb_ivar_set(s, r->self, code->constants[b], val);
+#if RB_IVAR_SHAPES
+    rb_table *pre_tab = rb_is_heap(self) ? rb_header_of(self)->ivars : NULL;
+    int was_shaped = pre_tab && (pre_tab->h.flags & RB_TABLE_SHAPED);
+    rb_shape *old_shape = was_shaped ? pre_tab->shape : NULL;
+#endif
+    rb_status status = rb_ivar_set(s, self, name, val);
     if (status != RB_OK) return -(int)status;
+#if RB_IVAR_SHAPES
+    if (was_shaped && (pre_tab->h.flags & RB_TABLE_SHAPED) && pre_tab->shape) {
+        rb_shape *ns = pre_tab->shape;
+        uint32_t slot;
+        if (ns != old_shape) {
+            slot = ns->slot;
+        } else {
+            const rb_shape *cur = ns;
+            while (cur && cur->name != name) cur = cur->parent;
+            slot = cur ? cur->slot : 0;
+        }
+        if (ns != old_shape || slot < RB_SHAPE_FIELDS) {
+            rb_ivar_set_cache *ic = &s->ivar_set_cache[(code->site_base + b) & (RB_IVAR_CACHE_SIZE - 1)];
+            ic->old_shape = old_shape;
+            ic->new_shape = ns;
+            ic->name = name;
+            ic->epoch = s->shape_epoch;
+            ic->slot = slot;
+        }
+    }
+#endif
     return s->gc.debt != debt ? 2 : 1;
 }
 
@@ -1624,7 +1667,7 @@ static RB_NOINLINE void vm_reg_barrier(rb_state *s, uint32_t slot, rb_value val)
 #if RB_FAST_FIXNUM && RB_CALL_CACHE_SIZE && !defined(RB_MEASURE_LOOKUP)
 #define RB_QUICKEN_FIXNUM 1
 static inline uint32_t vm_quick_bit(const rb_state *s, const rb_frame *r, const rb_code *code, uint32_t direct) {
-    return (direct && !(s->flags & RB_STRESS) && code->quick_epoch == s->quick_epoch &&
+    return (direct && !(s->flags & RB_STRESS) && code->quick_epoch == s->lookup_epoch &&
             s->gc.phase != RB_GC_SWEEP && r->cref == code->cref &&
             s->next_identity <= UINT64_MAX - 256) ? 2u : 0u;
 }
@@ -1632,7 +1675,7 @@ static RB_NOINLINE uint32_t vm_quicken_fixnum(rb_state *s, const rb_frame *r, rb
                                               const uint32_t *insnp, unsigned fop) {
     uint32_t idx = (uint32_t)(insnp - code->words);
     if ((s->flags & RB_STRESS) || r->cref != code->cref) return 0u;
-    if (code->quick_epoch != s->quick_epoch) {
+    if (code->quick_epoch != s->lookup_epoch) {
         uint32_t i, n = code->word_count >> 2;
         for (i = 0; i < n; ++i) {
             uint32_t w = code->words[i], tag = w & 255u;
@@ -1640,7 +1683,8 @@ static RB_NOINLINE uint32_t vm_quicken_fixnum(rb_state *s, const rb_frame *r, rb
                 code->words[i] = (w & ~255u) | OP_SEND;
         }
         if (code->ics) memset(code->ics, 0, (size_t)code->ic_count * sizeof(*code->ics));
-        code->quick_epoch = s->quick_epoch;
+        code->quick_epoch = s->lookup_epoch;
+        code->ic_epoch = s->quick_epoch;
     }
     code->words[idx] = (code->words[idx] & ~255u) | (RB_Q_FIX_ADD + fop - 1u);
     return vm_quick_bit(s, r, code, 1u);
@@ -1820,6 +1864,27 @@ reload_frame: {
         return vm_error(s, RB_CORE_RUNTIME_ERROR, "invalid instruction position");
     }
     pc = code->words + ip;
+    VM_NEXT();
+}
+
+enter_simple: {
+    rb_fiber *f = s->current;
+    r = &f->frames[f->frame_count - 1];
+    code = r->code;
+    if (RB_LIKELY(!rb_gc_observed && s->gc.phase == RB_GC_IDLE &&
+        !(s->flags & (RB_STRESS | RB_BOOT)) &&
+        (s->gc.debt < 4096 || s->gc.debt < (s->gc.allocated_bytes >> 2)))) {
+        s->gc.metrics.last_step = 0;
+    } else {
+        rb_gc_poll(s);
+    }
+    regs = f->values + r->base;
+    cd = ((RB_UNLIKELY(s->flags & RB_STRESS) ? 2u : 65u) << 2) | vm_quick_bit(s, r, code, 1u) | 1u;
+    pc = code->words + (r->pc >> 2);
+    if (RB_UNLIKELY((r->pc >> 2) >= (rb_code_limit(code) >> 2))) {
+        ++s->instructions;
+        return vm_error(s, RB_CORE_RUNTIME_ERROR, "invalid instruction position");
+    }
     VM_NEXT();
 }
 
@@ -2081,7 +2146,7 @@ L_q_cmp_done: {
 }
 
 L_q_send_ruby:
-    if (RB_LIKELY(VM_QUICK_OK())) {
+    if (RB_LIKELY(VM_QUICK_OK() && code->ic_epoch == s->quick_epoch)) {
         uint32_t qa = (h >> 8) & 255u, qb = (h >> 16) & 255u, qc = h >> 24;
         const rb_site_ic *ic = &code->ics[qc];
         rb_value recv = regs[qb];
@@ -2100,7 +2165,7 @@ L_q_send_ruby:
             if (RB_LIKELY(rb_quick_push_ruby(s, s->current, ic, recv, blk, fl, r->base + sp->args, argc, r->base + qa))) {
                 if ((fl & 2u) && rb_is_sblock(blk)) regs[sp->args + argc] = RB_NIL;
                 RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
-                goto reload_frame;
+                goto enter_simple;
             }
         }
     }
@@ -2116,7 +2181,7 @@ L_q_send_proc:
             if (RB_LIKELY(rb_fast_push_proc_call(s, s->current, (rb_proc *)rb_header_of(recv),
                                                  r->base + sp->args, sp->argc, r->base + qa))) {
                 RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
-                goto reload_frame;
+                goto enter_simple;
             }
         }
     }
@@ -2834,7 +2899,7 @@ L_op_yield: {
         r->pc = VM_PC_LOGICAL();
         if (RB_LIKELY(site.flags == RB_META_YIELD &&
             rb_fast_push_sblock(s, f, r, args, site.argc, base + a)))
-            goto reload_frame;
+            goto enter_simple;
         return vm_yield_slow(s, f, r, site, a, args);
     }
     if (RB_UNLIKELY(!rb_type(r->block, RB_T_PROC))) {
@@ -2890,6 +2955,34 @@ L_abc_ivar_set:
 L_op_ivar_set: {
     int res;
     RB_PROFILE(RB_PROF_OPCODE, OP_IVAR_SET);
+#if RB_IVAR_SHAPES
+    {
+        rb_value self = r->self;
+        if (RB_LIKELY(rb_is_heap(self))) {
+            rb_header *owner = rb_header_of(self);
+            rb_table *table = owner->ivars;
+            if (RB_LIKELY(!(owner->flags & RB_OBJ_FROZEN) && owner->type != RB_T_BIGINT && owner->type != RB_T_FLOAT &&
+                table && (table->h.flags & RB_TABLE_SHAPED))) {
+                rb_shape *cur = table->shape;
+                rb_value name = code->constants[b];
+                rb_ivar_set_cache *ic = &s->ivar_set_cache[(code->site_base + b) & (RB_IVAR_CACHE_SIZE - 1)];
+                if (RB_LIKELY(ic->epoch == s->shape_epoch && ic->old_shape == cur && ic->name == name && ic->new_shape)) {
+                    rb_value val = RB_LIKELY(VM_DIRECT() || a >= code->local_count) ? regs[a] : rb_local_get(s, s->current->frame_count - 1, a);
+                    rb_shape *ns = ic->new_shape;
+                    if (ns != cur) {
+                        ++ns->references;
+                        if (cur) --cur->references;
+                        table->shape = ns;
+                        if (RB_UNLIKELY(rb_gc_marking(s) && table->h.epoch == s->gc.epoch))
+                            rb_gc_shade_value(s, name);
+                    }
+                    rb_gc_store_fast(s, &table->h, &table->shaped_values[ic->slot], val);
+                    VM_NEXT();
+                }
+            }
+        }
+    }
+#endif
     r->pc = VM_PC_LOGICAL();
     res = vm_ivar_set_step(s, s->current, r, code, a, b);
     if (RB_UNLIKELY(res <= 0)) return failed(s, (rb_status)(-res));

@@ -335,7 +335,7 @@ static rb_frame *simple_frame(rb_state *s, rb_fiber *f, rb_code *code,
     rb_value *dst;
     const rb_value *src;
     rb_frame *r;
-    if (s->gc.phase==RB_GC_SWEEP || s->next_identity==UINT64_MAX ||
+    if (s->next_identity==UINT64_MAX ||
         f->frame_count==f->frame_capacity || nslot>f->value_capacity-base) return NULL;
     r=&f->frames[f->frame_count];
     /* Each publisher fills its own context and homes before the slot
@@ -417,7 +417,7 @@ static int simple_proc(rb_state *s, rb_fiber *f, rb_proc *proc, uint32_t args,
     rb_code *code=proc->code;
     rb_frame *r;
     uint32_t positional;
-    if (!code || !(code->h.flags&RB_CODE_SIMPLE_PARAMETERS)) return 0;
+    if (s->gc.phase==RB_GC_SWEEP || !code || !(code->h.flags&RB_CODE_SIMPLE_PARAMETERS)) return 0;
     if (extra_id && s->next_identity>=UINT64_MAX-1) return 0;
     positional=simple_arity(code);
     if (proc->flags&RB_PROC_LAMBDA) {
@@ -661,7 +661,7 @@ static inline int finish_leaf(rb_state *s, rb_fiber *f, const rb_frame *caller, 
 #endif
 #if RB_THREADED_DISPATCH && RB_FAST_FIXNUM && !defined(RB_MEASURE_LOOKUP)
 static RB_NOINLINE void quicken_prepare(rb_state *s, rb_code *code) {
-    if (code->quick_epoch!=s->quick_epoch) {
+    if (code->quick_epoch!=s->lookup_epoch) {
         uint32_t i, n=code->word_count>>2;
         for (i=0;i<n;++i) {
             uint32_t w=code->words[i], tag=w&255u;
@@ -669,7 +669,8 @@ static RB_NOINLINE void quicken_prepare(rb_state *s, rb_code *code) {
                 code->words[i]=(w&~255u)|OP_SEND;
         }
         if (code->ics) memset(code->ics,0,(size_t)code->ic_count*sizeof(*code->ics));
-        code->quick_epoch=s->quick_epoch;
+        code->quick_epoch=s->lookup_epoch;
+        code->ic_epoch=s->quick_epoch;
     }
 }
 static RB_NOINLINE void quicken_site(rb_state *s, const rb_frame *caller, uint32_t ip,
@@ -694,8 +695,13 @@ static RB_NOINLINE void quicken_site(rb_state *s, const rb_frame *caller, uint32
             if (!code->ics) { s->pending_error=saved; return; }
             memset(code->ics,0,(size_t)count*sizeof(*code->ics));
             code->ic_count=count;
+            code->ic_epoch=s->quick_epoch;
+        } else if (code->ic_epoch!=s->quick_epoch) {
+            memset(code->ics,0,(size_t)code->ic_count*sizeof(*code->ics));
+            code->ic_epoch=s->quick_epoch;
         }
         if (ordinal>=code->ic_count) return;
+        if (code->words[ip] == ((code->words[ip]&~255u)|RB_Q_SEND_RUBY) && code->ics[ordinal].klass) return;
         code->ics[ordinal]=(rb_site_ic){klass,body,origin,body->code};
         code->words[ip]=(code->words[ip]&~255u)|RB_Q_SEND_RUBY;
         return;
@@ -772,7 +778,7 @@ int rb_fast_send_site(rb_state *s, const rb_frame *caller, uint32_t ordinal,
         if (fast>0 && s->gc.phase!=RB_GC_SWEEP && !(s->flags & RB_STRESS) &&
             site.args<=255u && site.argc==2 && caller->cref==ccode->cref && rb_direct_local(caller)) {
             uint32_t ip=(caller->pc-4)>>2, cur=ccode->words[ip]&255u;
-            if (cur==OP_SEND || (cur==RB_Q_HASH_SET && ccode->quick_epoch!=s->quick_epoch)) {
+            if (cur==OP_SEND || (cur==RB_Q_HASH_SET && ccode->quick_epoch!=s->lookup_epoch)) {
                 quicken_prepare(s,(rb_code *)ccode);
                 ((rb_code *)ccode)->words[ip]=(ccode->words[ip]&~255u)|RB_Q_HASH_SET;
             }
@@ -823,7 +829,7 @@ int rb_fast_send_site(rb_state *s, const rb_frame *caller, uint32_t ordinal,
 #if RB_THREADED_DISPATCH && !defined(RB_MEASURE_LOOKUP)
             if (fast>1) {
                 uint32_t ip=pc>>2;
-                if (RB_UNLIKELY((ccode->words[ip]&255u)==OP_SEND || ccode->quick_epoch!=s->quick_epoch))
+                if (RB_UNLIKELY((ccode->words[ip]&255u)==OP_SEND || ccode->quick_epoch!=s->lookup_epoch))
                     quicken_site(s,caller,ip,ordinal,site,klass,body,cache->origin);
             }
 #endif
@@ -847,7 +853,8 @@ int rb_fast_send_site(rb_state *s, const rb_frame *caller, uint32_t ordinal,
 #if RB_THREADED_DISPATCH && RB_FAST_FIXNUM && !defined(RB_MEASURE_LOOKUP)
     {
         uint32_t ip=pc>>2;
-        if (RB_UNLIKELY((ccode->words[ip]&255u)==OP_SEND || ccode->quick_epoch!=s->quick_epoch))
+        if (RB_UNLIKELY((ccode->words[ip]&255u)==OP_SEND || ccode->quick_epoch!=s->lookup_epoch ||
+            (body->code && (ccode->ic_epoch!=s->quick_epoch || (ccode->ics && ordinal<ccode->ic_count && !ccode->ics[ordinal].klass)))))
             quicken_site(s,caller,ip,ordinal,site,klass,body,cache->origin);
     }
 #endif

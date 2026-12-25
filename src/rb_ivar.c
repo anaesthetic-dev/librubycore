@@ -10,6 +10,7 @@ void rb_shape_release(rb_state *s, rb_shape *shape) {
         shape->child_hint = 0;
         if (s->shape_epoch == UINT64_MAX) {
             memset(s->ivar_cache, 0, sizeof(s->ivar_cache));
+            memset(s->ivar_set_cache, 0, sizeof(s->ivar_set_cache));
             s->shape_epoch = 1;
         } else ++s->shape_epoch;
         shape = shape->parent;

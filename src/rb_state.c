@@ -348,6 +348,15 @@ rb_status rb_open(const rb_config *config, rb_state **out) {
     s->heap_limit = config && config->heap_limit ? config->heap_limit : SIZE_MAX;
     s->gc.allocated_bytes = sizeof(*s); s->flags = RB_BOOT;
     s->lookup_epoch = 1; s->shape_epoch = 1; s->quick_epoch = 1;
+#if !defined(RB_PROFILE_VM) && !defined(__SANITIZE_ADDRESS__)
+#if defined(__has_feature)
+#if !__has_feature(address_sanitizer)
+    if (!(config && config->allocator)) s->fast_alloc = 1;
+#endif
+#else
+    if (!(config && config->allocator)) s->fast_alloc = 1;
+#endif
+#endif
     s->free_symbol = RB_NO_INDEX;
     for (i = 0; i < RB_CORE_COUNT; ++i) s->core[i] = RB_NIL;
     s->pending_error = s->handoff = RB_NIL;
@@ -413,6 +422,7 @@ void rb_close(rb_state *s) {
     if (s->roots) rb_mem(s, s->roots, (size_t)s->root_capacity * sizeof(*s->roots), 0);
     if (s->symbols) rb_mem(s, s->symbols, (size_t)s->symbol_capacity * sizeof(*s->symbols), 0);
     if (s->natives) rb_mem(s, s->natives, (size_t)s->native_capacity * sizeof(*s->natives), 0);
+    rb_pool_drain(s);
     s->allocator(s->allocator_context, s, sizeof(*s), 0);
 }
 void rb_get_stats(const rb_state *s, rb_stats *out) {
