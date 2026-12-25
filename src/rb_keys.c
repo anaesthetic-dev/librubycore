@@ -10,10 +10,7 @@ static uint64_t mix(uint64_t hash, uint64_t part) {
     return hash * UINT64_C(0x100000001b3);
 }
 static rb_step hash_result(rb_state *s, uint64_t hash) {
-    return rb_builtin_return(s,rb_fixnum((int64_t)((hash ^ (hash >> 32)) & (uint64_t)RB_FIX_MAX)));
-}
-uint64_t rb_hash_symbol_code(rb_value value) {
-    uint64_t hash=mix(7,value); return (hash ^ (hash>>32)) & (uint64_t)RB_FIX_MAX;
+    return rb_builtin_return(s,rb_fixnum((int64_t)rb_hash_finalize(hash)));
 }
 static inline uint64_t hash_bytes_chunk(uint64_t hash, const unsigned char *p, uint32_t len, unsigned *high) {
     uint64_t hi = 0;
@@ -52,7 +49,7 @@ uint64_t rb_hash_string_code(const rb_string *a) {
     if (a->flags & RB_STR_INTERNED) return ((const rb_fstring *)a)->hash;
     hash=hash_bytes_chunk(hash,a->bytes,a->length,&high);
     hash=mix(hash,high ? a->encoding : 0);
-    return (hash ^ (hash>>32)) & (uint64_t)RB_FIX_MAX;
+    return rb_hash_finalize(hash);
 }
 static void link_fstring(rb_fstring **buckets, uint32_t capacity, rb_fstring *v) {
     v->prev=&buckets[v->hash & (capacity-1)];
@@ -129,7 +126,7 @@ rb_value rb_string_key_step(rb_state *s, const rb_string *source, rb_cont *c, rb
     if (end<source->length) return RB_NIL;
     if (!plain) return *slot;
     c->cursor=mix(c->cursor,c->child_destination);
-    return intern_key(s,copy,(c->cursor^(c->cursor>>32)) & (uint64_t)RB_FIX_MAX,(rb_fstring *)copy);
+    return intern_key(s,copy,rb_hash_finalize(c->cursor),(rb_fstring *)copy);
 }
 int rb_eql_string(const rb_string *a, const rb_string *b) {
     unsigned high=0; uint32_t i;
@@ -141,17 +138,6 @@ int rb_eql_string(const rb_string *a, const rb_string *b) {
         if (byte!=b->bytes[i]) return 0;
     }
     return !high;
-}
-uint64_t rb_hash_fixnum_code(rb_value value) {
-    int64_t n=rb_fixnum_get(value);
-    uint64_t u=n<0 ? (uint64_t)(-(n+1))+1 : (uint64_t)n;
-    uint32_t lo=(uint32_t)u, hi=(uint32_t)(u>>32);
-    int sign=n<0 ? -1 : (n!=0);
-    uint32_t an=hi ? 2u : (u!=0);
-    uint64_t hash=mix(mix(11,(uint64_t)sign),an);
-    if (an>=1) hash=mix(hash,lo);
-    if (an==2) hash=mix(hash,hi);
-    return (hash ^ (hash>>32)) & (uint64_t)RB_FIX_MAX;
 }
 uint64_t rb_hash_integer_code(rb_value value) {
     rb_bigint *b; uint64_t n;
@@ -309,11 +295,13 @@ rb_step rb_key_step(rb_state *s, rb_index frame, unsigned id) {
     rb_value self=r->self, other=f->values[r->base]; int hashing=id<=B_HASH_CONTENT;
     uint32_t i,end;
     if (r->argc!=(hashing ? 0u : 1u)) return rb_builtin_error(s,RB_CORE_ARGUMENT_ERROR,"wrong number of arguments");
-    if (id==B_HASH_IDENTITY) return hash_result(s,mix(7,self));
+    if (id==B_HASH_IDENTITY) return rb_builtin_return(s,rb_fixnum((int64_t)rb_hash_symbol_code(self)));
     if (id==B_HASH_CONTENT || id==B_EQL_HASH || id==B_EQUAL_HASH) return hash_key(s,frame,id);
     if (id==B_HASH_ARRAY || id==B_EQL_ARRAY) return array_key(s,frame,id);
     if (id==B_HASH_INTEGER || id==B_EQL_INTEGER) {
         uint32_t as[2],bs[2],an,bn=0; const uint32_t *a,*b=NULL; int sa,sb=0;
+        if (hashing && rb_is_fixnum(self))
+            return rb_builtin_return(s,rb_fixnum((int64_t)rb_hash_fixnum_code(self)));
         if (!hashing && !integer(other)) return rb_builtin_return(s,RB_FALSE);
         an=magnitude(self,as,&a,&sa);
         if (!hashing) {

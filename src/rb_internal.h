@@ -158,6 +158,19 @@ _Static_assert(sizeof(rb_site)==16 && sizeof(rb_class_site)==16,"metadata record
 typedef struct rb_native_entry { rb_native_function function; void *context; } rb_native_entry;
 #include "rb_core.h"
 
+static RB_ALWAYS_INLINE uint64_t rb_hash_finalize(uint64_t x) {
+    x ^= x >> 33;
+    x *= UINT64_C(0xff51afd7ed558ccd);
+    x ^= x >> 32;
+    return x & (uint64_t)RB_FIX_MAX;
+}
+static RB_ALWAYS_INLINE uint64_t rb_hash_symbol_code(rb_value value) {
+    return rb_hash_finalize(value ^ UINT64_C(0x9e3779b97f4a7c15));
+}
+static RB_ALWAYS_INLINE uint64_t rb_hash_fixnum_code(rb_value value) {
+    return rb_hash_finalize(value ^ UINT64_C(0xbf58476d1ce4e5b9));
+}
+
 static RB_ALWAYS_INLINE int rb_eql_string_fast(const rb_string *a, const rb_string *b) {
     if (a->length != b->length) return 0;
     if (a->encoding == b->encoding) return !a->length || memcmp(a->bytes, b->bytes, a->length) == 0;

@@ -41,8 +41,6 @@ int rb_leaf_call(rb_state *s, unsigned id, rb_value self, uint32_t args,
 rb_step rb_core_step(rb_state *s, rb_index frame, unsigned id);
 rb_step rb_key_step(rb_state *s, rb_index frame, unsigned id);
 uint64_t rb_hash_integer_code(rb_value value);
-uint64_t rb_hash_fixnum_code(rb_value value);
-uint64_t rb_hash_symbol_code(rb_value value);
 uint64_t rb_hash_string_code(const rb_string *value);
 int rb_eql_string(const rb_string *left, const rb_string *right);
 rb_status rb_hash_init(rb_state *s);

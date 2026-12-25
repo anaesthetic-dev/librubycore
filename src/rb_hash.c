@@ -206,6 +206,7 @@ int rb_hash_leaf(rb_state *s, unsigned id, rb_value self, const rb_value *argv,
     if (h->flags & RB_HASH_IDENTITY) return 0;
     if (t && t->used==t->live && t->used<=2 &&
         (rb_is_symbol(key) ||
+         (rb_is_fixnum(key) && (rb_fast_flags(s) & RB_FAST_INT_KEY)) ||
          (rb_type(key,RB_T_STRING) && (((const rb_string *)rb_header_of(key))->flags & RB_STR_INTERNED) &&
           (rb_fast_flags(s) & RB_FAST_STR_KEY)))) {
         idx=t->used && t->entries[0].key==key ? 0 :

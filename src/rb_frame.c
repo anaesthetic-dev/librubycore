@@ -708,6 +708,68 @@ static inline int finish_leaf(rb_state *s, rb_fiber *f, const rb_frame *caller, 
     else rb_call_store(s,f,destination,out);
     return effects & RB_E_ALLOCATE ? 3 : 2;
 }
+
+static RB_NOINLINE int fast_array_each(rb_state *s, rb_fiber *f, const rb_frame *caller,
+                                       rb_method *body, rb_ancestor *origin, rb_value receiver,
+                                       uint32_t args, uint32_t argc, uint32_t flags,
+                                       uint32_t destination) {
+    rb_value blk;
+    rb_array *arr;
+    uint32_t cidx, cbase;
+    rb_frame *er, *br;
+    rb_cont *ec;
+    if (!(flags & 2u) || (flags & ~(3u|RB_CALL_LITERAL)) || argc!=1 ||
+        !rb_type(receiver,RB_T_ARRAY) || (s->flags & RB_STRESS)) return 0;
+    blk=f->values[args];
+    if (!rb_is_sblock(blk)) return 0;
+    arr=(rb_array *)rb_header_of(receiver);
+    if (!arr->length) {
+        ++s->next_identity;
+        f->values[args]=RB_NIL;
+        if (RB_LIKELY(rb_direct_local(caller))) rb_register_store(s,f,destination,receiver);
+        else rb_call_store(s,f,destination,receiver);
+        RB_PROFILE(RB_PROF_BUILTIN,B_EACH);
+        return 2;
+    }
+    if (f->frame_count+1>=f->frame_capacity || f->value_count+2>f->value_capacity ||
+        f->cont_count>=f->cont_capacity || s->next_identity>=UINT64_MAX-1) return 0;
+    cidx=f->cont_count; cbase=f->value_count;
+    er=&f->frames[f->frame_count]; ec=&f->continuations[cidx];
+    memset(er,0,sizeof(*er));
+    er->invocation=++s->next_identity;
+    er->previous=f->frame_count-1;
+    er->base=cbase; er->nslot=2; er->flags=RB_F_BUILTIN;
+    er->handler=RB_NO_INDEX; er->destination=destination;
+    er->unwind_base=cidx; er->continuation=cidx;
+    er->self=receiver; er->block=blk; er->keywords=RB_UNDEF;
+    er->arg_base=cbase; er->argc=0; er->call_flags=flags;
+    er->method=body; er->lookup_origin=origin;
+    if (flags & RB_CALL_LITERAL) {
+        er->break_home.fiber=f->identity; er->break_home.invocation=er->invocation;
+    } else {
+        er->break_home=caller->break_home;
+    }
+    memset(ec,0,sizeof(*ec)); ec->pending.value=RB_NIL; ec->stage=1;
+    f->values[cbase]=arr->items[0];
+    f->values[cbase+1]=RB_NIL;
+    ++f->cont_count; ++f->frame_count; f->value_count+=2;
+    br=rb_fast_push_sblock(s,f,er,cbase,1,cbase+1);
+    if (RB_UNLIKELY(!br)) {
+        f->values[cbase]=RB_NIL;
+        --f->cont_count; --f->frame_count; f->value_count-=2;
+        --s->next_identity;
+        return 0;
+    }
+    if (RB_UNLIKELY(rb_gc_marking(s))) {
+        rb_gc_link(s,&f->h,&body->h);
+        rb_gc_link(s,&f->h,(rb_header *)origin);
+        rb_gc_shade_value(s,receiver);
+        rb_gc_shade_value(s,arr->items[0]);
+    }
+    f->values[args]=RB_NIL;
+    RB_PROFILE(RB_PROF_BUILTIN,B_EACH);
+    return 1;
+}
 #endif
 #if RB_THREADED_DISPATCH && RB_FAST_FIXNUM && !defined(RB_MEASURE_LOOKUP)
 static RB_NOINLINE void quicken_prepare(rb_state *s, rb_code *code) {
@@ -787,6 +849,7 @@ static RB_NOINLINE void quicken_site(rb_state *s, const rb_frame *caller, uint32
         else if (body->builtin_id==B_HASH_KEY && argc==1 && !(flags & ~(1u|RB_ARGS_TEXT))) tag=RB_Q_HASH_KEY;
         else if (body->builtin_id==B_HASH_GET && argc==1 && !(flags & ~(1u|RB_ARGS_TEXT))) tag=RB_Q_HASH_GET;
         else if (body->builtin_id==B_HASH_SET && argc==2 && !(flags & ~(1u|RB_ARGS_TEXT))) tag=RB_Q_HASH_SET;
+        else if (body->builtin_id==B_HASH_DELETE && argc==1 && !(flags & ~(1u|RB_ARGS_TEXT))) tag=RB_Q_HASH_DELETE;
     } else if (klass==(rb_class *)rb_header_of(s->core[RB_CORE_RANGE]) && !argc && !(flags & ~1u)) {
         if (body->builtin_id==B_RANGE_BEGIN) tag=RB_Q_RNG_BEGIN;
         else if (body->builtin_id==B_RANGE_END) tag=RB_Q_RNG_END;
@@ -925,6 +988,8 @@ int rb_fast_send_site(rb_state *s, const rb_frame *caller, uint32_t ordinal,
         if (body->builtin_id==B_NEW) {
             if (flags & ~1u) return 0;
             fast=fast_construct(s,f,receiver,args,site.argc,destination);
+        } else if (body->builtin_id==B_EACH) {
+            fast=fast_array_each(s,f,caller,body,cache->origin,receiver,args,site.argc,flags,destination);
         } else {
             if (flags & ~(1u|RB_ARGS_TEXT|RB_TEXT_CHAIN)) return 0;
             fast=finish_leaf(s,f,caller,body->builtin_id,receiver,args,(rb_leaf_args){site.argc,flags},destination);
