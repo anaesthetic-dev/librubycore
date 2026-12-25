@@ -28,6 +28,14 @@ SIGPROF samples of each workload. It uses GNU `readelf` and `addr2line` to
 resolve sampled instruction pointers to source lines and inline frames.
 Compare candidate timings with the uninstrumented drivers.
 
+### Fast send ABI, direct leaf switch and frame barriers (Linux x86-64)
+
+The [four hosted pairs for `205f350`](https://github.com/anaesthetic-dev/librubycore/actions/runs/51706742372) measured −35.88% CPU on `wide`, −35.60% on `numeric_while`, −20.82% on `numeric`, −18.02% on `leaves`, −13.96% on `ivars`, −13.92% on `calls` and −10.82% on `records` against `38339ae`, with max wall/CPU 1.00 across all seven workloads. In the six interpreter rounds, Core reached 0.389× mruby on `wide`, 0.413× on `numeric_while`, 0.775× on `numeric`, 0.950× on `leaves`, 0.999× on `ivars`, 1.015× on `calls` and 1.093× on `records` (geometric mean ~0.75× mruby, ~1.67× CRuby without JIT; stripped GitHub CLI 297,176 bytes).
+
+This change trims `rb_fast_send_site` to six register arguments by passing the site ordinal, resolves non-Class receivers and cached fast flags inline, replaces the indirect leaf-family function pointer table with a direct `switch`, skips frame reloads on lazy leaf/method returns, caches register pointers in `simple_frame`, inlines hot GC store/link epoch guards and uses `memcmp` in `rb_eql_string` when encodings match.
+
+All seven GCC 14.2.0 Release profiles pass checksums (`ruby-steady-profile` SHA-256 prefixes `59a1163533bd` and `5abdb1a82bf2`). `records` GC work units fell slightly from 1,908,678 to 1,878,152 because lazy leaf returns use the deferred register barrier; all other workloads retain identical step and GC counts. Local CLI footprint is 295,136 bytes unstripped and 276,864 bytes stripped (`.text` 209,454, `.rodata` 26,117). Published boot memory remains 95,932 requested and 99,904 usable bytes; prelude remains 9,957 bytes. Release (13/13 CTests) and variant syntax checks (Win64 slice/counted, 1-entry cache, disabled cache/Fixnum) all passed.
+
 ### Sealed bytecode loop and direct tagged Fixnum operations (Linux x86-64)
 
 The [six hosted rounds for `38339ae`](https://github.com/anaesthetic-dev/librubycore/actions/runs/51166411735) put Core at a geometric mean of 1.001× mruby 3.3.0 and 1.998× CRuby 3.4.1 without JIT. Across the seven workloads, Core trailed CRuby most on `wide` (3.610×), `ivars` (2.345×), `calls` (2.213×) and `numeric` (2.014×), with `records` at 1.536× and `leaves` at 1.666×.

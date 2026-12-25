@@ -200,6 +200,26 @@ static inline rb_value rb_shape_key(const rb_shape *shape, uint32_t slot) {
 }
 rb_class *rb_class_of(rb_state *s, rb_value value);
 rb_class *rb_lookup_class(rb_state *s, rb_value receiver);
+static inline rb_class *rb_fast_lookup_class(const rb_state *s, rb_value v) {
+    if (rb_is_heap(v)) {
+        rb_header *h = (rb_header *)rb_heap_get(v);
+        return h->type != RB_T_CLASS ? h->klass : rb_lookup_class((rb_state *)s, v);
+    }
+    if (rb_is_fixnum(v)) return (rb_class *)rb_heap_get(s->core[RB_CORE_INTEGER]);
+    if (rb_is_flonum(v)) return (rb_class *)rb_heap_get(s->core[RB_CORE_FLOAT]);
+    if (rb_is_symbol(v)) return (rb_class *)rb_heap_get(s->core[RB_CORE_SYMBOL]);
+    return (rb_class *)rb_heap_get(s->core[v == RB_NIL ? RB_CORE_NIL_CLASS :
+        (v == RB_TRUE ? RB_CORE_TRUE_CLASS : RB_CORE_FALSE_CLASS)]);
+}
+static inline void rb_gc_store_fast(rb_state *s, rb_header *owner, rb_value *slot, rb_value v) {
+    *slot = v;
+    if (rb_gc_marking(s) && owner->epoch == s->gc.epoch && (rb_is_heap(v) || rb_is_symbol(v)))
+        rb_gc_shade_value(s, v);
+}
+static inline void rb_gc_link_fast(rb_state *s, rb_header *owner, rb_header *child) {
+    if (child && rb_gc_marking(s) && owner->epoch == s->gc.epoch && child->epoch != s->gc.epoch)
+        rb_gc_shade(s, child);
+}
 rb_method *rb_lookup(rb_class *klass, rb_value selector);
 rb_ancestor *rb_ancestor_next(rb_ancestor *origin);
 rb_ancestor *rb_own_origin(rb_class *klass);
@@ -229,7 +249,16 @@ static inline const rb_call_cache *rb_call_site_slot(const rb_state *s, const rb
 void rb_call_cache_clear(rb_state *s);
 enum { RB_FAST_STR_KEY = 1u, RB_FAST_INT_KEY = 2u, RB_FAST_HASH_DEFAULT = 4u,
        RB_FAST_NIL_EQ = 8u, RB_FAST_INT_EQ = 16u };
-uint32_t rb_fast_flags(rb_state *s);
+uint32_t rb_fast_flags_refresh(rb_state *s);
+static inline uint32_t rb_fast_flags(rb_state *s) {
+#if RB_FAST_FIXNUM
+    if (s->fast_epoch && s->fast_epoch == s->lookup_epoch) return s->fast_flags;
+    return rb_fast_flags_refresh(s);
+#else
+    (void)s;
+    return 0;
+#endif
+}
 enum { RB_CACHE_HIT, RB_CACHE_MISS, RB_CACHE_BYPASS, RB_CACHE_COLLISION,
        RB_CACHE_INVALIDATE, RB_CACHE_CLEAR, RB_CACHE_WRAP, RB_FAST_HIT, RB_FAST_MISS, RB_CACHE_EVENTS };
 #ifdef RB_MEASURE_LOOKUP
@@ -274,7 +303,7 @@ int rb_fast_push_proc(rb_state *s, rb_fiber *f, rb_proc *proc, uint32_t args,
 int rb_fast_push_method(rb_state *s, rb_method *method, rb_ancestor *origin,
                         rb_value receiver, rb_value block, uint32_t flags,
                         uint32_t args, uint32_t argc, uint32_t destination);
-int rb_fast_send_site(rb_state *s, rb_fiber *f, const rb_frame *caller, rb_site site, uint32_t offset,
+int rb_fast_send_site(rb_state *s, const rb_frame *caller, uint32_t ordinal,
                       rb_value receiver, uint32_t args, uint32_t destination);
 rb_status rb_parameters_read(rb_state *s, rb_code *code, rb_parameters *out);
 uint32_t rb_decompose_header(const rb_code *code); /* checked body PC, or zero */

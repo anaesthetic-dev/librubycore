@@ -126,6 +126,8 @@ Use Windows x64 to qualify a materially faster interpreter without JIT before po
 
 **Sealed loop and tagged Fixnum dispatch.** The [sealed VM loop trial](BENCHMARKS.md#sealed-bytecode-loop-and-direct-tagged-fixnum-operations-linux-x86-64) keeps instruction ordinals and frame tables live across same-frame dispatches, outlines cold opcodes, performs tagged Fixnum arithmetic/comparisons directly, and fuses comparison-branch pairs while preserving exact register writes, instruction counts and poll cadence. Unsealed buffers, single-step execution and Win64/counted slice builds retain the general loop.
 
+**Fast sends, direct leaves and frame entry.** The [fast-send and leaf trial](BENCHMARKS.md#fast-send-abi-direct-leaf-switch-and-frame-barriers-linux-x86-64) passes site ordinals in six register arguments, inlines non-Class lookup, fast-flag checks and hot GC epoch barriers, dispatches leaf families via a direct `switch` without relocations, and caches stack pointers in `simple_frame` and lazy returns.
+
 **System V ABI fixture.** A small native Linux x64 fixture can proceed when it enables useful profiling or resolves a question about the C/Assembly boundary. Check target offsets, stack alignment, callee-saved registers, ELF unwind through a reentrant callback, relocation and partial reserve failure against C. Passing this fixture qualifies the ABI boundary. The full executor ports follow the performance checkpoint.
 
 ## Phase 4 — full interpreter profile

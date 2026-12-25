@@ -52,7 +52,7 @@ LEAF(array) {
         }
         /* Leave sparse fills, conversion and storage growth to array_index. */
         if ((uint64_t)n>=a->length || (a->h.flags&RB_OBJ_FROZEN) || a->mutation==UINT64_MAX) return 0;
-        *out=argv[1]; rb_gc_store(s,&a->h,&a->items[n],*out); ++a->mutation;
+        *out=argv[1]; rb_gc_store_fast(s,&a->h,&a->items[n],*out); ++a->mutation;
         return 1;
     }
     if ((a->h.flags&RB_OBJ_FROZEN) || a->mutation==UINT64_MAX) return 0;
@@ -62,7 +62,7 @@ LEAF(array) {
     cap=a->capacity;
     if (array_space(s,a,a->length+argc)!=RB_OK) return -1;
     if (cap!=a->capacity) *effects=RB_E_ALLOCATE;
-    for (i=0;i<argc;++i) rb_gc_store(s,&a->h,&a->items[a->length+i],argv[i]);
+    for (i=0;i<argc;++i) rb_gc_store_fast(s,&a->h,&a->items[a->length+i],argv[i]);
     a->length+=argc; if (argc) ++a->mutation;
     *out=self; return 1;
 }
@@ -193,16 +193,12 @@ result:
 }
 #undef LEAF
 
-/* Two bytes per builtin, one relocated pointer per family. A zero mask
- * declines holes in the ID space. Aliases resolve to their original body. */
+/* Two bytes per builtin; direct family switch avoids indirect call misses
+ * and pointer relocations. A zero mask declines holes in the ID space. */
 #define FAMILIES(F) F(object) F(array) F(hash) F(string) F(bits) F(compare) F(number)
 #define FAMILY(name) FAMILY_##name,
 enum { FAMILIES(FAMILY) FAMILY_COUNT };
 #undef FAMILY
-#define FAMILY(name) rb_##name##_leaf,
-static const rb_leaf_fn families[]={ FAMILIES(FAMILY) };
-#undef FAMILY
-#undef FAMILIES
 _Static_assert(FAMILY_COUNT<=UINT8_MAX,"leaf family width");
 
 #define GROUP(group,rows) rows
@@ -229,5 +225,11 @@ int rb_leaf_call(rb_state *s, unsigned id, rb_value self, uint32_t args,
     if (id>=B_CORE_LAST || argc>3 || !(leaves[id].arities & (1u<<argc))) return 0;
     argv=argc ? s->current->values+args : NULL;
     *effects=0;
-    return families[leaves[id].family](s,id,self,argv,call,out,effects);
+    switch (leaves[id].family) {
+#define DISPATCH(name) case FAMILY_##name: return rb_##name##_leaf(s,id,self,argv,call,out,effects);
+    FAMILIES(DISPATCH)
+#undef DISPATCH
+    default: return 0;
+    }
 }
+#undef FAMILIES

@@ -1657,7 +1657,7 @@ dispatch:
 #endif
 #if RB_CALL_CACHE_SIZE
         if (!single && !resolved) {
-            int fast = rb_fast_send_site(s, f, r, site, c, receiver, args, base + a);
+            int fast = rb_fast_send_site(s, r, c >> 4, receiver, args, base + a);
             if (fast) {
                 if (fast == 1) { RB_SEND_SETUP(s, f->frame_count - 1, RB_OK); goto reload_frame; }
                 RB_SEND_SETUP(s, f->frame_count, fast > 0 ? RB_OK : RB_OOM);
@@ -1922,7 +1922,7 @@ dispatch:
             r->pc = ip << 2;
 #if RB_CALL_CACHE_SIZE
             if (!resolved) {
-                int fast = rb_fast_send_site(s, f, r, site, c << 4, receiver, args, base + a);
+                int fast = rb_fast_send_site(s, r, c, receiver, args, base + a);
                 if (fast) {
                     if (fast == 1) goto reload_frame;
                     if (fast < 0) return failed(s, RB_OOM);
@@ -2002,7 +2002,16 @@ dispatch:
                 return returned(s, value);
             }
             --f->frame_count;
-            rb_call_store(s, f, r->destination, (r->flags & RB_F_CONSTRUCT) ? r->self : value);
+            {
+                rb_value res = (r->flags & RB_F_CONSTRUCT) ? r->self : value;
+                uint32_t dst = r->destination;
+                rb_frame *caller = &f->frames[f->frame_count - 1];
+                if (caller->flags & RB_F_LAZY_ENV) {
+                    f->values[dst] = res;
+                    if (rb_gc_marking(s) && (rb_is_heap(res) || rb_is_symbol(res)))
+                        rb_gc_shade_value(s, res);
+                } else rb_call_store(s, f, dst, res);
+            }
             f->value_count = base; f->cont_count = r->unwind_base;
             goto reload_frame;
         case OP_YIELD: {

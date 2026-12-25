@@ -104,12 +104,13 @@ rb_value rb_string_key_step(rb_state *s, const rb_string *source, rb_cont *c, rb
 int rb_eql_string(const rb_string *a, const rb_string *b) {
     unsigned high=0; uint32_t i;
     if (a->length!=b->length) return 0;
+    if (a->encoding==b->encoding) return !a->length || memcmp(a->bytes,b->bytes,a->length)==0;
     for (i=0;i<a->length;++i) {
         unsigned char byte=a->bytes[i];
         if (byte>=128) high=1;
         if (byte!=b->bytes[i]) return 0;
     }
-    return !high || a->encoding==b->encoding;
+    return !high;
 }
 uint64_t rb_hash_fixnum_code(rb_value value) {
     int64_t n=rb_fixnum_get(value);

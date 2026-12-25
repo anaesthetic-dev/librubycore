@@ -302,10 +302,12 @@ static rb_status push_code(rb_state *s, rb_code *code, rb_env *outer, rb_binding
  * the new frame, including the caller-specific fields, is published. */
 static rb_frame *simple_frame(rb_state *s, rb_fiber *f, rb_code *code,
                               uint32_t args, uint32_t argc, uint32_t destination, unsigned identities) {
-    uint32_t base=f->value_count, i;
+    uint32_t base=f->value_count, nslot=code->register_count, i;
+    rb_value *dst;
+    const rb_value *src;
     rb_frame *r;
     if (s->gc.phase==RB_GC_SWEEP || s->next_identity>UINT64_MAX-identities ||
-        f->frame_count==f->frame_capacity || code->register_count>f->value_capacity-base) return NULL;
+        f->frame_count==f->frame_capacity || nslot>f->value_capacity-base) return NULL;
     r=&f->frames[f->frame_count];
     /* Each publisher fills its own context and homes before the slot
      * becomes visible. Do not clear the entire frame just to rewrite it. */
@@ -314,23 +316,30 @@ static rb_frame *simple_frame(rb_state *s, rb_fiber *f, rb_code *code,
     r->previous=f->frame_count-1;
     r->code=code;
     r->base=r->arg_base=base;
-    r->nslot=code->register_count;
+    r->nslot=nslot;
     r->argc=argc;
     r->destination=destination;
     r->unwind_base=f->cont_count;
     r->handler=r->continuation=RB_NO_INDEX;
     r->flags=RB_F_BYTECODE|RB_F_LAZY_ENV;
     r->keywords=RB_UNDEF;
-    for (i=0;i<argc;++i) f->values[base+i]=f->values[args+i];
-    for (;i<r->nslot;++i) f->values[base+i]=RB_NIL;
+    dst=f->values+base;
+    src=f->values+args;
+    for (i=0;i<argc;++i) dst[i]=src[i];
+    for (;i<nslot;++i) dst[i]=RB_NIL;
     /* Sealing checked the prefix. Redo and stress still dispatch the loads. */
     r->pc=0;
     if (!(s->flags&RB_STRESS)) {
-        for (i=code->seed_start;i<code->seed_count;++i) {
-            uint32_t h=code->words[i];
-            f->values[base+((h>>8)&255u)]=code->constants[h>>16];
+        uint32_t sc=code->seed_count;
+        if (sc) {
+            const uint32_t *w=code->words;
+            const rb_value *k=code->constants;
+            for (i=code->seed_start;i<sc;++i) {
+                uint32_t h=w[i];
+                dst[(h>>8)&255u]=k[h>>16];
+            }
+            r->pc=sc*4;
         }
-        r->pc=i*4;
     }
     return r;
 }
@@ -348,16 +357,24 @@ static void publish_frame(rb_state *s, rb_fiber *f, rb_frame *r) {
     RB_PROFILE(RB_PROF_FRAME,r->code->flags & (C_METHOD|C_PROC));
     RB_PROFILE(RB_PROF_FAST_FRAME,(r->code->flags&C_PROC)!=0);
     if (!rb_gc_marking(s)) return;
-    rb_gc_link(s,&f->h,&r->code->h);
-    rb_gc_link(s,&f->h,(rb_header *)r->env);
-    rb_gc_link(s,&f->h,(rb_header *)r->cref);
-    rb_gc_link(s,&f->h,(rb_header *)r->method);
-    rb_gc_link(s,&f->h,(rb_header *)r->lookup_origin);
-    rb_gc_store(s,&f->h,&r->self,r->self);
-    rb_gc_store(s,&f->h,&r->block,r->block);
+    if (f->h.epoch==s->gc.epoch) {
+        uint8_t epoch=s->gc.epoch;
+        rb_header *h;
+        h=&r->code->h; if (h->epoch!=epoch) rb_gc_shade(s,h);
+        h=(rb_header *)r->env; if (h && h->epoch!=epoch) rb_gc_shade(s,h);
+        h=(rb_header *)r->cref; if (h && h->epoch!=epoch) rb_gc_shade(s,h);
+        h=(rb_header *)r->method; if (h && h->epoch!=epoch) rb_gc_shade(s,h);
+        h=(rb_header *)r->lookup_origin; if (h && h->epoch!=epoch) rb_gc_shade(s,h);
+        if (rb_is_heap(r->self)) { h=rb_header_of(r->self); if (h->epoch!=epoch) rb_gc_shade(s,h); }
+        else if (rb_is_symbol(r->self)) rb_gc_shade_value(s,r->self);
+        if (rb_is_heap(r->block)) { h=rb_header_of(r->block); if (h->epoch!=epoch) rb_gc_shade(s,h); }
+        else if (rb_is_symbol(r->block)) rb_gc_shade_value(s,r->block);
+    }
     /* A trailing &block slot holds the already shaded block or nil. */
-    for (i=0;i<r->argc;++i)
-        rb_register_store(s,f,r->base+i,f->values[r->base+i]);
+    for (i=0;i<r->argc;++i) {
+        rb_value v=f->values[r->base+i];
+        if (rb_is_heap(v) || rb_is_symbol(v)) rb_register_store(s,f,r->base+i,v);
+    }
 }
 
 static uint32_t simple_arity(const rb_code *code) {
@@ -488,7 +505,7 @@ static int fast_construct(rb_state *s, rb_fiber *f, rb_value receiver,
         object=rb_object_new(s,RB_T_OBJECT,sizeof(*object),RB_CORE_COUNT);
         if (!object) return -1;
     }
-    rb_gc_link(s,object,&klass->h); object->klass=klass;
+    rb_gc_link_fast(s,object,&klass->h); object->klass=klass;
     ++s->next_identity;
     if (!frame) {
         rb_call_store(s,f,destination,rb_heap_value(object));
@@ -500,60 +517,79 @@ static int fast_construct(rb_state *s, rb_fiber *f, rb_value receiver,
     return 1;
 }
 
-static int finish_leaf(rb_state *s, rb_fiber *f, unsigned id, rb_value receiver,
-                       uint32_t args, rb_leaf_args call, uint32_t destination) {
+static inline int finish_leaf(rb_state *s, rb_fiber *f, const rb_frame *caller, unsigned id,
+                              rb_value receiver, uint32_t args, rb_leaf_args call, uint32_t destination) {
     rb_value out; uint32_t effects;
     int fast=rb_leaf_call(s,id,receiver,args,call,&out,&effects);
     if (fast<=0) return fast;
     ++s->next_identity;
-    rb_call_store(s,f,destination,out);
+    if (caller->flags&RB_F_LAZY_ENV) rb_register_store(s,f,destination,out);
+    else rb_call_store(s,f,destination,out);
     return effects & RB_E_ALLOCATE ? 3 : 2;
 }
 #endif
-int rb_fast_send_site(rb_state *s, rb_fiber *f, const rb_frame *caller, rb_site site, uint32_t offset,
+int rb_fast_send_site(rb_state *s, const rb_frame *caller, uint32_t ordinal,
                       rb_value receiver, uint32_t args, uint32_t destination) {
+    rb_fiber *f=s->current;
+    const rb_code *ccode=caller->code;
+    rb_site site=((const rb_site *)ccode->metadata)[ordinal];
     const rb_call_cache *cache;
     rb_class *klass;
-    rb_value block=RB_NIL;
+    rb_method *body;
+    rb_value block=RB_NIL, selector;
+    uint32_t flags=site.flags, lookup_flags, index;
     if (s->next_identity==UINT64_MAX) return 0;
 #if RB_FAST_FIXNUM
-    if (site.flags==RB_CALL_HASH_STORE)
-        return finish_leaf(s,f,B_HASH_SET,receiver,args,(rb_leaf_args){site.argc,site.flags},destination);
+    if (flags==RB_CALL_HASH_STORE)
+        return finish_leaf(s,f,caller,B_HASH_SET,receiver,args,(rb_leaf_args){site.argc,flags},destination);
 #endif
-    if (s->gc.phase==RB_GC_SWEEP || (site.flags & ~(3u|RB_CALL_LITERAL|RB_ARGS_TEXT|RB_TEXT_CHAIN))) return 0;
-    /* Ordinary heap receivers already carry the lookup class, including
-     * singletons. Class receivers may inherit a singleton lookup host. */
-    klass=rb_is_heap(receiver) && rb_header_of(receiver)->type!=RB_T_CLASS ?
-        rb_header_of(receiver)->klass : rb_lookup_class(s,receiver);
-    cache=rb_call_site_slot(s,caller,offset,klass,site.flags & ~(RB_ARGS_TEXT|RB_TEXT_CHAIN),caller->code->constants[site.selector]);
-    if (!cache || !cache->body || (cache->entry->visibility &&
-        !(cache->entry->visibility==1 && (site.flags&1u)))) return 0;
-    if ((site.flags&RB_TEXT_CHAIN) && cache->body->builtin_id!=B_STRING_ADD) {
+    if (s->gc.phase==RB_GC_SWEEP || (flags & ~(3u|RB_CALL_LITERAL|RB_ARGS_TEXT|RB_TEXT_CHAIN))) return 0;
+    klass=rb_fast_lookup_class(s,receiver);
+    lookup_flags=(flags & ~(RB_ARGS_TEXT|RB_TEXT_CHAIN)) | RB_CACHE_SITE;
+    selector=ccode->constants[site.selector];
+    index=(ccode->site_base+ordinal) & (RB_CALL_CACHE_SIZE-1);
+    cache=&s->call_cache[index];
+    if (cache->epoch!=s->lookup_epoch || cache->call_flags!=lookup_flags ||
+        cache->code!=ccode || cache->pc!=caller->pc-4 ||
+        cache->klass!=klass || cache->selector!=selector || cache->cref!=caller->cref) {
+#if RB_CALL_CACHE_SIZE > 1
+        cache=&s->call_cache[index^RB_CACHE_OTHER];
+        if (cache->epoch!=s->lookup_epoch || cache->call_flags!=lookup_flags ||
+            cache->code!=ccode || cache->pc!=caller->pc-4 ||
+            cache->klass!=klass || cache->selector!=selector || cache->cref!=caller->cref)
+            return 0;
+#else
+        return 0;
+#endif
+    }
+    body=cache->body;
+    if (!body || (cache->entry->visibility && !(cache->entry->visibility==1 && (flags&1u)))) return 0;
+    if ((flags&RB_TEXT_CHAIN) && body->builtin_id!=B_STRING_ADD) {
         /* A replacement may retain its receiver. Drop private ownership
          * through the common fallback before exposing the String to Ruby. */
-        if ((site.flags&RB_TEXT_CONSUME) && rb_type(receiver,RB_T_STRING)) return 0;
-        site.flags&=~RB_TEXT_CHAIN;
+        if ((flags&RB_TEXT_CONSUME) && rb_type(receiver,RB_T_STRING)) return 0;
+        flags&=~RB_TEXT_CHAIN;
     }
-    if (!cache->body->code && cache->body->builtin_id!=B_CALL) {
+    if (!body->code && body->builtin_id!=B_CALL) {
 #if RB_FAST_FIXNUM
         int fast;
-        if (site.flags & ~1u) {
-            if (site.flags & ~(RB_ARGS_TEXT|RB_TEXT_CHAIN)) return 0;
-            if ((site.flags&RB_ARGS_TEXT) && !rb_leaf_borrows_text(cache->body->builtin_id)) return 0;
+        if (flags & ~1u) {
+            if (flags & ~(RB_ARGS_TEXT|RB_TEXT_CHAIN)) return 0;
+            if ((flags&RB_ARGS_TEXT) && !rb_leaf_borrows_text(body->builtin_id)) return 0;
         }
-        fast=cache->body->builtin_id==B_NEW ?
+        fast=body->builtin_id==B_NEW ?
             fast_construct(s,f,receiver,args,site.argc,destination) :
-            finish_leaf(s,f,cache->body->builtin_id,receiver,args,(rb_leaf_args){site.argc,site.flags},destination);
+            finish_leaf(s,f,caller,body->builtin_id,receiver,args,(rb_leaf_args){site.argc,flags},destination);
         if (fast>0) RB_CACHE_EVENT(s,RB_CACHE_HIT);
         return fast;
 #else
         return 0;
 #endif
     }
-    if (site.flags&RB_ARGS_TEXT) return 0;
-    if (site.flags&2u) block=f->values[args+site.argc-1];
-    if (!rb_fast_push_method(s,cache->body,cache->origin,receiver,block,site.flags,
-                             args,site.argc-((site.flags&2u)!=0),destination)) return 0;
+    if (flags&RB_ARGS_TEXT) return 0;
+    if (flags&2u) block=f->values[args+site.argc-1];
+    if (!rb_fast_push_method(s,body,cache->origin,receiver,block,flags,
+                             args,site.argc-((flags&2u)!=0),destination)) return 0;
     RB_CACHE_EVENT(s,RB_CACHE_HIT);
     return 1;
 }

@@ -161,7 +161,8 @@ static int hash_fast_key(rb_state *s, rb_value key, uint64_t *code, int *kind) {
         const rb_string *str=(const rb_string *)rb_header_of(key);
         if (str->h.klass==(rb_class *)rb_header_of(s->core[RB_CORE_STRING]) &&
             str->length<=256 && (rb_fast_flags(s) & RB_FAST_STR_KEY)) {
-            *code=rb_hash_string_code(str); *kind=2; return 1;
+            *code=(str->flags & RB_STR_INTERNED) ? ((const rb_fstring *)str)->hash : rb_hash_string_code(str);
+            *kind=2; return 1;
         }
         return 0;
     }
@@ -223,13 +224,13 @@ int rb_hash_leaf(rb_state *s, unsigned id, rb_value self, const rb_value *argv,
     assert(id==B_HASH_SET);
     value=argv[1];
     if (idx!=RB_NO_INDEX) {
-        rb_gc_store(s,&t->h,&t->entries[idx].value,value); ++t->mutation;
+        rb_gc_store_fast(s,&t->h,&t->entries[idx].value,value); ++t->mutation;
         *out=value; return 1;
     }
     if (h->iterators) return 0;
     if (!t) {
         t=rb_table_new(s,RB_TABLE_HASH); if (!t) return -1;
-        rb_gc_link(s,&h->h,&t->h); h->table=t; *effects=RB_E_ALLOCATE;
+        rb_gc_link_fast(s,&h->h,&t->h); h->table=t; *effects=RB_E_ALLOCATE;
     }
     if (t->used==UINT32_MAX) return 0;
     {
@@ -247,7 +248,7 @@ int rb_hash_leaf(rb_state *s, unsigned id, rb_value self, const rb_value *argv,
     bucket=(uint32_t)(code & (t->bucket_count-1));
     e=&t->entries[t->used]; memset(e,0,sizeof(*e));
     e->key=e->value=RB_NIL; e->hash=code;
-    rb_gc_store(s,&t->h,&e->key,key); rb_gc_store(s,&t->h,&e->value,value);
+    rb_gc_store_fast(s,&t->h,&e->key,key); rb_gc_store_fast(s,&t->h,&e->value,value);
     e->state=1; bucket_append(t->entries,&t->buckets[bucket],t->used++);
     ++t->live; ++t->mutation; *out=value; return 1;
 }

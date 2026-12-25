@@ -89,7 +89,7 @@ static void shape_append(rb_state *s, rb_table *table, rb_shape *shape, rb_value
     }
     ++shape->references;
     rb_shape_release(parent);
-    rb_gc_store(s,&table->h,&table->shaped_values[slot],value);
+    rb_gc_store_fast(s,&table->h,&table->shaped_values[slot],value);
     if (rb_gc_marking(s) && table->h.epoch==s->gc.epoch) rb_gc_shade_value(s,name);
     table->shape=shape;
 }
@@ -129,7 +129,7 @@ rb_status rb_ivar_set(rb_state *s, rb_value receiver, rb_value name, rb_value va
         const rb_shape *existing=shape_find(table->shape,name);
         rb_shape *shape;
         if (existing) {
-            rb_gc_store(s,&table->h,&table->shaped_values[existing->slot],value);
+            rb_gc_store_fast(s,&table->h,&table->shaped_values[existing->slot],value);
             return RB_OK;
         }
         shape=rb_shape_count(table)<RB_SHAPE_FIELDS ? shape_transition(s,table->shape,name) : NULL;

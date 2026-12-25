@@ -22,7 +22,7 @@ static int builtin_public(const rb_state *s, unsigned core_class, unsigned core_
     return body && !entry->visibility && !body->code && body->builtin_id==builtin_id;
 }
 #endif
-uint32_t rb_fast_flags(rb_state *s) {
+uint32_t rb_fast_flags_refresh(rb_state *s) {
 #if RB_FAST_FIXNUM
     uint32_t flags=0;
     if (s->fast_epoch && s->fast_epoch==s->lookup_epoch) return s->fast_flags;
