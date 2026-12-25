@@ -19,6 +19,7 @@ jobs:
       matrix:
         include:
           - { runner: ubuntu-latest, cc: gcc, preset: test, arch: X64 }
+          - { runner: ubuntu-latest, cc: clang, preset: test, arch: X64 }
           - { runner: ubuntu-latest, cc: clang, preset: asan, arch: X64 }
           - { runner: ubuntu-latest, cc: gcc, preset: test-general, arch: X64 }
           - { runner: ubuntu-latest, cc: gcc, preset: test-wide, arch: X64 }
@@ -35,7 +36,7 @@ jobs:
           cmake --preset "$PRESET"
           cmake --build --preset "$PRESET" --parallel 4
           ctest --preset "$PRESET"
-      - if: matrix.runner == 'ubuntu-latest' && matrix.preset == 'test'
+      - if: matrix.runner == 'ubuntu-latest' && matrix.cc == 'gcc' && matrix.preset == 'test'
         name: Layouts, direct bootstrap, embedding, host generator, cross snapshot and no-op build
         run: |
           cmake --build build/test --target check-layouts

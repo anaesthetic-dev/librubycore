@@ -31,6 +31,28 @@
 #endif
 #endif
 
+#ifndef RB_TAILCALL_DISPATCH
+#if RB_THREADED_DISPATCH && defined(__clang__) && !defined(_WIN32) && !defined(__SANITIZE_ADDRESS__)
+#if defined(__has_feature)
+#define RB_TC_ASAN __has_feature(address_sanitizer)
+#else
+#define RB_TC_ASAN 0
+#endif
+#if !RB_TC_ASAN && defined(__has_attribute) && (defined(__x86_64__) || defined(__aarch64__))
+#if __has_attribute(musttail) && __has_attribute(preserve_none)
+#define RB_TAILCALL_DISPATCH 1
+#else
+#define RB_TAILCALL_DISPATCH 0
+#endif
+#else
+#define RB_TAILCALL_DISPATCH 0
+#endif
+#undef RB_TC_ASAN
+#else
+#define RB_TAILCALL_DISPATCH 0
+#endif
+#endif
+
 #ifdef RB_PROFILE_VM
 enum { RB_PROF_OPCODE, RB_PROF_FRAME, RB_PROF_BUILTIN, RB_PROF_PARAMETERS,
        RB_PROF_PARAMETER_PAIRS, RB_PROF_INTERN, RB_PROF_INTERN_HASH, RB_PROF_INTERN_EQL,

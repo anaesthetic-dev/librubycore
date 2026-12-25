@@ -450,6 +450,7 @@ struct rb_state {
     rb_ivar_set_cache ivar_set_cache[RB_IVAR_CACHE_SIZE];
     void *pools[8];
     uint16_t pool_count[8];
+    uint32_t run_limit;
     uint8_t root_shape_hint, fast_alloc;
 };
 

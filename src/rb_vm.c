@@ -1721,7 +1721,11 @@ static inline uint32_t vm_quick_bit(const rb_state *s, const rb_frame *r, const 
 
 /* Direct-threaded sealed bytecode loop (GCC/Clang). Keeps exactly six hot
  * values live across dispatch (s, pc, regs, code, r, cd=(countdown<<2)|quick|direct)
- * so x86-64/ARM64 keep the entire VM hot state in callee-saved registers. */
+ * so x86-64/ARM64 keep the entire VM hot state in callee-saved registers.
+ * Clang 18+ with preserve_none + musttail uses the per-opcode tail-call engine. */
+#if RB_TAILCALL_DISPATCH
+#include "rb_vm_tail.inc"
+#else
 static rb_step vm_run_loop(rb_state *s, uint32_t limit) {
 #if defined(__clang__)
 #pragma clang diagnostic push
@@ -3384,6 +3388,7 @@ cold_logical:
 #undef VM_DIRECT
 #undef VM_DISPATCH_JUMP
 }
+#endif
 #else
 /* Portable C11 switch fallback for compilers without computed goto (e.g. MSVC). */
 static rb_step vm_run_loop(rb_state *s, uint32_t limit) {
