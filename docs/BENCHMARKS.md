@@ -28,6 +28,72 @@ SIGPROF samples of each workload. It uses GNU `readelf` and `addr2line` to
 resolve sampled instruction pointers to source lines and inline frames.
 Compare candidate timings with the uninstrumented drivers.
 
+### Hash avalanche, `Array#each` sblocks, prelude primitives and register pinning (Linux x86-64)
+
+Follow-up `25dbd42` on `phase-3` addresses two container bottlenecks and prelude dogfooding uncovered after `8214f79`, while pinning all six hot VM state values in callee-saved x86-64 registers:
+
+- **64-bit Murmur3 hash finalizer (`rb_hash_finalize`) and `RB_Q_HASH_DELETE`.** The previous FNV-multiply `mix()` left low bucket bits nearly constant for Symbols (1,024 Symbols hashing to 1 bucket) and stride-3 Fixnums (20,000 keys hitting 217/32,768 buckets, 98.0 expected probes). Switching `rb_hash_symbol_code`, `rb_hash_fixnum_code`, and `rb_hash_string_code` to a 1-multiply Murmur3 finalizer restores ideal bucket distribution (~1.2–1.5 expected probes, 0 collisions on `records`'s 8-key table), adds Fixnum keys to the `used <= 2` fast pointer check, and quickens `Hash#delete` via `vm_hash_delete_quick`.
+- **Zero-allocation `sblock` `Array#each` and fast prelude `OP_PRIMITIVE`.** `code_can_borrow_block` now allows the 15 non-escaping prelude `OP_PRIMITIVE` selectors (granting `RB_CODE_BLOCK_BORROW` to `Array#map`, `Integer#times`, `Range#each`, and `Enumerable#*`), `vm_fast_primitive` executes hot prelude intrinsics without exiting `vm_run_loop`, and `B_EACH` borrows `sblock` via `fast_array_each` + `vm_each_next` (keeping its `RB_F_BUILTIN` frame and continuation cursor intact for `Fiber` suspension and `g1_acceptance_test`).
+- **Callee-saved `regs` pinning (`L_q_fallback`).** Reloading `h` from `pc[-1]` on cold fallbacks removed `h`'s live range across function calls, freeing `%r12` so GCC pins `(s, pc, regs, code, r, cd)` in `(%rbx, %r12, %r15, %r13, %r14, %rbp)`. `vm_run_loop` shrank from 25,564 B to 25,375 B (83 distinct `jmp *` sites) and stack spill moves dropped from 549 to 414 (−24.6%).
+
+Local GCC 14.2.0 Release interleaved 5-round medians (`ruby-steady` thread CPU time, `25dbd42` vs `8214f79`):
+
+| Workload | `8214f79` CPU ms | `25dbd42` CPU ms | Δ CPU | Max wall/CPU |
+|---|---:|---:|---:|---:|
+| `numeric` | 440.63 | 443.82 | +0.73% | 1.09 |
+| `numeric_while` | 95.09 | 93.34 | −1.84% | 1.02 |
+| `calls` | 159.58 | 156.74 | −1.78% | 1.05 |
+| `records` | 275.78 | 269.67 | −2.21% | 1.05 |
+| `ivars` | 47.92 | 46.82 | −2.30% | 1.24 |
+| `wide` | 12.58 | 12.48 | −0.80% | 1.01 |
+| `leaves` | 22.05 | 22.17 | +0.56% | 1.02 |
+
+Dedicated `{}` / `[]` container and `prelude/*.rb` workloads (local thread CPU ms/iter, 5 timed iterations after 2 warmups; `mruby 3.3.0` exact child CPU time via `getrusage`; OpenResty LuaJIT 2.1.0 `jit.off()` `os.clock()`):
+
+| Workload | `8214f79` ms | `25dbd42` ms | Δ CPU | mruby 3.3.0 ms | LuaJIT `-joff` ms | Core/mruby | Core/LJ `-joff` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `array_rw` | 32.67 | 32.19 | −1.5% | 92.29 | 13.02 | 0.35× | 2.47× |
+| `array_push_pop` | 9.49 | 9.48 | −0.1% | 27.76 | 5.82 | 0.34× | 1.63× |
+| `array_each` | 146.69 | 37.57 | −74.4% | 121.54 | 7.86 | 0.31× | 4.78× |
+| `hash_sym_rw` | 16.60 | 14.52 | −12.5% | 38.94 | 4.16 | 0.37× | 3.49× |
+| `hash_int_grow` (5-rd med) | 17.36 | 7.07 | −59.3% | 8.73 | 4.41 | 0.81× | 1.60× |
+| `hash_str_mix` | 28.43 | 13.38 | −52.9% | 31.36 | 2.89 | 0.43× | 4.63× |
+| `integer_times` (prelude) | 56.08 | 41.36 | −26.2% | 57.45 | 2.29 | 0.72× | 18.02× |
+| `array_map` (prelude) | 80.79 | 41.50 | −48.6% | 89.41 | 4.16 | 0.46× | 9.97× |
+| `range_each` (prelude) | 69.05 | 39.31 | −43.1% | 34.11 | 1.37 | 1.15× | 28.80× |
+
+Local Release CLI occupies 354,688 stripped bytes (`.text` 340,045, `.data` 3,248; within the 500,000 B Core-Fast ceiling). Published boot heap (`memory-crt`) is 100,092 requested and 104,080 usable bytes (within the 192,000 B Core-Fast ceiling); v2 prelude remains 9,959 bytes. All 13 CTests (including new `RB_Q_HASH_DELETE`, `B_EACH`, and prelude `FAST_CASE` regression suites), standalone `gnu11 -Wall -Wextra -Werror`, and all seven build-flag variants passed. Hosted GitHub Actions measurement is pending runner billing availability.
+
+### Direct-threaded executor, quickening, stack blocks and CRuby 3.4.1 sweep (Linux x86-64)
+
+Across eight GitHub-verified commits (`6983661` through `8214f79`, all with 8/8 native CI green and max wall/CPU `1.00` on hosted Linux x86-64), Ruby Core moved from ~1.36× CRuby 3.4.1 (JIT off) to a **7/7 clean sweep beating CRuby 3.4.1 on both GCC and Clang 18**:
+
+| Stage / Commit | Key changes | Hosted benchmark run | Stripped CLI (B) | Headline paired Δ CPU |
+|---|---|---|---:|---|
+| `6983661` | 256-entry direct-threaded loop, cached direct-local fast paths | [51744911446](https://github.com/anaesthetic-dev/librubycore/actions/runs/51744911446) | 317,656 | `numeric_while` −17.47%, `numeric` −16.54%, `calls` −14.34% |
+| `f02f771` | In-place Fixnum opcode quickening, inline `ivar_cache` | [51747228334](https://github.com/anaesthetic-dev/librubycore/actions/runs/51747228334) | 321,752 | `numeric_while` −45.76%, `numeric` −18.47%, `calls` −11.83% |
+| `1f5ba65` | Zero-alloc `rb_sblock` + `RB_CODE_BLOCK_BORROW` | [51750636002](https://github.com/anaesthetic-dev/librubycore/actions/runs/51750636002) | 325,848 | `calls` −30.50%, `numeric` −23.57% |
+| `a47fd04` | Monomorphic `RB_Q_SEND_RUBY`/`PROC` and scalar leaf quickening | [51753818530](https://github.com/anaesthetic-dev/librubycore/actions/runs/51753818530) | 338,136 | `leaves` −69.02%, `ivars` −12.41%, `numeric_while` −9.81% |
+| `60610a4` | Sweep-persistent quickening, `ivar_set_cache`, small-object freelist | [51756315949](https://github.com/anaesthetic-dev/librubycore/actions/runs/51756315949) | 342,232 | `ivars` −11.99%, `records` −10.87% |
+| `2036314` | Lazy block `cref`, `WIDE16` Fixnum quickening, Release LTO, `RB_POOL_CAP=4096` | [51760084054](https://github.com/anaesthetic-dev/librubycore/actions/runs/51760084054) | 354,520 | `wide` −28.99%, `records` −26.93% |
+| `d320287` | Per-opcode `__LINE__` BTB isolation, `RB_Q_CLASS_NEW`, inline sweep/pools, 8B String hash | [GCC 51766161013](https://github.com/anaesthetic-dev/librubycore/actions/runs/51766161013) · [Clang 51766278296](https://github.com/anaesthetic-dev/librubycore/actions/runs/51766278296) | 362,712 (GCC) / 379,328 (Clang) | `ivars` −17.92%, `wide` −13.66%, `records` −13.32%, `leaves` −5.27% |
+| `8214f79` | `RB_ALWAYS_INLINE` frame/hash/GC helpers, constant-size zeroing, isolated `VM_ENTER_FRAME` | [GCC 51800441891](https://github.com/anaesthetic-dev/librubycore/actions/runs/51800441891) · [Clang 51800446427](https://github.com/anaesthetic-dev/librubycore/actions/runs/51800446427) | 375,000 (GCC) / 391,616 (Clang) | `calls` −7.40%, `records` −6.50%, `numeric` −5.39%, `wide` −2.60%, `ivars` −2.03%, `leaves` −2.01% |
+
+Six balanced hosted rounds at `8214f79` ([Native CI 8/8 green](https://github.com/anaesthetic-dev/librubycore/actions/runs/51800441884)) against mruby 3.3.0 and CRuby 3.4.1 (JIT off):
+
+| Workload | GCC Core ms | GCC / mruby | GCC / CRuby | Clang 18 Core ms | Clang / mruby | Clang / CRuby |
+|---|---:|---:|---:|---:|---:|---:|
+| `numeric` | 66.63 | 0.346× | **0.643×** | 69.14 | 0.248× | **0.692×** |
+| `numeric_while` | 17.42 | 0.191× | **0.355×** | 16.69 | 0.128× | **0.558×** |
+| `calls` | 23.42 | 0.442× | **0.716×** | 24.45 | 0.311× | **0.846×** |
+| `records` | 32.68 | 0.540× | **0.716×** | 33.12 | 0.408× | **0.716×** |
+| `ivars` | 6.62 | 0.426× | **0.935×** | 6.30 | 0.297× | **0.894×** |
+| `wide` | 2.09 | 0.277× | **0.829×** | 2.03 | 0.201× | **0.813×** |
+| `leaves` | 3.33 | 0.234× | **0.349×** | 3.30 | 0.153× | **0.391×** |
+| **Geomean (7)** | — | **0.330×** | **0.605×** | — | **0.233×** | **0.682×** |
+
+Local comparison of `8214f79` against OpenResty LuaJIT 2.1.0 (`jit.off()`) on the four shared `benchmarks/lua_compare/` workloads measured `1.59×` (`numeric_while`), `2.25×` (`numeric`), `2.56×` (`calls`), and `3.60×` (`records`), for a **2.40×** geometric mean against LuaJIT's hand-written x86-64 Assembly interpreter.
+
 ### Cache-line packing, fast sweep, reload polls and SET-to-GET folding (Linux x86-64)
 
 The [four hosted pairs for `d17a494`](https://github.com/anaesthetic-dev/librubycore/actions/runs/51720150422) measured −23.12% CPU on `ivars`, −10.44% on `records`, −7.12% on `numeric`, −5.54% on `calls`, −0.76% on `leaves`, −0.58% on `wide` and +5.10% on `numeric_while` against `7698b03` (max wall/CPU 1.00; stripped GitHub CLI unchanged at 305,368 bytes). Across the six interpreter rounds, Core reached ~0.71× mruby 3.3.0 and ~1.36× CRuby 3.4.1 without JIT (`numeric_while` 0.961× CRuby, `records` 1.295× CRuby / 1.011× mruby, `leaves` 1.312×, `numeric` 1.462×, `ivars` 1.462×, `wide` 1.474×, `calls` 1.661×). All three Windows CI jobs (`cl`, `gcc`, `clang/asan`, including `win64-slice-diff`) passed.
