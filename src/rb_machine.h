@@ -244,7 +244,8 @@ enum rb_frame_flags {
     RB_F_LAMBDA = 8u, RB_F_API_BOUNDARY = 16u, RB_F_RESCUE = 32u, RB_F_HASH_ITERATION = 64u,
     RB_F_LAZY_ENV = 128u, /* Frame borrows the lexical outer until own materialization. */
     RB_F_CONSTRUCT = 256u, /* On successful initialize, return the allocated self. */
-    RB_F_CONVERT_PROC = 512u /* Last OP_ARG_CONVERT called to_proc; nil result is invalid. */
+    RB_F_CONVERT_PROC = 512u, /* Last OP_ARG_CONVERT called to_proc; nil result is invalid. */
+    RB_F_LIVE_OUTER = 1024u /* Depth-1 outer locals live directly on f->frames[outer_frame]. */
 };
 typedef struct rb_frame {
     uint64_t invocation;
@@ -257,7 +258,9 @@ typedef struct rb_frame {
     uint32_t base, nslot, pc, previous;
     uint32_t destination, arg_base, argc, flags;
     rb_target return_home, break_home;
-    uint32_t handler, continuation, call_flags, unwind_base;
+    uint32_t handler, continuation;
+    union { uint32_t call_flags, outer_frame; };
+    uint32_t unwind_base;
 } rb_frame;
 
 enum rb_cont_kind { RB_C_ITERATE, RB_C_HASH, RB_C_ENSURE, RB_C_EVAL, RB_C_HOST };

@@ -22,6 +22,7 @@ _Static_assert(sizeof(double) == 8 && FLT_RADIX == 2 && DBL_MANT_DIG == 53 &&
 #define RB_FZERO     UINT64_C(0x24)
 #define RB_FN_ZERO   UINT64_C(0x2c)
 #define RB_SYMBOL_TAG UINT64_C(0x34)
+#define RB_SBLOCK_TAG UINT64_C(0x3c) /* Ephemeral frame-scoped block descriptor. */
 #define RB_FIX_MIN   (-INT64_C(4611686018427387904))
 #define RB_FIX_MAX   INT64_C(4611686018427387903)
 #define RB_FRACTION  UINT64_C(0x000fffffffffffff)
@@ -30,6 +31,12 @@ _Static_assert(sizeof(double) == 8 && FLT_RADIX == 2 && DBL_MANT_DIG == 53 &&
 static inline bool rb_is_fixnum(rb_value v) { return (v & 1u) != 0; }
 static inline bool rb_is_heap(rb_value v) { return v != 0 && (v & 7u) == 0; }
 static inline bool rb_is_symbol(rb_value v) { return (v & 255u) == RB_SYMBOL_TAG; }
+static inline bool rb_is_sblock(rb_value v) { return (v & 255u) == RB_SBLOCK_TAG; }
+static inline rb_value rb_sblock(uint32_t owner_frame, uint32_t const_index) {
+    return (((uint64_t)const_index << 24 | owner_frame) << 8) | RB_SBLOCK_TAG;
+}
+static inline uint32_t rb_sblock_frame(rb_value v) { return (uint32_t)((v >> 8) & 0xffffffu); }
+static inline uint32_t rb_sblock_const(rb_value v) { return (uint32_t)(v >> 32); }
 static inline bool rb_is_flonum(rb_value v) {
     return (v & 3u) == 2u || v == RB_FZERO || v == RB_FN_ZERO;
 }

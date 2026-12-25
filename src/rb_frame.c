@@ -59,6 +59,17 @@ rb_status rb_frame_environment(rb_state *s, uint32_t frame) {
     rb_fiber *f = s->current;
     rb_frame *r = &f->frames[frame];
     rb_env *e;
+    if (r->flags & RB_F_LIVE_OUTER) {
+        uint32_t outer_idx = r->outer_frame;
+        rb_status st = rb_capture_environment(s, outer_idx);
+        if (st != RB_OK) return st;
+        f = s->current;
+        r = &f->frames[frame];
+        rb_gc_link(s, &f->h, (rb_header *)f->frames[outer_idx].env);
+        r->env = f->frames[outer_idx].env;
+        r->flags &= ~RB_F_LIVE_OUTER;
+        r->call_flags = 0;
+    }
     if (!(r->flags & RB_F_LAZY_ENV)) return RB_OK;
     e = (rb_env *)rb_object_new(s, RB_T_ENV, sizeof(*e), RB_CORE_COUNT);
     if (!e) return RB_OOM;
@@ -181,6 +192,14 @@ rb_status rb_bind_value(rb_state *s, uint32_t frame, rb_value *out) {
     b = (rb_binding *)rb_object_new(s, RB_T_BINDING, sizeof(*b), RB_CORE_BINDING);
     if (!b) return RB_OOM;
     b->self = b->block = RB_NIL;
+    r = s->current->frames[frame];
+    if (rb_is_sblock(r.block)) {
+        rb_value real_block;
+        status = rb_materialize_sblock(s, s->current, r.block, r.break_home, &real_block);
+        if (status != RB_OK) return status;
+        rb_gc_store(s, &s->current->h, &s->current->frames[frame].block, real_block);
+        r = s->current->frames[frame];
+    }
     rb_gc_link(s, &b->h, (rb_header *)r.env); b->env = r.env;
     rb_gc_link(s, &b->h, (rb_header *)r.cref); b->cref = r.cref;
     rb_gc_store(s, &b->h, &b->self, r.self); rb_gc_store(s, &b->h, &b->block, r.block);
@@ -433,6 +452,68 @@ int rb_fast_push_proc(rb_state *s, rb_fiber *f, rb_proc *proc, uint32_t args,
     return simple_proc(s,f,proc,args,argc,destination,0);
 }
 
+rb_status rb_materialize_sblock(rb_state *s, rb_fiber *f, rb_value sblock,
+                                rb_target break_home, rb_value *out) {
+    uint32_t owner_idx = rb_sblock_frame(sblock);
+    uint32_t kidx = rb_sblock_const(sblock);
+    rb_status status;
+    rb_proc *p;
+    rb_frame *owner;
+    rb_value owner_block;
+    assert(rb_is_sblock(sblock) && owner_idx < f->frame_count);
+    status = rb_capture_environment(s, owner_idx);
+    if (status != RB_OK) return status;
+    owner = &f->frames[owner_idx];
+    owner_block = owner->block;
+    if (rb_is_sblock(owner_block)) {
+        status = rb_materialize_sblock(s, f, owner_block, owner->break_home, &owner_block);
+        if (status != RB_OK) return status;
+        owner = &f->frames[owner_idx];
+        rb_gc_store(s, &f->h, &owner->block, owner_block);
+    }
+    p = (rb_proc *)rb_object_new(s, RB_T_PROC, sizeof(*p), RB_CORE_PROC);
+    if (!p) return RB_OOM;
+    owner = &f->frames[owner_idx];
+    p->self = p->block = RB_NIL; p->flags = 0;
+    rb_gc_link(s, &p->h, rb_header_of(owner->code->constants[kidx]));
+    p->code = (rb_code *)rb_header_of(owner->code->constants[kidx]);
+    rb_gc_link(s, &p->h, (rb_header *)owner->env); p->env = owner->env;
+    rb_gc_link(s, &p->h, (rb_header *)owner->cref); p->cref = owner->cref;
+    rb_gc_store(s, &p->h, &p->self, owner->self);
+    p->return_home = owner->return_home;
+    p->break_home = break_home;
+    rb_gc_store(s, &p->h, &p->block, owner->block);
+    *out = rb_heap_value(p);
+    return RB_OK;
+}
+
+int rb_fast_push_sblock(rb_state *s, rb_fiber *f, const rb_frame *caller,
+                        uint32_t args, uint32_t argc, uint32_t destination) {
+    uint32_t owner_idx = rb_sblock_frame(caller->block);
+    uint32_t kidx = rb_sblock_const(caller->block);
+    const rb_frame *owner = &f->frames[owner_idx];
+    rb_code *bcode = (rb_code *)rb_header_of(owner->code->constants[kidx]);
+    uint32_t positional;
+    rb_frame *r;
+    if (!(bcode->h.flags & RB_CODE_SIMPLE_PARAMETERS)) return 0;
+    positional = simple_arity(bcode);
+    if (argc == 1 && positional > 1) return 0;
+    if (argc > positional) argc = positional;
+    r = simple_frame(s, f, bcode, args, argc, destination);
+    if (!r) return 0;
+    r->flags |= RB_F_LIVE_OUTER;
+    r->outer_frame = owner_idx;
+    r->env = owner->env;
+    r->cref = owner->cref;
+    r->method = NULL; r->lookup_origin = NULL;
+    r->self = owner->self;
+    r->block = owner->block;
+    r->return_home = owner->return_home;
+    r->break_home = caller->break_home;
+    publish_frame(s, f, r);
+    return 1;
+}
+
 static void publish_method(rb_state *s, rb_fiber *f, rb_frame *frame, rb_method *method,
                            rb_ancestor *origin, rb_value receiver, rb_value block, uint32_t flags) {
     rb_code *code=method->code;
@@ -446,7 +527,14 @@ static void publish_method(rb_state *s, rb_fiber *f, rb_frame *frame, rb_method 
     frame->block=block;
     frame->return_home.fiber=f->identity;
     frame->return_home.invocation=frame->invocation;
-    if (rb_type(block,RB_T_PROC)) {
+    if (rb_is_sblock(block)) {
+        if (flags & RB_CALL_LITERAL) {
+            frame->break_home.fiber=f->identity;
+            frame->break_home.invocation=frame->invocation;
+        } else {
+            frame->break_home=f->frames[frame->previous].break_home;
+        }
+    } else if (rb_type(block,RB_T_PROC)) {
         rb_proc *proc=(rb_proc *)rb_header_of(block);
         if ((proc->code->flags&C_BLOCK) && !proc->break_home.invocation) {
             proc->break_home.fiber=f->identity;
@@ -617,9 +705,18 @@ int rb_fast_send_site(rb_state *s, const rb_frame *caller, uint32_t ordinal,
 #endif
     }
     if (flags&RB_ARGS_TEXT) return 0;
-    if (flags&2u) block=f->values[args+site.argc-1];
+    if (flags&2u) {
+        block=f->values[args+site.argc-1];
+        if (rb_is_sblock(block) && (!body->code || !(body->code->h.flags & RB_CODE_BLOCK_BORROW))) {
+            rb_target bh=(flags & RB_CALL_LITERAL) ? (rb_target){0,0} : caller->break_home;
+            rb_status st=rb_materialize_sblock(s,f,block,bh,&block);
+            if (st!=RB_OK) return st==RB_OOM ? -1 : 0;
+            rb_register_store(s,f,args+site.argc-1,block);
+        }
+    }
     if (!push_method_fast(s,f,body,cache->origin,receiver,block,flags,
                           args,site.argc-((flags&2u)!=0),destination)) return 0;
+    if ((flags&2u) && rb_is_sblock(block)) f->values[args+site.argc-1]=RB_NIL;
     RB_CACHE_EVENT(s,RB_CACHE_HIT);
     return 1;
 }

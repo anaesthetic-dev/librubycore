@@ -242,7 +242,8 @@ static rb_step arg_fail(rb_state *s, rb_status status) {
 }
 static rb_step convert(rb_state *s, rb_value value, uint32_t destination, int kind) {
     rb_fiber *f=s->current; rb_value name;
-    if (((kind==1 || kind==2) && value==RB_NIL) || (kind==2 && value==RB_UNDEF) || rb_type(value,kind==2 ? RB_T_HASH : kind==1 ? RB_T_PROC : RB_T_ARRAY)) {
+    if (((kind==1 || kind==2) && value==RB_NIL) || (kind==2 && value==RB_UNDEF) ||
+        (kind==1 && rb_is_sblock(value)) || rb_type(value,kind==2 ? RB_T_HASH : kind==1 ? RB_T_PROC : RB_T_ARRAY)) {
         rb_root_store(s,&f->values[destination],value); return RB_STEP_DISPATCH;
     }
     if (kind!=1) {
@@ -447,7 +448,7 @@ rb_step rb_argument_step(rb_state *s, uint32_t frame, unsigned op, uint32_t a, u
     if (op==OP_ARG_CONVERT) {
         if (c==1) {
             r->flags&=~RB_F_CONVERT_PROC;
-            if (value!=RB_NIL && !rb_type(value,RB_T_PROC)) r->flags|=RB_F_CONVERT_PROC;
+            if (value!=RB_NIL && !rb_type(value,RB_T_PROC) && !rb_is_sblock(value)) r->flags|=RB_F_CONVERT_PROC;
         }
         return convert(s,value,base+a,(int)c);
     }
@@ -457,7 +458,7 @@ rb_step rb_argument_step(rb_state *s, uint32_t frame, unsigned op, uint32_t a, u
         else if (c==1) {
             unsigned called=r->flags & RB_F_CONVERT_PROC;
             r->flags&=~RB_F_CONVERT_PROC;
-            if (!rb_type(converted,RB_T_PROC) && !(!called && converted==RB_NIL && value==RB_NIL)) goto conversion;
+            if (!rb_type(converted,RB_T_PROC) && !rb_is_sblock(converted) && !(!called && converted==RB_NIL && value==RB_NIL)) goto conversion;
         }
         else {
             if (converted!=RB_NIL && !rb_type(converted,RB_T_ARRAY)) goto conversion;

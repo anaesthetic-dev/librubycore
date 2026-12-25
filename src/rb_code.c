@@ -44,13 +44,102 @@ static int region_valid(const rb_code *c, uint32_t id) {
     return leave==body;
 }
 
+/* Verify that a simple method never escapes its incoming block (either
+ * r->block or a trailing &block parameter). Only OP_YIELD and immediate
+ * OP_ARG_CONVERT + OP_ARG_CHECK + OP_SEND block-forwarding may touch it. */
+static int code_can_borrow_block(const rb_code *c, const rb_parameters *params) {
+    const uint32_t *w = c->words;
+    uint32_t n = c->word_count, pc;
+    uint32_t blk_slot = (c->flags & C_ARGMAP) ? params->block : RB_NO_INDEX;
+    uint32_t fwd_pcs[8];
+    unsigned fwd_count = 0, fi;
+    for (pc = 0; pc < n; pc += 4) {
+        uint32_t op = w[pc];
+        if (op == OP_BIND || op == OP_PROC || op == OP_SUPER || op == OP_PRIMITIVE ||
+            op == OP_FORWARD || op == OP_DEF || op == OP_DEF_EXT ||
+            op == OP_CLASS || op == OP_CLASS_EXT || op == OP_PROBE)
+            return 0;
+    }
+    if (blk_slot == RB_NO_INDEX) return 1;
+    for (pc = 0; pc < n; pc += 4) {
+        uint32_t op = w[pc], a = w[pc + 1], b = w[pc + 2], d = w[pc + 3];
+        if (op == OP_ARG_CONVERT) {
+            rb_site site;
+            if (d != 1 || b != blk_slot || a < c->local_count || pc + 12 > n ||
+                w[pc + 4] != OP_ARG_CHECK || w[pc + 5] != a || w[pc + 6] != blk_slot || w[pc + 7] != 1 ||
+                w[pc + 8] != OP_SEND || w[pc + 10] == a)
+                return 0;
+            memcpy(&site, c->metadata + w[pc + 11], sizeof(site));
+            if (!(site.flags & 2u) || (site.flags & (RB_ARGS_PACKED | RB_ARGS_KEYWORDS)) ||
+                !site.argc || site.args + site.argc - 1 != a || fwd_count == 8)
+                return 0;
+            fwd_pcs[fwd_count++] = pc;
+            pc += 4; /* Skip verified OP_ARG_CHECK. */
+            continue;
+        }
+        switch (op) {
+        case OP_CONST: case OP_SELF: case OP_HASH: case OP_CONSTANT: case OP_FINISH:
+        case OP_RETURN: case OP_BREAK: case OP_NEXT: case OP_BRANCH_FALSE: case OP_BRANCH_TRUE:
+        case OP_IVAR_GET: case OP_IVAR_SET:
+            if (a == blk_slot) return 0;
+            break;
+        case OP_MOVE: case OP_CONSTANT_AT: case OP_STRINGIFY: case OP_INTERN_TEXT:
+            if (a == blk_slot || b == blk_slot) return 0;
+            break;
+        case OP_GET:
+            if (a == blk_slot || (!b && d == blk_slot)) return 0;
+            break;
+        case OP_SET:
+            if (a == blk_slot || (!b && d == blk_slot)) return 0;
+            break;
+        case OP_JUMP:
+            break;
+        case OP_SEND: {
+            rb_site site;
+            memcpy(&site, c->metadata + d, sizeof(site));
+            if (a == blk_slot || b == blk_slot ||
+                (blk_slot >= site.args && blk_slot < site.args + site.argc))
+                return 0;
+            break;
+        }
+        case OP_YIELD: {
+            rb_site site;
+            memcpy(&site, c->metadata + b, sizeof(site));
+            if (a == blk_slot || (blk_slot >= site.args && blk_slot < site.args + site.argc))
+                return 0;
+            break;
+        }
+        case OP_ARRAY: case OP_TEXT_JOIN:
+            if (a == blk_slot || (blk_slot >= b && blk_slot < b + d)) return 0;
+            break;
+        case OP_RANGE: case OP_RANGE_COMPARE:
+            if (a == blk_slot || b == blk_slot || b + 1 == blk_slot) return 0;
+            break;
+        default:
+            return 0;
+        }
+    }
+    /* Ensure no branch jumps into the middle of a matched forward sequence. */
+    if (fwd_count) {
+        for (pc = 0; pc < n; pc += 4) {
+            uint32_t op = w[pc];
+            if (op == OP_JUMP || op == OP_BRANCH_FALSE || op == OP_BRANCH_TRUE) {
+                uint32_t target = w[pc + 2];
+                for (fi = 0; fi < fwd_count; ++fi)
+                    if (target == fwd_pcs[fi] + 4 || target == fwd_pcs[fi] + 8) return 0;
+            }
+        }
+    }
+    return 1;
+}
+
 /* The image reader separately verifies its smaller instruction/constant
  * language and lexical ancestors. Runtime handler activation and invocation
  * ownership are checked against the actual frame when a transfer is taken. */
 rb_status rb_code_seal(rb_state *s, rb_code *c, enum rb_code_origin origin) {
     uint32_t pc,i,line=0,redo=RB_NO_INDEX,n=c->word_count; const uint32_t *w=c->words;
     rb_parameters params; rb_status status;
-    int simple_parameters=0, initial_ivar=0;
+    int simple_parameters=0, initial_ivar=0, block_borrow=0;
     if (!w || !n || (n&3u) || (c->flags&C_WORD_MASK) || !c->register_count || c->local_count>c->register_count ||
         (c->constant_count && !c->constants) || (c->local_count && !c->local_names) ||
         c->unwind_reserve!=c->handler_count || (c->handler_count && !c->handlers) ||
@@ -68,7 +157,7 @@ rb_status rb_code_seal(rb_state *s, rb_code *c, enum rb_code_origin origin) {
             !rb_type(c->constants[i],RB_T_CODE) || rb_code_flags((rb_code *)rb_header_of(c->constants[i]))) goto invalid;
     } else {
         if (origin!=RB_SEAL_SOURCE || (c->flags&C_RAW_ARGS)) goto invalid;
-        c->h.flags &= (uint8_t)(UINT8_MAX ^ (RB_CODE_SEALED|RB_CODE_SIMPLE_PARAMETERS|RB_CODE_INITIAL_IVAR));
+        c->h.flags &= (uint8_t)(UINT8_MAX ^ (RB_CODE_SEALED|RB_CODE_SIMPLE_PARAMETERS|RB_CODE_INITIAL_IVAR|RB_CODE_BLOCK_BORROW));
         status=rb_parameters_read(s,c,&params); if (status!=RB_OK) return status;
         /* Only a positional prefix and an optional final &block can bind
          * without running argument conversion or reserving unwind state. */
@@ -188,6 +277,8 @@ rb_status rb_code_seal(rb_state *s, rb_code *c, enum rb_code_origin origin) {
             default: if (a>=c->register_count) goto invalid; break;
             }
         }
+        if (simple_parameters && (c->flags&C_METHOD))
+            block_borrow=code_can_borrow_block(c,&params);
     }
     status=rb_code_pack(s,c);
     if (status==RB_OK) {
@@ -218,6 +309,7 @@ rb_status rb_code_seal(rb_state *s, rb_code *c, enum rb_code_origin origin) {
             c->h.flags |= RB_CODE_SIMPLE_PARAMETERS;
         }
         if (initial_ivar) c->h.flags |= RB_CODE_INITIAL_IVAR;
+        if (block_borrow) c->h.flags |= RB_CODE_BLOCK_BORROW;
     }
     return status;
 invalid:

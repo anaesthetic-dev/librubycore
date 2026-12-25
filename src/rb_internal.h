@@ -60,6 +60,9 @@ enum { C_SPARE_WORDS=1u<<25, C_SPARE_CONSTANTS=1u<<26, C_SPARE_LOCALS=1u<<27,
 #define RB_CODE_SEALED 8u
 #define RB_CODE_SIMPLE_PARAMETERS 16u
 #define RB_CODE_INITIAL_IVAR 32u
+#define RB_CODE_BLOCK_BORROW 64u
+_Static_assert(!(RB_CODE_BLOCK_BORROW & (RB_GC_QUEUED | RB_OBJ_FROZEN | RB_CODE_REDO_CATCH | RB_CODE_SEALED | RB_CODE_SIMPLE_PARAMETERS | RB_CODE_INITIAL_IVAR)),
+               "block borrow flag");
 _Static_assert(!(RB_CODE_INITIAL_IVAR & (RB_GC_QUEUED | RB_OBJ_FROZEN | RB_CODE_REDO_CATCH | RB_CODE_SEALED | RB_CODE_SIMPLE_PARAMETERS)),
                "initial ivar flag");
 _Static_assert(!(RB_CODE_SIMPLE_PARAMETERS & (RB_GC_QUEUED | RB_OBJ_FROZEN | RB_CODE_REDO_CATCH | RB_CODE_SEALED)),
@@ -334,6 +337,10 @@ uint32_t rb_keyword_count(rb_value keywords);
 rb_status rb_keyword_bind(rb_state *s, uint32_t frame, const rb_parameters *params);
 int rb_fast_push_proc(rb_state *s, rb_fiber *f, rb_proc *proc, uint32_t args,
                       uint32_t argc, uint32_t destination);
+int rb_fast_push_sblock(rb_state *s, rb_fiber *f, const rb_frame *caller,
+                        uint32_t args, uint32_t argc, uint32_t destination);
+rb_status rb_materialize_sblock(rb_state *s, rb_fiber *f, rb_value sblock,
+                                rb_target break_home, rb_value *out);
 int rb_fast_push_method(rb_state *s, rb_method *method, rb_ancestor *origin,
                         rb_value receiver, rb_value block, uint32_t flags,
                         uint32_t args, uint32_t argc, uint32_t destination);
