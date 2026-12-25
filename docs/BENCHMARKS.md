@@ -28,6 +28,27 @@ SIGPROF samples of each workload. It uses GNU `readelf` and `addr2line` to
 resolve sampled instruction pointers to source lines and inline frames.
 Compare candidate timings with the uninstrumented drivers.
 
+### Core C iterators, multi-arg `sblock`s and prelude cleanup (Linux x86-64)
+
+Commit `62a407b` on `phase-3` moves the remaining fundamental core iterators (`Integer#times`, `Integer#succ`/`next`, `Range#each` integer fast path, `Array#map`/`collect`, and `Hash#each`/`each_pair`/`each_key`/`each_value`) into C on the same zero-allocation `rb_sblock` + in-loop `vm_iter_next` engine as `Array#each`, extends `RB_CODE_SIMPLE_PARAMETERS` to pure positional multi-arg blocks (`C_DECOMPOSE` / `OP_AUTOSPLIT` skipping PC 0 via `seed_start` when `argc != 1`, so `Hash#each { |k, v| ... }` elides `[k, v]` pair-array allocation while preserving single-arg and `{ |x,| }` destructuring), and removes `prelude/array.rb`, `prelude/integer.rb`, and five internal `__core_*__` primitives (leaving `prelude/range.rb` with a private `__range_each_general__` helper registered via `__core_register_range_each__` and removed from lookup).
+
+`vm_run_loop` codegen stays compact at 25,455 bytes (`sub $0xb8, %rsp`, 83 distinct `jmp *` sites, 436 `%rsp` refs vs 438 in `25dbd42`). On the local iterator workloads (GCC 14.2.0 Release `ruby-steady` thread CPU ms/iter vs local `mruby 3.3.0` and OpenResty LuaJIT 2.1.0 `jit.off()`):
+
+| Workload | `25dbd42` ms | `62a407b` ms | Δ CPU | GC (`25dbd42 → 62a407b`) | mruby 3.3.0 ms | LuaJIT `-joff` ms | Core/mruby 3.3 | Core/LJ `-joff` |
+|---|---:|---:|---:|---|---:|---:|---:|---:|
+| `hash_each` (`\|k, v\|`) | 116.61 | 14.50 | **−87.6%** | `1,085 → 3` | 48.87 | 1.87 | 0.30× | 7.75× |
+| `hash_each_val` | 38.77 | 10.80 | **−72.2%** | `5 → 3` | 54.16 | 1.40 | 0.20× | 7.71× |
+| `array_map` | 42.30 | 13.28 | **−68.6%** | `152 → 31` | 90.52 | 4.39 | 0.15× | 3.03× |
+| `range_each` | 38.84 | 14.19 | **−63.5%** | `0 → 0` | 33.46 | 1.36 | 0.42× | 10.43× |
+| `integer_times` | 41.41 | 23.32 | **−43.7%** | `0 → 0` | 57.31 | 2.26 | 0.41× | 10.32× |
+| `array_each` | 37.26 | 39.63 | +6.4% | `4 → 4` | 122.57 | 8.09 | 0.32× | 4.90× |
+
+On a quiet local pass of the seven primary/secondary workloads (max wall/CPU `1.00–1.04`, identical `vm_run_loop` machine code to `62a407b`), deltas against `25dbd42` were `leaves` −4.38%, `records` −2.72%, `numeric` −1.86%, `calls` −1.34%, `wide` +0.51%, `numeric_while` +2.12%, and `ivars` +4.86% (re-check on quiet hosted runner once CI billing resumes).
+
+Local Release CLI occupies 358,784 stripped bytes (`.text` 346,048, `.data` 3,248; within the 500,000 B Core-Fast ceiling). Published boot heap (`memory-crt`) shrank to **97,335 requested and 101,248 usable bytes** (−2,832 usable bytes vs `25dbd42`); the regenerated v2 prelude shrank from 9,959 B to **8,522 bytes** (−14.4%). All 13 CTests (including the `iter_core` suite covering `times`, redefined `Integer#<`, Bignum/endless `Range#each`, `Array#map`, `Hash#each` pair/single/trailing-comma/lambda arity, `succ`/`next`, and hidden `__range_each_general__`), standalone `gnu11 -Wall -Wextra -Werror`, and all seven build-flag variants passed.
+
+Commit `6a0382b` additionally upgraded the hosted benchmark reference in [`.github/workflows/benchmark.yml`](../.github/workflows/benchmark.yml) and [`benchmarks/README.md`](../benchmarks/README.md) from `mruby 3.3.0` (`32279e4128`) to **`mruby 4.1.1`** (`350774d833c2f44dd3af5b128180e070443ee165`, checking out the Prism submodule and building via `rake -m` with CRuby 3.4.1; 11/11 benchmark harness unit tests passing). Future hosted interpreter comparisons will report against `mruby 4.1.1` alongside CRuby 3.4.1.
+
 ### Hash avalanche, `Array#each` sblocks, prelude primitives and register pinning (Linux x86-64)
 
 Follow-up `25dbd42` on `phase-3` addresses two container bottlenecks and prelude dogfooding uncovered after `8214f79`, while pinning all six hot VM state values in callee-saved x86-64 registers:
