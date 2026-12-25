@@ -65,6 +65,7 @@ static rb_string *string_alloc(rb_state *s, uint32_t capacity, size_t header) {
     if (extra) {
         v->bytes=(unsigned char *)v+header;
         v->flags=RB_STR_EMBEDDED;
+        if (header==sizeof(rb_string) && header+extra<=256) v->h.flags|=RB_GC_FAST_FREE;
     } else if (capacity) {
         v->bytes=rb_mem(s,NULL,0,capacity);
         if (!v->bytes) return NULL;
@@ -160,9 +161,10 @@ rb_table *rb_table_new(rb_state *s, unsigned storage) {
     if (storage==RB_TABLE_PAIRS) { t->h.flags|=RB_TABLE_PAIRS; t->pairs=NULL; }
     else {
         assert(storage==RB_TABLE_HASH);
+        t->h.flags|=RB_GC_FAST_FREE;
         t->capacity=t->bucket_count=RB_HASH_INLINE;
         t->entries=(rb_entry *)(t+1); t->buckets=(uint32_t *)(t->entries+RB_HASH_INLINE);
-        memset(t->buckets,0xff,RB_HASH_INLINE*sizeof(*t->buckets));
+        t->buckets[0]=RB_NO_INDEX; t->buckets[1]=RB_NO_INDEX;
     }
     return t;
 }
@@ -346,7 +348,7 @@ rb_status rb_open(const rb_config *config, rb_state **out) {
     memset(s, 0, sizeof(*s));
     s->allocator = allocator; s->allocator_context = context;
     s->heap_limit = config && config->heap_limit ? config->heap_limit : SIZE_MAX;
-    s->gc.allocated_bytes = sizeof(*s); s->flags = RB_BOOT;
+    s->gc.allocated_bytes = sizeof(*s); s->gc.threshold = 4096; s->flags = RB_BOOT;
     s->lookup_epoch = 1; s->shape_epoch = 1; s->quick_epoch = 1;
 #if !defined(RB_PROFILE_VM) && !defined(__SANITIZE_ADDRESS__)
 #if defined(__has_feature)
@@ -405,6 +407,8 @@ rb_status rb_open(const rb_config *config, rb_state **out) {
 #ifndef RB_NO_PRELUDE
     status=rb_prelude_init(s); if (status!=RB_OK) goto fail;
 #endif
+    s->gc.threshold = s->gc.allocated_bytes >> 2;
+    if (s->gc.threshold < 4096) s->gc.threshold = 4096;
     s->gc.debt = 0; *out = s;
     return RB_OK;
 fail:

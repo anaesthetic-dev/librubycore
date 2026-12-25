@@ -11,16 +11,19 @@
 #define RB_ALWAYS_INLINE __attribute__((always_inline)) inline
 #define RB_LIKELY(x) __builtin_expect(!!(x), 1)
 #define RB_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#define RB_PREFETCH(p) __builtin_prefetch((p), 0, 1)
 #elif defined(_MSC_VER)
 #define RB_NOINLINE __declspec(noinline)
 #define RB_ALWAYS_INLINE __forceinline
 #define RB_LIKELY(x) (x)
 #define RB_UNLIKELY(x) (x)
+#define RB_PREFETCH(p) ((void)(p))
 #else
 #define RB_NOINLINE
 #define RB_ALWAYS_INLINE inline
 #define RB_LIKELY(x) (x)
 #define RB_UNLIKELY(x) (x)
+#define RB_PREFETCH(p) ((void)(p))
 #endif
 
 #ifndef RB_THREADED_DISPATCH
@@ -64,6 +67,8 @@ enum { C_SPARE_WORDS=1u<<25, C_SPARE_CONSTANTS=1u<<26, C_SPARE_LOCALS=1u<<27,
 #define RB_CODE_SIMPLE_PARAMETERS 16u
 #define RB_CODE_INITIAL_IVAR 32u
 #define RB_CODE_BLOCK_BORROW 64u
+_Static_assert(!(RB_GC_FAST_FREE & (RB_GC_QUEUED | RB_OBJ_FROZEN | RB_TABLE_PAIRS | RB_TABLE_SHAPED | RB_FIBER_REMEMBERED | RB_CODE_REDO_CATCH | RB_CODE_SEALED | RB_CODE_SIMPLE_PARAMETERS | RB_CODE_INITIAL_IVAR | RB_CODE_BLOCK_BORROW)),
+               "fast free header flag");
 _Static_assert(!(RB_CODE_BLOCK_BORROW & (RB_GC_QUEUED | RB_OBJ_FROZEN | RB_CODE_REDO_CATCH | RB_CODE_SEALED | RB_CODE_SIMPLE_PARAMETERS | RB_CODE_INITIAL_IVAR)),
                "block borrow flag");
 _Static_assert(!(RB_CODE_INITIAL_IVAR & (RB_GC_QUEUED | RB_OBJ_FROZEN | RB_CODE_REDO_CATCH | RB_CODE_SEALED | RB_CODE_SIMPLE_PARAMETERS)),
@@ -240,6 +245,13 @@ static inline size_t rb_hash_buffer_bytes(uint32_t capacity) {
 }
 rb_status rb_pairs_reserve(rb_state *s, rb_table *table, uint32_t need);
 rb_value rb_table_get(rb_table *t, rb_value key);
+static inline rb_value rb_hash_symbol_get(const rb_hash *h, rb_value key) {
+    if (!h) return RB_UNDEF;
+    if (h->table) return rb_table_get(h->table, key);
+    if (h->small_len && h->small[0].key == key) return h->small[0].value;
+    if (h->small_len == 2 && h->small[1].key == key) return h->small[1].value;
+    return RB_UNDEF;
+}
 rb_status rb_table_set(rb_state *s, rb_table *t, rb_value key, rb_value value);
 rb_status rb_array_reserve(rb_state *s, rb_array *array, uint32_t needed);
 rb_status rb_array_append(rb_state *s, rb_array *array, rb_value value);
@@ -363,8 +375,7 @@ rb_frame *rb_quick_push_ruby(rb_state *s, rb_fiber *f, const rb_site_ic *ic,
                              uint32_t args, uint32_t argc, uint32_t destination);
 int rb_quick_push_new(rb_state *s, rb_fiber *f, const rb_site_ic *ic,
                       uint32_t args, uint32_t argc, uint32_t destination);
-int rb_string_add_quick(rb_state *s, rb_value self, rb_value other, uint32_t flags,
-                        rb_value *out, uint32_t *effects);
+int rb_string_add_quick(rb_state *s, rb_value self, rb_value other, uint32_t flags, rb_value *out);
 rb_frame *rb_fast_push_sblock(rb_state *s, rb_fiber *f, const rb_frame *caller,
                               uint32_t args, uint32_t argc, uint32_t destination);
 rb_status rb_materialize_sblock(rb_state *s, rb_fiber *f, rb_value sblock,

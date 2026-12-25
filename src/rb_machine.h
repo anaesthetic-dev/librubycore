@@ -44,7 +44,7 @@ enum rb_object_type {
     RB_T_CODE, RB_T_CREF, RB_T_METHOD, RB_T_ENV, RB_T_UPVALUE,
     RB_T_PROC, RB_T_BINDING, RB_T_FIBER, RB_T_ENUMERATOR, RB_T_EXCEPTION, RB_T_ANCESTOR, RB_T_RANGE
 };
-enum { RB_GRAY = 1, RB_BLACK = 2, RB_GC_QUEUED = 1u, RB_OBJ_FROZEN = 2u };
+enum { RB_GRAY = 1, RB_BLACK = 2, RB_GC_QUEUED = 1u, RB_OBJ_FROZEN = 2u, RB_GC_FAST_FREE = 128u };
 struct rb_header {
     rb_header *alloc_next; /* Allocation/sweep chain; not a language edge. */
     rb_header *gc_next;    /* Intrusive gray queue; not a language edge. */
@@ -121,11 +121,14 @@ struct rb_table {
         };
     };
 };
+enum { RB_HASH_SMALL = 2 };
 typedef struct rb_hash {
     rb_header h;
     rb_table *table;
     rb_value default_value, default_proc;
-    uint32_t iterators, flags;
+    uint32_t iterators;
+    uint16_t flags, small_len;
+    rb_name_pair small[RB_HASH_SMALL];
 } rb_hash;
 enum { RB_HASH_IDENTITY = 1u };
 typedef struct rb_exception {
@@ -403,7 +406,7 @@ typedef struct rb_gc_metrics {
 typedef struct rb_gc {
     rb_header *objects, *unswept, *gray, *active, *recovery_cursor;
     rb_fiber *remembered;
-    uint64_t scan_cursor, root_cursor, debt, allocated_bytes;
+    uint64_t scan_cursor, root_cursor, debt, allocated_bytes, threshold;
     uint32_t phase;
     uint8_t epoch, overflow, recovery, reserved;
     rb_gc_metrics metrics;
@@ -461,7 +464,7 @@ struct rb_state {
     rb_ivar_cache ivar_cache[RB_IVAR_CACHE_SIZE];
     rb_ivar_set_cache ivar_set_cache[RB_IVAR_CACHE_SIZE];
     void *pools[8];
-    uint16_t pool_count[8];
+    struct rb_slab *slabs;
     uint8_t root_shape_hint, fast_alloc;
 };
 
@@ -512,7 +515,7 @@ _Static_assert(sizeof(rb_exception) == 72 && offsetof(rb_exception, result) == 6
 _Static_assert(sizeof(rb_enumerator) == 112 && offsetof(rb_enumerator, size_proc) == 96, "Enumerator layout");
 _Static_assert(sizeof(rb_class) == 96 && offsetof(rb_class, name) == 80, "named class layout");
 _Static_assert(sizeof(rb_handler) == 32 && offsetof(rb_handler, value_slot) == 24, "handler layout");
-_Static_assert(sizeof(rb_hash) == 72 && offsetof(rb_hash, iterators) == 64 &&
+_Static_assert(sizeof(rb_hash) == 104 && offsetof(rb_hash, iterators) == 64 &&
                sizeof(rb_table) == 80 && sizeof(rb_entry) == 32, "Hash table layout");
 _Static_assert(sizeof(rb_name_pair)==16 && !((unsigned)RB_TABLE_PAIRS & (RB_GC_QUEUED|RB_OBJ_FROZEN)), "name pair storage");
 _Static_assert(!((unsigned)RB_TABLE_SHAPED & ((RB_GC_QUEUED|RB_OBJ_FROZEN)|(unsigned)RB_TABLE_PAIRS)), "ivar shape flag");

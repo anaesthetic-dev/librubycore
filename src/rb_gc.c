@@ -6,8 +6,9 @@ const uint8_t rb_gc_observed = 1;
 const uint8_t rb_gc_observed = 0;
 #endif
 
+typedef struct rb_slab { struct rb_slab *next; uint64_t reserved; } rb_slab;
+enum { RB_SLAB_BYTES = 32768 };
 static const uint16_t pool_sizes[8] = { 64, 80, 96, 112, 128, 160, 192, 256 };
-static const uint16_t pool_caps[8] = { 16384, 32768, 8192, 4096, 4096, 4096, 2048, 2048 };
 
 static inline int pool_class(size_t bytes) {
     if (bytes <= 64) return 0;
@@ -19,46 +20,53 @@ static inline int pool_class(size_t bytes) {
 }
 
 void rb_pool_drain(rb_state *s) {
+    rb_slab *slab = s->slabs;
     unsigned i;
-    for (i = 0; i < 8; ++i) {
-        void *p = s->pools[i];
-        while (p) {
-            void *next = *(void **)p;
-            free(p);
-            p = next;
-        }
-        s->pools[i] = NULL;
-        s->pool_count[i] = 0;
+    while (slab) {
+        rb_slab *next = slab->next;
+        free(slab);
+        slab = next;
     }
+    s->slabs = NULL;
+    for (i = 0; i < 8; ++i) s->pools[i] = NULL;
 }
 
-static RB_NOINLINE void *pool_malloc(rb_state *s, size_t size) {
-    void *p = malloc(size);
-    if (!p) {
-        rb_pool_drain(s);
-        p = malloc(size);
+static RB_NOINLINE void *pool_refill(rb_state *s, int cls) {
+    size_t stride = pool_sizes[cls];
+    rb_slab *slab = (rb_slab *)malloc(RB_SLAB_BYTES);
+    unsigned char *base, *p;
+    size_t count, i;
+    if (!slab) return NULL;
+    slab->next = s->slabs;
+    slab->reserved = 0;
+    s->slabs = slab;
+    base = (unsigned char *)(slab + 1);
+    count = (RB_SLAB_BYTES - sizeof(*slab)) / stride;
+    p = base;
+    for (i = 1; i < count; ++i) {
+        unsigned char *next = p + stride;
+        *(void **)p = next;
+        p = next;
     }
-    return p;
+    *(void **)p = s->pools[cls];
+    s->pools[cls] = base + stride;
+    return base;
 }
 
 static inline void *pool_take(rb_state *s, int cls) {
     void *p = s->pools[cls];
     if (RB_LIKELY(p != NULL)) {
-        s->pools[cls] = *(void **)p;
-        --s->pool_count[cls];
+        void *next = *(void **)p;
+        s->pools[cls] = next;
+        if (next) RB_PREFETCH(next);
         return p;
     }
-    return pool_malloc(s, pool_sizes[cls]);
+    return pool_refill(s, cls);
 }
 
 static inline void pool_give(rb_state *s, void *p, int cls) {
-    if (RB_LIKELY(s->pool_count[cls] < pool_caps[cls])) {
-        *(void **)p = s->pools[cls];
-        s->pools[cls] = p;
-        ++s->pool_count[cls];
-    } else {
-        free(p);
-    }
+    *(void **)p = s->pools[cls];
+    s->pools[cls] = p;
 }
 
 void *rb_mem(rb_state *s, void *old, size_t before, size_t after) {
@@ -77,25 +85,21 @@ void *rb_mem(rb_state *s, void *old, size_t before, size_t after) {
         }
         if (!old) {
             int cls = pool_class(after);
-            p = cls >= 0 ? pool_take(s, cls) : pool_malloc(s, after);
+            p = cls >= 0 ? pool_take(s, cls) : malloc(after);
             if (RB_UNLIKELY(!p)) goto oom;
         } else {
             int ocls = pool_class(before), ncls = pool_class(after);
             if (ocls >= 0 && ocls == ncls) {
                 p = old;
             } else if (ocls >= 0 || ncls >= 0) {
-                p = ncls >= 0 ? pool_take(s, ncls) : pool_malloc(s, after);
+                p = ncls >= 0 ? pool_take(s, ncls) : malloc(after);
                 if (RB_UNLIKELY(!p)) goto oom;
                 if (before) memcpy(p, old, before < after ? before : after);
                 if (ocls >= 0) pool_give(s, old, ocls);
                 else free(old);
             } else {
                 p = realloc(old, after);
-                if (RB_UNLIKELY(!p)) {
-                    rb_pool_drain(s);
-                    p = realloc(old, after);
-                    if (!p) goto oom;
-                }
+                if (RB_UNLIKELY(!p)) goto oom;
             }
         }
         s->gc.allocated_bytes = s->gc.allocated_bytes - before + after;
@@ -175,10 +179,16 @@ rb_header *rb_object_alloc(rb_state *s, uint8_t type, size_t bytes, size_t zero_
     case 64: memset(h, 0, 64); break;
     case 72: memset(h, 0, 72); break;
     case 80: memset(h, 0, 80); break;
+    case 104: memset(h, 0, 104); break;
     default: memset(h, 0, zero_bytes); break;
     }
     h->bytes = (uint32_t)bytes; h->type = type;
-    if (type==RB_T_CLASS || type==RB_T_MODULE) ((rb_class *)h)->cache_id=++s->next_class_id;
+    if (type == RB_T_HASH || type == RB_T_PROC || type == RB_T_UPVALUE ||
+        type == RB_T_FLOAT || type == RB_T_RANGE || type == RB_T_METHOD ||
+        type == RB_T_ANCESTOR || type == RB_T_CREF || type == RB_T_EXCEPTION)
+        h->flags = RB_GC_FAST_FREE;
+    else if (type == RB_T_CLASS || type == RB_T_MODULE)
+        ((rb_class *)h)->cache_id = ++s->next_class_id;
     h->epoch = s->gc.epoch; h->color = RB_BLACK;
     if (klass < RB_CORE_COUNT && rb_is_heap(s->core[klass])) {
         rb_class *c = (rb_class *)rb_header_of(s->core[klass]);
@@ -285,7 +295,11 @@ static RB_NOINLINE rb_value edge(rb_header *h, uint64_t *cursor, int *done) {
             rb_hash *v = (rb_hash *)h;
             if (n == 0) p = (rb_header *)v->table;
             else if (n == 1) return v->default_value;
-            else if (n == 2) return v->default_proc; else *done = 1;
+            else if (n == 2) return v->default_proc;
+            else if (n - 3 < (uint64_t)v->small_len * 2u) {
+                uint32_t idx = (uint32_t)(n - 3);
+                return (idx & 1u) ? v->small[idx >> 1].value : v->small[idx >> 1].key;
+            } else *done = 1;
             break;
         }
         case RB_T_CODE: {
@@ -515,51 +529,67 @@ void rb_gc_step(rb_state *s, uint32_t budget) {
             rb_header *h = g->unswept, *objs = g->objects;
             uint8_t epoch = g->epoch;
             uint32_t swept = 0;
-            while (budget && h) {
-                rb_header *next = h->alloc_next;
-                --budget; ++swept;
-                if (h->epoch != epoch) {
-                    uint8_t type = h->type;
-                    if ((type == RB_T_STRING && (((rb_string *)h)->flags & (RB_STR_EMBEDDED | RB_STR_INTERNED)) == RB_STR_EMBEDDED) ||
-                        type == RB_T_HASH || type == RB_T_PROC || type == RB_T_UPVALUE ||
-                        (type == RB_T_TABLE && !(h->flags & (RB_TABLE_SHAPED | RB_TABLE_PAIRS)) && ((rb_table *)h)->capacity <= RB_HASH_INLINE) ||
-                        (type == RB_T_OBJECT && !(h->flags & (RB_TABLE_SHAPED | RB_TABLE_PAIRS))) ||
-                        type == RB_T_FLOAT || type == RB_T_RANGE || type == RB_T_METHOD ||
-                        type == RB_T_ANCESTOR || type == RB_T_CREF || type == RB_T_EXCEPTION) {
-                        if (RB_LIKELY(s->fast_alloc)) {
-                            free_mem(s, h, h->bytes);
+            if (RB_LIKELY(s->fast_alloc)) {
+                uint64_t freed = 0;
+                while (budget && h) {
+                    rb_header *next = h->alloc_next;
+                    if (next) RB_PREFETCH(next);
+                    --budget; ++swept;
+                    if (h->epoch != epoch) {
+                        if (RB_LIKELY(h->flags & RB_GC_FAST_FREE)) {
+                            uint32_t sz = h->bytes;
+                            int cls = pool_class(sz);
+                            pool_give(s, h, cls);
+                            freed += sz;
+                            h = next;
+                        } else if (h->type == RB_T_OBJECT && (h->flags & RB_TABLE_SHAPED) &&
+                                   (!((rb_table *)h)->shape || ((rb_table *)h)->shape->references > 1)) {
+                            uint32_t sz = h->bytes;
+                            if (((rb_table *)h)->shape) --((rb_table *)h)->shape->references;
+                            pool_give(s, h, pool_class(sz));
+                            freed += sz;
+                            h = next;
+                        } else if (h->type == RB_T_OBJECT && !(h->flags & (RB_TABLE_SHAPED | RB_TABLE_PAIRS))) {
+                            uint32_t sz = h->bytes;
+                            pool_give(s, h, pool_class(sz));
+                            freed += sz;
                             h = next;
                         } else {
+                            g->allocated_bytes -= freed; freed = 0;
                             g->unswept = next; g->objects = objs;
-                            free_mem(s, h, h->bytes);
-                            h = g->unswept; objs = g->objects;
-                        }
-                    } else if (type == RB_T_OBJECT && (h->flags & RB_TABLE_SHAPED) &&
-                               (!((rb_table *)h)->shape || ((rb_table *)h)->shape->references > 1)) {
-                        if (((rb_table *)h)->shape) --((rb_table *)h)->shape->references;
-                        if (RB_LIKELY(s->fast_alloc)) {
-                            free_mem(s, h, h->bytes);
-                            h = next;
-                        } else {
-                            g->unswept = next; g->objects = objs;
-                            free_mem(s, h, h->bytes);
+                            rb_object_free(s, h);
                             h = g->unswept; objs = g->objects;
                         }
                     } else {
+                        h->alloc_next = objs; objs = h; h = next;
+                    }
+                }
+                g->allocated_bytes -= freed;
+            } else {
+                while (budget && h) {
+                    rb_header *next = h->alloc_next;
+                    if (next) RB_PREFETCH(next);
+                    --budget; ++swept;
+                    if (h->epoch != epoch) {
                         g->unswept = next; g->objects = objs;
                         rb_object_free(s, h);
                         h = g->unswept; objs = g->objects;
+                    } else {
+                        h->alloc_next = objs; objs = h; h = next;
                     }
-                } else {
-                    h->alloc_next = objs; objs = h; h = next;
                 }
             }
             g->unswept = h; g->objects = objs;
             if (swept) { metric_add(&g->metrics.sweep, swept); spent += swept; }
             if (budget && !h) {
+                uint64_t live = g->allocated_bytes;
+                uint64_t next = live <= UINT64_MAX / 2 ? live * 2 : UINT64_MAX;
+                if (s->heap_limit / 4 < next) next = s->heap_limit / 4;
+                if (next < 4096) next = 4096;
                 --budget; ++spent;
                 metric_inc(&g->metrics.transitions);
                 g->phase = RB_GC_IDLE; ++s->collections;
+                g->threshold = next;
                 break;
             }
         } else if (g->overflow || g->recovery) {
@@ -644,17 +674,24 @@ void rb_gc_step(rb_state *s, uint32_t budget) {
                             g->scan_cursor = 3; budget -= 3; edges += 3;
                         }
                         break;
-                    case RB_T_HASH:
-                        if (budget >= 6) {
-                            rb_hash *v = (rb_hash *)h;
+                    case RB_T_HASH: {
+                        rb_hash *v = (rb_hash *)h;
+                        uint32_t extra = (uint32_t)v->small_len * 2u;
+                        if (budget >= 6 + extra) {
+                            uint32_t k;
                             shade_ptr(s, (rb_header *)h->klass);
                             shade_ptr(s, (rb_header *)h->ivars);
                             shade_ptr(s, (rb_header *)v->table);
                             shade_val(s, v->default_value);
                             shade_val(s, v->default_proc);
-                            need = 6; goto finish_black;
+                            for (k = 0; k < v->small_len; ++k) {
+                                shade_val(s, v->small[k].key);
+                                shade_val(s, v->small[k].value);
+                            }
+                            need = 6 + extra; goto finish_black;
                         }
                         break;
+                    }
                     case RB_T_UPVALUE:
                         if (budget >= 6) {
                             rb_upvalue *u = (rb_upvalue *)h;
@@ -917,10 +954,9 @@ void rb_gc_step(rb_state *s, uint32_t budget) {
 #endif
 void rb_gc_poll(rb_state *s) {
     rb_gc *g=&s->gc;
-    uint64_t trigger=g->allocated_bytes/4, extra=g->debt/16;
+    uint64_t trigger=g->threshold < 4096 ? 4096 : g->threshold, extra=g->debt/16;
     uint32_t budget;
     if (s->flags & (RB_BOOT | RB_IN_ALLOCATOR)) return;
-    if (trigger<4096) trigger=4096;
     if (g->phase==RB_GC_IDLE && g->debt<trigger && !(s->flags & RB_STRESS)) {
         rb_gc_step(s,0); return;
     }
@@ -932,7 +968,10 @@ void rb_gc_poll(rb_state *s) {
     rb_gc_step(s,budget);
 }
 void rb_collect(rb_state *s) {
+    uint64_t trigger;
     if (s->flags & (RB_BOOT | RB_IN_ALLOCATOR)) return;
     s->gc.debt = 4096;
     do { rb_gc_step(s, 1024); } while (s->gc.phase != RB_GC_IDLE);
+    trigger = s->gc.allocated_bytes >> 2;
+    s->gc.threshold = trigger < 4096 ? 4096 : trigger;
 }

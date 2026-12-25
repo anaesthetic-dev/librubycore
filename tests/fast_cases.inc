@@ -478,3 +478,11 @@ FAST_CASE("def qmath(x,d); [x%2, x/2, x%8, x/8, x%1009, x%d]; end; "
           "a1==[1,12,1,3,25,8] && a2==[1,-2,5,-1,1006,14] && a3==[1,2147483648,1,536870912,384,384] && "
           "a4==[0,50,4,12,100,0] && a5==[0,50,4,12,100,-5] && zerr && b1==[5,true] && b2==[2,false] && "
           "b3==[5,true] && b4==[0,false]")
+FAST_CASE("def small_h; r={'name'=>'a','score'=>1}; r['name']=r['name']+'!'; "
+          "m='na'+'me'; x=[r['name'],r['score'],r['absent'],r[m],r.key?('score'),r.key?('absent'),r.size]; "
+          "d=r.delete('name'); r['score']=9; y=[d,r.size,r['score'],r['name']]; "
+          "r['k1']=10; r['k2']=20; z=[r.size,r['score'],r['k1'],r['k2']]; "
+          "s={a:1,b:2}; p=[]; s.each {|k,v| p.push([k,v])}; gc; "
+          "t={1=>10,2=>20}; e=(t=={1=>10,2=>20} && t.keys==[1,2]); "
+          "def kw(a:,b: 9); a+b; end; [x,y,z,p,e,kw(**{a:3,b:4}),kw(**{a:5})]; end; "
+          "small_h(); small_h()==[['a!',1,nil,'a!',true,false,2],['a!',1,9,nil],[3,9,10,20],[[:a,1],[:b,2]],true,7,14]")

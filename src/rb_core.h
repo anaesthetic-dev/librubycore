@@ -49,8 +49,17 @@ rb_value rb_hash_new(rb_state *s);
 rb_value rb_hash_copy(rb_state *s, rb_value value);
 rb_status rb_hash_symbol_set(rb_state *s, rb_hash *hash, rb_value key, rb_value value);
 void rb_hash_symbol_delete(rb_hash *hash, rb_value key);
+static inline uint32_t rb_hash_live(const rb_hash *h) {
+    return h->table ? h->table->live : (uint32_t)h->small_len;
+}
+rb_status rb_hash_promote(rb_state *s, rb_hash *h);
 int rb_hash_leaf(rb_state *s, unsigned id, rb_value self, const rb_value *argv,
                  rb_leaf_args call, rb_value *out, uint32_t *effects);
+#if RB_FAST_FIXNUM
+int rb_hash_get_quick(rb_state *s, rb_hash *h, rb_value key, rb_value *out);
+int rb_hash_set_quick(rb_state *s, rb_hash *h, rb_value key, rb_value value);
+int rb_hash_key_quick(rb_state *s, rb_hash *h, rb_value key);
+#endif
 rb_step rb_hash_step(rb_state *s, rb_index frame, unsigned id);
 rb_status rb_enumerators_init(rb_state *s);
 rb_step rb_enumerator_step(rb_state *s, rb_index frame, unsigned id);

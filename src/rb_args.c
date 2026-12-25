@@ -95,24 +95,23 @@ rb_status rb_parameters_read(rb_state *s, rb_code *code, rb_parameters *out) {
 invalid: return rb_fail(s,RB_CORE_RUNTIME_ERROR,"invalid parameter metadata");
 }
 uint32_t rb_keyword_count(rb_value keywords) {
-    rb_table *t=rb_type(keywords,RB_T_HASH) ? ((rb_hash *)rb_header_of(keywords))->table : NULL;
-    return t ? t->live : 0;
+    return rb_type(keywords,RB_T_HASH) ? rb_hash_live((const rb_hash *)rb_header_of(keywords)) : 0;
 }
 rb_status rb_keyword_bind(rb_state *s, uint32_t frame, const rb_parameters *params) {
     rb_frame *r=&s->current->frames[frame]; rb_code *code=r->code;
-    rb_table *t=rb_type(r->keywords,RB_T_HASH) ? ((rb_hash *)rb_header_of(r->keywords))->table : NULL;
-    uint32_t i,found=0; rb_value rest;
+    const rb_hash *kw=rb_type(r->keywords,RB_T_HASH) ? (const rb_hash *)rb_header_of(r->keywords) : NULL;
+    uint32_t i,found=0,live=kw ? rb_hash_live(kw) : 0; rb_value rest;
     if (!rb_accepts_keywords(params)) return RB_OK;
-    if (params->nokey && t && t->live) return rb_fail(s,RB_CORE_ARGUMENT_ERROR,"no keywords accepted");
+    if (params->nokey && live) return rb_fail(s,RB_CORE_ARGUMENT_ERROR,"no keywords accepted");
     for (i=0;i<(code->flags & 0xffffu);++i) {
         rb_parameter p=rb_parameter_at(code,i); rb_value v;
         if (p.kind!=RB_PARAM_KEYREQ && p.kind!=RB_PARAM_KEY) continue;
-        v=rb_table_get(t,code->local_names[p.local]);
+        v=rb_hash_symbol_get(kw,code->local_names[p.local]);
         if (v==RB_UNDEF && p.kind==RB_PARAM_KEYREQ) return rb_fail(s,RB_CORE_ARGUMENT_ERROR,"missing keyword");
         if (v!=RB_UNDEF) { rb_local_set(s,frame,p.local,v); ++found; }
     }
     if (params->keyrest==RB_NO_INDEX) {
-        if (t && t->live!=found) return rb_fail(s,RB_CORE_ARGUMENT_ERROR,"unknown keyword");
+        if (live!=found) return rb_fail(s,RB_CORE_ARGUMENT_ERROR,"unknown keyword");
         return RB_OK;
     }
     /* Ellipsis retains absence as private transport metadata. Ordinary **rest
@@ -388,9 +387,9 @@ rb_step rb_argument_step(rb_state *s, uint32_t frame, unsigned op, uint32_t a, u
         return keyword_forward(s,frame,a);
     }
     if (op==OP_KEY_DEFAULT) {
-        rb_table *t=rb_type(r->keywords,RB_T_HASH) ? ((rb_hash *)rb_header_of(r->keywords))->table : NULL;
+        const rb_hash *kw=rb_type(r->keywords,RB_T_HASH) ? (const rb_hash *)rb_header_of(r->keywords) : NULL;
         if (a>=r->code->local_count || b>r->code->word_count || (b&3u) || c) goto invalid;
-        if (rb_table_get(t,r->code->local_names[a])!=RB_UNDEF) r->pc=b;
+        if (rb_hash_symbol_get(kw,r->code->local_names[a])!=RB_UNDEF) r->pc=b;
         return RB_STEP_DISPATCH;
     }
     if (op==OP_DEFAULT) {
@@ -513,7 +512,7 @@ rb_step rb_proc_step(rb_state *s, uint32_t frame, unsigned id) {
             if (keys) {
                 rb_value key=rb_intern(s,"lambda",6),mode;
                 if (key==RB_UNDEF) return rb_builtin_fail(s,RB_OOM);
-                mode=rb_table_get(((rb_hash *)rb_header_of(r->keywords))->table,key);
+                mode=rb_hash_symbol_get((const rb_hash *)rb_header_of(r->keywords),key);
                 if (keys!=1 || mode==RB_UNDEF) return rb_builtin_error(s,RB_CORE_ARGUMENT_ERROR,"unknown keyword");
                 if (mode!=RB_NIL) strict=rb_truthy(mode);
             }

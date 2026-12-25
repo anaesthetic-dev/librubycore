@@ -132,13 +132,10 @@ rb_step rb_primitive_step(rb_state *s, uint32_t frame, uint32_t destination, uin
         value=range_count(s,(rb_range *)rb_header_of(f->values[base]));
         if (value==RB_UNDEF) return rb_builtin_fail(s,RB_EXCEPTION);
         break;
-    case P_HASH_SIZE: {
-        rb_table *table;
+    case P_HASH_SIZE:
         if (count!=1 || !rb_type(f->values[base],RB_T_HASH)) goto invalid;
-        table=((rb_hash *)rb_header_of(f->values[base]))->table;
-        value=rb_fixnum(table ? table->live : 0);
+        value=rb_fixnum(rb_hash_live((const rb_hash *)rb_header_of(f->values[base])));
         break;
-    }
     case P_HASH_PAIRS:
         if (count!=1 || !(site.flags & 2u) || !rb_type(f->values[base],RB_T_HASH) ||
             !rb_type(f->values[base+1],RB_T_PROC)) goto invalid;

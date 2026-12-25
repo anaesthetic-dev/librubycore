@@ -219,10 +219,36 @@ static const struct { uint8_t family,arities; } leaves[B_CORE_LAST]={
 #undef M
 #undef GROUP
 
-int rb_string_add_quick(rb_state *s, rb_value self, rb_value other, uint32_t flags,
-                        rb_value *out, uint32_t *effects) {
-    *effects=0;
-    return rb_string_leaf(s,B_STRING_ADD,self,&other,(rb_leaf_args){1u,flags},out,effects);
+int rb_string_add_quick(rb_state *s, rb_value self, rb_value other, uint32_t flags, rb_value *out) {
+    rb_string *left = (rb_string *)rb_header_of(self), *right, *result;
+    uint32_t l_len, r_len, total;
+    if (RB_UNLIKELY(!rb_type(other, RB_T_STRING))) return 0;
+    right = (rb_string *)rb_header_of(other);
+    l_len = left->length; r_len = right->length;
+    if (RB_UNLIKELY(l_len > 256 || r_len > 256 || left->encoding != right->encoding)) return 0;
+    total = l_len + r_len;
+    if ((flags & RB_TEXT_CONSUME) && (left->flags & RB_STR_TEMPORARY) && total <= left->capacity) {
+        if (r_len) memcpy(left->bytes + l_len, right->bytes, r_len);
+        left->length = total;
+        left->flags &= ~RB_STR_TEMPORARY;
+        if ((flags & RB_TEXT_PRODUCE) && total < left->capacity) left->flags |= RB_STR_TEMPORARY;
+        *out = self;
+        return 1;
+    }
+    {
+        uint32_t capacity = total;
+        if ((flags & RB_TEXT_PRODUCE) && total <= 256) capacity += 16 - (total & 15u);
+        result = rb_string_alloc(s, capacity);
+        if (RB_UNLIKELY(!result)) return -1;
+        result->encoding = left->encoding;
+        if (l_len) memcpy(result->bytes, left->bytes, l_len);
+        if (r_len) memcpy(result->bytes + l_len, right->bytes, r_len);
+        result->length = total;
+        if (flags & RB_TEXT_CONSUME) left->flags &= ~RB_STR_TEMPORARY;
+        if ((flags & RB_TEXT_PRODUCE) && total < result->capacity) result->flags |= RB_STR_TEMPORARY;
+        *out = rb_heap_value(result);
+        return 2;
+    }
 }
 
 int rb_leaf_call(rb_state *s, unsigned id, rb_value self, uint32_t args,

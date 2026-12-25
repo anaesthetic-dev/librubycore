@@ -208,10 +208,8 @@ rb_step rb_enumerator_step(rb_state *s, rb_index frame, unsigned id) {
             return status==RB_OK ? RB_STEP_DISPATCH : enum_fail(s,status);
         }
         if (!rb_type(e->size_proc,RB_T_PROC)) {
-            if (e->flags & RB_ENUM_HASH_SIZE) {
-                rb_table *t=((rb_hash *)rb_header_of(e->receiver))->table;
-                return rb_builtin_return(s,rb_fixnum(t ? t->live : 0));
-            }
+            if (e->flags & RB_ENUM_HASH_SIZE)
+                return rb_builtin_return(s,rb_fixnum(rb_hash_live((const rb_hash *)rb_header_of(e->receiver))));
             return rb_builtin_return(s,e->flags & RB_ENUM_ARRAY_SIZE ? rb_fixnum(((rb_array *)rb_header_of(e->receiver))->length) : RB_NIL);
         }
         if (e->flags & RB_ENUM_KEYWORDS) keywords=((rb_array *)rb_header_of(e->arguments))->items[--count];

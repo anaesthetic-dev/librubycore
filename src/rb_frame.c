@@ -833,7 +833,16 @@ static RB_NOINLINE int fast_core_iter(rb_state *s, rb_fiber *f, const rb_frame *
         rb_hash *h; rb_table *t; uint32_t cur = 0, limit_scan;
         if (!rb_type(receiver,RB_T_HASH)) return 0;
         h=(rb_hash *)rb_header_of(receiver); t=h->table;
-        if (!t || !t->live) {
+        if (!t) {
+            if (h->small_len) return 0;
+            ++s->next_identity;
+            f->values[args]=RB_NIL;
+            if (RB_LIKELY(rb_direct_local(caller))) rb_register_store(s,f,destination,receiver);
+            else rb_call_store(s,f,destination,receiver);
+            RB_PROFILE(RB_PROF_BUILTIN,id);
+            return 2;
+        }
+        if (!t->live) {
             ++s->next_identity;
             f->values[args]=RB_NIL;
             if (RB_LIKELY(rb_direct_local(caller))) rb_register_store(s,f,destination,receiver);
@@ -1035,7 +1044,13 @@ static RB_NOINLINE void quicken_site(rb_state *s, const rb_frame *caller, uint32
     }
     if (!tag) return;
     if (!quicken_prepare(s,code)) return;
-    code->words[ip]=(code->orig_words[ip]&~255u)|tag;
+    if (tag==RB_Q_ARR_AT || tag==RB_Q_ARR_SET || tag==RB_Q_STR_EQ ||
+        tag==RB_Q_HASH_KEY || tag==RB_Q_HASH_GET || tag==RB_Q_HASH_SET || tag==RB_Q_HASH_DELETE ||
+        tag==RB_Q_FLT_ADD || tag==RB_Q_FLT_SUB || tag==RB_Q_FLT_MUL ||
+        tag==RB_Q_OBJ_EQ || tag==RB_Q_OBJ_NEQ)
+        code->words[ip]=(code->orig_words[ip]&0x00ffff00u)|tag|(site.args<<24);
+    else
+        code->words[ip]=(code->orig_words[ip]&~255u)|tag;
 }
 static RB_NOINLINE void quicken_class_new(rb_state *s, const rb_frame *caller, uint32_t ip,
                                           uint32_t ordinal, rb_site site, rb_class *klass) {
@@ -1097,7 +1112,7 @@ int rb_fast_send_site(rb_state *s, const rb_frame *caller, uint32_t ordinal,
                 uint32_t ip=(caller->pc-4)>>2, cur=mc->words[ip]&255u;
                 if (cur==OP_SEND || (cur==RB_Q_HASH_SET && mc->quick_epoch!=s->lookup_epoch)) {
                     if (quicken_prepare(s,mc))
-                        mc->words[ip]=(mc->orig_words[ip]&~255u)|RB_Q_HASH_SET;
+                        mc->words[ip]=(mc->orig_words[ip]&0x00ffff00u)|RB_Q_HASH_SET|(site.args<<24);
                 }
             }
         }

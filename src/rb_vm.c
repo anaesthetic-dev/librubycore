@@ -2124,8 +2124,7 @@ static RB_NOINLINE int vm_fast_primitive(rb_state *s, const rb_frame *r, const r
         return 0;
     case P_HASH_SIZE:
         if (RB_LIKELY(count == 1 && rb_type(av[0], RB_T_HASH))) {
-            rb_table *t = ((const rb_hash *)rb_header_of(av[0]))->table;
-            regs[a] = rb_fixnum(t ? t->live : 0u);
+            regs[a] = rb_fixnum(rb_hash_live((const rb_hash *)rb_header_of(av[0])));
             return 1;
         }
         return 0;
@@ -2269,6 +2268,11 @@ static rb_step vm_run_loop(rb_state *s, uint32_t limit) {
     cd_base = 1; \
     cd = 4 | (cd & 3); \
 } while (0)
+#define VM_POLL_ALLOC() do { \
+    if (RB_UNLIKELY(rb_gc_observed || s->gc.phase != RB_GC_IDLE || \
+        (s->flags & RB_STRESS) || s->gc.debt >= s->gc.threshold)) \
+        VM_POLL_SOON(); \
+} while (0)
 #define VM_BACKEDGE(t) do { \
     if (RB_UNLIKELY(s->gc.phase != RB_GC_IDLE || rb_gc_observed)) { \
         if ((t) < pc) VM_POLL_SOON(); \
@@ -2308,7 +2312,7 @@ reload_frame: {
         return vm_exec_general(s, 0, limit);
     if (RB_LIKELY(!rb_gc_observed && s->gc.phase == RB_GC_IDLE &&
         !(s->flags & (RB_STRESS | RB_BOOT)) &&
-        (s->gc.debt < 4096 || s->gc.debt < (s->gc.allocated_bytes >> 2)))) {
+        s->gc.debt < s->gc.threshold)) {
         s->gc.metrics.last_step = 0;
     } else {
         rb_gc_poll(s);
@@ -2336,7 +2340,7 @@ enter_simple: {
     code = r->code;
     if (RB_LIKELY(!rb_gc_observed && s->gc.phase == RB_GC_IDLE &&
         !(s->flags & (RB_STRESS | RB_BOOT)) &&
-        (s->gc.debt < 4096 || s->gc.debt < (s->gc.allocated_bytes >> 2)))) {
+        s->gc.debt < s->gc.threshold)) {
         s->gc.metrics.last_step = 0;
     } else {
         rb_gc_poll(s);
@@ -2366,7 +2370,7 @@ do_poll:
     s->instructions += (uint64_t)(cd_base - ((cd & ~3) / 4) - 1);
     if (RB_LIKELY(!rb_gc_observed && s->gc.phase == RB_GC_IDLE &&
         !(s->flags & (RB_STRESS | RB_BOOT)) &&
-        (s->gc.debt < 4096 || s->gc.debt < (s->gc.allocated_bytes >> 2)))) {
+        s->gc.debt < s->gc.threshold)) {
         s->gc.metrics.last_step = 0;
     } else {
         r->pc = VM_PC_LOGICAL();
@@ -2743,14 +2747,13 @@ L_q_arr_at:
         uint32_t qa = (h >> 8) & 255u, qb = (h >> 16) & 255u, qc = h >> 24;
         rb_value recv = regs[qb];
         if (RB_LIKELY(rb_is_heap(recv) && rb_header_of(recv)->klass == (rb_class *)rb_header_of(s->core[RB_CORE_ARRAY]))) {
-            rb_value idx = regs[((const rb_site *)code->metadata)[qc].args];
+            rb_value idx = regs[qc];
             if (RB_LIKELY(rb_is_fixnum(idx))) {
                 int64_t n = rb_fixnum_get(idx);
                 rb_array *arr = (rb_array *)rb_header_of(recv);
                 if (RB_LIKELY(n >= -INT64_C(0x3fffffff) && n <= INT64_C(0x3fffffff))) {
                     if (n < 0) n += arr->length;
                     RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
-                    ++s->next_identity;
                     VM_STORE_NEXT(qa, (uint64_t)n < arr->length ? arr->items[n] : RB_NIL);
                 }
             }
@@ -2764,17 +2767,15 @@ L_q_arr_set:
         rb_value recv = regs[qb];
         if (RB_LIKELY(rb_is_heap(recv) && rb_header_of(recv)->klass == (rb_class *)rb_header_of(s->core[RB_CORE_ARRAY]))) {
             rb_array *arr = (rb_array *)rb_header_of(recv);
-            uint32_t ao = ((const rb_site *)code->metadata)[qc].args;
-            rb_value idx = regs[ao];
+            rb_value idx = regs[qc];
             if (RB_LIKELY(rb_is_fixnum(idx) && !(arr->h.flags & RB_OBJ_FROZEN) && arr->mutation != UINT64_MAX)) {
                 int64_t n = rb_fixnum_get(idx);
                 if (n < 0 && n >= -INT64_C(0x3fffffff)) n += arr->length;
                 if (RB_LIKELY((uint64_t)n < arr->length)) {
-                    rb_value val = regs[ao + 1];
+                    rb_value val = regs[qc + 1];
                     rb_gc_store_fast(s, &arr->h, &arr->items[n], val);
                     ++arr->mutation;
                     RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
-                    ++s->next_identity;
                     VM_STORE_NEXT(qa, val);
                 }
             }
@@ -2788,7 +2789,6 @@ L_q_arr_len:
         rb_value recv = regs[qb];
         if (RB_LIKELY(rb_is_heap(recv) && rb_header_of(recv)->klass == (rb_class *)rb_header_of(s->core[RB_CORE_ARRAY]))) {
             RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
-            ++s->next_identity;
             regs[qa] = rb_fixnum(((rb_array *)rb_header_of(recv))->length);
             VM_NEXT();
         }
@@ -2801,7 +2801,6 @@ L_q_arr_empty:
         rb_value recv = regs[qb];
         if (RB_LIKELY(rb_is_heap(recv) && rb_header_of(recv)->klass == (rb_class *)rb_header_of(s->core[RB_CORE_ARRAY]))) {
             RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
-            ++s->next_identity;
             regs[qa] = ((rb_array *)rb_header_of(recv))->length ? RB_FALSE : RB_TRUE;
             VM_NEXT();
         }
@@ -2822,7 +2821,6 @@ L_q_arr_pop:
                     ++arr->mutation;
                 }
                 RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
-                ++s->next_identity;
                 VM_STORE_NEXT(qa, val);
             }
         }
@@ -2846,7 +2844,6 @@ L_q_arr_push:
                 arr->length += argc;
                 ++arr->mutation;
                 RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
-                ++s->next_identity;
                 VM_STORE_NEXT(qa, recv);
             }
         }
@@ -2859,7 +2856,6 @@ L_q_str_bytesize:
         rb_value recv = regs[qb];
         if (RB_LIKELY(rb_is_heap(recv) && rb_header_of(recv)->klass == (rb_class *)rb_header_of(s->core[RB_CORE_STRING]))) {
             RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
-            ++s->next_identity;
             regs[qa] = rb_fixnum(((rb_string *)rb_header_of(recv))->length);
             VM_NEXT();
         }
@@ -2869,14 +2865,13 @@ L_q_str_bytesize:
 L_q_str_eq:
     if (RB_LIKELY(VM_QUICK_OK())) {
         uint32_t qa = (h >> 8) & 255u, qb = (h >> 16) & 255u, qc = h >> 24;
-        rb_value recv = regs[qb], other = regs[((const rb_site *)code->metadata)[qc].args];
+        rb_value recv = regs[qb], other = regs[qc];
         if (RB_LIKELY(rb_is_heap(recv) && rb_header_of(recv)->klass == (rb_class *)rb_header_of(s->core[RB_CORE_STRING]) &&
             rb_type(other, RB_T_STRING))) {
             const rb_string *ls = (const rb_string *)rb_header_of(recv);
             const rb_string *rs = (const rb_string *)rb_header_of(other);
             if (RB_LIKELY(ls->length <= 256u && rs->length <= 256u)) {
                 RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
-                ++s->next_identity;
                 regs[qa] = rb_eql_string_fast(ls, rs) ? RB_TRUE : RB_FALSE;
                 VM_NEXT();
             }
@@ -2890,12 +2885,11 @@ L_q_str_add:
         rb_value recv = regs[qb];
         if (RB_LIKELY(rb_is_heap(recv) && rb_header_of(recv)->klass == (rb_class *)rb_header_of(s->core[RB_CORE_STRING]))) {
             const rb_site *sp = &((const rb_site *)code->metadata)[qc];
-            rb_value val; uint32_t eff;
-            int ok = rb_string_add_quick(s, recv, regs[sp->args], sp->flags, &val, &eff);
+            rb_value val;
+            int ok = rb_string_add_quick(s, recv, regs[sp->args], sp->flags, &val);
             if (RB_LIKELY(ok > 0)) {
                 RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
-                ++s->next_identity;
-                if (eff & RB_E_ALLOCATE) VM_POLL_SOON();
+                if (ok == 2) VM_POLL_ALLOC();
                 VM_STORE_NEXT(qa, val);
             }
             if (RB_UNLIKELY(ok < 0)) { VM_FLUSH_STEPS(); r->pc = VM_PC_LOGICAL(); return failed(s, RB_OOM); }
@@ -2909,7 +2903,6 @@ L_q_rng_begin:
         rb_value recv = regs[qb];
         if (RB_LIKELY(rb_is_heap(recv) && rb_header_of(recv)->klass == (rb_class *)rb_header_of(s->core[RB_CORE_RANGE]))) {
             RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
-            ++s->next_identity;
             VM_STORE_NEXT(qa, ((rb_range *)rb_header_of(recv))->first);
         }
     }
@@ -2921,7 +2914,6 @@ L_q_rng_end:
         rb_value recv = regs[qb];
         if (RB_LIKELY(rb_is_heap(recv) && rb_header_of(recv)->klass == (rb_class *)rb_header_of(s->core[RB_CORE_RANGE]))) {
             RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
-            ++s->next_identity;
             VM_STORE_NEXT(qa, ((rb_range *)rb_header_of(recv))->last);
         }
     }
@@ -2933,7 +2925,6 @@ L_q_rng_excl:
         rb_value recv = regs[qb];
         if (RB_LIKELY(rb_is_heap(recv) && rb_header_of(recv)->klass == (rb_class *)rb_header_of(s->core[RB_CORE_RANGE]))) {
             RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
-            ++s->next_identity;
             regs[qa] = ((rb_range *)rb_header_of(recv))->exclusive ? RB_TRUE : RB_FALSE;
             VM_NEXT();
         }
@@ -2945,10 +2936,8 @@ L_q_hash_len:
         uint32_t qa = (h >> 8) & 255u, qb = (h >> 16) & 255u;
         rb_value recv = regs[qb];
         if (RB_LIKELY(rb_is_heap(recv) && rb_header_of(recv)->klass == (rb_class *)rb_header_of(s->core[RB_CORE_HASH]))) {
-            rb_table *t = ((rb_hash *)rb_header_of(recv))->table;
             RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
-            ++s->next_identity;
-            regs[qa] = rb_fixnum(t ? t->live : 0u);
+            regs[qa] = rb_fixnum(rb_hash_live((const rb_hash *)rb_header_of(recv)));
             VM_NEXT();
         }
     }
@@ -2959,16 +2948,12 @@ L_q_hash_key:
         uint32_t qa = (h >> 8) & 255u, qb = (h >> 16) & 255u, qc = h >> 24;
         rb_value recv = regs[qb];
         if (RB_LIKELY(rb_is_heap(recv) && rb_header_of(recv)->klass == (rb_class *)rb_header_of(s->core[RB_CORE_HASH]))) {
-            const rb_site *sp = &((const rb_site *)code->metadata)[qc];
-            rb_value val; uint32_t eff = 0;
-            int ok = rb_hash_leaf(s, B_HASH_KEY, recv, regs + sp->args, (rb_leaf_args){1u, sp->flags}, &val, &eff);
-            if (RB_LIKELY(ok > 0)) {
+            int ok = rb_hash_key_quick(s, (rb_hash *)rb_header_of(recv), regs[qc]);
+            if (RB_LIKELY(ok >= 0)) {
                 RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
-                ++s->next_identity;
-                regs[qa] = val;
+                regs[qa] = ok ? RB_TRUE : RB_FALSE;
                 VM_NEXT();
             }
-            if (RB_UNLIKELY(ok < 0)) { VM_FLUSH_STEPS(); r->pc = VM_PC_LOGICAL(); return failed(s, RB_OOM); }
         }
     }
     goto L_q_fallback;
@@ -2978,15 +2963,12 @@ L_q_hash_get:
         uint32_t qa = (h >> 8) & 255u, qb = (h >> 16) & 255u, qc = h >> 24;
         rb_value recv = regs[qb];
         if (RB_LIKELY(rb_is_heap(recv) && rb_header_of(recv)->klass == (rb_class *)rb_header_of(s->core[RB_CORE_HASH]))) {
-            const rb_site *sp = &((const rb_site *)code->metadata)[qc];
-            rb_value val; uint32_t eff = 0;
-            int ok = rb_hash_leaf(s, B_HASH_GET, recv, regs + sp->args, (rb_leaf_args){1u, sp->flags}, &val, &eff);
+            rb_value val;
+            int ok = rb_hash_get_quick(s, (rb_hash *)rb_header_of(recv), regs[qc], &val);
             if (RB_LIKELY(ok > 0)) {
                 RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
-                ++s->next_identity;
                 VM_STORE_NEXT(qa, val);
             }
-            if (RB_UNLIKELY(ok < 0)) { VM_FLUSH_STEPS(); r->pc = VM_PC_LOGICAL(); return failed(s, RB_OOM); }
         }
     }
     goto L_q_fallback;
@@ -2996,13 +2978,11 @@ L_q_hash_set:
         uint32_t qa = (h >> 8) & 255u, qb = (h >> 16) & 255u, qc = h >> 24;
         rb_value recv = regs[qb];
         if (RB_LIKELY(rb_is_heap(recv) && rb_header_of(recv)->klass == (rb_class *)rb_header_of(s->core[RB_CORE_HASH]))) {
-            const rb_site *sp = &((const rb_site *)code->metadata)[qc];
-            rb_value val; uint32_t eff = 0;
-            int ok = rb_hash_leaf(s, B_HASH_SET, recv, regs + sp->args, (rb_leaf_args){2u, sp->flags}, &val, &eff);
+            rb_value val = regs[qc + 1];
+            int ok = rb_hash_set_quick(s, (rb_hash *)rb_header_of(recv), regs[qc], val);
             if (RB_LIKELY(ok > 0)) {
                 RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
-                ++s->next_identity;
-                if (eff & RB_E_ALLOCATE) VM_POLL_SOON();
+                if (ok == 2) VM_POLL_ALLOC();
                 VM_STORE_NEXT(qa, val);
             }
             if (RB_UNLIKELY(ok < 0)) { VM_FLUSH_STEPS(); r->pc = VM_PC_LOGICAL(); return failed(s, RB_OOM); }
@@ -3015,12 +2995,10 @@ L_q_hash_delete:
         uint32_t qa = (h >> 8) & 255u, qb = (h >> 16) & 255u, qc = h >> 24;
         rb_value recv = regs[qb];
         if (RB_LIKELY(rb_is_heap(recv) && rb_header_of(recv)->klass == (rb_class *)rb_header_of(s->core[RB_CORE_HASH]))) {
-            const rb_site *sp = &((const rb_site *)code->metadata)[qc];
             rb_value val;
-            int ok = vm_hash_delete_quick(s, recv, regs + sp->args, sp->flags, &val);
+            int ok = vm_hash_delete_quick(s, recv, &regs[qc], 0u, &val);
             if (RB_LIKELY(ok > 0)) {
                 RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
-                ++s->next_identity;
                 VM_STORE_NEXT(qa, val);
             }
             if (RB_UNLIKELY(ok < 0)) { VM_FLUSH_STEPS(); r->pc = VM_PC_LOGICAL(); return failed(s, RB_OOM); }
@@ -3040,7 +3018,6 @@ L_q_int_tof:
                 memcpy(&bits, &d, 8);
                 if (RB_LIKELY(rb_try_flonum_bits(bits, &val))) {
                     RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
-                    ++s->next_identity;
                     regs[qa] = val;
                     VM_NEXT();
                 }
@@ -3053,7 +3030,7 @@ L_q_int_tof:
 label: \
     if (RB_LIKELY(VM_QUICK_OK())) { \
         uint32_t qa = (h >> 8) & 255u, qb = (h >> 16) & 255u, qc = h >> 24; \
-        rb_value left = regs[qb], right = regs[((const rb_site *)code->metadata)[qc].args]; \
+        rb_value left = regs[qb], right = regs[qc]; \
         if (RB_LIKELY(rb_is_flonum(left) && rb_is_flonum(right))) { \
             uint64_t xb = rb_flonum_bits(left), yb = rb_flonum_bits(right), zb; \
             double x, y, z; rb_value val; \
@@ -3062,7 +3039,6 @@ label: \
             memcpy(&zb, &z, 8); \
             if (RB_LIKELY(rb_try_flonum_bits(zb, &val))) { \
                 RB_PROFILE(RB_PROF_OPCODE, OP_SEND); \
-                ++s->next_identity; \
                 regs[qa] = val; \
                 VM_NEXT(); \
             } \
@@ -3084,7 +3060,6 @@ L_q_flt_abs:
             rb_value val;
             if (RB_LIKELY(rb_try_flonum_bits(bits, &val))) {
                 RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
-                ++s->next_identity;
                 regs[qa] = val;
                 VM_NEXT();
             }
@@ -3102,7 +3077,6 @@ L_q_flt_toi:
                 double d;
                 memcpy(&d, &bits, 8);
                 RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
-                ++s->next_identity;
                 regs[qa] = rb_fixnum((int64_t)d);
                 VM_NEXT();
             }
@@ -3113,11 +3087,10 @@ L_q_flt_toi:
 L_q_obj_eq:
     if (RB_LIKELY(VM_QUICK_OK())) {
         uint32_t qa = (h >> 8) & 255u, qb = (h >> 16) & 255u, qc = h >> 24;
-        rb_value recv = regs[qb], other = regs[((const rb_site *)code->metadata)[qc].args];
+        rb_value recv = regs[qb], other = regs[qc];
         if (RB_LIKELY(recv == RB_NIL || recv == RB_TRUE || recv == RB_FALSE ||
             (rb_is_fixnum(recv) && (rb_is_fixnum(other) || other == RB_NIL)))) {
             RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
-            ++s->next_identity;
             regs[qa] = (recv == other) ? RB_TRUE : RB_FALSE;
             VM_NEXT();
         }
@@ -3127,10 +3100,9 @@ L_q_obj_eq:
 L_q_obj_neq:
     if (RB_LIKELY(VM_QUICK_OK())) {
         uint32_t qa = (h >> 8) & 255u, qb = (h >> 16) & 255u, qc = h >> 24;
-        rb_value recv = regs[qb], other = regs[((const rb_site *)code->metadata)[qc].args];
+        rb_value recv = regs[qb], other = regs[qc];
         if (RB_LIKELY(recv == RB_NIL || (rb_is_fixnum(recv) && (rb_is_fixnum(other) || other == RB_NIL)))) {
             RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
-            ++s->next_identity;
             regs[qa] = (recv != other) ? RB_TRUE : RB_FALSE;
             VM_NEXT();
         }
@@ -3271,7 +3243,7 @@ L_op_send: {
             if (RB_LIKELY(fast != 0)) {
                 if (fast == 1) { VM_FLUSH_STEPS(); goto reload_frame; }
                 if (RB_UNLIKELY(fast < 0)) { VM_FLUSH_STEPS(); return failed(s, RB_OOM); }
-                if (fast == 3) VM_POLL_SOON();
+                if (fast == 3) VM_POLL_ALLOC();
 #if RB_QUICKEN_FIXNUM
                 if (RB_UNLIKELY(!VM_QUICK_OK()))
                     cd = (cd & ~2) | (int32_t)vm_quick_bit(s, r, code, (uint32_t)(cd & 1));
@@ -3428,10 +3400,9 @@ L_op_const: {
     rb_value value = code->constants[b];
     RB_PROFILE(RB_PROF_OPCODE, OP_CONST);
     if (RB_UNLIKELY(rb_type(value, RB_T_STRING) && !(rb_header_of(value)->flags & RB_OBJ_FROZEN))) {
-        r->pc = VM_PC_LOGICAL();
         value = rb_string_copy(s, (const rb_string *)rb_header_of(value));
-        if (RB_UNLIKELY(value == RB_UNDEF)) { VM_FLUSH_STEPS(); return failed(s, RB_OOM); }
-        VM_POLL_SOON();
+        if (RB_UNLIKELY(value == RB_UNDEF)) { VM_FLUSH_STEPS(); r->pc = VM_PC_LOGICAL(); return failed(s, RB_OOM); }
+        VM_POLL_ALLOC();
     }
     VM_STORE_NEXT(a, value);
 }
@@ -3608,7 +3579,7 @@ L_op_ivar_set: {
     r->pc = VM_PC_LOGICAL();
     res = vm_ivar_set_step(s, s->current, r, code, a, b);
     if (RB_UNLIKELY(res <= 0)) { VM_FLUSH_STEPS(); return failed(s, (rb_status)(-res)); }
-    if (res == 2) VM_POLL_SOON();
+    if (res == 2) VM_POLL_ALLOC();
     VM_NEXT();
 }
 
@@ -3617,10 +3588,9 @@ L_abc_hash:
 L_op_hash: {
     rb_value value;
     RB_PROFILE(RB_PROF_OPCODE, OP_HASH);
-    r->pc = VM_PC_LOGICAL();
     value = rb_hash_new(s);
-    if (RB_UNLIKELY(value == RB_UNDEF)) { VM_FLUSH_STEPS(); return failed(s, RB_OOM); }
-    VM_POLL_SOON();
+    if (RB_UNLIKELY(value == RB_UNDEF)) { VM_FLUSH_STEPS(); r->pc = VM_PC_LOGICAL(); return failed(s, RB_OOM); }
+    VM_POLL_ALLOC();
     VM_STORE_NEXT(a, value);
 }
 
@@ -3904,7 +3874,7 @@ cold_logical:
         int stay = 0;
         rb_step step = vm_cold_op(s, f, r, code, op, a, b, c, &stay);
         if (!stay) return step;
-        if (stay == 2) VM_POLL_SOON();
+        if (stay == 2) VM_POLL_ALLOC();
         r = &f->frames[f->frame_count - 1];
         regs = f->values + r->base;
         {
@@ -3925,6 +3895,7 @@ cold_logical:
 #undef VM_NEXT
 #undef VM_PC_LOGICAL
 #undef VM_BACKEDGE
+#undef VM_POLL_ALLOC
 #undef VM_POLL_SOON
 #undef VM_FLUSH_STEPS
 #undef VM_QUICK_OK
@@ -3958,7 +3929,7 @@ reload_frame:
         return vm_exec_general(s, 0, limit);
     if (!rb_gc_observed && s->gc.phase == RB_GC_IDLE &&
         !(s->flags & (RB_STRESS | RB_BOOT)) &&
-        (s->gc.debt < 4096 || s->gc.debt < (s->gc.allocated_bytes >> 2))) {
+        s->gc.debt < s->gc.threshold) {
         s->gc.metrics.last_step = 0;
     } else {
         rb_gc_poll(s);
@@ -3978,7 +3949,7 @@ dispatch:
     if (!--countdown) {
         if (!rb_gc_observed && s->gc.phase == RB_GC_IDLE &&
             !(s->flags & (RB_STRESS | RB_BOOT)) &&
-            (s->gc.debt < 4096 || s->gc.debt < (s->gc.allocated_bytes >> 2))) {
+            s->gc.debt < s->gc.threshold) {
             s->gc.metrics.last_step = 0;
         } else {
             r->pc = ip << 2;

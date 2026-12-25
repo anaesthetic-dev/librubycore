@@ -225,6 +225,7 @@ static rb_step hash_key(rb_state *s, rb_index frame, unsigned id) {
     uint32_t slot=r->base+r->argc,work=128; int hashing=id==B_HASH_CONTENT;
     rb_value other=hashing ? RB_NIL : f->values[r->base];
     if (!c->stage) {
+        uint32_t alive = rb_hash_live(a);
         if (!hashing) {
             rb_hash *b;
             if (r->self==other) return rb_builtin_return(s,RB_TRUE);
@@ -235,10 +236,14 @@ static rb_step hash_key(rb_state *s, rb_index frame, unsigned id) {
                 return rb_hash_callback(s,frame,other,id==B_EQUAL_HASH ? "==" : "eql?",r->self,1,22);
             }
             b=(rb_hash *)rb_header_of(other);
-            if ((t ? t->live : 0)!=(b->table ? b->table->live : 0)) return rb_builtin_return(s,RB_FALSE);
-            if (!t || !t->live) return rb_builtin_return(s,RB_TRUE);
+            if (alive!=rb_hash_live(b)) return rb_builtin_return(s,RB_FALSE);
+            if (!alive) return rb_builtin_return(s,RB_TRUE);
             if ((a->flags ^ b->flags) & RB_HASH_IDENTITY) return rb_builtin_return(s,RB_FALSE);
-        } else if (!t || !t->live) return hash_result(s,mix(23,0));
+        } else if (!alive) return hash_result(s,mix(23,0));
+        if (!t && a->small_len) {
+            if (rb_hash_promote(s,a)!=RB_OK) return rb_builtin_fail(s,RB_OOM);
+            t=a->table;
+        }
         c->stage=5;
     }
     if (c->stage==22) return rb_builtin_return(s,rb_truthy(f->values[slot]) ? RB_TRUE : RB_FALSE);
