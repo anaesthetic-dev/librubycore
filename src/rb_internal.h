@@ -268,9 +268,9 @@ static inline rb_value rb_shape_key(const rb_shape *shape, uint32_t slot) {
 rb_class *rb_class_of(rb_state *s, rb_value value);
 rb_class *rb_lookup_class(rb_state *s, rb_value receiver);
 static RB_ALWAYS_INLINE rb_class *rb_fast_lookup_class(const rb_state *s, rb_value v) {
-    if (rb_is_heap(v)) {
+    if (RB_LIKELY(rb_is_heap(v))) {
         rb_header *h = (rb_header *)rb_heap_get(v);
-        return h->type != RB_T_CLASS ? h->klass : rb_lookup_class((rb_state *)s, v);
+        return RB_LIKELY(h->type != RB_T_CLASS) ? h->klass : rb_lookup_class((rb_state *)s, v);
     }
     if (rb_is_fixnum(v)) return (rb_class *)rb_heap_get(s->core[RB_CORE_INTEGER]);
     if (rb_is_flonum(v)) return (rb_class *)rb_heap_get(s->core[RB_CORE_FLOAT]);
@@ -373,10 +373,12 @@ uint32_t rb_keyword_count(rb_value keywords);
 rb_status rb_keyword_bind(rb_state *s, uint32_t frame, const rb_parameters *params);
 int rb_fast_push_proc(rb_state *s, rb_fiber *f, rb_proc *proc, uint32_t args,
                       uint32_t argc, uint32_t destination);
-rb_frame *rb_fast_push_proc_call(rb_state *s, rb_fiber *f, rb_proc *proc, uint32_t args,
-                                 uint32_t argc, uint32_t destination);
-rb_frame *rb_quick_push_ruby(rb_state *s, rb_frame *caller, const rb_site_ic *ic,
-                             const rb_site *sp, rb_value receiver, uint32_t qa);
+rb_frame *rb_fast_push_proc_call(rb_state *s, rb_frame *caller, rb_proc *proc,
+                                 const rb_site *sp, uint32_t qa);
+rb_frame *rb_quick_push_ruby_plain(rb_state *s, rb_frame *caller, const rb_site_ic *ic,
+                                   const rb_site *sp, rb_value receiver, uint32_t qa);
+rb_frame *rb_quick_push_ruby_blk(rb_state *s, rb_frame *caller, const rb_site_ic *ic,
+                                 const rb_site *sp, rb_value receiver, uint32_t qa);
 int rb_quick_push_new(rb_state *s, rb_fiber *f, const rb_site_ic *ic,
                       uint32_t args, uint32_t argc, uint32_t destination);
 int rb_string_add_quick(rb_state *s, rb_value self, rb_value other, uint32_t flags, rb_value *out);

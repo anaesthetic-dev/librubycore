@@ -332,6 +332,9 @@ rb_status rb_code_seal(rb_state *s, rb_code *c, enum rb_code_origin origin) {
                 uint32_t slot=c->words[i]>>8;
                 if (slot>=c->local_count && slot<c->register_count) c->seed_self=(uint16_t)(slot+1);
             }
+            c->simple_arity=(uint16_t)((c->flags&0xffffu)-((c->flags&C_ARGMAP)!=0));
+            c->seed_pc=(uint8_t)(((uint32_t)c->seed_count+(c->seed_self!=0))<<2);
+            c->leaf_insns=0;
             c->h.flags |= RB_CODE_SIMPLE_PARAMETERS;
         }
         if (initial_ivar) c->h.flags |= RB_CODE_INITIAL_IVAR;
@@ -345,9 +348,10 @@ rb_status rb_code_seal(rb_state *s, rb_code *c, enum rb_code_origin origin) {
         }
         if (origin==RB_SEAL_SOURCE && !(s->flags & RB_BOOT) && simple_parameters &&
             !c->init_regs && c->register_count && c->register_count<=256 && (c->flags & C_WORD_MASK)) {
-            rb_value *tpl=rb_mem(s,NULL,0,(size_t)c->register_count*sizeof(*tpl));
+            uint32_t padded=c->register_count+3u;
+            rb_value *tpl=rb_mem(s,NULL,0,(size_t)padded*sizeof(*tpl));
             if (!tpl) return RB_OOM;
-            for (i=0;i<c->register_count;++i) tpl[i]=RB_NIL;
+            for (i=0;i<padded;++i) tpl[i]=RB_NIL;
             for (i=c->seed_start;i<c->seed_count;++i) {
                 uint32_t w=c->words[i];
                 tpl[(w>>8)&255u]=c->constants[w>>16];

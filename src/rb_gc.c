@@ -465,7 +465,7 @@ void rb_object_free(rb_state *s, rb_header *h) {
         FREE(v->metadata, rb_code_storage(v,v->metadata_bytes,1,C_SPARE_METADATA));
         FREE(v->ics, (size_t)v->ic_count * sizeof(*v->ics));
         FREE(v->orig_words, (size_t)(v->word_count >> 2) * sizeof(*v->orig_words));
-        FREE(v->init_regs, (size_t)v->register_count * sizeof(*v->init_regs)); break; }
+        FREE(v->init_regs, (size_t)(v->register_count + 3u) * sizeof(*v->init_regs)); break; }
     case RB_T_ENV: { rb_env *v = (rb_env *)h;
         FREE(v->cells, (size_t)v->nlocal * sizeof(rb_upvalue *)); break; }
     case RB_T_FIBER: { rb_fiber *v = (rb_fiber *)h;
@@ -584,7 +584,7 @@ void rb_gc_step(rb_state *s, uint32_t budget) {
             if (swept) { metric_add(&g->metrics.sweep, swept); spent += swept; }
             if (budget && !h) {
                 uint64_t live = g->allocated_bytes;
-                uint64_t next = live <= UINT64_MAX / 2 ? live * 2 : UINT64_MAX;
+                uint64_t next = live;
                 if (s->heap_limit / 4 < next) next = s->heap_limit / 4;
                 if (next < 4096) next = 4096;
                 --budget; ++spent;

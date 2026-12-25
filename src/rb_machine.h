@@ -215,7 +215,9 @@ struct rb_code {
     uint64_t quick_epoch; /* Lookup epoch authorizing zero-weak-pointer quickened tags. */
     uint64_t ic_epoch; /* Sweep+lookup epoch authorizing weak ics[] entries. */
     rb_site_ic *ics; /* Lazy weak per-site IC table, valid only under ic_epoch. */
-    uint32_t ic_count, ic_pad;
+    uint32_t ic_count;
+    uint16_t simple_arity;
+    uint8_t seed_pc, leaf_insns; /* Pre-computed simple entry and pure Fixnum leaf length. */
     uint32_t *orig_words; /* Snapshot of compact directory words prior to quickening. */
     rb_value *init_regs; /* Pre-seeded register template for simple entry. */
 };
@@ -271,7 +273,9 @@ enum rb_frame_flags {
     RB_F_LAZY_ENV = 128u, /* Frame borrows the lexical outer until own materialization. */
     RB_F_CONSTRUCT = 256u, /* On successful initialize, return the allocated self. */
     RB_F_CONVERT_PROC = 512u, /* Last OP_ARG_CONVERT called to_proc; nil result is invalid. */
-    RB_F_LIVE_OUTER = 1024u /* Depth-1 outer locals live directly on f->frames[outer_frame]. */
+    RB_F_LIVE_OUTER = 1024u, /* Depth-1 outer locals live directly on f->frames[outer_frame]. */
+    RB_F_FAST_EXIT = 2048u, /* Simple sealed frame: no handlers, lazy env, dst < base. */
+    RB_F_FAST_RETURN = 4096u /* Sealed packed bytecode, lazy env, aligned PC, cref == code->cref. */
 };
 typedef struct rb_frame {
     uint64_t invocation;
