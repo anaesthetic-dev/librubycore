@@ -28,6 +28,27 @@ SIGPROF samples of each workload. It uses GNU `readelf` and `addr2line` to
 resolve sampled instruction pointers to source lines and inline frames.
 Compare candidate timings with the uninstrumented drivers.
 
+### Direct-call pipeline, pure Fixnum leaf execution, chained returns and `GET` fusion (Linux x86-64)
+
+Commit `8369f06` on `phase-3` attacks the call, return, and outer-local bottlenecks identified by SIGPROF and x86-64 disassembly after `94f0eee`:
+
+- **Split leaf-friendly call pushers, padded `init_regs`, and `fast_alloc` cold stack growth.** Splits `rb_quick_push_ruby` into dedicated `rb_quick_push_ruby_plain` (zero block logic) and `rb_quick_push_ruby_blk` (single `rb_is_sblock` check), passes `caller` directly to `rb_fast_push_proc_call` (single `+2` serial bump, no `imul $152`), pads `code->init_regs` by `+3` slots (freeing the exact padded size) so the 32-byte `memcpy` loop needs no tail fixup, pre-computes `simple_arity`, `seed_pc`, and `leaf_insns` in existing `rb_code` padding (`sizeof(rb_code)` unchanged at `184 B`), and reserves stack capacity inside the `_cold` push helpers under `s->fast_alloc` so deep recursive `sblock` calls grow past 16 frames without materializing `sblock`s or clearing `RB_F_LAZY_ENV` on outer blocks.
+- **Single-flag fast exit/return (`RB_F_FAST_EXIT`, `RB_F_FAST_RETURN`) and chained `OP_FINISH` popping.** Replaces multi-field caller/callee checks and out-of-line `cref` comparisons in `L_abc_finish` with two frame bits (cleared in `rb_frame_environment` and `visibility` changes) and pops consecutive `OP_FINISH` frames in a tight loop after a normal return without ever popping frames before completion (preserving exact backtraces, `RB_F_CONSTRUCT`, `vm_steps`, and poll boundaries).
+- **Frame-elided pure Fixnum leaf execution (`vm_exec_fix_leaf`).** Small sealed methods (`<= 6` post-seed instructions, `<= 16` regs, `<= 4` args, no handlers/`seed_self`/`C_ARGMAP`) whose body quickens strictly to Fixnum arithmetic/comparisons, depth-0 `OP_GET`, `OP_MOVE`, and `OP_FINISH` execute in a zero-push stack-local register array without pushing `rb_frame`, consuming the exact invocation serial and `cd` steps and falling back before mutation on any non-Fixnum operand, overflow, or epoch change.
+- **Back-to-back `OP_GET; OP_GET` fusion, depth-2/3 inline outer reads, and `sblock`-first `ARG_CONVERT`.** Fuses consecutive compact `OP_GET` pairs (both depth-0 and `RB_F_LIVE_OUTER` depth-1) in one dispatch, handles depth-2/3 `owner->env` reads inline in `L_abc_get` (eliminating `vm_get_outer_slow` in `calls`), checks `rb_is_sblock(value)` first with `*pc == h + 1` in `L_abc_arg_convert`, removes cold-jump layout inversions in `L_q_send_ruby`/`L_q_send_proc`, and tunes automatic GC threshold from `live * 2` to `1.0× live` (fitting `live + nursery` inside the 256 KB L2 cache and restoring 16/16 recovery injections in `gc-pressure` with peak down from 1.26 MB to 779 KB).
+
+Five-round exact `CLOCK_THREAD_CPUTIME_ID` measurements on Linux x86-64 (GCC 14.2.0 Release `ruby-steady` vs `94f0eee` paired A/B and vs OpenResty `libluajit-5.1.so.2` `jit.off()`):
+
+| Workload | Paired `94f0eee` ms | Paired `8369f06` ms | Δ vs `94f0eee` (5/5 pairs) | `8369f06` ms (vs LJ) | LuaJIT `-joff` ms | `8369f06` / LJ |
+|---|---:|---:|---:|---:|---:|---:|
+| `numeric_while` | 19.93 | **20.15** | +1.09% | 20.08 | 20.43 | **0.98×** |
+| `numeric` | 101.43 | **88.47** | **−12.78%** | 87.00 | 66.89 | **1.30×** |
+| `calls` | 39.70 | **31.20** | **−21.41%** | 31.02 | 20.83 | **1.49×** |
+| `records` | 61.97 | **59.24** | **−4.40%** | 60.46 | 27.96 | **2.16×** *(host `sys_ms` load)* |
+| **Geomean (4) / LJ** | — | — | — | — | 1.00× | **1.42×** |
+
+Local Release CLI occupies **387,456 stripped bytes** (within the 500,000 B Core-Fast ceiling); published boot heap (`memory-crt`) is **103,135 requested and 107,264 usable bytes** (within the 192,000 B Core-Fast ceiling, 0 live blocks on close); v2 prelude remains **8,522 bytes**. `vm_run_loop` is 8,006 instructions (`680` `%rsp` refs). All 13 CTests (including `gc-pressure` 16/16 recoveries and new `mix`/`deep_span`/`TailCtor` regression cases in `tests/fast_cases.inc`) and all seven compile-flag variants (`default`, strict C11 `RB_THREADED_DISPATCH=0`, `RB_FAST_FIXNUM=0`, `RB_CALL_CACHE_SIZE=0/1`, `RB_CODE_FORCE_WIDE=1`, and `RB_PROFILE_VM`+`RB_MEASURE_LOOKUP` with `-Wall -Wextra -Werror`) passed.
+
 ### Direct quickening, L2-paced slabs, inline small Hash and `init_regs` call pipeline (Linux x86-64)
 
 Three targeted rounds on `phase-3` (`5bc285f`, `bb03f76`, `94f0eee`) attack the remaining gaps against OpenResty LuaJIT 2.1 (`jit.off()`, hand-written x86-64 Assembly interpreter) on the four shared `benchmarks/lua_compare/` workloads using identical Linux `CLOCK_THREAD_CPUTIME_ID` thread-CPU measurement:
