@@ -12,7 +12,17 @@ enum { OP_CONST, OP_MOVE, OP_GET, OP_SET, OP_CELL_GET, OP_CELL_SET,
        OP_LOOP_ENTER, OP_LOOP_LEAVE, OP_LOOP_CONTROL, OP_OUTER_REDO, OP_DECOMPOSE,
        OP_STRINGIFY, OP_TEXT_JOIN, OP_INTERN_TEXT, OP_RANGE, OP_UNIT,
        OP_AUTOSPLIT, OP_PATTERN, OP_PART, OP_PROBE, OP_RANGE_COMPARE, OP_CASE_NEXT, OP_IVAR_GET, OP_IVAR_SET, OP_COUNT };
-enum { RB_I_AD=OP_COUNT, RB_I_PAIR=2*OP_COUNT, RB_I_WIDE16=254, RB_I_WIDE32=255 };
+enum {
+    RB_I_AD=OP_COUNT, RB_I_PAIR=2*OP_COUNT,
+    /* Quickened compact ABC SEND tags live strictly above 3*OP_COUNT (which
+     * remains invalid for malformed-tag tests) and below RB_I_WIDE16. */
+    RB_Q_FIX_ADD = 3 * OP_COUNT + 1,
+    RB_Q_FIX_SUB, RB_Q_FIX_MUL, RB_Q_FIX_DIV, RB_Q_FIX_MOD,
+    RB_Q_FIX_AND, RB_Q_FIX_OR, RB_Q_FIX_XOR,
+    RB_Q_FIX_EQ, RB_Q_FIX_LT, RB_Q_FIX_LE, RB_Q_FIX_GT, RB_Q_FIX_GE,
+    RB_Q_LAST = RB_Q_FIX_GE,
+    RB_I_WIDE16=254, RB_I_WIDE32=255
+};
 /* A sealed instruction directory is optionally followed by a WIDE tail. */
 #define C_COMPACT (1u << 23)
 #define C_WIDE (1u << 24)

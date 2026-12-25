@@ -5,9 +5,13 @@ static const rb_shape *shape_find(const rb_shape *shape, rb_value name) {
     return NULL;
 }
 
-void rb_shape_release(rb_shape *shape) {
+void rb_shape_release(rb_state *s, rb_shape *shape) {
     while (shape && !--shape->references) {
         shape->child_hint = 0;
+        if (s->shape_epoch == UINT64_MAX) {
+            memset(s->ivar_cache, 0, sizeof(s->ivar_cache));
+            s->shape_epoch = 1;
+        } else ++s->shape_epoch;
         shape = shape->parent;
     }
 }
@@ -106,7 +110,7 @@ static void shape_append(rb_state *s, rb_table *table, rb_shape *shape, rb_value
     if (parent) parent->child_hint=idx;
     else s->root_shape_hint=idx;
     ++shape->references;
-    rb_shape_release(parent);
+    rb_shape_release(s,parent);
     rb_gc_store_fast(s,&table->h,&table->shaped_values[slot],value);
     if (rb_gc_marking(s) && table->h.epoch==s->gc.epoch) rb_gc_shade_value(s,name);
     table->shape=shape;
@@ -121,7 +125,7 @@ static rb_status shape_to_pairs(rb_state *s, rb_table *table) {
         pairs[i].key=rb_shape_key(table->shape,i);
         pairs[i].value=table->shaped_values[i];
     }
-    rb_shape_release(table->shape);
+    rb_shape_release(s,table->shape);
     table->buckets=NULL;
     table->pairs=pairs;
     table->used=table->live=used;

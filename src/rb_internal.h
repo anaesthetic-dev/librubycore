@@ -226,7 +226,7 @@ rb_value rb_ivar_get(rb_value receiver, rb_value name);
 bool rb_ivar_name(const rb_state *s, rb_value value);
 rb_status rb_ivar_set(rb_state *s, rb_value receiver, rb_value name, rb_value value);
 rb_status rb_ivars_copy(rb_state *s, rb_header *destination, rb_table *source);
-void rb_shape_release(rb_shape *shape);
+void rb_shape_release(rb_state *s, rb_shape *shape);
 static inline uint32_t rb_shape_count(const rb_table *t) { return t->shape ? t->shape->slot+1 : 0; }
 static inline rb_value rb_shape_key(const rb_shape *shape, uint32_t slot) {
     while (shape->slot!=slot) shape=shape->parent;

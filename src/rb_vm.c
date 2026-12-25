@@ -1579,8 +1579,43 @@ static RB_NOINLINE void vm_reg_barrier(rb_state *s, uint32_t slot, rb_value val)
     rb_register_store(s, s->current, slot, val);
 }
 
+#if RB_FAST_FIXNUM && RB_CALL_CACHE_SIZE && !defined(RB_MEASURE_LOOKUP)
+#define RB_QUICKEN_FIXNUM 1
+static inline uint32_t vm_quick_bit(const rb_state *s, const rb_frame *r, const rb_code *code, uint32_t direct) {
+    return (direct && code->quick_epoch == s->lookup_epoch &&
+            s->gc.phase != RB_GC_SWEEP && r->cref == code->cref &&
+            s->next_identity <= UINT64_MAX - 256) ? 2u : 0u;
+}
+static RB_NOINLINE uint32_t vm_quicken_fixnum(rb_state *s, const rb_frame *r, rb_code *code,
+                                              const uint32_t *insnp, unsigned fop) {
+    uint32_t idx = (uint32_t)(insnp - code->words);
+    if (!code->cref && r->cref) {
+        rb_gc_link(s, &code->h, &r->cref->h);
+        code->cref = r->cref;
+    }
+    if (r->cref != code->cref) return 0u;
+    if (code->quick_epoch != s->lookup_epoch) {
+        uint32_t i, n = code->word_count >> 2;
+        for (i = 0; i < n; ++i) {
+            uint32_t w = code->words[i], tag = w & 255u;
+            if (tag >= RB_Q_FIX_ADD && tag <= RB_Q_LAST)
+                code->words[i] = (w & ~255u) | OP_SEND;
+        }
+        code->quick_epoch = s->lookup_epoch;
+    }
+    code->words[idx] = (code->words[idx] & ~255u) | (RB_Q_FIX_ADD + fop - 1u);
+    return vm_quick_bit(s, r, code, 1u);
+}
+#else
+#define RB_QUICKEN_FIXNUM 0
+static inline uint32_t vm_quick_bit(const rb_state *s, const rb_frame *r, const rb_code *code, uint32_t direct) {
+    (void)s; (void)r; (void)code; (void)direct;
+    return 0u;
+}
+#endif
+
 /* Direct-threaded sealed bytecode loop (GCC/Clang). Keeps exactly six hot
- * values live across dispatch (s, pc, regs, code, r, cd=(countdown<<1)|direct)
+ * values live across dispatch (s, pc, regs, code, r, cd=(countdown<<2)|quick|direct)
  * so x86-64/ARM64 keep the entire VM hot state in callee-saved registers. */
 static rb_step vm_run_loop(rb_state *s, uint32_t limit) {
 #if defined(__clang__)
@@ -1622,6 +1657,21 @@ static rb_step vm_run_loop(rb_state *s, uint32_t limit) {
         [RB_I_AD + OP_IVAR_GET] = &&L_ad_ivar_get,
         [RB_I_AD + OP_IVAR_SET] = &&L_ad_ivar_set,
         [RB_I_AD + OP_CONSTANT] = &&L_ad_constant,
+#if RB_QUICKEN_FIXNUM
+        [RB_Q_FIX_ADD] = &&L_q_fix_add,
+        [RB_Q_FIX_SUB] = &&L_q_fix_sub,
+        [RB_Q_FIX_MUL] = &&L_q_fix_mul,
+        [RB_Q_FIX_DIV] = &&L_q_fix_div,
+        [RB_Q_FIX_MOD] = &&L_q_fix_mod,
+        [RB_Q_FIX_AND] = &&L_q_fix_and,
+        [RB_Q_FIX_OR]  = &&L_q_fix_or,
+        [RB_Q_FIX_XOR] = &&L_q_fix_xor,
+        [RB_Q_FIX_EQ]  = &&L_q_fix_eq,
+        [RB_Q_FIX_LT]  = &&L_q_fix_lt,
+        [RB_Q_FIX_LE]  = &&L_q_fix_le,
+        [RB_Q_FIX_GT]  = &&L_q_fix_gt,
+        [RB_Q_FIX_GE]  = &&L_q_fix_ge,
+#endif
     };
     static const void *const op_tab[OP_COUNT] = {
         [0 ... OP_COUNT - 1] = &&L_op_cold,
@@ -1666,12 +1716,13 @@ static rb_step vm_run_loop(rb_state *s, uint32_t limit) {
 #endif
 
 #define VM_DIRECT() (cd & 1u)
-#define VM_POLL_SOON() (cd = 2u | (cd & 1u))
+#define VM_QUICK_OK() (cd & 2u)
+#define VM_POLL_SOON() (cd = 4u | (cd & 3u))
 #define VM_PC_LOGICAL() ((uint32_t)(pc - code->words) << 2)
 
 #define VM_NEXT() do { \
-    cd -= 2u; \
-    if (RB_UNLIKELY(cd < 2u)) goto do_poll; \
+    cd -= 4u; \
+    if (RB_UNLIKELY(cd < 4u)) goto do_poll; \
     ++s->instructions; \
     h = *pc++; \
     VM_DISPATCH_JUMP(); \
@@ -1688,7 +1739,7 @@ static rb_step vm_run_loop(rb_state *s, uint32_t limit) {
 
 reload_frame: {
     rb_fiber *f = s->current;
-    uint32_t end_ip, ip;
+    uint32_t end_ip, ip, direct;
     assert(f->request.receiver == RB_NIL && f->request.selector == RB_NIL &&
         f->request.block == RB_NIL && f->request.keywords == RB_UNDEF &&
         !f->request.argc && !f->request.lookup_origin);
@@ -1712,7 +1763,8 @@ reload_frame: {
     ip = r->pc;
     if (RB_UNLIKELY(ip & 3u)) end_ip = 0;
     ip >>= 2;
-    cd = ((RB_UNLIKELY(s->flags & RB_STRESS) ? 2u : 65u) << 1) | (uint32_t)rb_direct_local(r);
+    direct = (uint32_t)rb_direct_local(r);
+    cd = ((RB_UNLIKELY(s->flags & RB_STRESS) ? 2u : 65u) << 2) | vm_quick_bit(s, r, code, direct) | direct;
     if (RB_UNLIKELY(ip >= end_ip)) {
         ++s->instructions;
         r->pc = ip << 2;
@@ -1731,7 +1783,10 @@ do_poll:
         r->pc = VM_PC_LOGICAL();
         rb_gc_poll(s);
     }
-    cd = ((RB_UNLIKELY(s->flags & RB_STRESS) ? 1u : 64u) << 1) | (cd & 1u);
+    {
+        uint32_t direct = cd & 1u;
+        cd = ((RB_UNLIKELY(s->flags & RB_STRESS) ? 1u : 64u) << 2) | vm_quick_bit(s, r, code, direct) | direct;
+    }
     ++s->instructions;
     if (RB_UNLIKELY((uint32_t)(pc - code->words) >= (rb_code_limit(code) >> 2))) {
         r->pc = VM_PC_LOGICAL();
@@ -1743,6 +1798,193 @@ do_poll:
 L_bad_pc:
     r->pc = (uint32_t)((pc - 1) - code->words) << 2;
     return vm_error(s, RB_CORE_RUNTIME_ERROR, "invalid instruction position");
+
+#if RB_QUICKEN_FIXNUM
+L_q_fix_add:
+    a = (h >> 8) & 255u; b = (h >> 16) & 255u; c = h >> 24;
+    if (RB_LIKELY(VM_QUICK_OK())) {
+        rb_value left = regs[b], right = regs[((const rb_site *)code->metadata)[c].args];
+        if (RB_LIKELY((left & right) & UINT64_C(1))) {
+            int64_t z;
+            if (RB_LIKELY(!__builtin_add_overflow((int64_t)left, (int64_t)(right ^ UINT64_C(1)), &z))) {
+                RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
+                ++s->next_identity;
+                regs[a] = (rb_value)z;
+                VM_NEXT();
+            }
+        }
+    }
+    goto L_op_send;
+
+L_q_fix_sub:
+    a = (h >> 8) & 255u; b = (h >> 16) & 255u; c = h >> 24;
+    if (RB_LIKELY(VM_QUICK_OK())) {
+        rb_value left = regs[b], right = regs[((const rb_site *)code->metadata)[c].args];
+        if (RB_LIKELY((left & right) & UINT64_C(1))) {
+            int64_t z;
+            if (RB_LIKELY(!__builtin_sub_overflow((int64_t)left, (int64_t)(right ^ UINT64_C(1)), &z))) {
+                RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
+                ++s->next_identity;
+                regs[a] = (rb_value)z;
+                VM_NEXT();
+            }
+        }
+    }
+    goto L_op_send;
+
+L_q_fix_mul:
+    a = (h >> 8) & 255u; b = (h >> 16) & 255u; c = h >> 24;
+    if (RB_LIKELY(VM_QUICK_OK())) {
+        rb_value left = regs[b], right = regs[((const rb_site *)code->metadata)[c].args];
+        if (RB_LIKELY((left & right) & UINT64_C(1))) {
+            int64_t z;
+            if (RB_LIKELY(!__builtin_mul_overflow((int64_t)(left ^ UINT64_C(1)), rb_fixnum_get(right), &z))) {
+                RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
+                ++s->next_identity;
+                regs[a] = (rb_value)z | UINT64_C(1);
+                VM_NEXT();
+            }
+        }
+    }
+    goto L_op_send;
+
+L_q_fix_mod:
+    a = (h >> 8) & 255u; b = (h >> 16) & 255u; c = h >> 24;
+    if (RB_LIKELY(VM_QUICK_OK())) {
+        rb_value left = regs[b], right = regs[((const rb_site *)code->metadata)[c].args];
+        if (RB_LIKELY((left & right) & UINT64_C(1))) {
+            int64_t x = rb_fixnum_get(left), y = rb_fixnum_get(right);
+            if (RB_LIKELY(y != 0)) {
+                rb_value val;
+                if (RB_LIKELY(((uint64_t)x | (uint64_t)y) <= UINT32_MAX))
+                    val = rb_fixnum((uint32_t)x % (uint32_t)y);
+                else {
+                    int64_t z = x % y;
+                    if (z && ((x < 0) != (y < 0))) z += y;
+                    val = rb_fixnum(z);
+                }
+                RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
+                ++s->next_identity;
+                regs[a] = val;
+                VM_NEXT();
+            }
+        }
+    }
+    goto L_op_send;
+
+L_q_fix_div:
+    a = (h >> 8) & 255u; b = (h >> 16) & 255u; c = h >> 24;
+    if (RB_LIKELY(VM_QUICK_OK())) {
+        rb_value left = regs[b], right = regs[((const rb_site *)code->metadata)[c].args];
+        if (RB_LIKELY((left & right) & UINT64_C(1))) {
+            int64_t x = rb_fixnum_get(left), y = rb_fixnum_get(right);
+            if (RB_LIKELY(y != 0)) {
+                rb_value val;
+                if (RB_LIKELY(((uint64_t)x | (uint64_t)y) <= UINT32_MAX))
+                    val = rb_fixnum((uint32_t)x / (uint32_t)y);
+                else {
+                    int64_t z = x / y;
+                    if ((x < 0) != (y < 0) && x % y) --z;
+                    if (RB_UNLIKELY(!rb_fix_fits(z))) goto L_op_send;
+                    val = rb_fixnum(z);
+                }
+                RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
+                ++s->next_identity;
+                regs[a] = val;
+                VM_NEXT();
+            }
+        }
+    }
+    goto L_op_send;
+
+L_q_fix_and:
+    a = (h >> 8) & 255u; b = (h >> 16) & 255u; c = h >> 24;
+    if (RB_LIKELY(VM_QUICK_OK())) {
+        rb_value left = regs[b], right = regs[((const rb_site *)code->metadata)[c].args];
+        if (RB_LIKELY((left & right) & UINT64_C(1))) {
+            RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
+            ++s->next_identity;
+            regs[a] = left & right;
+            VM_NEXT();
+        }
+    }
+    goto L_op_send;
+
+L_q_fix_or:
+    a = (h >> 8) & 255u; b = (h >> 16) & 255u; c = h >> 24;
+    if (RB_LIKELY(VM_QUICK_OK())) {
+        rb_value left = regs[b], right = regs[((const rb_site *)code->metadata)[c].args];
+        if (RB_LIKELY((left & right) & UINT64_C(1))) {
+            RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
+            ++s->next_identity;
+            regs[a] = left | right;
+            VM_NEXT();
+        }
+    }
+    goto L_op_send;
+
+L_q_fix_xor:
+    a = (h >> 8) & 255u; b = (h >> 16) & 255u; c = h >> 24;
+    if (RB_LIKELY(VM_QUICK_OK())) {
+        rb_value left = regs[b], right = regs[((const rb_site *)code->metadata)[c].args];
+        if (RB_LIKELY((left & right) & UINT64_C(1))) {
+            RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
+            ++s->next_identity;
+            regs[a] = (left ^ right) | UINT64_C(1);
+            VM_NEXT();
+        }
+    }
+    goto L_op_send;
+
+#define VM_Q_CMP(label, cmp_expr) \
+label: \
+    a = (h >> 8) & 255u; b = (h >> 16) & 255u; c = h >> 24; \
+    if (RB_LIKELY(VM_QUICK_OK())) { \
+        rb_value left = regs[b], right = regs[((const rb_site *)code->metadata)[c].args]; \
+        if (RB_LIKELY((left & right) & UINT64_C(1))) { \
+            int yes = (cmp_expr); \
+            RB_PROFILE(RB_PROF_OPCODE, OP_SEND); \
+            ++s->next_identity; \
+            regs[a] = yes ? RB_TRUE : RB_FALSE; \
+            if (RB_LIKELY(cd >= 8u)) { \
+                uint32_t nh = *pc, nop = nh & 255u; \
+                if (((nh >> 8) & 255u) == a && (nop == OP_BRANCH_FALSE || nop == OP_BRANCH_TRUE)) { \
+                    cd -= 4u; ++s->instructions; \
+                    RB_PROFILE(RB_PROF_OPCODE, nop); \
+                    ++pc; \
+                    if ((nop == OP_BRANCH_TRUE) == yes) { \
+                        const uint32_t *t = code->words + ((nh >> 16) & 255u); \
+                        if (t < pc) VM_POLL_SOON(); \
+                        pc = t; \
+                    } \
+                    VM_NEXT(); \
+                } \
+                if (((nh >> 8) & 255u) == a && \
+                    (nop == OP_BRANCH_FALSE + RB_I_AD || nop == OP_BRANCH_TRUE + RB_I_AD)) { \
+                    nop -= RB_I_AD; \
+                    cd -= 4u; ++s->instructions; \
+                    RB_PROFILE(RB_PROF_OPCODE, nop); \
+                    ++pc; \
+                    if ((nop == OP_BRANCH_TRUE) == yes) { \
+                        const uint32_t *t = code->words + (nh >> 16); \
+                        if (t < pc) VM_POLL_SOON(); \
+                        pc = t; \
+                    } \
+                    VM_NEXT(); \
+                } \
+            } \
+            VM_NEXT(); \
+        } \
+    } \
+    goto L_op_send
+
+VM_Q_CMP(L_q_fix_eq, left == right);
+VM_Q_CMP(L_q_fix_lt, (int64_t)left < (int64_t)right);
+VM_Q_CMP(L_q_fix_le, (int64_t)left <= (int64_t)right);
+VM_Q_CMP(L_q_fix_gt, (int64_t)left > (int64_t)right);
+VM_Q_CMP(L_q_fix_ge, (int64_t)left >= (int64_t)right);
+#undef VM_Q_CMP
+#endif
 
 L_abc_send:
     a = (h >> 8) & 255u; b = (h >> 16) & 255u; c = h >> 24;
@@ -1780,6 +2022,15 @@ L_op_send: {
                 unsigned fop = s->fixnum_op[index];
                 if (RB_LIKELY(fop != 0)) {
                     RB_CACHE_EVENT(s, RB_CACHE_HIT);
+#if RB_QUICKEN_FIXNUM
+                    if (RB_LIKELY(site.args <= 255u && VM_DIRECT())) {
+                        uint32_t cur_op = pc[-1] & 255u;
+                        if (RB_UNLIKELY(!VM_QUICK_OK() && (cur_op == OP_SEND || (cur_op >= RB_Q_FIX_ADD && cur_op <= RB_Q_LAST))))
+                            cd = (cd & ~2u) | vm_quicken_fixnum(s, r, code, pc - 1, fop);
+                        else if (RB_UNLIKELY(VM_QUICK_OK() && cur_op == OP_SEND))
+                            code->words[(pc - 1) - code->words] = (pc[-1] & ~255u) | (RB_Q_FIX_ADD + fop - 1u);
+                    }
+#endif
                     if (fop >= RB_FOP_EQ) {
                         int yes = fixnum_compare(fop, receiver, right);
                         rb_value value = yes ? RB_TRUE : RB_FALSE;
@@ -1787,7 +2038,7 @@ L_op_send: {
                         RB_CACHE_EVENT(s, RB_FAST_HIT);
                         if (RB_LIKELY(VM_DIRECT() || a >= code->local_count)) regs[a] = value;
                         else rb_local_set(s, s->current->frame_count - 1, a, value);
-                        if (RB_LIKELY(cd >= 4u)) {
+                        if (RB_LIKELY(cd >= 8u)) {
                             uint32_t nh = *pc, nop = nh & 255u, target;
                             if (((nh >> 8) & 255u) == a && (nop == OP_BRANCH_FALSE || nop == OP_BRANCH_TRUE)) {
                                 target = (nh >> 16) & 255u;
@@ -1796,7 +2047,7 @@ L_op_send: {
                                 if ((pc[-1] & 255u) < RB_I_PAIR)
                                     RB_PROFILE(RB_PROF_SEND_SUCCESSOR, nop);
 #endif
-                                cd -= 2u; ++s->instructions;
+                                cd -= 4u; ++s->instructions;
                                 RB_PROFILE(RB_PROF_OPCODE, nop);
                                 ++pc;
                                 if ((nop == OP_BRANCH_TRUE) == yes) {
@@ -2048,8 +2299,19 @@ L_op_ivar_get: {
     RB_PROFILE(RB_PROF_OPCODE, OP_IVAR_GET);
     if (RB_LIKELY(table && (table->h.flags & RB_TABLE_SHAPED))) {
         const rb_shape *shape = table->shape;
-        while (shape && shape->name != name) shape = shape->parent;
-        value = shape ? table->shaped_values[shape->slot] : RB_UNDEF;
+        if (RB_LIKELY(shape != NULL)) {
+            rb_ivar_cache *ic = &s->ivar_cache[(code->site_base + b) & (RB_IVAR_CACHE_SIZE - 1)];
+            if (RB_LIKELY(ic->shape == shape && ic->name == name && ic->epoch == s->shape_epoch)) {
+                value = table->shaped_values[ic->slot];
+            } else {
+                const rb_shape *cur = shape;
+                while (cur && cur->name != name) cur = cur->parent;
+                if (cur) {
+                    ic->shape = shape; ic->name = name; ic->slot = cur->slot; ic->epoch = s->shape_epoch;
+                    value = table->shaped_values[cur->slot];
+                } else value = RB_UNDEF;
+            }
+        } else value = RB_UNDEF;
     } else value = table ? rb_table_get(table, name) : RB_UNDEF;
     value = c ? (value == RB_UNDEF ? RB_FALSE : RB_TRUE) : (value == RB_UNDEF ? RB_NIL : value);
     VM_STORE_NEXT(a, value);
@@ -2173,11 +2435,14 @@ cold_logical:
         if (stay == 2) VM_POLL_SOON();
         r = &f->frames[f->frame_count - 1];
         regs = f->values + r->base;
-        cd = (cd & ~1u) | (uint32_t)rb_direct_local(r);
+        {
+            uint32_t direct = (uint32_t)rb_direct_local(r);
+            cd = (cd & ~3u) | vm_quick_bit(s, r, code, direct) | direct;
+        }
         pc = code->words + (r->pc >> 2);
         if (RB_UNLIKELY((r->pc >> 2) >= (rb_code_limit(code) >> 2))) {
-            cd -= 2u;
-            if (cd < 2u) goto do_poll;
+            cd -= 4u;
+            if (cd < 4u) goto do_poll;
             ++s->instructions;
             return vm_error(s, RB_CORE_RUNTIME_ERROR, "invalid instruction position");
         }
@@ -2187,6 +2452,7 @@ cold_logical:
 #undef VM_NEXT
 #undef VM_PC_LOGICAL
 #undef VM_POLL_SOON
+#undef VM_QUICK_OK
 #undef VM_DIRECT
 #undef VM_DISPATCH_JUMP
 }
@@ -2508,8 +2774,19 @@ dispatch:
             rb_table *table = rb_is_heap(self) ? rb_header_of(self)->ivars : NULL;
             if (table && (table->h.flags & RB_TABLE_SHAPED)) {
                 const rb_shape *shape = table->shape;
-                while (shape && shape->name != name) shape = shape->parent;
-                value = shape ? table->shaped_values[shape->slot] : RB_UNDEF;
+                if (shape) {
+                    rb_ivar_cache *ic = &s->ivar_cache[(code->site_base + b) & (RB_IVAR_CACHE_SIZE - 1)];
+                    if (ic->shape == shape && ic->name == name && ic->epoch == s->shape_epoch) {
+                        value = table->shaped_values[ic->slot];
+                    } else {
+                        const rb_shape *cur = shape;
+                        while (cur && cur->name != name) cur = cur->parent;
+                        if (cur) {
+                            ic->shape = shape; ic->name = name; ic->slot = cur->slot; ic->epoch = s->shape_epoch;
+                            value = table->shaped_values[cur->slot];
+                        } else value = RB_UNDEF;
+                    }
+                } else value = RB_UNDEF;
             } else value = table ? rb_table_get(table, name) : RB_UNDEF;
             value = c ? (value == RB_UNDEF ? RB_FALSE : RB_TRUE) : (value == RB_UNDEF ? RB_NIL : value);
             goto store;

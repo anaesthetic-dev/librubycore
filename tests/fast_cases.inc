@@ -354,3 +354,8 @@ FAST_CASE("def run_set_get; v=1; total=0; fn=proc {|s| v=(v*5+s+3)%97; if v<50; 
           "def run_set_get_bind; v=1; view=binding; fn=proc {|s| v=v+s; if v<10; view.eval('v=v+100'); else; v; end}; "
           "[fn.call(2),fn.call(3),v]; end; "
           "run_set_get()==[2,583] && run_set_get_bind()==[103,106,106]")
+FAST_CASE("def qops(x,y); a=x+y; b=x-y; c=x<y; [a,b,c]; end; "
+          "r1=qops(10,3); r2=qops(10,3); r3=qops(1.5,0.5); "
+          "class Integer; def -(o); 999; end; end; "
+          "r4=qops(10,3); r5=qops(10,3); "
+          "r1==[13,7,false] && r2==r1 && r3==[2.0,1.0,false] && r4==[13,999,false] && r5==r4")

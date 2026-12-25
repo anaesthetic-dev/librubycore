@@ -191,6 +191,7 @@ struct rb_code {
     uint32_t site_base; /* Placement only. Never serialized or used as identity. */
     uint8_t seed_start, seed_count; /* Compact loads in [start,count) at simple entry. */
     uint16_t seed_self; /* One plus the trailing SELF destination, or zero. */
+    uint64_t quick_epoch; /* Lookup epoch authorizing in-place quickened Fixnum tags. */
 };
 struct rb_method {
     rb_header h;
@@ -314,7 +315,7 @@ typedef struct rb_call_cache {
     rb_value selector;
 } rb_call_cache;
 
-enum { RB_CONST_CACHE_SIZE = 16, RB_INIT_CACHE_SIZE = 8 };
+enum { RB_CONST_CACHE_SIZE = 16, RB_INIT_CACHE_SIZE = 8, RB_IVAR_CACHE_SIZE = 32 };
 typedef struct rb_const_cache {
     uint64_t epoch;
     rb_cref *cref;
@@ -326,6 +327,12 @@ typedef struct rb_init_cache {
     rb_method *method;
     rb_ancestor *origin;
 } rb_init_cache;
+typedef struct rb_ivar_cache {
+    const rb_shape *shape;
+    rb_value name;
+    uint64_t epoch;
+    uint32_t slot, reserved;
+} rb_ivar_cache;
 
 enum rb_fiber_status { RB_FIBER_NEW, RB_FIBER_RUNNING, RB_FIBER_SUSPENDED, RB_FIBER_DEAD };
 enum { RB_FIBER_REMEMBERED = 4u }; /* Private Fiber header flag. */
@@ -419,6 +426,8 @@ struct rb_state {
 #endif
     rb_fstring **fstrings;
     uint32_t fstring_count, fstring_capacity;
+    uint64_t shape_epoch;
+    rb_ivar_cache ivar_cache[RB_IVAR_CACHE_SIZE];
     uint8_t root_shape_hint;
 };
 

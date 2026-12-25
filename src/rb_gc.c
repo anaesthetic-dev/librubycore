@@ -312,7 +312,7 @@ void rb_object_free(rb_state *s, rb_header *h) {
     case RB_T_ARRAY: { rb_array *v = (rb_array *)h;
         FREE(v->items, (size_t)v->capacity * sizeof(rb_value)); break; }
     case RB_T_TABLE: { rb_table *v = (rb_table *)h;
-        if (h->flags & RB_TABLE_SHAPED) rb_shape_release(v->shape);
+        if (h->flags & RB_TABLE_SHAPED) rb_shape_release(s, v->shape);
         else if (h->flags & RB_TABLE_PAIRS) { FREE(v->pairs, (size_t)v->capacity * sizeof(*v->pairs)); }
         else if (v->capacity>RB_HASH_INLINE) { FREE(v->entries,rb_hash_buffer_bytes(v->capacity)); }
         break; }

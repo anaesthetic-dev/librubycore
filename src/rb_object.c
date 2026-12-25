@@ -5,7 +5,12 @@
 void rb_lookup_changed(rb_state *s) {
     RB_CACHE_EVENT(s,RB_CACHE_INVALIDATE);
     if (s->lookup_epoch==UINT64_MAX) {
+        rb_header *h;
         rb_call_cache_clear(s); /* Flush before an old epoch can be reused. */
+        for (h=s->gc.objects; h; h=h->alloc_next)
+            if (h->type==RB_T_CODE) ((rb_code *)h)->quick_epoch=0;
+        for (h=s->gc.unswept; h; h=h->alloc_next)
+            if (h->type==RB_T_CODE) ((rb_code *)h)->quick_epoch=0;
         RB_CACHE_EVENT(s,RB_CACHE_WRAP); s->lookup_epoch=1;
     } else ++s->lookup_epoch;
 }
