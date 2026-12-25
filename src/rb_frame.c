@@ -663,10 +663,20 @@ static inline int finish_leaf(rb_state *s, rb_fiber *f, const rb_frame *caller, 
 static RB_NOINLINE void quicken_prepare(rb_state *s, rb_code *code) {
     if (code->quick_epoch!=s->lookup_epoch) {
         uint32_t i, n=code->word_count>>2;
+        uint32_t *tail=(code->flags & C_WIDE) ? code->words+n : NULL;
+        uint32_t extent=tail ? *tail++ : 0;
         for (i=0;i<n;++i) {
             uint32_t w=code->words[i], tag=w&255u;
             if (tag>=RB_Q_FIX_ADD && tag<=RB_Q_LAST)
                 code->words[i]=(w&~255u)|OP_SEND;
+            else if (tag==RB_I_WIDE16 && tail) {
+                uint32_t at=w>>8;
+                if (at+1<extent) {
+                    uint32_t wop=tail[at]&UINT16_MAX;
+                    if (wop>=RB_Q_FIX_ADD && wop<=RB_Q_FIX_GE)
+                        tail[at]=(tail[at]&~UINT16_MAX)|OP_SEND;
+                }
+            }
         }
         if (code->ics) memset(code->ics,0,(size_t)code->ic_count*sizeof(*code->ics));
         code->quick_epoch=s->lookup_epoch;
@@ -678,6 +688,10 @@ static RB_NOINLINE void quicken_site(rb_state *s, const rb_frame *caller, uint32
                                      rb_method *body, rb_ancestor *origin) {
     rb_code *code=caller->code;
     uint32_t flags=site.flags, argc=site.argc, tag=0, cur=code->words[ip]&255u;
+    if (!code->cref && caller->cref && (code->flags & (C_PROC|C_BLOCK))) {
+        rb_gc_link(s,&code->h,&caller->cref->h);
+        code->cref=caller->cref;
+    }
     if ((s->flags & RB_STRESS) || site.args>255u || caller->cref!=code->cref ||
         !rb_direct_local(caller) || ordinal>255u ||
         (cur!=OP_SEND && (cur<RB_Q_FIX_ADD || cur>RB_Q_LAST))) return;
@@ -776,11 +790,18 @@ int rb_fast_send_site(rb_state *s, const rb_frame *caller, uint32_t ordinal,
         int fast=finish_leaf(s,f,caller,B_HASH_SET,receiver,args,(rb_leaf_args){site.argc,flags},destination);
 #if RB_THREADED_DISPATCH && !defined(RB_MEASURE_LOOKUP)
         if (fast>0 && s->gc.phase!=RB_GC_SWEEP && !(s->flags & RB_STRESS) &&
-            site.args<=255u && site.argc==2 && caller->cref==ccode->cref && rb_direct_local(caller)) {
-            uint32_t ip=(caller->pc-4)>>2, cur=ccode->words[ip]&255u;
-            if (cur==OP_SEND || (cur==RB_Q_HASH_SET && ccode->quick_epoch!=s->lookup_epoch)) {
-                quicken_prepare(s,(rb_code *)ccode);
-                ((rb_code *)ccode)->words[ip]=(ccode->words[ip]&~255u)|RB_Q_HASH_SET;
+            site.args<=255u && site.argc==2 && rb_direct_local(caller)) {
+            rb_code *mc=(rb_code *)ccode;
+            if (!mc->cref && caller->cref && (mc->flags & (C_PROC|C_BLOCK))) {
+                rb_gc_link(s,&mc->h,&caller->cref->h);
+                mc->cref=caller->cref;
+            }
+            if (caller->cref==mc->cref) {
+                uint32_t ip=(caller->pc-4)>>2, cur=mc->words[ip]&255u;
+                if (cur==OP_SEND || (cur==RB_Q_HASH_SET && mc->quick_epoch!=s->lookup_epoch)) {
+                    quicken_prepare(s,mc);
+                    mc->words[ip]=(mc->words[ip]&~255u)|RB_Q_HASH_SET;
+                }
             }
         }
 #endif

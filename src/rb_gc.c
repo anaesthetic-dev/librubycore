@@ -7,7 +7,7 @@ const uint8_t rb_gc_observed = 0;
 #endif
 
 static const uint16_t pool_sizes[8] = { 64, 80, 96, 112, 128, 160, 192, 256 };
-enum { RB_POOL_CAP = 512 };
+enum { RB_POOL_CAP = 4096 };
 
 static inline int pool_class(size_t bytes) {
     if (bytes <= 64) return 0;

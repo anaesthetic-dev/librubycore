@@ -387,3 +387,13 @@ FAST_CASE("class QPolyA; def val(x); x+1; end; end; class QPolyB; def val(x); x*
           "r5=qrun([1,2],{:k=>5},'ok',1...4,4,p,[QPolyA.new,QPolyB.new]); "
           "r1==r2 && r2==r3 && r4[2][0]==999 && r5[6]==[103,30] && r1[0]==[1,2,2,false,2] && r1[1]==[77,9,10,11] && "
           "r1[2]==[2,true,'ok!',1,4,true] && r1[3]==[1,true,5,false,true,true] && r1[5]==[5.0,2.5,3,6]")
+FAST_CASE("class QBlockCref; def run(items); h={'k'=>2}; out=[]; s=0; "
+          "items.each {|x| h['v']=x+1; out << (x.to_s+':'); s=s+h['k']+h['v']}; [s,out]; end; end; "
+          "q=QBlockCref.new; a=q.run([1,2,3]); b=q.run([1,2,3]); gc; c=q.run([1,2,3]); "
+          "class Integer; def +(o); 50; end; end; d=q.run([1,2]); "
+          "a==[15,['1:','2:','3:']] && b==a && c==a && d==[50,['1:','2:']]")
+FAST_CASE("vars=''; i=0; while i<260; vars=vars+\"v#{i}=#{i}; \"; i=i+1; end; "
+          "eval(\"def qw16(n); #{vars} s=0; i=0; while i<n; s=s+v259+i; i=i+1; end; s; end\"); "
+          "a=qw16(5); b=qw16(5); gc; c=qw16(5); f=qw16(2.5); "
+          "class Integer; def +(o); 1000; end; end; d=qw16(3); "
+          "a==1305 && b==a && c==a && f==780 && d==1000")

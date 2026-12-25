@@ -44,7 +44,9 @@ static inline int rb_fetch_at(const rb_code *c,uint32_t pc,uint32_t limit,uint32
         form=RB_FETCH_GENERAL;
         if (op==RB_I_WIDE16 && extent-at>=2) {
             uint32_t p=tail[at],q=tail[at+1];
-            w[0]=p&UINT16_MAX; if (w[0]>=OP_COUNT) return RB_FETCH_INVALID;
+            w[0]=p&UINT16_MAX;
+            if ((c->h.flags&RB_CODE_SEALED) && w[0]>=RB_Q_FIX_ADD && w[0]<=RB_Q_FIX_GE) w[0]=OP_SEND;
+            else if (w[0]>=OP_COUNT) return RB_FETCH_INVALID;
             w[1]=p>>16; w[2]=q&UINT16_MAX; w[3]=q>>16;
         } else if (op<3*OP_COUNT) {
             uint32_t p=tail[at];
