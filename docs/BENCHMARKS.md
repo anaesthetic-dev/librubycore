@@ -28,6 +28,14 @@ SIGPROF samples of each workload. It uses GNU `readelf` and `addr2line` to
 resolve sampled instruction pointers to source lines and inline frames.
 Compare candidate timings with the uninstrumented drivers.
 
+### Batched GC steps, inline idle polls and shaped ivar reads (Linux x86-64)
+
+The [four hosted pairs for `a17b9f7`](https://github.com/anaesthetic-dev/librubycore/actions/runs/51713829447) measured −10.03% CPU on `ivars`, −1.98% on `calls`, −1.94% on `numeric`, +0.25% on `records`, +2.02% on `numeric_while`, +2.39% on `leaves` and +6.10% on `wide` against `95043b8` (stripped GitHub CLI 301,272 bytes). Across the six interpreter rounds, Core reached 0.435× mruby / 0.937× CRuby 3.4.1 (JIT off) on `numeric_while`, 0.831× / 1.289× on `leaves`, 1.127× / 1.483× on `records`, 0.790× / 1.538× on `numeric`, 0.531× / 1.558× on `wide`, 1.033× / 1.738× on `calls` and 0.841× / 1.813× on `ivars` (~0.75× mruby, ~1.45× CRuby geomean). The Win64 slice CI build flagged `vm_ivar_set_step` as an unused function under `-DRB_WIN64_SLICE`.
+
+This change guards `vm_ivar_set_step` under `#if !defined(RB_WIN64_SLICE) && !defined(RB_COUNT_SLICE)`, removes `RB_NOINLINE` from `vm_run_loop` to restore the Step 2 `wide`/`numeric_while`/`leaves` layout, adds `rb_object_alloc` so embedded String allocations skip zeroing payload bytes, batches `rb_gc_step` inner loops across `SWEEP`, `RECOVERY`, `ROOTS`, `REMARK` and type-specialized `MARK` (with out-of-line `shade_gray`, `shade_symbol`, `shade_values` and `edge` fallback to limit `.text` growth), checks the idle GC poll threshold inline in `vm_run_loop` (outside `RB_MEASURE_GC`), and inlines the shaped table scan in `OP_IVAR_GET`.
+
+All seven GCC 14.2.0 Release profiles retain identical checksums, VM steps, collection counts and GC work units (`ruby-steady-profile` SHA-256 prefix `990b37c3e5b5`). Local CLI is 303,512 bytes unstripped and 285,056 bytes stripped (`.text` 218,131, `.rodata` 26,181). Published boot memory remains 95,924 requested and 99,904 usable bytes; prelude remains 9,959 bytes. All 13 CTests and all seven `-Werror -pedantic -c` flag variants (including `-DRB_WIN64_SLICE` and `-DRB_COUNT_SLICE`) passed.
+
 ### Temporary register compaction and operand folding (Linux x86-64)
 
 The [four hosted pairs for `95043b8`](https://github.com/anaesthetic-dev/librubycore/actions/runs/51708499415) measured −5.17% CPU on `leaves`, −4.80% on `numeric`, −4.07% on `wide`, −3.82% on `ivars`, −3.28% on `calls`, −1.01% on `numeric_while` and +0.91% on `records` against `205f350` (max wall/CPU 1.00; stripped GitHub CLI unchanged at 297,176 bytes). Across the six interpreter rounds, Core reached ~0.75× mruby 3.3.0 and ~1.59× CRuby 3.4.1 without JIT (`calls` 1.971×, `numeric` 1.667×, `records` 1.574×, `leaves` 1.522×, `wide` 1.283×, `numeric_while` 1.218×).

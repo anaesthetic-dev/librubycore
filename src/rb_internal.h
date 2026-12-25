@@ -6,6 +6,14 @@
 #include <stdlib.h>
 #include <assert.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#define RB_NOINLINE __attribute__((noinline))
+#elif defined(_MSC_VER)
+#define RB_NOINLINE __declspec(noinline)
+#else
+#define RB_NOINLINE
+#endif
+
 #ifdef RB_PROFILE_VM
 enum { RB_PROF_OPCODE, RB_PROF_FRAME, RB_PROF_BUILTIN, RB_PROF_PARAMETERS,
        RB_PROF_PARAMETER_PAIRS, RB_PROF_INTERN, RB_PROF_INTERN_HASH, RB_PROF_INTERN_EQL,
@@ -165,6 +173,7 @@ enum { RB_REGION_BODY, RB_REGION_MATCH, RB_REGION_RESCUE, RB_REGION_ELSE, RB_REG
 
 void *rb_mem(rb_state *s, void *old, size_t before, size_t after);
 rb_header *rb_object_new(rb_state *s, uint8_t type, size_t bytes, unsigned klass);
+rb_header *rb_object_alloc(rb_state *s, uint8_t type, size_t bytes, size_t zero_bytes, unsigned klass);
 void rb_object_free(rb_state *s, rb_header *h);
 void rb_gc_poll(rb_state *s);
 void rb_stack_trim(rb_state *s, rb_fiber *fiber);

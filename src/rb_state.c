@@ -60,7 +60,7 @@ rb_status rb_handle_get(rb_handle_scope *scope, rb_handle h, rb_value *out) {
  * copies publish length as they progress, independently of capacity. */
 static rb_string *string_alloc(rb_state *s, uint32_t capacity, size_t header) {
     uint32_t extra=capacity<=512 ? capacity : 0;
-    rb_string *v=(rb_string *)rb_object_new(s,RB_T_STRING,header+extra,RB_CORE_STRING);
+    rb_string *v=(rb_string *)rb_object_alloc(s,RB_T_STRING,header+extra,header,RB_CORE_STRING);
     if (!v) return NULL;
     if (extra) {
         v->bytes=(unsigned char *)v+header;

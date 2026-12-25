@@ -1047,13 +1047,6 @@ static inline int slice_accepts(const rb_fiber *f,const rb_frame *r,const uint32
     return rb_is_fixnum(v) || v==RB_NIL || v==RB_FALSE || v==RB_TRUE;
 }
 #endif
-#if defined(__GNUC__) || defined(__clang__)
-#define RB_NOINLINE __attribute__((noinline))
-#elif defined(_MSC_VER)
-#define RB_NOINLINE __declspec(noinline)
-#else
-#define RB_NOINLINE
-#endif
 
 static RB_NOINLINE rb_step vm_send_slow(rb_state *s, rb_fiber *f, rb_frame *r, rb_code *code,
                                         uint32_t a, rb_site site, rb_value receiver, uint32_t args,
@@ -1114,16 +1107,6 @@ static RB_NOINLINE rb_step vm_yield_slow(rb_state *s, rb_fiber *f, rb_frame *r, 
     status = rb_push_proc_keywords(s, (rb_proc *)rb_header_of(r->block), count, args, r->base + a, keywords);
     if (status != RB_OK) return failed(s, status);
     return RB_STEP_DISPATCH;
-}
-
-static RB_NOINLINE int vm_ivar_set_step(rb_state *s, rb_fiber *f, rb_frame *r, rb_code *code,
-                                        uint32_t a, uint32_t b) {
-    uint64_t debt = s->gc.debt;
-    rb_value val = a < code->local_count && !direct_local(r) ?
-        rb_local_get(s, f->frame_count - 1, a) : f->values[r->base + a];
-    rb_status status = rb_ivar_set(s, r->self, code->constants[b], val);
-    if (status != RB_OK) return -(int)status;
-    return s->gc.debt != debt ? 2 : 1;
 }
 
 static RB_NOINLINE rb_step vm_cold_op(rb_state *s, rb_fiber *f, rb_frame *r, rb_code *code,
@@ -1743,10 +1726,20 @@ next:
 }
 
 #if !defined(RB_WIN64_SLICE) && !defined(RB_COUNT_SLICE)
+static RB_NOINLINE int vm_ivar_set_step(rb_state *s, rb_fiber *f, rb_frame *r, rb_code *code,
+                                        uint32_t a, uint32_t b) {
+    uint64_t debt = s->gc.debt;
+    rb_value val = a < code->local_count && !direct_local(r) ?
+        rb_local_get(s, f->frame_count - 1, a) : f->values[r->base + a];
+    rb_status status = rb_ivar_set(s, r->self, code->constants[b], val);
+    if (status != RB_OK) return -(int)status;
+    return s->gc.debt != debt ? 2 : 1;
+}
+
 /* Fast sealed bytecode loop. Keeps ip (slot index), regs, directory words,
  * constants and site table live across same-frame instructions, spilling
  * r->pc only at polls, calls, errors and cold opcodes. */
-static RB_NOINLINE rb_step vm_run_loop(rb_state *s, uint32_t limit) {
+static rb_step vm_run_loop(rb_state *s, uint32_t limit) {
     rb_fiber *f = s->current;
     rb_frame *r;
     rb_code *code;
@@ -1780,8 +1773,16 @@ reload_frame:
     countdown = 1;
 dispatch:
     if (!--countdown) {
-        r->pc = ip << 2;
-        rb_gc_poll(s);
+#ifndef RB_MEASURE_GC
+        if (s->gc.phase == RB_GC_IDLE && !(s->flags & (RB_STRESS | RB_BOOT)) &&
+            (s->gc.debt < 4096 || s->gc.debt < (s->gc.allocated_bytes >> 2))) {
+            s->gc.metrics.last_step = 0;
+        } else
+#endif
+        {
+            r->pc = ip << 2;
+            rb_gc_poll(s);
+        }
         countdown = s->flags & RB_STRESS ? 1u : 64u;
     }
     ++s->instructions;
@@ -2043,10 +2044,17 @@ dispatch:
                 goto reload_frame;
             return vm_yield_slow(s, f, r, site, a, args);
         }
-        case OP_IVAR_GET:
-            value = rb_ivar_get(r->self, constants[b]);
+        case OP_IVAR_GET: {
+            rb_value self = r->self, name = constants[b];
+            rb_table *table = rb_is_heap(self) ? rb_header_of(self)->ivars : NULL;
+            if (table && (table->h.flags & RB_TABLE_SHAPED)) {
+                const rb_shape *shape = table->shape;
+                while (shape && shape->name != name) shape = shape->parent;
+                value = shape ? table->shaped_values[shape->slot] : RB_UNDEF;
+            } else value = table ? rb_table_get(table, name) : RB_UNDEF;
             value = c ? (value == RB_UNDEF ? RB_FALSE : RB_TRUE) : (value == RB_UNDEF ? RB_NIL : value);
             goto store;
+        }
         case OP_IVAR_SET: {
             int res;
             r->pc = ip << 2;

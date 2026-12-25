@@ -21,36 +21,56 @@ oom:
     return NULL;
 }
 
-rb_header *rb_object_new(rb_state *s, uint8_t type, size_t bytes, unsigned klass) {
+static RB_NOINLINE void shade_gray(rb_gc *g, rb_header *h) {
+    h->epoch = g->epoch; h->color = RB_GRAY;
+    h->flags |= RB_GC_QUEUED;
+    h->gc_next = g->gray; g->gray = h;
+}
+static inline void shade_ptr(rb_state *s, rb_header *h) {
+    rb_gc *g = &s->gc;
+    if (h && h->epoch != g->epoch) shade_gray(g, h);
+}
+static RB_NOINLINE void shade_symbol(rb_state *s, rb_value v) {
+    uint32_t i = rb_symbol_index(v);
+    if (i < s->symbol_count && s->symbols[i].name &&
+        s->symbols[i].generation == rb_symbol_generation(v))
+        shade_ptr(s, s->symbols[i].name);
+}
+static inline void shade_val(rb_state *s, rb_value v) {
+    if (rb_is_heap(v)) shade_ptr(s, (rb_header *)rb_heap_get(v));
+    else if (rb_is_symbol(v)) shade_symbol(s, v);
+}
+static RB_NOINLINE void shade_values(rb_state *s, const rb_value *vals, uint32_t count) {
+    uint32_t k;
+    for (k = 0; k < count; ++k) shade_val(s, vals[k]);
+}
+
+rb_header *rb_object_alloc(rb_state *s, uint8_t type, size_t bytes, size_t zero_bytes, unsigned klass) {
     rb_header *h;
     if (bytes > UINT32_MAX) return NULL;
     h = rb_mem(s, NULL, 0, bytes);
     if (!h) return NULL;
-    memset(h, 0, bytes);
+    memset(h, 0, zero_bytes);
     h->bytes = (uint32_t)bytes; h->type = type;
     if (type==RB_T_CLASS || type==RB_T_MODULE) ((rb_class *)h)->cache_id=++s->next_class_id;
     h->epoch = s->gc.epoch; h->color = RB_BLACK;
-    if (klass < RB_CORE_COUNT && rb_is_heap(s->core[klass]))
-        h->klass = (rb_class *)rb_header_of(s->core[klass]);
+    if (klass < RB_CORE_COUNT && rb_is_heap(s->core[klass])) {
+        rb_class *c = (rb_class *)rb_header_of(s->core[klass]);
+        h->klass = c;
+        if (rb_gc_marking(s)) shade_ptr(s, &c->h);
+    }
     h->alloc_next = s->gc.objects; s->gc.objects = h;
-    rb_gc_link(s, h, (rb_header *)h->klass);
     return h;
+}
+rb_header *rb_object_new(rb_state *s, uint8_t type, size_t bytes, unsigned klass) {
+    return rb_object_alloc(s, type, bytes, bytes, klass);
 }
 
 void rb_gc_shade(rb_state *s, rb_header *h) {
-    if (!h || h->epoch == s->gc.epoch) return;
-    h->epoch = s->gc.epoch; h->color = RB_GRAY;
-    h->flags |= RB_GC_QUEUED;
-    h->gc_next = s->gc.gray; s->gc.gray = h;
+    shade_ptr(s, h);
 }
 void rb_gc_shade_value(rb_state *s, rb_value v) {
-    if (rb_is_heap(v)) rb_gc_shade(s, rb_header_of(v));
-    else if (rb_is_symbol(v)) {
-        uint32_t i = rb_symbol_index(v);
-        if (i < s->symbol_count && s->symbols[i].name &&
-            s->symbols[i].generation == rb_symbol_generation(v))
-            rb_gc_shade(s, s->symbols[i].name);
-    }
+    shade_val(s, v);
 }
 void rb_gc_rescan(rb_state *s, rb_header *h) {
     if (!rb_gc_marking(s) || h->epoch != s->gc.epoch) return;
@@ -85,7 +105,7 @@ static unsigned storage_type(const rb_header *h) {
 }
 
 /* Return one outgoing edge. Scan cursors never point into resizable storage. */
-static rb_value edge(rb_header *h, uint64_t *cursor, int *done) {
+static RB_NOINLINE rb_value edge(rb_header *h, uint64_t *cursor, int *done) {
     uint64_t n = (*cursor)++;
     rb_header *p = NULL;
     *done = 0;
@@ -309,18 +329,21 @@ void rb_object_free(rb_state *s, rb_header *h) {
 #undef FREE
 }
 
-static int root_step(rb_state *s) {
+static inline int root_step(rb_state *s) {
     uint64_t n = s->gc.root_cursor++;
-    if (n < RB_CORE_COUNT) rb_gc_shade_value(s, s->core[n]);
-    else if (n == RB_CORE_COUNT) rb_gc_shade_value(s, s->pending_error);
-    else if (n == RB_CORE_COUNT+1) rb_gc_shade_value(s, s->handoff);
-    else if (n == RB_CORE_COUNT+2) rb_gc_shade(s, (rb_header *)s->current);
-    else if (n == RB_CORE_COUNT+3) rb_gc_shade(s, (rb_header *)s->main_fiber);
-    else if (n - (RB_CORE_COUNT+4) < s->root_count) rb_gc_shade_value(s, s->roots[n - (RB_CORE_COUNT+4)].value);
+    if (n < RB_CORE_COUNT) shade_val(s, s->core[n]);
+    else if (n == RB_CORE_COUNT) shade_val(s, s->pending_error);
+    else if (n == RB_CORE_COUNT+1) shade_val(s, s->handoff);
+    else if (n == RB_CORE_COUNT+2) shade_ptr(s, (rb_header *)s->current);
+    else if (n == RB_CORE_COUNT+3) shade_ptr(s, (rb_header *)s->main_fiber);
+    else if (n - (RB_CORE_COUNT+4) < s->root_count) shade_val(s, s->roots[n - (RB_CORE_COUNT+4)].value);
     else return 0;
     return 1;
 }
-static void metric_inc(uint64_t *value) { if (*value != UINT64_MAX) ++*value; }
+static inline void metric_add(uint64_t *value, uint32_t n) {
+    *value = UINT64_MAX - *value < n ? UINT64_MAX : *value + n;
+}
+static inline void metric_inc(uint64_t *value) { if (*value != UINT64_MAX) ++*value; }
 #ifdef RB_MEASURE_GC
 /* Measurement-only linkage: no clock, observer, or extra state in normal builds. */
 uint64_t rb_measure_gc_begin(rb_state *s);
@@ -330,6 +353,7 @@ static void gc_step_body(rb_state *s, uint32_t budget) {
 void rb_gc_step(rb_state *s, uint32_t budget) {
 #endif
     rb_gc *g = &s->gc;
+    uint32_t spent = 0;
     g->metrics.last_step = 0;
     if (!budget) return;
     if (s->flags & (RB_BOOT | RB_IN_ALLOCATOR)) return;
@@ -339,20 +363,30 @@ void rb_gc_step(rb_state *s, uint32_t budget) {
         g->debt = 0; g->epoch ^= 1; g->root_cursor = 0; g->phase = RB_GC_ROOTS;
     }
     metric_inc(&g->metrics.steps);
-    while (budget--) {
-        uint64_t *category = &g->metrics.transitions;
-        ++g->metrics.last_step;
-        if (g->metrics.last_step > g->metrics.max_step) g->metrics.max_step = g->metrics.last_step;
-        metric_inc(&g->metrics.units);
+    while (budget) {
         if (g->phase == RB_GC_SWEEP) {
-            rb_header *h = g->unswept;
-            if (!h) {
-                metric_inc(category); g->phase = RB_GC_IDLE; ++s->collections; return;
+            rb_header *h = g->unswept, *objs = g->objects;
+            uint8_t epoch = g->epoch;
+            uint32_t swept = 0;
+            while (budget && h) {
+                rb_header *next = h->alloc_next;
+                --budget; ++swept;
+                if (h->epoch != epoch) {
+                    g->unswept = next; g->objects = objs;
+                    rb_object_free(s, h);
+                    h = g->unswept; objs = g->objects;
+                } else {
+                    h->alloc_next = objs; objs = h; h = next;
+                }
             }
-            category = &g->metrics.sweep;
-            g->unswept = h->alloc_next;
-            if (h->epoch != g->epoch) rb_object_free(s, h);
-            else { h->alloc_next = g->objects; g->objects = h; }
+            g->unswept = h; g->objects = objs;
+            if (swept) { metric_add(&g->metrics.sweep, swept); spent += swept; }
+            if (budget && !h) {
+                --budget; ++spent;
+                metric_inc(&g->metrics.transitions);
+                g->phase = RB_GC_IDLE; ++s->collections;
+                break;
+            }
         } else if (g->overflow || g->recovery) {
             if (!g->recovery) {
                 g->overflow = 0; g->recovery = 1; g->recovery_cursor = g->objects;
@@ -361,25 +395,299 @@ void rb_gc_step(rb_state *s, uint32_t budget) {
                 if (g->active) g->scan_cursor = 0;
             }
             if (g->recovery_cursor) {
-                category = &g->metrics.recovery;
-                rb_header *h = g->recovery_cursor; g->recovery_cursor = h->alloc_next;
-                if (h->epoch == g->epoch && h->color == RB_BLACK) rb_gc_rescan(s, h);
-            } else g->recovery = 0;
-        } else if (g->phase == RB_GC_ROOTS) {
-            if (!root_step(s)) g->phase = RB_GC_MARK;
-            else category = &g->metrics.roots;
-        } else if (g->active || g->gray) {
-            int done;
-            rb_value v;
-            if (!g->active) {
-                g->active = g->gray; g->gray = g->gray->gc_next;
-                g->active->gc_next = NULL; g->active->flags &= (uint8_t)~RB_GC_QUEUED;
-                g->scan_cursor = 0;
+                rb_header *rc = g->recovery_cursor;
+                uint8_t epoch = g->epoch;
+                uint32_t rec = 0;
+                while (budget && rc) {
+                    rb_header *next = rc->alloc_next;
+                    --budget; ++rec;
+                    if (rc->epoch == epoch && rc->color == RB_BLACK) {
+                        rc->color = RB_GRAY; rc->flags |= RB_GC_QUEUED;
+                        rc->gc_next = g->gray; g->gray = rc;
+                    }
+                    rc = next;
+                }
+                g->recovery_cursor = rc;
+                metric_add(&g->metrics.recovery, rec); spent += rec;
+            } else {
+                g->recovery = 0; --budget; ++spent;
+                metric_inc(&g->metrics.transitions);
             }
-            v = edge(g->active, &g->scan_cursor, &done);
-            if (!done) { category = &g->metrics.edges; rb_gc_shade_value(s, v); }
-            else { g->active->color = RB_BLACK; g->active = NULL; }
+        } else if (g->phase == RB_GC_ROOTS) {
+            uint32_t roots = 0;
+            while (budget && root_step(s)) { --budget; ++roots; }
+            if (roots) { metric_add(&g->metrics.roots, roots); spent += roots; }
+            if (budget) {
+                --budget; ++spent;
+                metric_inc(&g->metrics.transitions);
+                g->phase = RB_GC_MARK;
+            }
+        } else if (g->active || g->gray) {
+            uint32_t edges = 0, trans = 0;
+            while (budget) {
+                rb_header *h = g->active;
+                unsigned kind;
+                if (!h) {
+                    h = g->gray;
+                    if (!h) break;
+                    g->gray = h->gc_next;
+                    h->gc_next = NULL; h->flags &= (uint8_t)~RB_GC_QUEUED;
+                    g->active = h; g->scan_cursor = 0;
+                }
+                kind = storage_type(h);
+                if (g->scan_cursor == 0) {
+                    uint32_t need;
+                    switch (kind) {
+                    case RB_T_OBJECT: case RB_T_FLOAT: case RB_T_BIGINT:
+                    case RB_T_STRING: case RB_T_NAME:
+                        if (budget >= 3) {
+                            shade_ptr(s, (rb_header *)h->klass);
+                            shade_ptr(s, (rb_header *)h->ivars);
+                            need = 3; goto finish_black;
+                        }
+                        break;
+                    case RB_T_TABLE: {
+                        rb_table *t = (rb_table *)h;
+                        if (t->h.flags & RB_TABLE_SHAPED) {
+                            uint32_t count = rb_shape_count(t);
+                            need = 3 + 2 * count;
+                            if (budget >= need) {
+                                const rb_shape *sh; uint32_t k;
+                                shade_ptr(s, (rb_header *)h->klass);
+                                shade_ptr(s, (rb_header *)h->ivars);
+                                for (sh = t->shape; sh; sh = sh->parent) shade_val(s, sh->name);
+                                for (k = 0; k < count; ++k) shade_val(s, t->shaped_values[k]);
+                                goto finish_black;
+                            }
+                        } else if (t->used <= (UINT32_MAX - 3) / 2 && budget >= 3 + 2 * t->used) {
+                            uint32_t k, u = t->used;
+                            need = 3 + 2 * u;
+                            shade_ptr(s, (rb_header *)h->klass);
+                            shade_ptr(s, (rb_header *)h->ivars);
+                            if (t->h.flags & RB_TABLE_PAIRS) {
+                                const rb_name_pair *pairs = t->pairs;
+                                for (k = 0; k < u; ++k) {
+                                    shade_val(s, pairs[k].key);
+                                    shade_val(s, pairs[k].value);
+                                }
+                            } else {
+                                const rb_entry *ent = t->entries;
+                                for (k = 0; k < u; ++k) if (ent[k].state) {
+                                    shade_val(s, ent[k].key);
+                                    shade_val(s, ent[k].value);
+                                }
+                            }
+                            goto finish_black;
+                        }
+                        break;
+                    }
+                    case RB_T_ARRAY:
+                        if (budget >= 2) {
+                            shade_ptr(s, (rb_header *)h->klass);
+                            shade_ptr(s, (rb_header *)h->ivars);
+                            g->scan_cursor = 2; budget -= 2; edges += 2;
+                        }
+                        break;
+                    case RB_T_CODE:
+                        if (budget >= 3) {
+                            rb_code *c = (rb_code *)h;
+                            shade_ptr(s, (rb_header *)h->klass);
+                            shade_ptr(s, (rb_header *)h->ivars);
+                            shade_ptr(s, (rb_header *)c->cref);
+                            g->scan_cursor = 3; budget -= 3; edges += 3;
+                        }
+                        break;
+                    case RB_T_HASH:
+                        if (budget >= 6) {
+                            rb_hash *v = (rb_hash *)h;
+                            shade_ptr(s, (rb_header *)h->klass);
+                            shade_ptr(s, (rb_header *)h->ivars);
+                            shade_ptr(s, (rb_header *)v->table);
+                            shade_val(s, v->default_value);
+                            shade_val(s, v->default_proc);
+                            need = 6; goto finish_black;
+                        }
+                        break;
+                    case RB_T_UPVALUE:
+                        if (budget >= 6) {
+                            rb_upvalue *u = (rb_upvalue *)h;
+                            shade_ptr(s, (rb_header *)h->klass);
+                            shade_ptr(s, (rb_header *)h->ivars);
+                            shade_ptr(s, (rb_header *)u->owner);
+                            shade_ptr(s, (rb_header *)u->open_next);
+                            shade_val(s, u->closed);
+                            need = 6; goto finish_black;
+                        }
+                        break;
+                    case RB_T_PROC:
+                        if (budget >= 8) {
+                            rb_proc *v = (rb_proc *)h;
+                            shade_ptr(s, (rb_header *)h->klass);
+                            shade_ptr(s, (rb_header *)h->ivars);
+                            shade_ptr(s, (rb_header *)v->code);
+                            shade_ptr(s, (rb_header *)v->env);
+                            shade_ptr(s, (rb_header *)v->cref);
+                            shade_val(s, v->self);
+                            shade_val(s, v->block);
+                            need = 8; goto finish_black;
+                        }
+                        break;
+                    case RB_T_ENV: {
+                        rb_env *e = (rb_env *)h;
+                        uint32_t nc = e->cells ? e->nlocal : 0;
+                        if (nc <= UINT32_MAX - 7 && budget >= 7 + nc) {
+                            uint32_t k;
+                            shade_ptr(s, (rb_header *)h->klass);
+                            shade_ptr(s, (rb_header *)h->ivars);
+                            shade_ptr(s, (rb_header *)e->outer);
+                            shade_ptr(s, (rb_header *)e->code);
+                            shade_ptr(s, (rb_header *)e->method);
+                            shade_ptr(s, (rb_header *)e->lookup_origin);
+                            for (k = 0; k < nc; ++k) shade_ptr(s, (rb_header *)e->cells[k]);
+                            need = 7 + nc; goto finish_black;
+                        }
+                        break;
+                    }
+                    case RB_T_METHOD:
+                        if (budget >= 7) {
+                            rb_method *m = (rb_method *)h;
+                            shade_ptr(s, (rb_header *)h->klass);
+                            shade_ptr(s, (rb_header *)h->ivars);
+                            shade_ptr(s, (rb_header *)m->code);
+                            shade_ptr(s, (rb_header *)m->owner);
+                            shade_val(s, m->selector);
+                            shade_ptr(s, (rb_header *)m->alias_origin);
+                            need = 7; goto finish_black;
+                        }
+                        break;
+                    case RB_T_ANCESTOR:
+                        if (budget >= 7) {
+                            rb_ancestor *a = (rb_ancestor *)h;
+                            shade_ptr(s, (rb_header *)h->klass);
+                            shade_ptr(s, (rb_header *)h->ivars);
+                            shade_ptr(s, (rb_header *)a->module);
+                            shade_ptr(s, (rb_header *)a->next);
+                            shade_ptr(s, (rb_header *)a->host);
+                            shade_ptr(s, (rb_header *)a->source);
+                            need = 7; goto finish_black;
+                        }
+                        break;
+                    case RB_T_CLASS: case RB_T_MODULE:
+                        if (budget >= 9) {
+                            rb_class *c = (rb_class *)h;
+                            shade_ptr(s, (rb_header *)h->klass);
+                            shade_ptr(s, (rb_header *)h->ivars);
+                            shade_ptr(s, (rb_header *)c->superclass);
+                            shade_ptr(s, (rb_header *)c->methods);
+                            shade_ptr(s, (rb_header *)c->constants);
+                            shade_ptr(s, (rb_header *)c->lookup_head);
+                            shade_val(s, c->attached);
+                            shade_val(s, c->name);
+                            need = 9; goto finish_black;
+                        }
+                        break;
+                    case RB_T_CREF:
+                        if (budget >= 6) {
+                            rb_cref *c = (rb_cref *)h;
+                            shade_ptr(s, (rb_header *)h->klass);
+                            shade_ptr(s, (rb_header *)h->ivars);
+                            shade_ptr(s, (rb_header *)c->outer);
+                            shade_ptr(s, (rb_header *)c->scope);
+                            shade_val(s, c->refinements);
+                            need = 6; goto finish_black;
+                        }
+                        break;
+                    default: break;
+                    }
+                    if (!budget) break;
+                    goto scan_partial;
+                finish_black:
+                    h->color = RB_BLACK; g->active = NULL;
+                    budget -= need; edges += need - 1; ++trans;
+                    continue;
+                }
+            scan_partial:
+                if (kind == RB_T_ARRAY && g->scan_cursor >= 2) {
+                    rb_array *a = (rb_array *)h;
+                    uint64_t idx = g->scan_cursor - 2;
+                    if (idx < a->length) {
+                        uint32_t rem = (uint32_t)(a->length - idx);
+                        uint32_t take = budget < rem ? budget : rem;
+                        shade_values(s, a->items + idx, take);
+                        g->scan_cursor += take; budget -= take; edges += take;
+                        continue;
+                    }
+                    if (!budget) break;
+                    h->color = RB_BLACK; g->active = NULL;
+                    --budget; ++trans;
+                    continue;
+                }
+                if (kind == RB_T_CODE && g->scan_cursor >= 3) {
+                    rb_code *c = (rb_code *)h;
+                    uint64_t idx = g->scan_cursor - 3;
+                    if (idx < c->constant_count) {
+                        uint32_t rem = (uint32_t)(c->constant_count - idx);
+                        uint32_t take = budget < rem ? budget : rem;
+                        shade_values(s, c->constants + idx, take);
+                        g->scan_cursor += take; budget -= take; edges += take;
+                        continue;
+                    }
+                    idx -= c->constant_count;
+                    if (idx < c->local_count) {
+                        uint32_t rem = (uint32_t)(c->local_count - idx);
+                        uint32_t take = budget < rem ? budget : rem;
+                        shade_values(s, c->local_names + idx, take);
+                        g->scan_cursor += take; budget -= take; edges += take;
+                        continue;
+                    }
+                    if (!budget) break;
+                    h->color = RB_BLACK; g->active = NULL;
+                    --budget; ++trans;
+                    continue;
+                }
+                if (kind == RB_T_FIBER) {
+                    rb_fiber *f = (rb_fiber *)h;
+                    const uint64_t frame_edges = UINT64_C(1) << 36;
+                    const uint64_t cont_edges = UINT64_C(1) << 37;
+                    uint64_t cur = g->scan_cursor;
+                    if (cur >= 14 && cur < frame_edges && cur - 14 < f->value_count) {
+                        uint32_t idx = (uint32_t)(cur - 14);
+                        uint32_t rem = f->value_count - idx;
+                        uint32_t take = budget < rem ? budget : rem;
+                        shade_values(s, f->values + idx, take);
+                        g->scan_cursor = cur + take; budget -= take; edges += take;
+                        continue;
+                    }
+                    if (cur >= frame_edges && cur < cont_edges && !((cur - frame_edges) & 7u) && budget >= 8) {
+                        uint64_t fi = (cur - frame_edges) >> 3;
+                        if (fi < f->frame_count) {
+                            const rb_frame *r = &f->frames[fi];
+                            shade_ptr(s, (rb_header *)r->code);
+                            shade_ptr(s, (rb_header *)r->env);
+                            shade_ptr(s, (rb_header *)r->cref);
+                            shade_ptr(s, (rb_header *)r->method);
+                            shade_ptr(s, (rb_header *)r->lookup_origin);
+                            shade_val(s, r->self);
+                            shade_val(s, r->block);
+                            shade_val(s, r->keywords);
+                            g->scan_cursor = cur + 8; budget -= 8; edges += 8;
+                            continue;
+                        }
+                    }
+                }
+                {
+                    int done;
+                    rb_value v = edge(h, &g->scan_cursor, &done);
+                    --budget;
+                    if (!done) { ++edges; shade_val(s, v); }
+                    else { h->color = RB_BLACK; g->active = NULL; ++trans; }
+                }
+            }
+            if (edges) { metric_add(&g->metrics.edges, edges); spent += edges; }
+            if (trans) { metric_add(&g->metrics.transitions, trans); spent += trans; }
         } else if (g->phase == RB_GC_MARK) {
+            --budget; ++spent;
+            metric_inc(&g->metrics.transitions);
             g->phase = RB_GC_REMARK; g->root_cursor = 0;
         } else if (g->remembered) {
             rb_fiber *f = g->remembered;
@@ -390,12 +698,23 @@ void rb_gc_step(rb_state *s, uint32_t budget) {
             /* Use the ordinary budgeted scan, including its Symbol handling.
              * Drain gray work again before taking another remembered Fiber. */
             rb_gc_rescan(s, &f->h);
-        } else if (!root_step(s)) {
-            rb_call_cache_clear(s);
-            g->phase = RB_GC_SWEEP; g->unswept = g->objects; g->objects = NULL;
-        } else category = &g->metrics.roots;
-        metric_inc(category);
+            --budget; ++spent;
+            metric_inc(&g->metrics.transitions);
+        } else {
+            uint32_t roots = 0;
+            while (budget && !g->gray && root_step(s)) { --budget; ++roots; }
+            if (roots) { metric_add(&g->metrics.roots, roots); spent += roots; }
+            if (budget && !g->gray) {
+                --budget; ++spent;
+                metric_inc(&g->metrics.transitions);
+                rb_call_cache_clear(s);
+                g->phase = RB_GC_SWEEP; g->unswept = g->objects; g->objects = NULL;
+            }
+        }
     }
+    g->metrics.last_step = spent;
+    if (spent > g->metrics.max_step) g->metrics.max_step = spent;
+    metric_add(&g->metrics.units, spent);
 }
 #ifdef RB_MEASURE_GC
 void rb_gc_step(rb_state *s, uint32_t budget) {
