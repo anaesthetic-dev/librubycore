@@ -583,6 +583,34 @@ int rb_quick_push_ruby(rb_state *s, rb_fiber *f, const rb_site_ic *ic,
     return 1;
 }
 
+int rb_quick_push_new(rb_state *s, rb_fiber *f, const rb_site_ic *ic,
+                      uint32_t args, uint32_t argc, uint32_t destination) {
+    rb_class *klass=ic->klass;
+    rb_frame *frame;
+    rb_header *object;
+    if (RB_UNLIKELY(s->next_identity>UINT64_MAX-2)) return 0;
+    frame=simple_frame(s,f,ic->target,args,argc,destination);
+    if (RB_UNLIKELY(!frame)) return 0;
+    if ((ic->target->h.flags & RB_CODE_INITIAL_IVAR) && s->shapes) {
+        rb_table *table=(rb_table *)rb_object_alloc(s,RB_T_OBJECT,sizeof(*table),sizeof(rb_header),RB_CORE_COUNT);
+        if (RB_UNLIKELY(!table)) return -1;
+        table->shape=NULL;
+        object=&table->h;
+        object->flags|=RB_TABLE_SHAPED;
+        object->ivars=table;
+    } else {
+        object=rb_object_new(s,RB_T_OBJECT,sizeof(*object),RB_CORE_COUNT);
+        if (RB_UNLIKELY(!object)) return -1;
+    }
+    rb_gc_link_fast(s,object,&klass->h);
+    object->klass=klass;
+    ++s->next_identity;
+    frame->invocation=s->next_identity;
+    frame->flags|=RB_F_CONSTRUCT;
+    publish_method(s,f,frame,ic->body,ic->origin,rb_heap_value(object),RB_NIL,4u);
+    return 1;
+}
+
 #if RB_CALL_CACHE_SIZE
 #if RB_FAST_FIXNUM
 /* The site already selected Class#new. Resolve private initialize on the
@@ -773,6 +801,39 @@ static RB_NOINLINE void quicken_site(rb_state *s, const rb_frame *caller, uint32
     quicken_prepare(s,code);
     code->words[ip]=(code->words[ip]&~255u)|tag;
 }
+static RB_NOINLINE void quicken_class_new(rb_state *s, const rb_frame *caller, uint32_t ip,
+                                          uint32_t ordinal, rb_site site, rb_class *klass) {
+    rb_code *code=caller->code;
+    uint32_t cur=code->words[ip]&255u;
+    rb_init_cache *init=&s->init_cache[klass->cache_id & (RB_INIT_CACHE_SIZE-1)];
+    if (!code->cref && caller->cref && (code->flags & (C_PROC|C_BLOCK))) {
+        rb_gc_link(s,&code->h,&caller->cref->h);
+        code->cref=caller->cref;
+    }
+    if ((s->flags & RB_STRESS) || site.args>255u || caller->cref!=code->cref ||
+        !rb_direct_local(caller) || ordinal>255u ||
+        (cur!=OP_SEND && (cur<RB_Q_FIX_ADD || cur>RB_Q_LAST))) return;
+    if (init->epoch!=s->lookup_epoch || init->klass!=klass || !init->method || !init->method->code) return;
+    quicken_prepare(s,code);
+    if (!code->ics) {
+        uint32_t count=code->metadata_bytes/(uint32_t)sizeof(rb_site);
+        rb_value saved=s->pending_error;
+        if (count>256u) count=256u;
+        if (ordinal>=count) return;
+        code->ics=rb_mem(s,NULL,0,(size_t)count*sizeof(*code->ics));
+        if (!code->ics) { s->pending_error=saved; return; }
+        memset(code->ics,0,(size_t)count*sizeof(*code->ics));
+        code->ic_count=count;
+        code->ic_epoch=s->quick_epoch;
+    } else if (code->ic_epoch!=s->quick_epoch) {
+        memset(code->ics,0,(size_t)code->ic_count*sizeof(*code->ics));
+        code->ic_epoch=s->quick_epoch;
+    }
+    if (ordinal>=code->ic_count) return;
+    if (cur==RB_Q_CLASS_NEW && code->ics[ordinal].klass) return;
+    code->ics[ordinal]=(rb_site_ic){klass,init->method,init->origin,init->method->code};
+    code->words[ip]=(code->words[ip]&~255u)|RB_Q_CLASS_NEW;
+}
 #endif
 int rb_fast_send_site(rb_state *s, const rb_frame *caller, uint32_t ordinal,
                       rb_value receiver, uint32_t args, uint32_t destination) {
@@ -852,6 +913,11 @@ int rb_fast_send_site(rb_state *s, const rb_frame *caller, uint32_t ordinal,
                 uint32_t ip=pc>>2;
                 if (RB_UNLIKELY((ccode->words[ip]&255u)==OP_SEND || ccode->quick_epoch!=s->lookup_epoch))
                     quicken_site(s,caller,ip,ordinal,site,klass,body,cache->origin);
+            } else if (body->builtin_id==B_NEW) {
+                uint32_t ip=pc>>2;
+                if (RB_UNLIKELY((ccode->words[ip]&255u)==OP_SEND || ccode->quick_epoch!=s->lookup_epoch ||
+                    ccode->ic_epoch!=s->quick_epoch || (ccode->ics && ordinal<ccode->ic_count && !ccode->ics[ordinal].klass)))
+                    quicken_class_new(s,caller,ip,ordinal,site,(rb_class *)rb_header_of(receiver));
             }
 #endif
             RB_CACHE_EVENT(s,RB_CACHE_HIT);

@@ -7,7 +7,7 @@ const uint8_t rb_gc_observed = 0;
 #endif
 
 static const uint16_t pool_sizes[8] = { 64, 80, 96, 112, 128, 160, 192, 256 };
-enum { RB_POOL_CAP = 4096 };
+static const uint16_t pool_caps[8] = { 16384, 32768, 8192, 4096, 4096, 4096, 2048, 2048 };
 
 static inline int pool_class(size_t bytes) {
     if (bytes <= 64) return 0;
@@ -52,7 +52,7 @@ static inline void *pool_take(rb_state *s, int cls) {
 }
 
 static inline void pool_give(rb_state *s, void *p, int cls) {
-    if (RB_LIKELY(s->pool_count[cls] < RB_POOL_CAP)) {
+    if (RB_LIKELY(s->pool_count[cls] < pool_caps[cls])) {
         *(void **)p = s->pools[cls];
         s->pools[cls] = p;
         ++s->pool_count[cls];
@@ -185,10 +185,10 @@ rb_header *rb_object_new(rb_state *s, uint8_t type, size_t bytes, unsigned klass
     return rb_object_alloc(s, type, bytes, bytes, klass);
 }
 
-void rb_gc_shade(rb_state *s, rb_header *h) {
+RB_NOINLINE void rb_gc_shade(rb_state *s, rb_header *h) {
     shade_ptr(s, h);
 }
-void rb_gc_shade_value(rb_state *s, rb_value v) {
+RB_NOINLINE void rb_gc_shade_value(rb_state *s, rb_value v) {
     shade_val(s, v);
 }
 void rb_gc_rescan(rb_state *s, rb_header *h) {
@@ -512,17 +512,36 @@ void rb_gc_step(rb_state *s, uint32_t budget) {
                 --budget; ++swept;
                 if (h->epoch != epoch) {
                     uint8_t type = h->type;
-                    g->unswept = next; g->objects = objs;
                     if ((type == RB_T_STRING && (((rb_string *)h)->flags & (RB_STR_EMBEDDED | RB_STR_INTERNED)) == RB_STR_EMBEDDED) ||
                         type == RB_T_HASH || type == RB_T_PROC || type == RB_T_UPVALUE ||
+                        (type == RB_T_TABLE && !(h->flags & (RB_TABLE_SHAPED | RB_TABLE_PAIRS)) && ((rb_table *)h)->capacity <= RB_HASH_INLINE) ||
                         (type == RB_T_OBJECT && !(h->flags & (RB_TABLE_SHAPED | RB_TABLE_PAIRS))) ||
                         type == RB_T_FLOAT || type == RB_T_RANGE || type == RB_T_METHOD ||
                         type == RB_T_ANCESTOR || type == RB_T_CREF || type == RB_T_EXCEPTION) {
-                        free_mem(s, h, h->bytes);
+                        if (RB_LIKELY(s->fast_alloc)) {
+                            free_mem(s, h, h->bytes);
+                            h = next;
+                        } else {
+                            g->unswept = next; g->objects = objs;
+                            free_mem(s, h, h->bytes);
+                            h = g->unswept; objs = g->objects;
+                        }
+                    } else if (type == RB_T_OBJECT && (h->flags & RB_TABLE_SHAPED) &&
+                               (!((rb_table *)h)->shape || ((rb_table *)h)->shape->references > 1)) {
+                        if (((rb_table *)h)->shape) --((rb_table *)h)->shape->references;
+                        if (RB_LIKELY(s->fast_alloc)) {
+                            free_mem(s, h, h->bytes);
+                            h = next;
+                        } else {
+                            g->unswept = next; g->objects = objs;
+                            free_mem(s, h, h->bytes);
+                            h = g->unswept; objs = g->objects;
+                        }
                     } else {
+                        g->unswept = next; g->objects = objs;
                         rb_object_free(s, h);
+                        h = g->unswept; objs = g->objects;
                     }
-                    h = g->unswept; objs = g->objects;
                 } else {
                     h->alloc_next = objs; objs = h; h = next;
                 }

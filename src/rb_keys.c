@@ -15,14 +15,42 @@ static rb_step hash_result(rb_state *s, uint64_t hash) {
 uint64_t rb_hash_symbol_code(rb_value value) {
     uint64_t hash=mix(7,value); return (hash ^ (hash>>32)) & (uint64_t)RB_FIX_MAX;
 }
-uint64_t rb_hash_string_code(const rb_string *a) {
-    uint64_t hash=mix(13,a->length); unsigned high=0; uint32_t i;
-    if (a->flags & RB_STR_INTERNED) return ((const rb_fstring *)a)->hash;
-    for (i=0;i<a->length;++i) {
-        unsigned char byte=a->bytes[i];
-        if (byte>=128) high=1;
-        hash=mix(hash,byte);
+static inline uint64_t hash_bytes_chunk(uint64_t hash, const unsigned char *p, uint32_t len, unsigned *high) {
+    uint64_t hi = 0;
+    while (len >= 8) {
+        uint64_t w;
+        memcpy(&w, p, 8);
+        hi |= w;
+        hash = mix(hash, w);
+        p += 8;
+        len -= 8;
     }
+    if (len) {
+        uint64_t tail = 0;
+        if (len >= 4) {
+            uint32_t v;
+            memcpy(&v, p, 4);
+            tail = v;
+            p += 4;
+            len -= 4;
+            if (len) {
+                uint32_t shift = 32;
+                while (len--) { tail |= (uint64_t)(*p++) << shift; shift += 8; }
+            }
+        } else {
+            uint32_t shift = 0;
+            while (len--) { tail |= (uint64_t)(*p++) << shift; shift += 8; }
+        }
+        hi |= tail;
+        hash = mix(hash, tail);
+    }
+    if (hi & UINT64_C(0x8080808080808080)) *high = 1;
+    return hash;
+}
+uint64_t rb_hash_string_code(const rb_string *a) {
+    uint64_t hash=mix(13,a->length); unsigned high=0;
+    if (a->flags & RB_STR_INTERNED) return ((const rb_fstring *)a)->hash;
+    hash=hash_bytes_chunk(hash,a->bytes,a->length,&high);
     hash=mix(hash,high ? a->encoding : 0);
     return (hash ^ (hash>>32)) & (uint64_t)RB_FIX_MAX;
 }
@@ -78,7 +106,8 @@ rb_value rb_frozen_string(rb_state *s, const rb_string *source, uint64_t hash) {
 rb_value rb_string_key_step(rb_state *s, const rb_string *source, rb_cont *c, rb_value *slot) {
     int plain=source->h.klass==(rb_class *)rb_header_of(s->core[RB_CORE_STRING]);
     rb_string *copy;
-    uint32_t i,end;
+    uint32_t chunk,end;
+    unsigned high=0;
     if (c->stage!=4) {
         if (plain && source->length<=256) return rb_frozen_string(s,source,rb_hash_string_code(source));
         copy=plain ? (rb_string *)rb_fstring_alloc(s,source->length) : rb_string_alloc(s,source->length);
@@ -89,11 +118,12 @@ rb_value rb_string_key_step(rb_state *s, const rb_string *source, rb_cont *c, rb
         c->cursor=mix(13,source->length); c->child_destination=0; c->stage=4;
     }
     copy=(rb_string *)rb_header_of(*slot);
-    end=source->length-copy->length>256 ? copy->length+256 : source->length;
-    for (i=copy->length;i<end;++i) {
-        unsigned char byte=copy->bytes[i]=source->bytes[i];
-        if (byte>=128) c->child_destination=source->encoding;
-        c->cursor=mix(c->cursor,byte);
+    chunk=source->length-copy->length>256 ? 256 : source->length-copy->length;
+    end=copy->length+chunk;
+    if (chunk) {
+        memcpy(copy->bytes+copy->length,source->bytes+copy->length,chunk);
+        c->cursor=hash_bytes_chunk(c->cursor,source->bytes+copy->length,chunk,&high);
+        if (high) c->child_destination=source->encoding;
     }
     copy->length=end;
     if (end<source->length) return RB_NIL;
@@ -309,10 +339,15 @@ rb_step rb_key_step(rb_state *s, rb_index frame, unsigned id) {
         }
         if (!c->stage) { c->stage=1; c->limit=mix(13,a->length); }
         end=a->length-(uint32_t)c->cursor>256 ? (uint32_t)c->cursor+256 : a->length;
-        for (i=(uint32_t)c->cursor;i<end;++i) {
-            if (a->bytes[i]>=128) c->flags|=1u;
-            if (hashing) c->limit=mix(c->limit,a->bytes[i]);
-            else if (a->bytes[i]!=b->bytes[i]) return rb_builtin_return(s,RB_FALSE);
+        if (hashing) {
+            unsigned high=0;
+            c->limit=hash_bytes_chunk(c->limit,a->bytes+(uint32_t)c->cursor,end-(uint32_t)c->cursor,&high);
+            if (high) c->flags|=1u;
+        } else {
+            for (i=(uint32_t)c->cursor;i<end;++i) {
+                if (a->bytes[i]>=128) c->flags|=1u;
+                if (a->bytes[i]!=b->bytes[i]) return rb_builtin_return(s,RB_FALSE);
+            }
         }
         c->cursor=end;
         if (end<a->length) return RB_STEP_DISPATCH;

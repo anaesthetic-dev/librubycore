@@ -344,6 +344,8 @@ int rb_fast_push_proc_call(rb_state *s, rb_fiber *f, rb_proc *proc, uint32_t arg
 int rb_quick_push_ruby(rb_state *s, rb_fiber *f, const rb_site_ic *ic,
                        rb_value receiver, rb_value block, uint32_t flags,
                        uint32_t args, uint32_t argc, uint32_t destination);
+int rb_quick_push_new(rb_state *s, rb_fiber *f, const rb_site_ic *ic,
+                      uint32_t args, uint32_t argc, uint32_t destination);
 int rb_string_add_quick(rb_state *s, rb_value self, rb_value other, uint32_t flags,
                         rb_value *out, uint32_t *effects);
 int rb_fast_push_sblock(rb_state *s, rb_fiber *f, const rb_frame *caller,

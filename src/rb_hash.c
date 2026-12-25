@@ -203,7 +203,24 @@ int rb_hash_leaf(rb_state *s, unsigned id, rb_value self, const rb_value *argv,
         return 1;
     }
     key=argv[0];
-    if ((h->flags & RB_HASH_IDENTITY) || !hash_fast_key(s,key,&code,&kind)) return 0;
+    if (h->flags & RB_HASH_IDENTITY) return 0;
+    if (t && t->used==t->live && t->used<=2 &&
+        (rb_is_symbol(key) ||
+         (rb_type(key,RB_T_STRING) && (((const rb_string *)rb_header_of(key))->flags & RB_STR_INTERNED) &&
+          (rb_fast_flags(s) & RB_FAST_STR_KEY)))) {
+        idx=t->used && t->entries[0].key==key ? 0 :
+            (t->used==2 && t->entries[1].key==key ? 1 : RB_NO_INDEX);
+        if (idx!=RB_NO_INDEX) {
+            if (id==B_HASH_GET) { *out=t->entries[idx].value; return 1; }
+            if (id==B_HASH_KEY) { *out=RB_TRUE; return 1; }
+            if (id==B_HASH_SET && !(h->h.flags & RB_OBJ_FROZEN) && t->mutation!=UINT64_MAX) {
+                value=argv[1];
+                rb_gc_store_fast(s,&t->h,&t->entries[idx].value,value); ++t->mutation;
+                *out=value; return 1;
+            }
+        }
+    }
+    if (!hash_fast_key(s,key,&code,&kind)) return 0;
     idx=hash_fast_find(t,key,code,kind);
     if (idx==RB_NO_INDEX-1) return 0;
     if (id==B_HASH_KEY) { *out=idx==RB_NO_INDEX ? RB_FALSE : RB_TRUE; return 1; }
