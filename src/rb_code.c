@@ -336,6 +336,13 @@ rb_status rb_code_seal(rb_state *s, rb_code *c, enum rb_code_origin origin) {
         }
         if (initial_ivar) c->h.flags |= RB_CODE_INITIAL_IVAR;
         if (block_borrow) c->h.flags |= RB_CODE_BLOCK_BORROW;
+        if (origin==RB_SEAL_SOURCE && !(s->flags & RB_BOOT) && !c->orig_words && (c->flags & C_WORD_MASK)) {
+            uint32_t n=c->word_count>>2;
+            uint32_t *copy=rb_mem(s,NULL,0,(size_t)n*sizeof(*copy));
+            if (!copy) return RB_OOM;
+            memcpy(copy,c->words,(size_t)n*sizeof(*copy));
+            c->orig_words=copy;
+        }
     }
     return status;
 invalid:

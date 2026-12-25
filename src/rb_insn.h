@@ -30,7 +30,10 @@ static inline int rb_fetch_at(const rb_code *c,uint32_t pc,uint32_t limit,uint32
     if ((pc&3u) || pc>=limit) return RB_FETCH_INVALID;
     if (!(c->flags&C_WORD_MASK)) {memcpy(w,c->words+pc,4*sizeof(*w)); return RB_FETCH_GENERAL;}
     h=c->words[pc/4]; op=h&255u;
-    if (op>=RB_Q_FIX_ADD && op<=RB_Q_LAST) op=OP_SEND;
+    if (op>=RB_Q_FIX_ADD && op<=RB_Q_LAST) {
+        h=c->orig_words ? c->orig_words[pc/4] : ((h&~255u)|OP_SEND);
+        op=h&255u;
+    }
     if (op<RB_I_PAIR) {
         form=RB_FETCH_COMPACT;
         w[1]=(h>>8)&255u;

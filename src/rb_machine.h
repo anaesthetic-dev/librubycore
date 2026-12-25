@@ -178,10 +178,21 @@ typedef struct rb_parameter { uint32_t local, kind, default_pc, flags; } rb_para
  * site_offset; its rb_site carries RB_META_YIELD and an ignored selector. */
 typedef struct rb_site { uint32_t selector, args, argc, flags; } rb_site;
 typedef struct rb_site_ic {
-    rb_class *klass;
-    rb_method *body;
-    rb_ancestor *origin;
-    rb_code *target;
+    union {
+        struct {
+            rb_class *klass;
+            rb_method *body;
+            rb_ancestor *origin;
+            rb_code *target;
+        };
+        struct {
+            uint64_t mod_magic;
+            rb_value mod_rhs;
+            uint32_t mod_div;
+            uint32_t mod_arg;
+            uint64_t mod_pad;
+        };
+    };
 } rb_site_ic;
 _Static_assert(sizeof(rb_parameter)==16 && offsetof(rb_parameter,flags)==12,"parameter metadata layout");
 _Static_assert(sizeof(rb_site_ic)==32,"per-site IC layout");
@@ -202,6 +213,7 @@ struct rb_code {
     uint64_t ic_epoch; /* Sweep+lookup epoch authorizing weak ics[] entries. */
     rb_site_ic *ics; /* Lazy weak per-site IC table, valid only under ic_epoch. */
     uint32_t ic_count, ic_pad;
+    uint32_t *orig_words; /* Snapshot of compact directory words prior to quickening. */
 };
 struct rb_method {
     rb_header h;

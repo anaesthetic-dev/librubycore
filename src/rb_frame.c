@@ -910,21 +910,33 @@ static RB_NOINLINE int fast_core_iter(rb_state *s, rb_fiber *f, const rb_frame *
 }
 #endif
 #if RB_THREADED_DISPATCH && RB_FAST_FIXNUM && !defined(RB_MEASURE_LOOKUP)
-static RB_NOINLINE void quicken_prepare(rb_state *s, rb_code *code) {
+static RB_NOINLINE int quicken_prepare(rb_state *s, rb_code *code) {
+    uint32_t n=code->word_count>>2;
+    if (!code->orig_words) {
+        rb_value saved;
+        uint32_t *copy;
+        if (!s->fast_alloc) return 0;
+        saved=s->pending_error;
+        copy=rb_mem(s,NULL,0,(size_t)n*sizeof(*copy));
+        if (!copy) { s->pending_error=saved; return 0; }
+        memcpy(copy,code->words,(size_t)n*sizeof(*copy));
+        code->orig_words=copy;
+    }
     if (code->quick_epoch!=s->lookup_epoch) {
-        uint32_t i, n=code->word_count>>2;
+        uint32_t i;
         uint32_t *tail=(code->flags & C_WIDE) ? code->words+n : NULL;
         uint32_t extent=tail ? *tail++ : 0;
-        for (i=0;i<n;++i) {
-            uint32_t w=code->words[i], tag=w&255u;
-            if (tag>=RB_Q_FIX_ADD && tag<=RB_Q_LAST)
-                code->words[i]=(w&~255u)|OP_SEND;
-            else if (tag==RB_I_WIDE16 && tail) {
-                uint32_t at=w>>8;
-                if (at+1<extent) {
-                    uint32_t wop=tail[at]&UINT16_MAX;
-                    if (wop>=RB_Q_FIX_ADD && wop<=RB_Q_FIX_GE)
-                        tail[at]=(tail[at]&~UINT16_MAX)|OP_SEND;
+        memcpy(code->words,code->orig_words,(size_t)n*sizeof(*code->words));
+        if (tail) {
+            for (i=0;i<n;++i) {
+                uint32_t w=code->words[i];
+                if ((w&255u)==RB_I_WIDE16) {
+                    uint32_t at=w>>8;
+                    if (at+1<extent) {
+                        uint32_t wop=tail[at]&UINT16_MAX;
+                        if (wop>=RB_Q_FIX_ADD && wop<=RB_Q_FIX_GE)
+                            tail[at]=(tail[at]&~UINT16_MAX)|OP_SEND;
+                    }
                 }
             }
         }
@@ -932,6 +944,7 @@ static RB_NOINLINE void quicken_prepare(rb_state *s, rb_code *code) {
         code->quick_epoch=s->lookup_epoch;
         code->ic_epoch=s->quick_epoch;
     }
+    return 1;
 }
 static RB_NOINLINE void quicken_site(rb_state *s, const rb_frame *caller, uint32_t ip,
                                      uint32_t ordinal, rb_site site, rb_class *klass,
@@ -949,7 +962,7 @@ static RB_NOINLINE void quicken_site(rb_state *s, const rb_frame *caller, uint32
         uint32_t pos=argc-((flags&2u)!=0);
         if ((flags & ~(3u|RB_CALL_LITERAL)) || !(body->code->h.flags & RB_CODE_SIMPLE_PARAMETERS) ||
             pos!=simple_arity(body->code)) return;
-        quicken_prepare(s,code);
+        if (!quicken_prepare(s,code)) return;
         if (!code->ics) {
             uint32_t count=code->metadata_bytes/(uint32_t)sizeof(rb_site);
             rb_value saved=s->pending_error;
@@ -965,9 +978,9 @@ static RB_NOINLINE void quicken_site(rb_state *s, const rb_frame *caller, uint32
             code->ic_epoch=s->quick_epoch;
         }
         if (ordinal>=code->ic_count) return;
-        if (code->words[ip] == ((code->words[ip]&~255u)|RB_Q_SEND_RUBY) && code->ics[ordinal].klass) return;
-        code->ics[ordinal]=(rb_site_ic){klass,body,origin,body->code};
-        code->words[ip]=(code->words[ip]&~255u)|RB_Q_SEND_RUBY;
+        if (code->words[ip] == ((code->orig_words[ip]&~255u)|RB_Q_SEND_RUBY) && code->ics[ordinal].klass) return;
+        code->ics[ordinal]=(rb_site_ic){{{klass,body,origin,body->code}}};
+        code->words[ip]=(code->orig_words[ip]&~255u)|RB_Q_SEND_RUBY;
         return;
     }
     if (klass==(rb_class *)rb_header_of(s->core[RB_CORE_ARRAY]) && !(flags & ~1u)) {
@@ -1001,7 +1014,7 @@ static RB_NOINLINE void quicken_site(rb_state *s, const rb_frame *caller, uint32
             tag=RB_Q_OBJ_EQ;
         else if (body->builtin_id==B_NOT_EQUAL && argc==1 &&
                  (rb_fast_flags(s) & (RB_FAST_NIL_EQ|RB_FAST_INT_EQ))==(RB_FAST_NIL_EQ|RB_FAST_INT_EQ))
-            tag=RB_Q_INT_NEQ;
+            tag=RB_Q_OBJ_NEQ;
     } else if (klass==(rb_class *)rb_header_of(s->core[RB_CORE_FLOAT]) && !(flags & ~1u)) {
         if (body->builtin_id==B_FLOAT_ADD && argc==1) tag=RB_Q_FLT_ADD;
         else if (body->builtin_id==B_FLOAT_SUB && argc==1) tag=RB_Q_FLT_SUB;
@@ -1017,12 +1030,12 @@ static RB_NOINLINE void quicken_site(rb_state *s, const rb_frame *caller, uint32
             tag=RB_Q_OBJ_EQ;
         else if (body->builtin_id==B_NOT_EQUAL &&
                  klass==(rb_class *)rb_header_of(s->core[RB_CORE_NIL_CLASS]) &&
-                 (rb_fast_flags(s) & RB_FAST_NIL_EQ))
-            tag=RB_Q_NIL_NEQ;
+                 (rb_fast_flags(s) & (RB_FAST_NIL_EQ|RB_FAST_INT_EQ))==(RB_FAST_NIL_EQ|RB_FAST_INT_EQ))
+            tag=RB_Q_OBJ_NEQ;
     }
     if (!tag) return;
-    quicken_prepare(s,code);
-    code->words[ip]=(code->words[ip]&~255u)|tag;
+    if (!quicken_prepare(s,code)) return;
+    code->words[ip]=(code->orig_words[ip]&~255u)|tag;
 }
 static RB_NOINLINE void quicken_class_new(rb_state *s, const rb_frame *caller, uint32_t ip,
                                           uint32_t ordinal, rb_site site, rb_class *klass) {
@@ -1037,7 +1050,7 @@ static RB_NOINLINE void quicken_class_new(rb_state *s, const rb_frame *caller, u
         !rb_direct_local(caller) || ordinal>255u ||
         (cur!=OP_SEND && (cur<RB_Q_FIX_ADD || cur>RB_Q_LAST))) return;
     if (init->epoch!=s->lookup_epoch || init->klass!=klass || !init->method || !init->method->code) return;
-    quicken_prepare(s,code);
+    if (!quicken_prepare(s,code)) return;
     if (!code->ics) {
         uint32_t count=code->metadata_bytes/(uint32_t)sizeof(rb_site);
         rb_value saved=s->pending_error;
@@ -1054,8 +1067,8 @@ static RB_NOINLINE void quicken_class_new(rb_state *s, const rb_frame *caller, u
     }
     if (ordinal>=code->ic_count) return;
     if (cur==RB_Q_CLASS_NEW && code->ics[ordinal].klass) return;
-    code->ics[ordinal]=(rb_site_ic){klass,init->method,init->origin,init->method->code};
-    code->words[ip]=(code->words[ip]&~255u)|RB_Q_CLASS_NEW;
+    code->ics[ordinal]=(rb_site_ic){{{klass,init->method,init->origin,init->method->code}}};
+    code->words[ip]=(code->orig_words[ip]&~255u)|RB_Q_CLASS_NEW;
 }
 #endif
 int rb_fast_send_site(rb_state *s, const rb_frame *caller, uint32_t ordinal,
@@ -1083,8 +1096,8 @@ int rb_fast_send_site(rb_state *s, const rb_frame *caller, uint32_t ordinal,
             if (caller->cref==mc->cref) {
                 uint32_t ip=(caller->pc-4)>>2, cur=mc->words[ip]&255u;
                 if (cur==OP_SEND || (cur==RB_Q_HASH_SET && mc->quick_epoch!=s->lookup_epoch)) {
-                    quicken_prepare(s,mc);
-                    mc->words[ip]=(mc->words[ip]&~255u)|RB_Q_HASH_SET;
+                    if (quicken_prepare(s,mc))
+                        mc->words[ip]=(mc->orig_words[ip]&~255u)|RB_Q_HASH_SET;
                 }
             }
         }

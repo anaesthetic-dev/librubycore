@@ -1676,30 +1676,144 @@ static inline uint32_t vm_quick_bit(const rb_state *s, const rb_frame *r, const 
             s->gc.phase != RB_GC_SWEEP && r->cref == code->cref &&
             s->next_identity <= UINT64_MAX - 256) ? 2u : 0u;
 }
+static int quicken_dead_at(const rb_code *code, uint32_t reg, uint32_t ip) {
+    uint32_t w = code->orig_words[ip], op = w & 255u;
+    if (op == OP_GET || op == OP_CONST || op == OP_SELF || op == RB_I_AD + OP_CONST)
+        return ((w >> 8) & 255u) == reg;
+    if (op == OP_FINISH)
+        return ((w >> 8) & 255u) != reg;
+    if (op == OP_YIELD) {
+        const rb_site *sp = &((const rb_site *)code->metadata)[(w >> 16) & 255u];
+        return ((w >> 8) & 255u) == reg && !(reg >= sp->args && reg < sp->args + sp->argc);
+    }
+    if (op == OP_SEND) {
+        const rb_site *sp = &((const rb_site *)code->metadata)[w >> 24];
+        return ((w >> 8) & 255u) == reg && ((w >> 16) & 255u) != reg &&
+               !(reg >= sp->args && reg < sp->args + sp->argc);
+    }
+    return 0;
+}
+static int quicken_temp_dead(const rb_code *code, uint32_t reg, uint32_t next_ip, uint32_t target) {
+    uint32_t n = code->word_count >> 2, j;
+    if (reg < code->local_count || (code->flags & C_WIDE)) return 0;
+    if (next_ip + 1 < n && quicken_dead_at(code, reg, next_ip + 1) && quicken_dead_at(code, reg, target))
+        return 1;
+    for (j = 0; j < code->handler_count; ++j)
+        if (code->handlers[j].value_slot == reg) return 0;
+    for (j = 0; j < n; ++j) {
+        uint32_t w, op, ad, lop, ja, jb, jc;
+        if (j == next_ip) continue;
+        w = code->orig_words[j]; op = w & 255u;
+        if (op >= RB_I_PAIR) return 0;
+        ad = op >= RB_I_AD; lop = ad ? op - RB_I_AD : op;
+        ja = (w >> 8) & 255u;
+        jb = ad ? (w >> 16) : ((w >> 16) & 255u);
+        jc = ad ? 0u : (w >> 24);
+        switch (lop) {
+        case OP_CONST: case OP_GET: case OP_SELF: case OP_HASH:
+        case OP_CONSTANT: case OP_PROC: case OP_IVAR_GET: case OP_EXCEPTION:
+        case OP_CELL_GET: case OP_LOOP_ENTER: case OP_LOOP_LEAVE:
+        case OP_JUMP: case OP_DEF: case OP_CLASS:
+            break;
+        case OP_MOVE:
+            if (jb == reg) return 0;
+            break;
+        case OP_SET: case OP_BRANCH_FALSE: case OP_BRANCH_TRUE:
+        case OP_FINISH: case OP_RETURN: case OP_BREAK: case OP_NEXT:
+        case OP_IVAR_SET: case OP_CELL_SET:
+            if (ja == reg) return 0;
+            break;
+        case OP_SEND: {
+            const rb_site *sp = &((const rb_site *)code->metadata)[jc];
+            if (jb == reg || (reg >= sp->args && reg < sp->args + sp->argc)) return 0;
+            break;
+        }
+        case OP_YIELD: case OP_SUPER: case OP_PRIMITIVE: {
+            const rb_site *sp = &((const rb_site *)code->metadata)[jb];
+            if (reg >= sp->args && reg < sp->args + sp->argc) return 0;
+            break;
+        }
+        case OP_ARRAY: case OP_TEXT_JOIN:
+            if (reg >= jb && reg < jb + jc) return 0;
+            break;
+        default:
+            return 0;
+        }
+    }
+    return 1;
+}
+static int quicken_const_fixnum(const rb_code *code, uint32_t reg, uint32_t cur_ip, int64_t *out) {
+    uint32_t n = code->word_count >> 2, def_ip = UINT32_MAX, j;
+    rb_value kv = RB_NIL;
+    if (reg < code->local_count || (code->flags & C_WIDE)) return 0;
+    for (j = 0; j < code->handler_count; ++j)
+        if (code->handlers[j].value_slot == reg) return 0;
+    for (j = 0; j < n; ++j) {
+        uint32_t w = code->orig_words[j], op = w & 255u, ad, lop, ja, jb;
+        if (op >= RB_I_PAIR) return 0;
+        ad = op >= RB_I_AD; lop = ad ? op - RB_I_AD : op;
+        ja = (w >> 8) & 255u; jb = ad ? (w >> 16) : ((w >> 16) & 255u);
+        if (lop == OP_CONST && ja == reg) {
+            if (def_ip != UINT32_MAX) return 0;
+            def_ip = j; kv = code->constants[jb];
+        } else if (lop == OP_SET) {
+            if (!jb && (ad ? 0u : (w >> 24)) == reg) return 0;
+        } else if (lop != OP_BRANCH_FALSE && lop != OP_BRANCH_TRUE && lop != OP_JUMP &&
+                   lop != OP_FINISH && lop != OP_RETURN && lop != OP_BREAK && lop != OP_NEXT &&
+                   lop != OP_IVAR_SET && lop != OP_CELL_SET && lop != OP_LOOP_ENTER &&
+                   lop != OP_LOOP_LEAVE && lop != OP_LOOP_CONTROL && lop != OP_OUTER_REDO &&
+                   lop != OP_PATTERN) {
+            if (ja == reg) return 0;
+            if (lop == OP_KEY_INIT && reg >= ja && reg < ja + jb) return 0;
+        }
+    }
+    if (def_ip >= cur_ip || !rb_is_fixnum(kv)) return 0;
+    /* Ensure the constant load runs unconditionally in the entry prologue. */
+    for (j = 0; j < def_ip; ++j) {
+        uint32_t op = code->orig_words[j] & 255u;
+        uint32_t lop = op >= RB_I_AD ? op - RB_I_AD : op;
+        if (lop != OP_CONST && lop != OP_SELF && lop != OP_SET && lop != OP_GET && lop != OP_MOVE && lop != OP_DEF)
+            return 0;
+    }
+    *out = rb_fixnum_get(kv);
+    return 1;
+}
 static RB_NOINLINE uint32_t vm_quicken_fixnum(rb_state *s, const rb_frame *r, rb_code *code,
-                                              const uint32_t *insnp, unsigned fop) {
+                                              const uint32_t *insnp, unsigned fop, rb_value right) {
     uint32_t idx = (uint32_t)(insnp - code->words);
-    uint32_t cur = code->words[idx], cur_op = cur & 255u;
+    uint32_t n = code->word_count >> 2;
+    uint32_t cur, cur_op;
     if (s->flags & RB_STRESS) return 0u;
     if (!code->cref && r->cref && (code->flags & (C_PROC | C_BLOCK))) {
         rb_gc_link(s, &code->h, &r->cref->h);
         code->cref = r->cref;
     }
     if (r->cref != code->cref) return 0u;
+    if (!code->orig_words) {
+        rb_value saved;
+        uint32_t *copy;
+        if (!s->fast_alloc) return 0u;
+        saved = s->pending_error;
+        copy = rb_mem(s, NULL, 0, (size_t)n * sizeof(*copy));
+        if (!copy) { s->pending_error = saved; return 0u; }
+        memcpy(copy, code->words, (size_t)n * sizeof(*copy));
+        code->orig_words = copy;
+    }
     if (code->quick_epoch != s->lookup_epoch) {
-        uint32_t i, n = code->word_count >> 2;
+        uint32_t i;
         uint32_t *tail = (code->flags & C_WIDE) ? code->words + n : NULL;
         uint32_t extent = tail ? *tail++ : 0;
-        for (i = 0; i < n; ++i) {
-            uint32_t w = code->words[i], tag = w & 255u;
-            if (tag >= RB_Q_FIX_ADD && tag <= RB_Q_LAST)
-                code->words[i] = (w & ~255u) | OP_SEND;
-            else if (tag == RB_I_WIDE16 && tail) {
-                uint32_t at = w >> 8;
-                if (at + 1 < extent) {
-                    uint32_t wop = tail[at] & UINT16_MAX;
-                    if (wop >= RB_Q_FIX_ADD && wop <= RB_Q_FIX_GE)
-                        tail[at] = (tail[at] & ~UINT16_MAX) | OP_SEND;
+        memcpy(code->words, code->orig_words, (size_t)n * sizeof(*code->words));
+        if (tail) {
+            for (i = 0; i < n; ++i) {
+                uint32_t w = code->words[i];
+                if ((w & 255u) == RB_I_WIDE16) {
+                    uint32_t at = w >> 8;
+                    if (at + 1 < extent) {
+                        uint32_t wop = tail[at] & UINT16_MAX;
+                        if (wop >= RB_Q_FIX_ADD && wop <= RB_Q_FIX_GE)
+                            tail[at] = (tail[at] & ~UINT16_MAX) | OP_SEND;
+                    }
                 }
             }
         }
@@ -1707,12 +1821,70 @@ static RB_NOINLINE uint32_t vm_quicken_fixnum(rb_state *s, const rb_frame *r, rb
         code->quick_epoch = s->lookup_epoch;
         code->ic_epoch = s->quick_epoch;
     }
+    cur = code->orig_words[idx]; cur_op = cur & 255u;
     if (cur_op == RB_I_WIDE16) {
-        uint32_t *tail = code->words + (code->word_count >> 2) + 1;
+        uint32_t *tail = code->words + n + 1;
         uint32_t at = cur >> 8;
         tail[at] = (tail[at] & ~UINT16_MAX) | (RB_Q_FIX_ADD + fop - 1u);
-    } else {
-        code->words[idx] = (cur & ~255u) | (RB_Q_FIX_ADD + fop - 1u);
+    } else if (cur_op == OP_SEND) {
+        uint32_t a = (cur >> 8) & 255u, b = (cur >> 16) & 255u, sc = cur >> 24;
+        uint32_t arg = ((const rb_site *)code->metadata)[sc].args;
+        if ((fop == RB_FOP_LT || fop == RB_FOP_GT) && idx + 1 < n && !(code->flags & C_WIDE)) {
+            uint32_t nextw = code->orig_words[idx + 1];
+            if ((nextw & 255u) == OP_BRANCH_FALSE && ((nextw >> 8) & 255u) == a) {
+                uint32_t target = (nextw >> 16) & 255u;
+                if (target > idx + 1 && target < n && quicken_temp_dead(code, a, idx + 1, target)) {
+                    uint32_t qop = fop == RB_FOP_LT ? RB_Q_FIX_LT_BF : RB_Q_FIX_GT_BF;
+                    code->words[idx] = qop | (b << 8) | (arg << 16) | (target << 24);
+                    return vm_quick_bit(s, r, code, 1u);
+                }
+            }
+        }
+        if (fop == RB_FOP_MOD || fop == RB_FOP_DIV) {
+            int64_t cval = 0;
+            if (quicken_const_fixnum(code, arg, idx, &cval) && cval >= 2 && (cval & (cval - 1)) == 0) {
+                if (fop == RB_FOP_MOD && cval <= 128) {
+                    code->words[idx] = RB_Q_FIX_MOD_POW2 | (a << 8) | (b << 16) | (((uint32_t)(2 * cval - 1)) << 24);
+                    return vm_quick_bit(s, r, code, 1u);
+                }
+                if (fop == RB_FOP_DIV) {
+                    uint32_t sh = (uint32_t)__builtin_ctzll((uint64_t)cval);
+                    code->words[idx] = RB_Q_FIX_DIV_POW2 | (a << 8) | (b << 16) | (sh << 24);
+                    return vm_quick_bit(s, r, code, 1u);
+                }
+            }
+            if (fop == RB_FOP_MOD && rb_is_fixnum(right)) {
+                int64_t d = rb_fixnum_get(right);
+                if (d >= 2 && (uint64_t)d <= UINT32_MAX) {
+                    if (!code->ics) {
+                        uint32_t count = code->metadata_bytes / (uint32_t)sizeof(rb_site);
+                        rb_value saved = s->pending_error;
+                        if (count > 256u) count = 256u;
+                        if (sc < count) {
+                            code->ics = rb_mem(s, NULL, 0, (size_t)count * sizeof(*code->ics));
+                            if (code->ics) {
+                                memset(code->ics, 0, (size_t)count * sizeof(*code->ics));
+                                code->ic_count = count;
+                                code->ic_epoch = s->quick_epoch;
+                            } else s->pending_error = saved;
+                        }
+                    } else if (code->ic_epoch != s->quick_epoch) {
+                        memset(code->ics, 0, (size_t)code->ic_count * sizeof(*code->ics));
+                        code->ic_epoch = s->quick_epoch;
+                    }
+                    if (code->ics && sc < code->ic_count) {
+                        uint32_t du = (uint32_t)d;
+                        code->ics[sc].mod_magic = UINT64_C(0xFFFFFFFFFFFFFFFF) / du + 1u;
+                        code->ics[sc].mod_rhs = right;
+                        code->ics[sc].mod_div = du;
+                        code->ics[sc].mod_arg = arg;
+                        code->words[idx] = RB_Q_FIX_MOD_K | (a << 8) | (b << 16) | (sc << 24);
+                        return vm_quick_bit(s, r, code, 1u);
+                    }
+                }
+            }
+        }
+        code->words[idx] = (RB_Q_FIX_ADD + fop - 1u) | (a << 8) | (b << 16) | (arg << 24);
     }
     return vm_quick_bit(s, r, code, 1u);
 }
@@ -1998,6 +2170,8 @@ static rb_step vm_run_loop(rb_state *s, uint32_t limit) {
         [OP_ARG_CONVERT] = &&L_abc_arg_convert,
         [OP_PROC] = &&L_abc_proc,
         [OP_PRIMITIVE] = &&L_abc_primitive,
+        [OP_LOOP_ENTER] = &&L_abc_loop_enter,
+        [OP_LOOP_LEAVE] = &&L_abc_loop_leave,
         [RB_I_AD + OP_BRANCH_FALSE] = &&L_ad_bfalse,
         [RB_I_AD + OP_BRANCH_TRUE] = &&L_ad_btrue,
         [RB_I_AD + OP_JUMP] = &&L_ad_jump,
@@ -2050,9 +2224,13 @@ static rb_step vm_run_loop(rb_state *s, uint32_t limit) {
         [RB_Q_FLT_ABS] = &&L_q_flt_abs,
         [RB_Q_FLT_TOI] = &&L_q_flt_toi,
         [RB_Q_OBJ_EQ] = &&L_q_obj_eq,
-        [RB_Q_NIL_NEQ] = &&L_q_nil_neq,
-        [RB_Q_INT_NEQ] = &&L_q_int_neq,
+        [RB_Q_OBJ_NEQ] = &&L_q_obj_neq,
         [RB_Q_CLASS_NEW] = &&L_q_class_new,
+        [RB_Q_FIX_LT_BF] = &&L_q_fix_lt_bf,
+        [RB_Q_FIX_GT_BF] = &&L_q_fix_gt_bf,
+        [RB_Q_FIX_MOD_POW2] = &&L_q_fix_mod_pow2,
+        [RB_Q_FIX_DIV_POW2] = &&L_q_fix_div_pow2,
+        [RB_Q_FIX_MOD_K] = &&L_q_fix_mod_k,
 #endif
     };
 #if defined(__clang__)
@@ -2064,7 +2242,8 @@ static rb_step vm_run_loop(rb_state *s, uint32_t limit) {
     rb_code *code;
     rb_value *regs;
     const uint32_t *pc;
-    uint32_t cd, h, op, a, b, c;
+    int32_t cd, cd_base;
+    uint32_t h, op, a, b, c;
 
 /* Keep an empty compiler barrier on GCC so cross-jumping cannot merge
  * per-opcode indirect jumps back into one shared BTB entry. */
@@ -2078,9 +2257,18 @@ static rb_step vm_run_loop(rb_state *s, uint32_t limit) {
 #define VM_DISPATCH_JUMP() goto *dispatch_tab[h & 255u]
 #endif
 
-#define VM_DIRECT() (cd & 1u)
-#define VM_QUICK_OK() (cd & 2u)
-#define VM_POLL_SOON() (cd = 4u | (cd & 3u))
+#define VM_DIRECT() (cd & 1)
+#define VM_QUICK_OK() (cd & 2)
+#define VM_FLUSH_STEPS() do { \
+    int32_t _rem = (cd & ~3) / 4; \
+    s->instructions += (uint64_t)(cd_base - _rem); \
+    cd_base = _rem; \
+} while (0)
+#define VM_POLL_SOON() do { \
+    VM_FLUSH_STEPS(); \
+    cd_base = 1; \
+    cd = 4 | (cd & 3); \
+} while (0)
 #define VM_BACKEDGE(t) do { \
     if (RB_UNLIKELY(s->gc.phase != RB_GC_IDLE || rb_gc_observed)) { \
         if ((t) < pc) VM_POLL_SOON(); \
@@ -2089,9 +2277,8 @@ static rb_step vm_run_loop(rb_state *s, uint32_t limit) {
 #define VM_PC_LOGICAL() ((uint32_t)(pc - code->words) << 2)
 
 #define VM_NEXT() do { \
-    cd -= 4u; \
-    if (RB_UNLIKELY(cd < 4u)) goto do_poll; \
-    ++s->instructions; \
+    cd -= 4; \
+    if (RB_UNLIKELY(cd < 4)) goto do_poll; \
     h = *pc++; \
     VM_DISPATCH_JUMP(); \
 } while (0)
@@ -2132,7 +2319,8 @@ reload_frame: {
     if (RB_UNLIKELY(ip & 3u)) end_ip = 0;
     ip >>= 2;
     direct = (uint32_t)rb_direct_local(r);
-    cd = ((RB_UNLIKELY(s->flags & RB_STRESS) ? 2u : 65u) << 2) | vm_quick_bit(s, r, code, direct) | direct;
+    cd_base = RB_UNLIKELY(s->flags & RB_STRESS) ? 2 : 65;
+    cd = (cd_base << 2) | (int32_t)(vm_quick_bit(s, r, code, direct) | direct);
     if (RB_UNLIKELY(ip >= end_ip)) {
         ++s->instructions;
         r->pc = ip << 2;
@@ -2154,7 +2342,8 @@ enter_simple: {
         rb_gc_poll(s);
     }
     regs = f->values + r->base;
-    cd = ((RB_UNLIKELY(s->flags & RB_STRESS) ? 2u : 65u) << 2) | vm_quick_bit(s, r, code, 1u) | 1u;
+    cd_base = RB_UNLIKELY(s->flags & RB_STRESS) ? 2 : 65;
+    cd = (cd_base << 2) | (int32_t)(vm_quick_bit(s, r, code, 1u) | 1u);
     pc = code->words + (r->pc >> 2);
     if (RB_UNLIKELY((r->pc >> 2) >= (rb_code_limit(code) >> 2))) {
         ++s->instructions;
@@ -2164,16 +2353,17 @@ enter_simple: {
 }
 
 #define VM_ENTER_FRAME(fib, nf) do { \
-    if (RB_UNLIKELY(rb_gc_observed)) goto enter_simple; \
+    if (RB_UNLIKELY(rb_gc_observed)) { VM_FLUSH_STEPS(); goto enter_simple; } \
     r = (nf); \
     code = r->code; \
     regs = (fib)->values + r->base; \
     pc = code->words + (r->pc >> 2); \
-    cd = (cd & ~3u) | vm_quick_bit(s, r, code, 1u) | 1u; \
+    cd = (cd & ~3) | (int32_t)(vm_quick_bit(s, r, code, 1u) | 1u); \
     VM_NEXT(); \
 } while (0)
 
 do_poll:
+    s->instructions += (uint64_t)(cd_base - ((cd & ~3) / 4) - 1);
     if (RB_LIKELY(!rb_gc_observed && s->gc.phase == RB_GC_IDLE &&
         !(s->flags & (RB_STRESS | RB_BOOT)) &&
         (s->gc.debt < 4096 || s->gc.debt < (s->gc.allocated_bytes >> 2)))) {
@@ -2183,11 +2373,12 @@ do_poll:
         rb_gc_poll(s);
     }
     {
-        uint32_t direct = cd & 1u;
-        cd = ((RB_UNLIKELY(s->flags & RB_STRESS) ? 1u : 64u) << 2) | vm_quick_bit(s, r, code, direct) | direct;
+        uint32_t direct = (uint32_t)(cd & 1);
+        cd_base = RB_UNLIKELY(s->flags & RB_STRESS) ? 2 : 65;
+        cd = ((cd_base - 1) << 2) | (int32_t)(vm_quick_bit(s, r, code, direct) | direct);
     }
-    ++s->instructions;
     if (RB_UNLIKELY((uint32_t)(pc - code->words) >= (rb_code_limit(code) >> 2))) {
+        VM_FLUSH_STEPS();
         r->pc = VM_PC_LOGICAL();
         return vm_error(s, RB_CORE_RUNTIME_ERROR, "invalid instruction position");
     }
@@ -2195,20 +2386,19 @@ do_poll:
     VM_DISPATCH_JUMP();
 
 L_bad_pc:
+    VM_FLUSH_STEPS();
     r->pc = (uint32_t)((pc - 1) - code->words) << 2;
     return vm_error(s, RB_CORE_RUNTIME_ERROR, "invalid instruction position");
 
 #if RB_QUICKEN_FIXNUM
 L_q_fix_add:
     if (RB_LIKELY(VM_QUICK_OK())) {
-        uint32_t qa = (h >> 8) & 255u, qb = (h >> 16) & 255u, qc = h >> 24;
-        rb_value left = regs[qb], right = regs[((const rb_site *)code->metadata)[qc].args];
+        rb_value left = regs[(h >> 16) & 255u], right = regs[h >> 24];
         if (RB_LIKELY((left & right) & UINT64_C(1))) {
             int64_t z;
             if (RB_LIKELY(!__builtin_add_overflow((int64_t)left, (int64_t)(right ^ UINT64_C(1)), &z))) {
                 RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
-                ++s->next_identity;
-                regs[qa] = (rb_value)z;
+                regs[(h >> 8) & 255u] = (rb_value)z;
                 VM_NEXT();
             }
         }
@@ -2217,14 +2407,12 @@ L_q_fix_add:
 
 L_q_fix_sub:
     if (RB_LIKELY(VM_QUICK_OK())) {
-        uint32_t qa = (h >> 8) & 255u, qb = (h >> 16) & 255u, qc = h >> 24;
-        rb_value left = regs[qb], right = regs[((const rb_site *)code->metadata)[qc].args];
+        rb_value left = regs[(h >> 16) & 255u], right = regs[h >> 24];
         if (RB_LIKELY((left & right) & UINT64_C(1))) {
             int64_t z;
             if (RB_LIKELY(!__builtin_sub_overflow((int64_t)left, (int64_t)(right ^ UINT64_C(1)), &z))) {
                 RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
-                ++s->next_identity;
-                regs[qa] = (rb_value)z;
+                regs[(h >> 8) & 255u] = (rb_value)z;
                 VM_NEXT();
             }
         }
@@ -2233,14 +2421,12 @@ L_q_fix_sub:
 
 L_q_fix_mul:
     if (RB_LIKELY(VM_QUICK_OK())) {
-        uint32_t qa = (h >> 8) & 255u, qb = (h >> 16) & 255u, qc = h >> 24;
-        rb_value left = regs[qb], right = regs[((const rb_site *)code->metadata)[qc].args];
+        rb_value left = regs[(h >> 16) & 255u], right = regs[h >> 24];
         if (RB_LIKELY((left & right) & UINT64_C(1))) {
             int64_t z;
             if (RB_LIKELY(!__builtin_mul_overflow((int64_t)(left ^ UINT64_C(1)), rb_fixnum_get(right), &z))) {
                 RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
-                ++s->next_identity;
-                regs[qa] = (rb_value)z | UINT64_C(1);
+                regs[(h >> 8) & 255u] = (rb_value)z | UINT64_C(1);
                 VM_NEXT();
             }
         }
@@ -2249,8 +2435,7 @@ L_q_fix_mul:
 
 L_q_fix_mod:
     if (RB_LIKELY(VM_QUICK_OK())) {
-        uint32_t qa = (h >> 8) & 255u, qb = (h >> 16) & 255u, qc = h >> 24;
-        rb_value left = regs[qb], right = regs[((const rb_site *)code->metadata)[qc].args];
+        rb_value left = regs[(h >> 16) & 255u], right = regs[h >> 24];
         if (RB_LIKELY((left & right) & UINT64_C(1))) {
             int64_t x = rb_fixnum_get(left), y = rb_fixnum_get(right);
             if (RB_LIKELY(y != 0)) {
@@ -2263,8 +2448,7 @@ L_q_fix_mod:
                     val = rb_fixnum(z);
                 }
                 RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
-                ++s->next_identity;
-                regs[qa] = val;
+                regs[(h >> 8) & 255u] = val;
                 VM_NEXT();
             }
         }
@@ -2273,8 +2457,7 @@ L_q_fix_mod:
 
 L_q_fix_div:
     if (RB_LIKELY(VM_QUICK_OK())) {
-        uint32_t qa = (h >> 8) & 255u, qb = (h >> 16) & 255u, qc = h >> 24;
-        rb_value left = regs[qb], right = regs[((const rb_site *)code->metadata)[qc].args];
+        rb_value left = regs[(h >> 16) & 255u], right = regs[h >> 24];
         if (RB_LIKELY((left & right) & UINT64_C(1))) {
             int64_t x = rb_fixnum_get(left), y = rb_fixnum_get(right);
             if (RB_LIKELY(y != 0)) {
@@ -2288,22 +2471,56 @@ L_q_fix_div:
                     val = rb_fixnum(z);
                 }
                 RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
-                ++s->next_identity;
-                regs[qa] = val;
+                regs[(h >> 8) & 255u] = val;
                 VM_NEXT();
             }
         }
     }
     goto L_q_fallback;
 
+L_q_fix_mod_pow2:
+    if (RB_LIKELY(VM_QUICK_OK())) {
+        rb_value left = regs[(h >> 16) & 255u];
+        if (RB_LIKELY((left & UINT64_C(1)) && (int64_t)left >= 1)) {
+            RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
+            regs[(h >> 8) & 255u] = left & (uint64_t)(h >> 24);
+            VM_NEXT();
+        }
+    }
+    goto L_q_fallback;
+
+L_q_fix_div_pow2:
+    if (RB_LIKELY(VM_QUICK_OK())) {
+        rb_value left = regs[(h >> 16) & 255u];
+        if (RB_LIKELY((left & UINT64_C(1)) && (int64_t)left >= 1)) {
+            RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
+            regs[(h >> 8) & 255u] = (left >> (h >> 24)) | UINT64_C(1);
+            VM_NEXT();
+        }
+    }
+    goto L_q_fallback;
+
+L_q_fix_mod_k:
+    if (RB_LIKELY(VM_QUICK_OK())) {
+        const rb_site_ic *ic = &code->ics[h >> 24];
+        rb_value left = regs[(h >> 16) & 255u], right = regs[ic->mod_arg];
+        if (RB_LIKELY(right == ic->mod_rhs && ((left & right) & UINT64_C(1)) &&
+            (left >> 1) <= UINT32_MAX)) {
+            uint32_t x = (uint32_t)(left >> 1);
+            uint32_t rem = (uint32_t)(((__uint128_t)(ic->mod_magic * x) * ic->mod_div) >> 64);
+            RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
+            regs[(h >> 8) & 255u] = rb_fixnum(rem);
+            VM_NEXT();
+        }
+    }
+    goto L_q_fallback;
+
 L_q_fix_and:
     if (RB_LIKELY(VM_QUICK_OK())) {
-        uint32_t qa = (h >> 8) & 255u, qb = (h >> 16) & 255u, qc = h >> 24;
-        rb_value left = regs[qb], right = regs[((const rb_site *)code->metadata)[qc].args];
+        rb_value left = regs[(h >> 16) & 255u], right = regs[h >> 24];
         if (RB_LIKELY((left & right) & UINT64_C(1))) {
             RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
-            ++s->next_identity;
-            regs[qa] = left & right;
+            regs[(h >> 8) & 255u] = left & right;
             VM_NEXT();
         }
     }
@@ -2311,12 +2528,10 @@ L_q_fix_and:
 
 L_q_fix_or:
     if (RB_LIKELY(VM_QUICK_OK())) {
-        uint32_t qa = (h >> 8) & 255u, qb = (h >> 16) & 255u, qc = h >> 24;
-        rb_value left = regs[qb], right = regs[((const rb_site *)code->metadata)[qc].args];
+        rb_value left = regs[(h >> 16) & 255u], right = regs[h >> 24];
         if (RB_LIKELY((left & right) & UINT64_C(1))) {
             RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
-            ++s->next_identity;
-            regs[qa] = left | right;
+            regs[(h >> 8) & 255u] = left | right;
             VM_NEXT();
         }
     }
@@ -2324,12 +2539,38 @@ L_q_fix_or:
 
 L_q_fix_xor:
     if (RB_LIKELY(VM_QUICK_OK())) {
-        uint32_t qa = (h >> 8) & 255u, qb = (h >> 16) & 255u, qc = h >> 24;
-        rb_value left = regs[qb], right = regs[((const rb_site *)code->metadata)[qc].args];
+        rb_value left = regs[(h >> 16) & 255u], right = regs[h >> 24];
         if (RB_LIKELY((left & right) & UINT64_C(1))) {
             RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
-            ++s->next_identity;
-            regs[qa] = (left ^ right) | UINT64_C(1);
+            regs[(h >> 8) & 255u] = (left ^ right) | UINT64_C(1);
+            VM_NEXT();
+        }
+    }
+    goto L_q_fallback;
+
+L_q_fix_lt_bf:
+    if (RB_LIKELY(VM_QUICK_OK())) {
+        rb_value left = regs[(h >> 8) & 255u], right = regs[(h >> 16) & 255u];
+        if (RB_LIKELY((left & right) & UINT64_C(1))) {
+            RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
+            RB_PROFILE(RB_PROF_OPCODE, OP_BRANCH_FALSE);
+            cd -= 4;
+            if ((int64_t)left >= (int64_t)right) pc = code->words + (h >> 24);
+            else ++pc;
+            VM_NEXT();
+        }
+    }
+    goto L_q_fallback;
+
+L_q_fix_gt_bf:
+    if (RB_LIKELY(VM_QUICK_OK())) {
+        rb_value left = regs[(h >> 8) & 255u], right = regs[(h >> 16) & 255u];
+        if (RB_LIKELY((left & right) & UINT64_C(1))) {
+            RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
+            RB_PROFILE(RB_PROF_OPCODE, OP_BRANCH_FALSE);
+            cd -= 4;
+            if ((int64_t)left <= (int64_t)right) pc = code->words + (h >> 24);
+            else ++pc;
             VM_NEXT();
         }
     }
@@ -2337,17 +2578,16 @@ L_q_fix_xor:
 
 L_q_fix_lt:
     if (RB_LIKELY(VM_QUICK_OK())) {
-        uint32_t qa = (h >> 8) & 255u, qb = (h >> 16) & 255u, qc = h >> 24;
-        rb_value left = regs[qb], right = regs[((const rb_site *)code->metadata)[qc].args];
+        uint32_t qa = (h >> 8) & 255u;
+        rb_value left = regs[(h >> 16) & 255u], right = regs[h >> 24];
         if (RB_LIKELY((left & right) & UINT64_C(1))) {
             int yes = (int64_t)left < (int64_t)right;
             RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
-            ++s->next_identity;
             regs[qa] = yes ? RB_TRUE : RB_FALSE;
-            if (RB_LIKELY(cd >= 8u)) {
+            if (RB_LIKELY(cd >= 8)) {
                 uint32_t nh = *pc, nop = nh & 255u;
                 if (((nh >> 8) & 255u) == qa && (nop == OP_BRANCH_FALSE || nop == OP_BRANCH_TRUE)) {
-                    cd -= 4u; ++s->instructions;
+                    cd -= 4;
                     RB_PROFILE(RB_PROF_OPCODE, nop);
                     ++pc;
                     if ((nop == OP_BRANCH_TRUE) == yes) {
@@ -2360,7 +2600,7 @@ L_q_fix_lt:
                 if (((nh >> 8) & 255u) == qa &&
                     (nop == OP_BRANCH_FALSE + RB_I_AD || nop == OP_BRANCH_TRUE + RB_I_AD)) {
                     nop -= RB_I_AD;
-                    cd -= 4u; ++s->instructions;
+                    cd -= 4;
                     RB_PROFILE(RB_PROF_OPCODE, nop);
                     ++pc;
                     if ((nop == OP_BRANCH_TRUE) == yes) {
@@ -2379,8 +2619,7 @@ L_q_fix_lt:
 #define VM_Q_CMP(label, cmp_expr) \
 label: \
     if (RB_LIKELY(VM_QUICK_OK())) { \
-        uint32_t qb = (h >> 16) & 255u, qc = h >> 24; \
-        rb_value left = regs[qb], right = regs[((const rb_site *)code->metadata)[qc].args]; \
+        rb_value left = regs[(h >> 16) & 255u], right = regs[h >> 24]; \
         if (RB_LIKELY((left & right) & UINT64_C(1))) { \
             b = (uint32_t)(cmp_expr); \
             goto L_q_cmp_done; \
@@ -2398,12 +2637,11 @@ L_q_cmp_done: {
     uint32_t qa = (h >> 8) & 255u;
     int yes = (int)b;
     RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
-    ++s->next_identity;
     regs[qa] = yes ? RB_TRUE : RB_FALSE;
-    if (RB_LIKELY(cd >= 8u)) {
+    if (RB_LIKELY(cd >= 8)) {
         uint32_t nh = *pc, nop = nh & 255u;
         if (((nh >> 8) & 255u) == qa && (nop == OP_BRANCH_FALSE || nop == OP_BRANCH_TRUE)) {
-            cd -= 4u; ++s->instructions;
+            cd -= 4;
             RB_PROFILE(RB_PROF_OPCODE, nop);
             ++pc;
             if ((nop == OP_BRANCH_TRUE) == yes) {
@@ -2416,7 +2654,7 @@ L_q_cmp_done: {
         if (((nh >> 8) & 255u) == qa &&
             (nop == OP_BRANCH_FALSE + RB_I_AD || nop == OP_BRANCH_TRUE + RB_I_AD)) {
             nop -= RB_I_AD;
-            cd -= 4u; ++s->instructions;
+            cd -= 4;
             RB_PROFILE(RB_PROF_OPCODE, nop);
             ++pc;
             if ((nop == OP_BRANCH_TRUE) == yes) {
@@ -2492,9 +2730,10 @@ L_q_class_new:
             ok = rb_quick_push_new(s, s->current, ic, r->base + sp->args, sp->argc, r->base + qa);
             if (RB_LIKELY(ok > 0)) {
                 RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
+                VM_FLUSH_STEPS();
                 goto enter_simple;
             }
-            if (RB_UNLIKELY(ok < 0)) return failed(s, RB_OOM);
+            if (RB_UNLIKELY(ok < 0)) { VM_FLUSH_STEPS(); return failed(s, RB_OOM); }
         }
     }
     goto L_q_fallback;
@@ -2659,7 +2898,7 @@ L_q_str_add:
                 if (eff & RB_E_ALLOCATE) VM_POLL_SOON();
                 VM_STORE_NEXT(qa, val);
             }
-            if (RB_UNLIKELY(ok < 0)) { r->pc = VM_PC_LOGICAL(); return failed(s, RB_OOM); }
+            if (RB_UNLIKELY(ok < 0)) { VM_FLUSH_STEPS(); r->pc = VM_PC_LOGICAL(); return failed(s, RB_OOM); }
         }
     }
     goto L_q_fallback;
@@ -2729,7 +2968,7 @@ L_q_hash_key:
                 regs[qa] = val;
                 VM_NEXT();
             }
-            if (RB_UNLIKELY(ok < 0)) { r->pc = VM_PC_LOGICAL(); return failed(s, RB_OOM); }
+            if (RB_UNLIKELY(ok < 0)) { VM_FLUSH_STEPS(); r->pc = VM_PC_LOGICAL(); return failed(s, RB_OOM); }
         }
     }
     goto L_q_fallback;
@@ -2747,7 +2986,7 @@ L_q_hash_get:
                 ++s->next_identity;
                 VM_STORE_NEXT(qa, val);
             }
-            if (RB_UNLIKELY(ok < 0)) { r->pc = VM_PC_LOGICAL(); return failed(s, RB_OOM); }
+            if (RB_UNLIKELY(ok < 0)) { VM_FLUSH_STEPS(); r->pc = VM_PC_LOGICAL(); return failed(s, RB_OOM); }
         }
     }
     goto L_q_fallback;
@@ -2766,7 +3005,7 @@ L_q_hash_set:
                 if (eff & RB_E_ALLOCATE) VM_POLL_SOON();
                 VM_STORE_NEXT(qa, val);
             }
-            if (RB_UNLIKELY(ok < 0)) { r->pc = VM_PC_LOGICAL(); return failed(s, RB_OOM); }
+            if (RB_UNLIKELY(ok < 0)) { VM_FLUSH_STEPS(); r->pc = VM_PC_LOGICAL(); return failed(s, RB_OOM); }
         }
     }
     goto L_q_fallback;
@@ -2784,7 +3023,7 @@ L_q_hash_delete:
                 ++s->next_identity;
                 VM_STORE_NEXT(qa, val);
             }
-            if (RB_UNLIKELY(ok < 0)) { r->pc = VM_PC_LOGICAL(); return failed(s, RB_OOM); }
+            if (RB_UNLIKELY(ok < 0)) { VM_FLUSH_STEPS(); r->pc = VM_PC_LOGICAL(); return failed(s, RB_OOM); }
         }
     }
     goto L_q_fallback;
@@ -2885,25 +3124,11 @@ L_q_obj_eq:
     }
     goto L_q_fallback;
 
-L_q_nil_neq:
-    if (RB_LIKELY(VM_QUICK_OK())) {
-        uint32_t qa = (h >> 8) & 255u, qb = (h >> 16) & 255u, qc = h >> 24;
-        rb_value recv = regs[qb];
-        if (RB_LIKELY(recv == RB_NIL)) {
-            rb_value other = regs[((const rb_site *)code->metadata)[qc].args];
-            RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
-            ++s->next_identity;
-            regs[qa] = (other != RB_NIL) ? RB_TRUE : RB_FALSE;
-            VM_NEXT();
-        }
-    }
-    goto L_q_fallback;
-
-L_q_int_neq:
+L_q_obj_neq:
     if (RB_LIKELY(VM_QUICK_OK())) {
         uint32_t qa = (h >> 8) & 255u, qb = (h >> 16) & 255u, qc = h >> 24;
         rb_value recv = regs[qb], other = regs[((const rb_site *)code->metadata)[qc].args];
-        if (RB_LIKELY(rb_is_fixnum(recv) && (rb_is_fixnum(other) || other == RB_NIL))) {
+        if (RB_LIKELY(recv == RB_NIL || (rb_is_fixnum(recv) && (rb_is_fixnum(other) || other == RB_NIL)))) {
             RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
             ++s->next_identity;
             regs[qa] = (recv != other) ? RB_TRUE : RB_FALSE;
@@ -2915,7 +3140,7 @@ L_q_int_neq:
 
 #if RB_QUICKEN_FIXNUM
 L_q_fallback:
-    h = pc[-1];
+    h = code->orig_words ? code->orig_words[(pc - 1) - code->words] : pc[-1];
 #endif
 L_abc_send:
     a = (h >> 8) & 255u; b = (h >> 16) & 255u; c = h >> 24;
@@ -2932,6 +3157,7 @@ L_op_send: {
             uint32_t tmp = a < code->local_count ? code->local_count : a;
             if (site.argc != 1 || (site.flags & ~(1u | RB_TEXT_CHAIN)) || tmp >= r->nslot ||
                 (a < code->local_count && tmp == b)) {
+                VM_FLUSH_STEPS();
                 r->pc = VM_PC_LOGICAL();
                 return vm_error(s, RB_CORE_RUNTIME_ERROR, "invalid local argument");
             }
@@ -2958,14 +3184,12 @@ L_op_send: {
                         uint32_t cur_w = pc[-1], cur_op = cur_w & 255u;
                         if (RB_UNLIKELY(cur_op == OP_SEND || (cur_op >= RB_Q_FIX_ADD && cur_op <= RB_Q_LAST))) {
                             if (site.args <= 255u && VM_DIRECT()) {
-                                if (!VM_QUICK_OK())
-                                    cd = (cd & ~2u) | vm_quicken_fixnum(s, r, code, pc - 1, fop);
-                                else if (cur_op == OP_SEND)
-                                    code->words[(pc - 1) - code->words] = (cur_w & ~255u) | (RB_Q_FIX_ADD + fop - 1u);
+                                if (!VM_QUICK_OK() || cur_op == OP_SEND || cur_op == RB_Q_FIX_MOD_K)
+                                    cd = (cd & ~2) | (int32_t)vm_quicken_fixnum(s, r, code, pc - 1, fop, right);
                             }
                         } else if (RB_UNLIKELY(cur_op == RB_I_WIDE16) && VM_DIRECT()) {
                             if (!VM_QUICK_OK())
-                                cd = (cd & ~2u) | vm_quicken_fixnum(s, r, code, pc - 1, fop);
+                                cd = (cd & ~2) | (int32_t)vm_quicken_fixnum(s, r, code, pc - 1, fop, right);
                             else {
                                 uint32_t *tail = code->words + (code->word_count >> 2) + 1;
                                 uint32_t at = cur_w >> 8;
@@ -2982,7 +3206,7 @@ L_op_send: {
                         RB_CACHE_EVENT(s, RB_FAST_HIT);
                         if (RB_LIKELY(VM_DIRECT() || a >= code->local_count)) regs[a] = value;
                         else rb_local_set(s, s->current->frame_count - 1, a, value);
-                        if (RB_LIKELY(cd >= 8u)) {
+                        if (RB_LIKELY(cd >= 8)) {
                             uint32_t nh = *pc, nop = nh & 255u, target;
                             if (((nh >> 8) & 255u) == a && (nop == OP_BRANCH_FALSE || nop == OP_BRANCH_TRUE)) {
                                 target = (nh >> 16) & 255u;
@@ -2991,7 +3215,7 @@ L_op_send: {
                                 if ((pc[-1] & 255u) < RB_I_PAIR)
                                     RB_PROFILE(RB_PROF_SEND_SUCCESSOR, nop);
 #endif
-                                cd -= 4u; ++s->instructions;
+                                cd -= 4;
                                 RB_PROFILE(RB_PROF_OPCODE, nop);
                                 ++pc;
                                 if ((nop == OP_BRANCH_TRUE) == yes) {
@@ -3045,17 +3269,18 @@ L_op_send: {
         if (RB_LIKELY(!resolved)) {
             int fast = rb_fast_send_site(s, r, c, receiver, base + arg_off, base + a);
             if (RB_LIKELY(fast != 0)) {
-                if (fast == 1) goto reload_frame;
-                if (RB_UNLIKELY(fast < 0)) return failed(s, RB_OOM);
+                if (fast == 1) { VM_FLUSH_STEPS(); goto reload_frame; }
+                if (RB_UNLIKELY(fast < 0)) { VM_FLUSH_STEPS(); return failed(s, RB_OOM); }
                 if (fast == 3) VM_POLL_SOON();
 #if RB_QUICKEN_FIXNUM
                 if (RB_UNLIKELY(!VM_QUICK_OK()))
-                    cd = (cd & ~2u) | vm_quick_bit(s, r, code, cd & 1u);
+                    cd = (cd & ~2) | (int32_t)vm_quick_bit(s, r, code, (uint32_t)(cd & 1));
 #endif
                 VM_NEXT();
             }
         }
 #endif
+        VM_FLUSH_STEPS();
         return vm_send_slow(s, s->current, r, code, a, site, receiver, base + arg_off, resolved, 0);
     }
 }
@@ -3205,7 +3430,7 @@ L_op_const: {
     if (RB_UNLIKELY(rb_type(value, RB_T_STRING) && !(rb_header_of(value)->flags & RB_OBJ_FROZEN))) {
         r->pc = VM_PC_LOGICAL();
         value = rb_string_copy(s, (const rb_string *)rb_header_of(value));
-        if (RB_UNLIKELY(value == RB_UNDEF)) return failed(s, RB_OOM);
+        if (RB_UNLIKELY(value == RB_UNDEF)) { VM_FLUSH_STEPS(); return failed(s, RB_OOM); }
         VM_POLL_SOON();
     }
     VM_STORE_NEXT(a, value);
@@ -3236,6 +3461,7 @@ L_op_finish: {
     if (RB_UNLIKELY(f->frame_count - 1 <= limit || r->handler != RB_NO_INDEX || r->destination >= base ||
         (r->flags & ~(unsigned)(RB_F_LAMBDA | RB_F_CONSTRUCT | RB_F_CONVERT_PROC | RB_F_LIVE_OUTER)) != (RB_F_BYTECODE | RB_F_LAZY_ENV) ||
         f->transfer.kind != RB_X_NONE)) {
+        VM_FLUSH_STEPS();
         r->pc = VM_PC_LOGICAL();
         return returned(s, value);
     }
@@ -3260,11 +3486,13 @@ L_op_finish: {
                     VM_ENTER_FRAME(f, next);
                 }
             }
+            VM_FLUSH_STEPS();
             goto reload_frame;
         }
         rb_call_store(s, f, dst, res);
     }
     f->value_count = base; f->cont_count = r->unwind_base;
+    VM_FLUSH_STEPS();
     goto reload_frame;
 }
 
@@ -3289,9 +3517,11 @@ L_op_yield: {
             rb_frame *nr = rb_fast_push_sblock(s, f, r, args, site.argc, base + a);
             if (RB_LIKELY(nr != NULL)) VM_ENTER_FRAME(f, nr);
         }
+        VM_FLUSH_STEPS();
         return vm_yield_slow(s, f, r, site, a, args);
     }
     if (RB_UNLIKELY(!rb_type(r->block, RB_T_PROC))) {
+        VM_FLUSH_STEPS();
         r->pc = VM_PC_LOGICAL();
         return vm_error(s, RB_CORE_LOCAL_JUMP_ERROR, "no block given");
     }
@@ -3302,8 +3532,11 @@ L_op_yield: {
     }
     r->pc = VM_PC_LOGICAL();
     if (RB_LIKELY(site.flags == RB_META_YIELD &&
-        rb_fast_push_proc(s, f, (rb_proc *)rb_header_of(r->block), args, site.argc, base + a)))
+        rb_fast_push_proc(s, f, (rb_proc *)rb_header_of(r->block), args, site.argc, base + a))) {
+        VM_FLUSH_STEPS();
         goto reload_frame;
+    }
+    VM_FLUSH_STEPS();
     return vm_yield_slow(s, f, r, site, a, args);
 }
 
@@ -3374,7 +3607,7 @@ L_op_ivar_set: {
 #endif
     r->pc = VM_PC_LOGICAL();
     res = vm_ivar_set_step(s, s->current, r, code, a, b);
-    if (RB_UNLIKELY(res <= 0)) return failed(s, (rb_status)(-res));
+    if (RB_UNLIKELY(res <= 0)) { VM_FLUSH_STEPS(); return failed(s, (rb_status)(-res)); }
     if (res == 2) VM_POLL_SOON();
     VM_NEXT();
 }
@@ -3386,7 +3619,7 @@ L_op_hash: {
     RB_PROFILE(RB_PROF_OPCODE, OP_HASH);
     r->pc = VM_PC_LOGICAL();
     value = rb_hash_new(s);
-    if (RB_UNLIKELY(value == RB_UNDEF)) return failed(s, RB_OOM);
+    if (RB_UNLIKELY(value == RB_UNDEF)) { VM_FLUSH_STEPS(); return failed(s, RB_OOM); }
     VM_POLL_SOON();
     VM_STORE_NEXT(a, value);
 }
@@ -3438,7 +3671,7 @@ L_op_proc:
     RB_PROFILE(RB_PROF_OPCODE, OP_PROC);
     if (RB_LIKELY(!c && !(s->flags & RB_STRESS) && a >= code->local_count && b <= 0xffffffu)) {
         uint32_t nh = *pc, nop = nh & 255u;
-        if (RB_LIKELY(nop == OP_SEND || (nop >= RB_Q_FIX_ADD && nop <= RB_Q_LAST))) {
+        if (RB_LIKELY(nop == OP_SEND || nop == RB_Q_SEND_RUBY)) {
             const rb_site *ns = &((const rb_site *)code->metadata)[nh >> 24];
             rb_value kv = code->constants[b];
             rb_fiber *f = s->current;
@@ -3456,6 +3689,29 @@ L_op_proc:
         }
     }
     op = OP_PROC;
+    goto cold_logical;
+
+L_abc_loop_enter:
+    a = (h >> 8) & 255u; b = (h >> 16) & 255u;
+    if (RB_LIKELY(a < code->handler_count && r->handler == code->handlers[a].next)) {
+        const rb_handler *lh = &code->handlers[a];
+        RB_PROFILE(RB_PROF_OPCODE, OP_LOOP_ENTER);
+        regs[lh->value_slot] = RB_NIL;
+        r->handler = a;
+        if (RB_UNLIKELY(b)) pc = code->words + (lh->end_pc >> 2);
+        VM_NEXT();
+    }
+    op = OP_LOOP_ENTER; c = h >> 24;
+    goto cold_logical;
+
+L_abc_loop_leave:
+    a = (h >> 8) & 255u;
+    if (RB_LIKELY(a < code->handler_count && r->handler == a)) {
+        RB_PROFILE(RB_PROF_OPCODE, OP_LOOP_LEAVE);
+        r->handler = code->handlers[a].next;
+        VM_NEXT();
+    }
+    op = OP_LOOP_LEAVE; b = (h >> 16) & 255u; c = h >> 24;
     goto cold_logical;
 
 L_ad_primitive:
@@ -3540,14 +3796,14 @@ L_wide16: {
                         RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
                         ++s->next_identity;
                         regs[a] = yes ? RB_TRUE : RB_FALSE;
-                        if (RB_LIKELY(cd >= 8u)) {
+                        if (RB_LIKELY(cd >= 8)) {
                             uint32_t nh = *pc, nop = nh & 255u;
                             if (nop == OP_BRANCH_FALSE + RB_I_PAIR || nop == OP_BRANCH_TRUE + RB_I_PAIR) {
                                 uint32_t bat = nh >> 8;
                                 if (RB_LIKELY(bat < extent)) {
                                     uint32_t bp = tail[bat];
                                     if ((bp & UINT16_MAX) == a) {
-                                        cd -= 4u; ++s->instructions;
+                                        cd -= 4;
                                         RB_PROFILE(RB_PROF_OPCODE, nop - RB_I_PAIR);
                                         ++pc;
                                         if ((nop == OP_BRANCH_TRUE + RB_I_PAIR) == yes) {
@@ -3641,6 +3897,7 @@ L_op_cold:
     RB_PROFILE(RB_PROF_OPCODE, op);
     if (op >= OP_CLASS_EXT) b <<= rb_b_shift(op, c);
 cold_logical:
+    VM_FLUSH_STEPS();
     r->pc = VM_PC_LOGICAL();
     {
         rb_fiber *f = s->current;
@@ -3652,13 +3909,13 @@ cold_logical:
         regs = f->values + r->base;
         {
             uint32_t direct = (uint32_t)rb_direct_local(r);
-            cd = (cd & ~3u) | vm_quick_bit(s, r, code, direct) | direct;
+            cd = (cd & ~3) | (int32_t)(vm_quick_bit(s, r, code, direct) | direct);
         }
         pc = code->words + (r->pc >> 2);
         if (RB_UNLIKELY((r->pc >> 2) >= (rb_code_limit(code) >> 2))) {
-            cd -= 4u;
-            if (cd < 4u) goto do_poll;
-            ++s->instructions;
+            cd -= 4;
+            if (cd < 4) goto do_poll;
+            VM_FLUSH_STEPS();
             return vm_error(s, RB_CORE_RUNTIME_ERROR, "invalid instruction position");
         }
         VM_NEXT();
@@ -3669,6 +3926,7 @@ cold_logical:
 #undef VM_PC_LOGICAL
 #undef VM_BACKEDGE
 #undef VM_POLL_SOON
+#undef VM_FLUSH_STEPS
 #undef VM_QUICK_OK
 #undef VM_DIRECT
 #undef VM_DISPATCH_JUMP
