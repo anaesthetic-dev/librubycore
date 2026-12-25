@@ -177,7 +177,14 @@ typedef struct rb_parameter { uint32_t local, kind, default_pc, flags; } rb_para
 /* SEND: {op,destination,receiver,site_offset}. YIELD uses operand B for
  * site_offset; its rb_site carries RB_META_YIELD and an ignored selector. */
 typedef struct rb_site { uint32_t selector, args, argc, flags; } rb_site;
+typedef struct rb_site_ic {
+    rb_class *klass;
+    rb_method *body;
+    rb_ancestor *origin;
+    rb_code *target;
+} rb_site_ic;
 _Static_assert(sizeof(rb_parameter)==16 && offsetof(rb_parameter,flags)==12,"parameter metadata layout");
+_Static_assert(sizeof(rb_site_ic)==32,"per-site IC layout");
 struct rb_code {
     rb_header h;
     uint32_t *words; /* Builder quads or sealed 32-bit instruction slots and WIDE tail. */
@@ -191,7 +198,9 @@ struct rb_code {
     uint32_t site_base; /* Placement only. Never serialized or used as identity. */
     uint8_t seed_start, seed_count; /* Compact loads in [start,count) at simple entry. */
     uint16_t seed_self; /* One plus the trailing SELF destination, or zero. */
-    uint64_t quick_epoch; /* Lookup epoch authorizing in-place quickened Fixnum tags. */
+    uint64_t quick_epoch; /* Epoch authorizing in-place quickened tags and ics[]. */
+    rb_site_ic *ics; /* Lazy weak per-site IC table, valid only under quick_epoch. */
+    uint32_t ic_count, ic_pad;
 };
 struct rb_method {
     rb_header h;
@@ -429,7 +438,7 @@ struct rb_state {
 #endif
     rb_fstring **fstrings;
     uint32_t fstring_count, fstring_capacity;
-    uint64_t shape_epoch;
+    uint64_t shape_epoch, quick_epoch;
     rb_ivar_cache ivar_cache[RB_IVAR_CACHE_SIZE];
     uint8_t root_shape_hint;
 };

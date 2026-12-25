@@ -10,6 +10,7 @@ void rb_call_cache_clear(rb_state *s) {
     (void)s;
 #endif
     s->fast_epoch=0;
+    rb_quick_epoch_bump(s);
     RB_CACHE_EVENT(s,RB_CACHE_CLEAR);
 }
 #if RB_FAST_FIXNUM
@@ -40,6 +41,10 @@ uint32_t rb_fast_flags_refresh(rb_state *s) {
         flags|=RB_FAST_NIL_EQ;
     if (builtin_public(s,RB_CORE_INTEGER,RB_CORE_EQ_SELECTOR,B_INTEGER_EQUAL))
         flags|=RB_FAST_INT_EQ;
+    if ((flags & RB_FAST_NIL_EQ) &&
+        builtin_public(s,RB_CORE_TRUE_CLASS,RB_CORE_EQ_SELECTOR,B_IDENTITY) &&
+        builtin_public(s,RB_CORE_FALSE_CLASS,RB_CORE_EQ_SELECTOR,B_IDENTITY))
+        flags|=RB_FAST_BOOL_EQ;
     s->fast_flags=flags;
     s->fast_epoch=s->lookup_epoch;
     return flags;

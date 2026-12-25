@@ -452,7 +452,12 @@ int rb_fast_push_proc(rb_state *s, rb_fiber *f, rb_proc *proc, uint32_t args,
     return simple_proc(s,f,proc,args,argc,destination,0);
 }
 
-rb_status rb_materialize_sblock(rb_state *s, rb_fiber *f, rb_value sblock,
+int rb_fast_push_proc_call(rb_state *s, rb_fiber *f, rb_proc *proc, uint32_t args,
+                           uint32_t argc, uint32_t destination) {
+    return simple_proc(s,f,proc,args,argc,destination,1);
+}
+
+RB_NOINLINE rb_status rb_materialize_sblock(rb_state *s, rb_fiber *f, rb_value sblock,
                                 rb_target break_home, rb_value *out) {
     uint32_t owner_idx = rb_sblock_frame(sblock);
     uint32_t kidx = rb_sblock_const(sblock);
@@ -569,6 +574,15 @@ int rb_fast_push_method(rb_state *s, rb_method *method, rb_ancestor *origin,
     return push_method_fast(s,s->current,method,origin,receiver,block,flags,args,argc,destination);
 }
 
+int rb_quick_push_ruby(rb_state *s, rb_fiber *f, const rb_site_ic *ic,
+                       rb_value receiver, rb_value block, uint32_t flags,
+                       uint32_t args, uint32_t argc, uint32_t destination) {
+    rb_frame *frame=simple_frame(s,f,ic->target,args,argc,destination);
+    if (!frame) return 0;
+    publish_method(s,f,frame,ic->body,ic->origin,receiver,block,flags);
+    return 1;
+}
+
 #if RB_CALL_CACHE_SIZE
 #if RB_FAST_FIXNUM
 /* The site already selected Class#new. Resolve private initialize on the
@@ -645,6 +659,101 @@ static inline int finish_leaf(rb_state *s, rb_fiber *f, const rb_frame *caller, 
     return effects & RB_E_ALLOCATE ? 3 : 2;
 }
 #endif
+#if RB_THREADED_DISPATCH && RB_FAST_FIXNUM && !defined(RB_MEASURE_LOOKUP)
+static RB_NOINLINE void quicken_prepare(rb_state *s, rb_code *code) {
+    if (code->quick_epoch!=s->quick_epoch) {
+        uint32_t i, n=code->word_count>>2;
+        for (i=0;i<n;++i) {
+            uint32_t w=code->words[i], tag=w&255u;
+            if (tag>=RB_Q_FIX_ADD && tag<=RB_Q_LAST)
+                code->words[i]=(w&~255u)|OP_SEND;
+        }
+        if (code->ics) memset(code->ics,0,(size_t)code->ic_count*sizeof(*code->ics));
+        code->quick_epoch=s->quick_epoch;
+    }
+}
+static RB_NOINLINE void quicken_site(rb_state *s, const rb_frame *caller, uint32_t ip,
+                                     uint32_t ordinal, rb_site site, rb_class *klass,
+                                     rb_method *body, rb_ancestor *origin) {
+    rb_code *code=caller->code;
+    uint32_t flags=site.flags, argc=site.argc, tag=0, cur=code->words[ip]&255u;
+    if ((s->flags & RB_STRESS) || site.args>255u || caller->cref!=code->cref ||
+        !rb_direct_local(caller) || ordinal>255u ||
+        (cur!=OP_SEND && (cur<RB_Q_FIX_ADD || cur>RB_Q_LAST))) return;
+    if (body->code) {
+        uint32_t pos=argc-((flags&2u)!=0);
+        if ((flags & ~(3u|RB_CALL_LITERAL)) || !(body->code->h.flags & RB_CODE_SIMPLE_PARAMETERS) ||
+            pos!=simple_arity(body->code)) return;
+        quicken_prepare(s,code);
+        if (!code->ics) {
+            uint32_t count=code->metadata_bytes/(uint32_t)sizeof(rb_site);
+            rb_value saved=s->pending_error;
+            if (count>256u) count=256u;
+            if (ordinal>=count) return;
+            code->ics=rb_mem(s,NULL,0,(size_t)count*sizeof(*code->ics));
+            if (!code->ics) { s->pending_error=saved; return; }
+            memset(code->ics,0,(size_t)count*sizeof(*code->ics));
+            code->ic_count=count;
+        }
+        if (ordinal>=code->ic_count) return;
+        code->ics[ordinal]=(rb_site_ic){klass,body,origin,body->code};
+        code->words[ip]=(code->words[ip]&~255u)|RB_Q_SEND_RUBY;
+        return;
+    }
+    if (klass==(rb_class *)rb_header_of(s->core[RB_CORE_ARRAY]) && !(flags & ~1u)) {
+        if (body->builtin_id==B_ARRAY_AT && argc==1) tag=RB_Q_ARR_AT;
+        else if (body->builtin_id==B_ARRAY_STORE && argc==2) tag=RB_Q_ARR_SET;
+        else if (body->builtin_id==B_ARRAY_SIZE && !argc) tag=RB_Q_ARR_LEN;
+        else if (body->builtin_id==B_ARRAY_EMPTY && !argc) tag=RB_Q_ARR_EMPTY;
+        else if (body->builtin_id==B_ARRAY_POP && !argc) tag=RB_Q_ARR_POP;
+        else if ((body->builtin_id==B_ARRAY_PUSH && argc>=1 && argc<=3) ||
+                 (body->builtin_id==B_ARRAY_APPEND && argc==1)) tag=RB_Q_ARR_PUSH;
+    } else if (klass==(rb_class *)rb_header_of(s->core[RB_CORE_STRING])) {
+        if (body->builtin_id==B_BYTESIZE && !argc && !(flags & ~1u)) tag=RB_Q_STR_BYTESIZE;
+        else if (body->builtin_id==B_STRING_EQUAL && argc==1 && !(flags & ~(1u|RB_ARGS_TEXT))) tag=RB_Q_STR_EQ;
+        else if (body->builtin_id==B_STRING_ADD && argc==1 && !(flags & ~(1u|RB_ARGS_TEXT|RB_TEXT_CHAIN))) tag=RB_Q_STR_ADD;
+    } else if (klass==(rb_class *)rb_header_of(s->core[RB_CORE_HASH])) {
+        if (body->builtin_id==B_HASH_SIZE && !argc && !(flags & ~1u)) tag=RB_Q_HASH_LEN;
+        else if (body->builtin_id==B_HASH_KEY && argc==1 && !(flags & ~(1u|RB_ARGS_TEXT))) tag=RB_Q_HASH_KEY;
+        else if (body->builtin_id==B_HASH_GET && argc==1 && !(flags & ~(1u|RB_ARGS_TEXT))) tag=RB_Q_HASH_GET;
+        else if (body->builtin_id==B_HASH_SET && argc==2 && !(flags & ~(1u|RB_ARGS_TEXT))) tag=RB_Q_HASH_SET;
+    } else if (klass==(rb_class *)rb_header_of(s->core[RB_CORE_RANGE]) && !argc && !(flags & ~1u)) {
+        if (body->builtin_id==B_RANGE_BEGIN) tag=RB_Q_RNG_BEGIN;
+        else if (body->builtin_id==B_RANGE_END) tag=RB_Q_RNG_END;
+        else if (body->builtin_id==B_RANGE_EXCLUSIVE) tag=RB_Q_RNG_EXCL;
+    } else if (klass==(rb_class *)rb_header_of(s->core[RB_CORE_PROC]) && !(flags & ~1u)) {
+        if (body->builtin_id==B_CALL) tag=RB_Q_SEND_PROC;
+    } else if (klass==(rb_class *)rb_header_of(s->core[RB_CORE_INTEGER]) && !(flags & ~1u)) {
+        if (body->builtin_id==B_TO_FLOAT && !argc) tag=RB_Q_INT_TOF;
+        else if (body->builtin_id==B_INTEGER_EQUAL && argc==1 &&
+                 (rb_fast_flags(s) & (RB_FAST_BOOL_EQ|RB_FAST_INT_EQ))==(RB_FAST_BOOL_EQ|RB_FAST_INT_EQ))
+            tag=RB_Q_OBJ_EQ;
+        else if (body->builtin_id==B_NOT_EQUAL && argc==1 &&
+                 (rb_fast_flags(s) & (RB_FAST_NIL_EQ|RB_FAST_INT_EQ))==(RB_FAST_NIL_EQ|RB_FAST_INT_EQ))
+            tag=RB_Q_INT_NEQ;
+    } else if (klass==(rb_class *)rb_header_of(s->core[RB_CORE_FLOAT]) && !(flags & ~1u)) {
+        if (body->builtin_id==B_FLOAT_ADD && argc==1) tag=RB_Q_FLT_ADD;
+        else if (body->builtin_id==B_FLOAT_SUB && argc==1) tag=RB_Q_FLT_SUB;
+        else if (body->builtin_id==B_FLOAT_MUL && argc==1) tag=RB_Q_FLT_MUL;
+        else if (body->builtin_id==B_FLOAT_ABS && !argc) tag=RB_Q_FLT_ABS;
+        else if (body->builtin_id==B_TO_INTEGER && !argc) tag=RB_Q_FLT_TOI;
+    } else if (argc==1 && !(flags & ~1u)) {
+        if (body->builtin_id==B_IDENTITY &&
+            (klass==(rb_class *)rb_header_of(s->core[RB_CORE_NIL_CLASS]) ||
+             klass==(rb_class *)rb_header_of(s->core[RB_CORE_TRUE_CLASS]) ||
+             klass==(rb_class *)rb_header_of(s->core[RB_CORE_FALSE_CLASS])) &&
+            (rb_fast_flags(s) & (RB_FAST_BOOL_EQ|RB_FAST_INT_EQ))==(RB_FAST_BOOL_EQ|RB_FAST_INT_EQ))
+            tag=RB_Q_OBJ_EQ;
+        else if (body->builtin_id==B_NOT_EQUAL &&
+                 klass==(rb_class *)rb_header_of(s->core[RB_CORE_NIL_CLASS]) &&
+                 (rb_fast_flags(s) & RB_FAST_NIL_EQ))
+            tag=RB_Q_NIL_NEQ;
+    }
+    if (!tag) return;
+    quicken_prepare(s,code);
+    code->words[ip]=(code->words[ip]&~255u)|tag;
+}
+#endif
 int rb_fast_send_site(rb_state *s, const rb_frame *caller, uint32_t ordinal,
                       rb_value receiver, uint32_t args, uint32_t destination) {
     rb_fiber *f=s->current;
@@ -657,8 +766,20 @@ int rb_fast_send_site(rb_state *s, const rb_frame *caller, uint32_t ordinal,
     uint32_t flags=site.flags, lookup_flags, index, pc;
     if (s->next_identity==UINT64_MAX) return 0;
 #if RB_FAST_FIXNUM
-    if (flags==RB_CALL_HASH_STORE)
-        return finish_leaf(s,f,caller,B_HASH_SET,receiver,args,(rb_leaf_args){site.argc,flags},destination);
+    if (flags==RB_CALL_HASH_STORE) {
+        int fast=finish_leaf(s,f,caller,B_HASH_SET,receiver,args,(rb_leaf_args){site.argc,flags},destination);
+#if RB_THREADED_DISPATCH && !defined(RB_MEASURE_LOOKUP)
+        if (fast>0 && s->gc.phase!=RB_GC_SWEEP && !(s->flags & RB_STRESS) &&
+            site.args<=255u && site.argc==2 && caller->cref==ccode->cref && rb_direct_local(caller)) {
+            uint32_t ip=(caller->pc-4)>>2, cur=ccode->words[ip]&255u;
+            if (cur==OP_SEND || (cur==RB_Q_HASH_SET && ccode->quick_epoch!=s->quick_epoch)) {
+                quicken_prepare(s,(rb_code *)ccode);
+                ((rb_code *)ccode)->words[ip]=(ccode->words[ip]&~255u)|RB_Q_HASH_SET;
+            }
+        }
+#endif
+        return fast;
+    }
 #endif
     if (s->gc.phase==RB_GC_SWEEP || (flags & ~(3u|RB_CALL_LITERAL|RB_ARGS_TEXT|RB_TEXT_CHAIN))) return 0;
     klass=rb_fast_lookup_class(s,receiver);
@@ -698,7 +819,16 @@ int rb_fast_send_site(rb_state *s, const rb_frame *caller, uint32_t ordinal,
             if (flags & ~(1u|RB_ARGS_TEXT|RB_TEXT_CHAIN)) return 0;
             fast=finish_leaf(s,f,caller,body->builtin_id,receiver,args,(rb_leaf_args){site.argc,flags},destination);
         }
-        if (fast>0) RB_CACHE_EVENT(s,RB_CACHE_HIT);
+        if (fast>0) {
+#if RB_THREADED_DISPATCH && !defined(RB_MEASURE_LOOKUP)
+            if (fast>1) {
+                uint32_t ip=pc>>2;
+                if (RB_UNLIKELY((ccode->words[ip]&255u)==OP_SEND || ccode->quick_epoch!=s->quick_epoch))
+                    quicken_site(s,caller,ip,ordinal,site,klass,body,cache->origin);
+            }
+#endif
+            RB_CACHE_EVENT(s,RB_CACHE_HIT);
+        }
         return fast;
 #else
         return 0;
@@ -714,6 +844,13 @@ int rb_fast_send_site(rb_state *s, const rb_frame *caller, uint32_t ordinal,
             rb_register_store(s,f,args+site.argc-1,block);
         }
     }
+#if RB_THREADED_DISPATCH && RB_FAST_FIXNUM && !defined(RB_MEASURE_LOOKUP)
+    {
+        uint32_t ip=pc>>2;
+        if (RB_UNLIKELY((ccode->words[ip]&255u)==OP_SEND || ccode->quick_epoch!=s->quick_epoch))
+            quicken_site(s,caller,ip,ordinal,site,klass,body,cache->origin);
+    }
+#endif
     if (!push_method_fast(s,f,body,cache->origin,receiver,block,flags,
                           args,site.argc-((flags&2u)!=0),destination)) return 0;
     if ((flags&2u) && rb_is_sblock(block)) f->values[args+site.argc-1]=RB_NIL;

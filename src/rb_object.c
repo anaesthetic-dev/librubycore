@@ -2,17 +2,23 @@
 
 /* Lookup occurrences are local to one host. Their tail follows the host's
  * current superclass head, so later superclass prepends remain observable. */
-void rb_lookup_changed(rb_state *s) {
-    RB_CACHE_EVENT(s,RB_CACHE_INVALIDATE);
-    if (s->lookup_epoch==UINT64_MAX) {
+void rb_quick_epoch_bump(rb_state *s) {
+    if (s->quick_epoch==UINT64_MAX) {
         rb_header *h;
-        rb_call_cache_clear(s); /* Flush before an old epoch can be reused. */
         for (h=s->gc.objects; h; h=h->alloc_next)
             if (h->type==RB_T_CODE) ((rb_code *)h)->quick_epoch=0;
         for (h=s->gc.unswept; h; h=h->alloc_next)
             if (h->type==RB_T_CODE) ((rb_code *)h)->quick_epoch=0;
+        s->quick_epoch=1;
+    } else ++s->quick_epoch;
+}
+void rb_lookup_changed(rb_state *s) {
+    RB_CACHE_EVENT(s,RB_CACHE_INVALIDATE);
+    if (s->lookup_epoch==UINT64_MAX) {
+        rb_call_cache_clear(s); /* Flush before an old epoch can be reused. */
         RB_CACHE_EVENT(s,RB_CACHE_WRAP); s->lookup_epoch=1;
     } else ++s->lookup_epoch;
+    rb_quick_epoch_bump(s);
 }
 static rb_ancestor *occurrence(rb_state *s, rb_class *host, rb_class *module, rb_ancestor *source) {
     rb_ancestor *a=(rb_ancestor *)rb_object_new(s,RB_T_ANCESTOR,sizeof(*a),RB_CORE_COUNT);

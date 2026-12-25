@@ -284,8 +284,9 @@ static inline const rb_call_cache *rb_call_site_slot(const rb_state *s, const rb
 }
 #endif
 void rb_call_cache_clear(rb_state *s);
+void rb_quick_epoch_bump(rb_state *s);
 enum { RB_FAST_STR_KEY = 1u, RB_FAST_INT_KEY = 2u, RB_FAST_HASH_DEFAULT = 4u,
-       RB_FAST_NIL_EQ = 8u, RB_FAST_INT_EQ = 16u };
+       RB_FAST_NIL_EQ = 8u, RB_FAST_INT_EQ = 16u, RB_FAST_BOOL_EQ = 32u };
 uint32_t rb_fast_flags_refresh(rb_state *s);
 static inline uint32_t rb_fast_flags(rb_state *s) {
 #if RB_FAST_FIXNUM
@@ -337,6 +338,13 @@ uint32_t rb_keyword_count(rb_value keywords);
 rb_status rb_keyword_bind(rb_state *s, uint32_t frame, const rb_parameters *params);
 int rb_fast_push_proc(rb_state *s, rb_fiber *f, rb_proc *proc, uint32_t args,
                       uint32_t argc, uint32_t destination);
+int rb_fast_push_proc_call(rb_state *s, rb_fiber *f, rb_proc *proc, uint32_t args,
+                           uint32_t argc, uint32_t destination);
+int rb_quick_push_ruby(rb_state *s, rb_fiber *f, const rb_site_ic *ic,
+                       rb_value receiver, rb_value block, uint32_t flags,
+                       uint32_t args, uint32_t argc, uint32_t destination);
+int rb_string_add_quick(rb_state *s, rb_value self, rb_value other, uint32_t flags,
+                        rb_value *out, uint32_t *effects);
 int rb_fast_push_sblock(rb_state *s, rb_fiber *f, const rb_frame *caller,
                         uint32_t args, uint32_t argc, uint32_t destination);
 rb_status rb_materialize_sblock(rb_state *s, rb_fiber *f, rb_value sblock,

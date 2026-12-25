@@ -321,7 +321,8 @@ void rb_object_free(rb_state *s, rb_header *h) {
         FREE(v->constants, rb_code_storage(v,v->constant_count,8,C_SPARE_CONSTANTS));
         FREE(v->local_names, rb_code_storage(v,v->local_count,8,C_SPARE_LOCALS));
         FREE(v->handlers, rb_code_storage(v,v->handler_count,sizeof(rb_handler),C_SPARE_HANDLERS));
-        FREE(v->metadata, rb_code_storage(v,v->metadata_bytes,1,C_SPARE_METADATA)); break; }
+        FREE(v->metadata, rb_code_storage(v,v->metadata_bytes,1,C_SPARE_METADATA));
+        FREE(v->ics, (size_t)v->ic_count * sizeof(*v->ics)); break; }
     case RB_T_ENV: { rb_env *v = (rb_env *)h;
         FREE(v->cells, (size_t)v->nlocal * sizeof(rb_upvalue *)); break; }
     case RB_T_FIBER: { rb_fiber *v = (rb_fiber *)h;

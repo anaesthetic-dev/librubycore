@@ -1624,26 +1624,23 @@ static RB_NOINLINE void vm_reg_barrier(rb_state *s, uint32_t slot, rb_value val)
 #if RB_FAST_FIXNUM && RB_CALL_CACHE_SIZE && !defined(RB_MEASURE_LOOKUP)
 #define RB_QUICKEN_FIXNUM 1
 static inline uint32_t vm_quick_bit(const rb_state *s, const rb_frame *r, const rb_code *code, uint32_t direct) {
-    return (direct && code->quick_epoch == s->lookup_epoch &&
+    return (direct && !(s->flags & RB_STRESS) && code->quick_epoch == s->quick_epoch &&
             s->gc.phase != RB_GC_SWEEP && r->cref == code->cref &&
             s->next_identity <= UINT64_MAX - 256) ? 2u : 0u;
 }
 static RB_NOINLINE uint32_t vm_quicken_fixnum(rb_state *s, const rb_frame *r, rb_code *code,
                                               const uint32_t *insnp, unsigned fop) {
     uint32_t idx = (uint32_t)(insnp - code->words);
-    if (!code->cref && r->cref) {
-        rb_gc_link(s, &code->h, &r->cref->h);
-        code->cref = r->cref;
-    }
-    if (r->cref != code->cref) return 0u;
-    if (code->quick_epoch != s->lookup_epoch) {
+    if ((s->flags & RB_STRESS) || r->cref != code->cref) return 0u;
+    if (code->quick_epoch != s->quick_epoch) {
         uint32_t i, n = code->word_count >> 2;
         for (i = 0; i < n; ++i) {
             uint32_t w = code->words[i], tag = w & 255u;
             if (tag >= RB_Q_FIX_ADD && tag <= RB_Q_LAST)
                 code->words[i] = (w & ~255u) | OP_SEND;
         }
-        code->quick_epoch = s->lookup_epoch;
+        if (code->ics) memset(code->ics, 0, (size_t)code->ic_count * sizeof(*code->ics));
+        code->quick_epoch = s->quick_epoch;
     }
     code->words[idx] = (code->words[idx] & ~255u) | (RB_Q_FIX_ADD + fop - 1u);
     return vm_quick_bit(s, r, code, 1u);
@@ -1715,6 +1712,33 @@ static rb_step vm_run_loop(rb_state *s, uint32_t limit) {
         [RB_Q_FIX_LE]  = &&L_q_fix_le,
         [RB_Q_FIX_GT]  = &&L_q_fix_gt,
         [RB_Q_FIX_GE]  = &&L_q_fix_ge,
+        [RB_Q_SEND_RUBY] = &&L_q_send_ruby,
+        [RB_Q_SEND_PROC] = &&L_q_send_proc,
+        [RB_Q_ARR_AT] = &&L_q_arr_at,
+        [RB_Q_ARR_SET] = &&L_q_arr_set,
+        [RB_Q_ARR_LEN] = &&L_q_arr_len,
+        [RB_Q_ARR_EMPTY] = &&L_q_arr_empty,
+        [RB_Q_ARR_POP] = &&L_q_arr_pop,
+        [RB_Q_ARR_PUSH] = &&L_q_arr_push,
+        [RB_Q_STR_BYTESIZE] = &&L_q_str_bytesize,
+        [RB_Q_STR_EQ] = &&L_q_str_eq,
+        [RB_Q_STR_ADD] = &&L_q_str_add,
+        [RB_Q_RNG_BEGIN] = &&L_q_rng_begin,
+        [RB_Q_RNG_END] = &&L_q_rng_end,
+        [RB_Q_RNG_EXCL] = &&L_q_rng_excl,
+        [RB_Q_HASH_LEN] = &&L_q_hash_len,
+        [RB_Q_HASH_KEY] = &&L_q_hash_key,
+        [RB_Q_HASH_GET] = &&L_q_hash_get,
+        [RB_Q_HASH_SET] = &&L_q_hash_set,
+        [RB_Q_INT_TOF] = &&L_q_int_tof,
+        [RB_Q_FLT_ADD] = &&L_q_flt_add,
+        [RB_Q_FLT_SUB] = &&L_q_flt_sub,
+        [RB_Q_FLT_MUL] = &&L_q_flt_mul,
+        [RB_Q_FLT_ABS] = &&L_q_flt_abs,
+        [RB_Q_FLT_TOI] = &&L_q_flt_toi,
+        [RB_Q_OBJ_EQ] = &&L_q_obj_eq,
+        [RB_Q_NIL_NEQ] = &&L_q_nil_neq,
+        [RB_Q_INT_NEQ] = &&L_q_int_neq,
 #endif
     };
 #if defined(__clang__)
@@ -1826,57 +1850,57 @@ L_bad_pc:
 
 #if RB_QUICKEN_FIXNUM
 L_q_fix_add:
-    a = (h >> 8) & 255u; b = (h >> 16) & 255u; c = h >> 24;
     if (RB_LIKELY(VM_QUICK_OK())) {
-        rb_value left = regs[b], right = regs[((const rb_site *)code->metadata)[c].args];
+        uint32_t qa = (h >> 8) & 255u, qb = (h >> 16) & 255u, qc = h >> 24;
+        rb_value left = regs[qb], right = regs[((const rb_site *)code->metadata)[qc].args];
         if (RB_LIKELY((left & right) & UINT64_C(1))) {
             int64_t z;
             if (RB_LIKELY(!__builtin_add_overflow((int64_t)left, (int64_t)(right ^ UINT64_C(1)), &z))) {
                 RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
                 ++s->next_identity;
-                regs[a] = (rb_value)z;
+                regs[qa] = (rb_value)z;
                 VM_NEXT();
             }
         }
     }
-    goto L_op_send;
+    goto L_abc_send;
 
 L_q_fix_sub:
-    a = (h >> 8) & 255u; b = (h >> 16) & 255u; c = h >> 24;
     if (RB_LIKELY(VM_QUICK_OK())) {
-        rb_value left = regs[b], right = regs[((const rb_site *)code->metadata)[c].args];
+        uint32_t qa = (h >> 8) & 255u, qb = (h >> 16) & 255u, qc = h >> 24;
+        rb_value left = regs[qb], right = regs[((const rb_site *)code->metadata)[qc].args];
         if (RB_LIKELY((left & right) & UINT64_C(1))) {
             int64_t z;
             if (RB_LIKELY(!__builtin_sub_overflow((int64_t)left, (int64_t)(right ^ UINT64_C(1)), &z))) {
                 RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
                 ++s->next_identity;
-                regs[a] = (rb_value)z;
+                regs[qa] = (rb_value)z;
                 VM_NEXT();
             }
         }
     }
-    goto L_op_send;
+    goto L_abc_send;
 
 L_q_fix_mul:
-    a = (h >> 8) & 255u; b = (h >> 16) & 255u; c = h >> 24;
     if (RB_LIKELY(VM_QUICK_OK())) {
-        rb_value left = regs[b], right = regs[((const rb_site *)code->metadata)[c].args];
+        uint32_t qa = (h >> 8) & 255u, qb = (h >> 16) & 255u, qc = h >> 24;
+        rb_value left = regs[qb], right = regs[((const rb_site *)code->metadata)[qc].args];
         if (RB_LIKELY((left & right) & UINT64_C(1))) {
             int64_t z;
             if (RB_LIKELY(!__builtin_mul_overflow((int64_t)(left ^ UINT64_C(1)), rb_fixnum_get(right), &z))) {
                 RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
                 ++s->next_identity;
-                regs[a] = (rb_value)z | UINT64_C(1);
+                regs[qa] = (rb_value)z | UINT64_C(1);
                 VM_NEXT();
             }
         }
     }
-    goto L_op_send;
+    goto L_abc_send;
 
 L_q_fix_mod:
-    a = (h >> 8) & 255u; b = (h >> 16) & 255u; c = h >> 24;
     if (RB_LIKELY(VM_QUICK_OK())) {
-        rb_value left = regs[b], right = regs[((const rb_site *)code->metadata)[c].args];
+        uint32_t qa = (h >> 8) & 255u, qb = (h >> 16) & 255u, qc = h >> 24;
+        rb_value left = regs[qb], right = regs[((const rb_site *)code->metadata)[qc].args];
         if (RB_LIKELY((left & right) & UINT64_C(1))) {
             int64_t x = rb_fixnum_get(left), y = rb_fixnum_get(right);
             if (RB_LIKELY(y != 0)) {
@@ -1890,17 +1914,17 @@ L_q_fix_mod:
                 }
                 RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
                 ++s->next_identity;
-                regs[a] = val;
+                regs[qa] = val;
                 VM_NEXT();
             }
         }
     }
-    goto L_op_send;
+    goto L_abc_send;
 
 L_q_fix_div:
-    a = (h >> 8) & 255u; b = (h >> 16) & 255u; c = h >> 24;
     if (RB_LIKELY(VM_QUICK_OK())) {
-        rb_value left = regs[b], right = regs[((const rb_site *)code->metadata)[c].args];
+        uint32_t qa = (h >> 8) & 255u, qb = (h >> 16) & 255u, qc = h >> 24;
+        rb_value left = regs[qb], right = regs[((const rb_site *)code->metadata)[qc].args];
         if (RB_LIKELY((left & right) & UINT64_C(1))) {
             int64_t x = rb_fixnum_get(left), y = rb_fixnum_get(right);
             if (RB_LIKELY(y != 0)) {
@@ -1910,105 +1934,588 @@ L_q_fix_div:
                 else {
                     int64_t z = x / y;
                     if ((x < 0) != (y < 0) && x % y) --z;
-                    if (RB_UNLIKELY(!rb_fix_fits(z))) goto L_op_send;
+                    if (RB_UNLIKELY(!rb_fix_fits(z))) goto L_abc_send;
                     val = rb_fixnum(z);
                 }
                 RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
                 ++s->next_identity;
-                regs[a] = val;
+                regs[qa] = val;
                 VM_NEXT();
             }
         }
     }
-    goto L_op_send;
+    goto L_abc_send;
 
 L_q_fix_and:
-    a = (h >> 8) & 255u; b = (h >> 16) & 255u; c = h >> 24;
     if (RB_LIKELY(VM_QUICK_OK())) {
-        rb_value left = regs[b], right = regs[((const rb_site *)code->metadata)[c].args];
+        uint32_t qa = (h >> 8) & 255u, qb = (h >> 16) & 255u, qc = h >> 24;
+        rb_value left = regs[qb], right = regs[((const rb_site *)code->metadata)[qc].args];
         if (RB_LIKELY((left & right) & UINT64_C(1))) {
             RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
             ++s->next_identity;
-            regs[a] = left & right;
+            regs[qa] = left & right;
             VM_NEXT();
         }
     }
-    goto L_op_send;
+    goto L_abc_send;
 
 L_q_fix_or:
-    a = (h >> 8) & 255u; b = (h >> 16) & 255u; c = h >> 24;
     if (RB_LIKELY(VM_QUICK_OK())) {
-        rb_value left = regs[b], right = regs[((const rb_site *)code->metadata)[c].args];
+        uint32_t qa = (h >> 8) & 255u, qb = (h >> 16) & 255u, qc = h >> 24;
+        rb_value left = regs[qb], right = regs[((const rb_site *)code->metadata)[qc].args];
         if (RB_LIKELY((left & right) & UINT64_C(1))) {
             RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
             ++s->next_identity;
-            regs[a] = left | right;
+            regs[qa] = left | right;
             VM_NEXT();
         }
     }
-    goto L_op_send;
+    goto L_abc_send;
 
 L_q_fix_xor:
-    a = (h >> 8) & 255u; b = (h >> 16) & 255u; c = h >> 24;
     if (RB_LIKELY(VM_QUICK_OK())) {
-        rb_value left = regs[b], right = regs[((const rb_site *)code->metadata)[c].args];
+        uint32_t qa = (h >> 8) & 255u, qb = (h >> 16) & 255u, qc = h >> 24;
+        rb_value left = regs[qb], right = regs[((const rb_site *)code->metadata)[qc].args];
         if (RB_LIKELY((left & right) & UINT64_C(1))) {
             RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
             ++s->next_identity;
-            regs[a] = (left ^ right) | UINT64_C(1);
+            regs[qa] = (left ^ right) | UINT64_C(1);
             VM_NEXT();
         }
     }
-    goto L_op_send;
+    goto L_abc_send;
+
+L_q_fix_lt:
+    if (RB_LIKELY(VM_QUICK_OK())) {
+        uint32_t qa = (h >> 8) & 255u, qb = (h >> 16) & 255u, qc = h >> 24;
+        rb_value left = regs[qb], right = regs[((const rb_site *)code->metadata)[qc].args];
+        if (RB_LIKELY((left & right) & UINT64_C(1))) {
+            int yes = (int64_t)left < (int64_t)right;
+            RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
+            ++s->next_identity;
+            regs[qa] = yes ? RB_TRUE : RB_FALSE;
+            if (RB_LIKELY(cd >= 8u)) {
+                uint32_t nh = *pc, nop = nh & 255u;
+                if (((nh >> 8) & 255u) == qa && (nop == OP_BRANCH_FALSE || nop == OP_BRANCH_TRUE)) {
+                    cd -= 4u; ++s->instructions;
+                    RB_PROFILE(RB_PROF_OPCODE, nop);
+                    ++pc;
+                    if ((nop == OP_BRANCH_TRUE) == yes) {
+                        const uint32_t *t = code->words + ((nh >> 16) & 255u);
+                        if (t < pc) VM_POLL_SOON();
+                        pc = t;
+                    }
+                    VM_NEXT();
+                }
+                if (((nh >> 8) & 255u) == qa &&
+                    (nop == OP_BRANCH_FALSE + RB_I_AD || nop == OP_BRANCH_TRUE + RB_I_AD)) {
+                    nop -= RB_I_AD;
+                    cd -= 4u; ++s->instructions;
+                    RB_PROFILE(RB_PROF_OPCODE, nop);
+                    ++pc;
+                    if ((nop == OP_BRANCH_TRUE) == yes) {
+                        const uint32_t *t = code->words + (nh >> 16);
+                        if (t < pc) VM_POLL_SOON();
+                        pc = t;
+                    }
+                    VM_NEXT();
+                }
+            }
+            VM_NEXT();
+        }
+    }
+    goto L_abc_send;
 
 #define VM_Q_CMP(label, cmp_expr) \
 label: \
-    a = (h >> 8) & 255u; b = (h >> 16) & 255u; c = h >> 24; \
     if (RB_LIKELY(VM_QUICK_OK())) { \
-        rb_value left = regs[b], right = regs[((const rb_site *)code->metadata)[c].args]; \
+        uint32_t qb = (h >> 16) & 255u, qc = h >> 24; \
+        rb_value left = regs[qb], right = regs[((const rb_site *)code->metadata)[qc].args]; \
         if (RB_LIKELY((left & right) & UINT64_C(1))) { \
-            int yes = (cmp_expr); \
-            RB_PROFILE(RB_PROF_OPCODE, OP_SEND); \
-            ++s->next_identity; \
-            regs[a] = yes ? RB_TRUE : RB_FALSE; \
-            if (RB_LIKELY(cd >= 8u)) { \
-                uint32_t nh = *pc, nop = nh & 255u; \
-                if (((nh >> 8) & 255u) == a && (nop == OP_BRANCH_FALSE || nop == OP_BRANCH_TRUE)) { \
-                    cd -= 4u; ++s->instructions; \
-                    RB_PROFILE(RB_PROF_OPCODE, nop); \
-                    ++pc; \
-                    if ((nop == OP_BRANCH_TRUE) == yes) { \
-                        const uint32_t *t = code->words + ((nh >> 16) & 255u); \
-                        if (t < pc) VM_POLL_SOON(); \
-                        pc = t; \
-                    } \
-                    VM_NEXT(); \
-                } \
-                if (((nh >> 8) & 255u) == a && \
-                    (nop == OP_BRANCH_FALSE + RB_I_AD || nop == OP_BRANCH_TRUE + RB_I_AD)) { \
-                    nop -= RB_I_AD; \
-                    cd -= 4u; ++s->instructions; \
-                    RB_PROFILE(RB_PROF_OPCODE, nop); \
-                    ++pc; \
-                    if ((nop == OP_BRANCH_TRUE) == yes) { \
-                        const uint32_t *t = code->words + (nh >> 16); \
-                        if (t < pc) VM_POLL_SOON(); \
-                        pc = t; \
-                    } \
-                    VM_NEXT(); \
-                } \
-            } \
-            VM_NEXT(); \
+            b = (uint32_t)(cmp_expr); \
+            goto L_q_cmp_done; \
         } \
     } \
-    goto L_op_send
+    goto L_abc_send
 
 VM_Q_CMP(L_q_fix_eq, left == right);
-VM_Q_CMP(L_q_fix_lt, (int64_t)left < (int64_t)right);
 VM_Q_CMP(L_q_fix_le, (int64_t)left <= (int64_t)right);
 VM_Q_CMP(L_q_fix_gt, (int64_t)left > (int64_t)right);
 VM_Q_CMP(L_q_fix_ge, (int64_t)left >= (int64_t)right);
 #undef VM_Q_CMP
+
+L_q_cmp_done: {
+    uint32_t qa = (h >> 8) & 255u;
+    int yes = (int)b;
+    RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
+    ++s->next_identity;
+    regs[qa] = yes ? RB_TRUE : RB_FALSE;
+    if (RB_LIKELY(cd >= 8u)) {
+        uint32_t nh = *pc, nop = nh & 255u;
+        if (((nh >> 8) & 255u) == qa && (nop == OP_BRANCH_FALSE || nop == OP_BRANCH_TRUE)) {
+            cd -= 4u; ++s->instructions;
+            RB_PROFILE(RB_PROF_OPCODE, nop);
+            ++pc;
+            if ((nop == OP_BRANCH_TRUE) == yes) {
+                const uint32_t *t = code->words + ((nh >> 16) & 255u);
+                if (t < pc) VM_POLL_SOON();
+                pc = t;
+            }
+            VM_NEXT();
+        }
+        if (((nh >> 8) & 255u) == qa &&
+            (nop == OP_BRANCH_FALSE + RB_I_AD || nop == OP_BRANCH_TRUE + RB_I_AD)) {
+            nop -= RB_I_AD;
+            cd -= 4u; ++s->instructions;
+            RB_PROFILE(RB_PROF_OPCODE, nop);
+            ++pc;
+            if ((nop == OP_BRANCH_TRUE) == yes) {
+                const uint32_t *t = code->words + (nh >> 16);
+                if (t < pc) VM_POLL_SOON();
+                pc = t;
+            }
+            VM_NEXT();
+        }
+    }
+    VM_NEXT();
+}
+
+L_q_send_ruby:
+    if (RB_LIKELY(VM_QUICK_OK())) {
+        uint32_t qa = (h >> 8) & 255u, qb = (h >> 16) & 255u, qc = h >> 24;
+        const rb_site_ic *ic = &code->ics[qc];
+        rb_value recv = regs[qb];
+        rb_class *k = rb_fast_lookup_class(s, recv);
+        if (RB_LIKELY(k == ic->klass)) {
+            const rb_site *sp = &((const rb_site *)code->metadata)[qc];
+            uint32_t fl = sp->flags, argc = sp->argc;
+            rb_value blk = RB_NIL;
+            if (fl & 2u) {
+                --argc;
+                blk = regs[sp->args + argc];
+                if (RB_UNLIKELY(rb_is_sblock(blk) && !(ic->target->h.flags & RB_CODE_BLOCK_BORROW)))
+                    goto L_abc_send;
+            }
+            r->pc = VM_PC_LOGICAL();
+            if (RB_LIKELY(rb_quick_push_ruby(s, s->current, ic, recv, blk, fl, r->base + sp->args, argc, r->base + qa))) {
+                if ((fl & 2u) && rb_is_sblock(blk)) regs[sp->args + argc] = RB_NIL;
+                RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
+                goto reload_frame;
+            }
+        }
+    }
+    goto L_abc_send;
+
+L_q_send_proc:
+    if (RB_LIKELY(VM_QUICK_OK())) {
+        uint32_t qa = (h >> 8) & 255u, qb = (h >> 16) & 255u, qc = h >> 24;
+        rb_value recv = regs[qb];
+        if (RB_LIKELY(rb_is_heap(recv) && rb_header_of(recv)->klass == (rb_class *)rb_header_of(s->core[RB_CORE_PROC]))) {
+            const rb_site *sp = &((const rb_site *)code->metadata)[qc];
+            r->pc = VM_PC_LOGICAL();
+            if (RB_LIKELY(rb_fast_push_proc_call(s, s->current, (rb_proc *)rb_header_of(recv),
+                                                 r->base + sp->args, sp->argc, r->base + qa))) {
+                RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
+                goto reload_frame;
+            }
+        }
+    }
+    goto L_abc_send;
+
+L_q_arr_at:
+    if (RB_LIKELY(VM_QUICK_OK())) {
+        uint32_t qa = (h >> 8) & 255u, qb = (h >> 16) & 255u, qc = h >> 24;
+        rb_value recv = regs[qb];
+        if (RB_LIKELY(rb_is_heap(recv) && rb_header_of(recv)->klass == (rb_class *)rb_header_of(s->core[RB_CORE_ARRAY]))) {
+            rb_value idx = regs[((const rb_site *)code->metadata)[qc].args];
+            if (RB_LIKELY(rb_is_fixnum(idx))) {
+                int64_t n = rb_fixnum_get(idx);
+                rb_array *arr = (rb_array *)rb_header_of(recv);
+                if (RB_LIKELY(n >= -INT64_C(0x3fffffff) && n <= INT64_C(0x3fffffff))) {
+                    if (n < 0) n += arr->length;
+                    RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
+                    ++s->next_identity;
+                    VM_STORE_NEXT(qa, (uint64_t)n < arr->length ? arr->items[n] : RB_NIL);
+                }
+            }
+        }
+    }
+    goto L_abc_send;
+
+L_q_arr_set:
+    if (RB_LIKELY(VM_QUICK_OK())) {
+        uint32_t qa = (h >> 8) & 255u, qb = (h >> 16) & 255u, qc = h >> 24;
+        rb_value recv = regs[qb];
+        if (RB_LIKELY(rb_is_heap(recv) && rb_header_of(recv)->klass == (rb_class *)rb_header_of(s->core[RB_CORE_ARRAY]))) {
+            rb_array *arr = (rb_array *)rb_header_of(recv);
+            uint32_t ao = ((const rb_site *)code->metadata)[qc].args;
+            rb_value idx = regs[ao];
+            if (RB_LIKELY(rb_is_fixnum(idx) && !(arr->h.flags & RB_OBJ_FROZEN) && arr->mutation != UINT64_MAX)) {
+                int64_t n = rb_fixnum_get(idx);
+                if (n < 0 && n >= -INT64_C(0x3fffffff)) n += arr->length;
+                if (RB_LIKELY((uint64_t)n < arr->length)) {
+                    rb_value val = regs[ao + 1];
+                    rb_gc_store_fast(s, &arr->h, &arr->items[n], val);
+                    ++arr->mutation;
+                    RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
+                    ++s->next_identity;
+                    VM_STORE_NEXT(qa, val);
+                }
+            }
+        }
+    }
+    goto L_abc_send;
+
+L_q_arr_len:
+    if (RB_LIKELY(VM_QUICK_OK())) {
+        uint32_t qa = (h >> 8) & 255u, qb = (h >> 16) & 255u;
+        rb_value recv = regs[qb];
+        if (RB_LIKELY(rb_is_heap(recv) && rb_header_of(recv)->klass == (rb_class *)rb_header_of(s->core[RB_CORE_ARRAY]))) {
+            RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
+            ++s->next_identity;
+            regs[qa] = rb_fixnum(((rb_array *)rb_header_of(recv))->length);
+            VM_NEXT();
+        }
+    }
+    goto L_abc_send;
+
+L_q_arr_empty:
+    if (RB_LIKELY(VM_QUICK_OK())) {
+        uint32_t qa = (h >> 8) & 255u, qb = (h >> 16) & 255u;
+        rb_value recv = regs[qb];
+        if (RB_LIKELY(rb_is_heap(recv) && rb_header_of(recv)->klass == (rb_class *)rb_header_of(s->core[RB_CORE_ARRAY]))) {
+            RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
+            ++s->next_identity;
+            regs[qa] = ((rb_array *)rb_header_of(recv))->length ? RB_FALSE : RB_TRUE;
+            VM_NEXT();
+        }
+    }
+    goto L_abc_send;
+
+L_q_arr_pop:
+    if (RB_LIKELY(VM_QUICK_OK())) {
+        uint32_t qa = (h >> 8) & 255u, qb = (h >> 16) & 255u;
+        rb_value recv = regs[qb];
+        if (RB_LIKELY(rb_is_heap(recv) && rb_header_of(recv)->klass == (rb_class *)rb_header_of(s->core[RB_CORE_ARRAY]))) {
+            rb_array *arr = (rb_array *)rb_header_of(recv);
+            if (RB_LIKELY(!(arr->h.flags & RB_OBJ_FROZEN) && arr->mutation != UINT64_MAX)) {
+                rb_value val = RB_NIL;
+                if (RB_LIKELY(arr->length != 0)) {
+                    val = arr->items[--arr->length];
+                    arr->items[arr->length] = RB_NIL;
+                    ++arr->mutation;
+                }
+                RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
+                ++s->next_identity;
+                VM_STORE_NEXT(qa, val);
+            }
+        }
+    }
+    goto L_abc_send;
+
+L_q_arr_push:
+    if (RB_LIKELY(VM_QUICK_OK())) {
+        uint32_t qa = (h >> 8) & 255u, qb = (h >> 16) & 255u, qc = h >> 24;
+        rb_value recv = regs[qb];
+        if (RB_LIKELY(rb_is_heap(recv) && rb_header_of(recv)->klass == (rb_class *)rb_header_of(s->core[RB_CORE_ARRAY]))) {
+            rb_array *arr = (rb_array *)rb_header_of(recv);
+            const rb_site *sp = &((const rb_site *)code->metadata)[qc];
+            uint32_t argc = sp->argc;
+            if (RB_LIKELY(!(arr->h.flags & RB_OBJ_FROZEN) && arr->mutation != UINT64_MAX &&
+                argc <= arr->capacity - arr->length)) {
+                uint32_t i;
+                const rb_value *av = regs + sp->args;
+                for (i = 0; i < argc; ++i)
+                    rb_gc_store_fast(s, &arr->h, &arr->items[arr->length + i], av[i]);
+                arr->length += argc;
+                ++arr->mutation;
+                RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
+                ++s->next_identity;
+                VM_STORE_NEXT(qa, recv);
+            }
+        }
+    }
+    goto L_abc_send;
+
+L_q_str_bytesize:
+    if (RB_LIKELY(VM_QUICK_OK())) {
+        uint32_t qa = (h >> 8) & 255u, qb = (h >> 16) & 255u;
+        rb_value recv = regs[qb];
+        if (RB_LIKELY(rb_is_heap(recv) && rb_header_of(recv)->klass == (rb_class *)rb_header_of(s->core[RB_CORE_STRING]))) {
+            RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
+            ++s->next_identity;
+            regs[qa] = rb_fixnum(((rb_string *)rb_header_of(recv))->length);
+            VM_NEXT();
+        }
+    }
+    goto L_abc_send;
+
+L_q_str_eq:
+    if (RB_LIKELY(VM_QUICK_OK())) {
+        uint32_t qa = (h >> 8) & 255u, qb = (h >> 16) & 255u, qc = h >> 24;
+        rb_value recv = regs[qb], other = regs[((const rb_site *)code->metadata)[qc].args];
+        if (RB_LIKELY(rb_is_heap(recv) && rb_header_of(recv)->klass == (rb_class *)rb_header_of(s->core[RB_CORE_STRING]) &&
+            rb_type(other, RB_T_STRING))) {
+            const rb_string *ls = (const rb_string *)rb_header_of(recv);
+            const rb_string *rs = (const rb_string *)rb_header_of(other);
+            if (RB_LIKELY(ls->length <= 256u && rs->length <= 256u)) {
+                RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
+                ++s->next_identity;
+                regs[qa] = rb_eql_string_fast(ls, rs) ? RB_TRUE : RB_FALSE;
+                VM_NEXT();
+            }
+        }
+    }
+    goto L_abc_send;
+
+L_q_str_add:
+    if (RB_LIKELY(VM_QUICK_OK())) {
+        uint32_t qa = (h >> 8) & 255u, qb = (h >> 16) & 255u, qc = h >> 24;
+        rb_value recv = regs[qb];
+        if (RB_LIKELY(rb_is_heap(recv) && rb_header_of(recv)->klass == (rb_class *)rb_header_of(s->core[RB_CORE_STRING]))) {
+            const rb_site *sp = &((const rb_site *)code->metadata)[qc];
+            rb_value val; uint32_t eff;
+            int ok = rb_string_add_quick(s, recv, regs[sp->args], sp->flags, &val, &eff);
+            if (RB_LIKELY(ok > 0)) {
+                RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
+                ++s->next_identity;
+                if (eff & RB_E_ALLOCATE) VM_POLL_SOON();
+                VM_STORE_NEXT(qa, val);
+            }
+            if (RB_UNLIKELY(ok < 0)) { r->pc = VM_PC_LOGICAL(); return failed(s, RB_OOM); }
+        }
+    }
+    goto L_abc_send;
+
+L_q_rng_begin:
+    if (RB_LIKELY(VM_QUICK_OK())) {
+        uint32_t qa = (h >> 8) & 255u, qb = (h >> 16) & 255u;
+        rb_value recv = regs[qb];
+        if (RB_LIKELY(rb_is_heap(recv) && rb_header_of(recv)->klass == (rb_class *)rb_header_of(s->core[RB_CORE_RANGE]))) {
+            RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
+            ++s->next_identity;
+            VM_STORE_NEXT(qa, ((rb_range *)rb_header_of(recv))->first);
+        }
+    }
+    goto L_abc_send;
+
+L_q_rng_end:
+    if (RB_LIKELY(VM_QUICK_OK())) {
+        uint32_t qa = (h >> 8) & 255u, qb = (h >> 16) & 255u;
+        rb_value recv = regs[qb];
+        if (RB_LIKELY(rb_is_heap(recv) && rb_header_of(recv)->klass == (rb_class *)rb_header_of(s->core[RB_CORE_RANGE]))) {
+            RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
+            ++s->next_identity;
+            VM_STORE_NEXT(qa, ((rb_range *)rb_header_of(recv))->last);
+        }
+    }
+    goto L_abc_send;
+
+L_q_rng_excl:
+    if (RB_LIKELY(VM_QUICK_OK())) {
+        uint32_t qa = (h >> 8) & 255u, qb = (h >> 16) & 255u;
+        rb_value recv = regs[qb];
+        if (RB_LIKELY(rb_is_heap(recv) && rb_header_of(recv)->klass == (rb_class *)rb_header_of(s->core[RB_CORE_RANGE]))) {
+            RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
+            ++s->next_identity;
+            regs[qa] = ((rb_range *)rb_header_of(recv))->exclusive ? RB_TRUE : RB_FALSE;
+            VM_NEXT();
+        }
+    }
+    goto L_abc_send;
+
+L_q_hash_len:
+    if (RB_LIKELY(VM_QUICK_OK())) {
+        uint32_t qa = (h >> 8) & 255u, qb = (h >> 16) & 255u;
+        rb_value recv = regs[qb];
+        if (RB_LIKELY(rb_is_heap(recv) && rb_header_of(recv)->klass == (rb_class *)rb_header_of(s->core[RB_CORE_HASH]))) {
+            rb_table *t = ((rb_hash *)rb_header_of(recv))->table;
+            RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
+            ++s->next_identity;
+            regs[qa] = rb_fixnum(t ? t->live : 0u);
+            VM_NEXT();
+        }
+    }
+    goto L_abc_send;
+
+L_q_hash_key:
+    if (RB_LIKELY(VM_QUICK_OK())) {
+        uint32_t qa = (h >> 8) & 255u, qb = (h >> 16) & 255u, qc = h >> 24;
+        rb_value recv = regs[qb];
+        if (RB_LIKELY(rb_is_heap(recv) && rb_header_of(recv)->klass == (rb_class *)rb_header_of(s->core[RB_CORE_HASH]))) {
+            const rb_site *sp = &((const rb_site *)code->metadata)[qc];
+            rb_value val; uint32_t eff = 0;
+            int ok = rb_hash_leaf(s, B_HASH_KEY, recv, regs + sp->args, (rb_leaf_args){1u, sp->flags}, &val, &eff);
+            if (RB_LIKELY(ok > 0)) {
+                RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
+                ++s->next_identity;
+                regs[qa] = val;
+                VM_NEXT();
+            }
+            if (RB_UNLIKELY(ok < 0)) { r->pc = VM_PC_LOGICAL(); return failed(s, RB_OOM); }
+        }
+    }
+    goto L_abc_send;
+
+L_q_hash_get:
+    if (RB_LIKELY(VM_QUICK_OK())) {
+        uint32_t qa = (h >> 8) & 255u, qb = (h >> 16) & 255u, qc = h >> 24;
+        rb_value recv = regs[qb];
+        if (RB_LIKELY(rb_is_heap(recv) && rb_header_of(recv)->klass == (rb_class *)rb_header_of(s->core[RB_CORE_HASH]))) {
+            const rb_site *sp = &((const rb_site *)code->metadata)[qc];
+            rb_value val; uint32_t eff = 0;
+            int ok = rb_hash_leaf(s, B_HASH_GET, recv, regs + sp->args, (rb_leaf_args){1u, sp->flags}, &val, &eff);
+            if (RB_LIKELY(ok > 0)) {
+                RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
+                ++s->next_identity;
+                VM_STORE_NEXT(qa, val);
+            }
+            if (RB_UNLIKELY(ok < 0)) { r->pc = VM_PC_LOGICAL(); return failed(s, RB_OOM); }
+        }
+    }
+    goto L_abc_send;
+
+L_q_hash_set:
+    if (RB_LIKELY(VM_QUICK_OK())) {
+        uint32_t qa = (h >> 8) & 255u, qb = (h >> 16) & 255u, qc = h >> 24;
+        rb_value recv = regs[qb];
+        if (RB_LIKELY(rb_is_heap(recv) && rb_header_of(recv)->klass == (rb_class *)rb_header_of(s->core[RB_CORE_HASH]))) {
+            const rb_site *sp = &((const rb_site *)code->metadata)[qc];
+            rb_value val; uint32_t eff = 0;
+            int ok = rb_hash_leaf(s, B_HASH_SET, recv, regs + sp->args, (rb_leaf_args){2u, sp->flags}, &val, &eff);
+            if (RB_LIKELY(ok > 0)) {
+                RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
+                ++s->next_identity;
+                if (eff & RB_E_ALLOCATE) VM_POLL_SOON();
+                VM_STORE_NEXT(qa, val);
+            }
+            if (RB_UNLIKELY(ok < 0)) { r->pc = VM_PC_LOGICAL(); return failed(s, RB_OOM); }
+        }
+    }
+    goto L_abc_send;
+
+L_q_int_tof:
+    if (RB_LIKELY(VM_QUICK_OK())) {
+        uint32_t qa = (h >> 8) & 255u, qb = (h >> 16) & 255u;
+        rb_value recv = regs[qb];
+        if (RB_LIKELY(rb_is_fixnum(recv))) {
+            int64_t n = rb_fixnum_get(recv);
+            if (RB_LIKELY(n >= -INT64_C(9007199254740992) && n <= INT64_C(9007199254740992))) {
+                double d = (double)n;
+                uint64_t bits; rb_value val;
+                memcpy(&bits, &d, 8);
+                if (RB_LIKELY(rb_try_flonum_bits(bits, &val))) {
+                    RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
+                    ++s->next_identity;
+                    regs[qa] = val;
+                    VM_NEXT();
+                }
+            }
+        }
+    }
+    goto L_abc_send;
+
+#define VM_Q_FLT_BIN(label, fop_expr) \
+label: \
+    if (RB_LIKELY(VM_QUICK_OK())) { \
+        uint32_t qa = (h >> 8) & 255u, qb = (h >> 16) & 255u, qc = h >> 24; \
+        rb_value left = regs[qb], right = regs[((const rb_site *)code->metadata)[qc].args]; \
+        if (RB_LIKELY(rb_is_flonum(left) && rb_is_flonum(right))) { \
+            uint64_t xb = rb_flonum_bits(left), yb = rb_flonum_bits(right), zb; \
+            double x, y, z; rb_value val; \
+            memcpy(&x, &xb, 8); memcpy(&y, &yb, 8); \
+            z = (fop_expr); \
+            memcpy(&zb, &z, 8); \
+            if (RB_LIKELY(rb_try_flonum_bits(zb, &val))) { \
+                RB_PROFILE(RB_PROF_OPCODE, OP_SEND); \
+                ++s->next_identity; \
+                regs[qa] = val; \
+                VM_NEXT(); \
+            } \
+        } \
+    } \
+    goto L_abc_send
+
+VM_Q_FLT_BIN(L_q_flt_add, x + y);
+VM_Q_FLT_BIN(L_q_flt_sub, x - y);
+VM_Q_FLT_BIN(L_q_flt_mul, x * y);
+#undef VM_Q_FLT_BIN
+
+L_q_flt_abs:
+    if (RB_LIKELY(VM_QUICK_OK())) {
+        uint32_t qa = (h >> 8) & 255u, qb = (h >> 16) & 255u;
+        rb_value recv = regs[qb];
+        if (RB_LIKELY(rb_is_flonum(recv))) {
+            uint64_t bits = rb_flonum_bits(recv) & ~RB_SIGN;
+            rb_value val;
+            if (RB_LIKELY(rb_try_flonum_bits(bits, &val))) {
+                RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
+                ++s->next_identity;
+                regs[qa] = val;
+                VM_NEXT();
+            }
+        }
+    }
+    goto L_abc_send;
+
+L_q_flt_toi:
+    if (RB_LIKELY(VM_QUICK_OK())) {
+        uint32_t qa = (h >> 8) & 255u, qb = (h >> 16) & 255u;
+        rb_value recv = regs[qb];
+        if (RB_LIKELY(rb_is_flonum(recv))) {
+            uint64_t bits = rb_flonum_bits(recv);
+            if (RB_LIKELY(((bits >> 52) & 0x7ffu) < 1023u + 62u)) {
+                double d;
+                memcpy(&d, &bits, 8);
+                RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
+                ++s->next_identity;
+                regs[qa] = rb_fixnum((int64_t)d);
+                VM_NEXT();
+            }
+        }
+    }
+    goto L_abc_send;
+
+L_q_obj_eq:
+    if (RB_LIKELY(VM_QUICK_OK())) {
+        uint32_t qa = (h >> 8) & 255u, qb = (h >> 16) & 255u, qc = h >> 24;
+        rb_value recv = regs[qb], other = regs[((const rb_site *)code->metadata)[qc].args];
+        if (RB_LIKELY(recv == RB_NIL || recv == RB_TRUE || recv == RB_FALSE ||
+            (rb_is_fixnum(recv) && (rb_is_fixnum(other) || other == RB_NIL)))) {
+            RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
+            ++s->next_identity;
+            regs[qa] = (recv == other) ? RB_TRUE : RB_FALSE;
+            VM_NEXT();
+        }
+    }
+    goto L_abc_send;
+
+L_q_nil_neq:
+    if (RB_LIKELY(VM_QUICK_OK())) {
+        uint32_t qa = (h >> 8) & 255u, qb = (h >> 16) & 255u, qc = h >> 24;
+        rb_value recv = regs[qb];
+        if (RB_LIKELY(recv == RB_NIL)) {
+            rb_value other = regs[((const rb_site *)code->metadata)[qc].args];
+            RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
+            ++s->next_identity;
+            regs[qa] = (other != RB_NIL) ? RB_TRUE : RB_FALSE;
+            VM_NEXT();
+        }
+    }
+    goto L_abc_send;
+
+L_q_int_neq:
+    if (RB_LIKELY(VM_QUICK_OK())) {
+        uint32_t qa = (h >> 8) & 255u, qb = (h >> 16) & 255u, qc = h >> 24;
+        rb_value recv = regs[qb], other = regs[((const rb_site *)code->metadata)[qc].args];
+        if (RB_LIKELY(rb_is_fixnum(recv) && (rb_is_fixnum(other) || other == RB_NIL))) {
+            RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
+            ++s->next_identity;
+            regs[qa] = (recv != other) ? RB_TRUE : RB_FALSE;
+            VM_NEXT();
+        }
+    }
+    goto L_abc_send;
 #endif
 
 L_abc_send:
@@ -2133,6 +2640,10 @@ L_op_send: {
                 if (fast == 1) goto reload_frame;
                 if (RB_UNLIKELY(fast < 0)) return failed(s, RB_OOM);
                 if (fast == 3) VM_POLL_SOON();
+#if RB_QUICKEN_FIXNUM
+                if (RB_UNLIKELY(!VM_QUICK_OK()))
+                    cd = (cd & ~2u) | vm_quick_bit(s, r, code, cd & 1u);
+#endif
                 VM_NEXT();
             }
         }
@@ -2444,8 +2955,8 @@ L_abc_proc:
 L_op_proc:
     RB_PROFILE(RB_PROF_OPCODE, OP_PROC);
     if (RB_LIKELY(!c && !(s->flags & RB_STRESS) && a >= code->local_count && b <= 0xffffffu)) {
-        uint32_t nh = *pc;
-        if (RB_LIKELY((nh & 255u) == OP_SEND)) {
+        uint32_t nh = *pc, nop = nh & 255u;
+        if (RB_LIKELY(nop == OP_SEND || (nop >= RB_Q_FIX_ADD && nop <= RB_Q_LAST))) {
             const rb_site *ns = &((const rb_site *)code->metadata)[nh >> 24];
             rb_value kv = code->constants[b];
             rb_fiber *f = s->current;

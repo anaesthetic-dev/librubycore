@@ -347,7 +347,7 @@ rb_status rb_open(const rb_config *config, rb_state **out) {
     s->allocator = allocator; s->allocator_context = context;
     s->heap_limit = config && config->heap_limit ? config->heap_limit : SIZE_MAX;
     s->gc.allocated_bytes = sizeof(*s); s->flags = RB_BOOT;
-    s->lookup_epoch = 1; s->shape_epoch = 1;
+    s->lookup_epoch = 1; s->shape_epoch = 1; s->quick_epoch = 1;
     s->free_symbol = RB_NO_INDEX;
     for (i = 0; i < RB_CORE_COUNT; ++i) s->core[i] = RB_NIL;
     s->pending_error = s->handoff = RB_NIL;

@@ -216,6 +216,12 @@ static const struct { uint8_t family,arities; } leaves[B_CORE_LAST]={
 #undef M
 #undef GROUP
 
+int rb_string_add_quick(rb_state *s, rb_value self, rb_value other, uint32_t flags,
+                        rb_value *out, uint32_t *effects) {
+    *effects=0;
+    return rb_string_leaf(s,B_STRING_ADD,self,&other,(rb_leaf_args){1u,flags},out,effects);
+}
+
 int rb_leaf_call(rb_state *s, unsigned id, rb_value self, uint32_t args,
                  rb_leaf_args call, rb_value *out, uint32_t *effects) {
     const rb_value *argv; uint32_t argc=call.argc; uint8_t arities;
