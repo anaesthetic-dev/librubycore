@@ -281,9 +281,6 @@ static rb_step builtin_call(rb_state *s, rb_index frame, rb_value self, const ch
     f->continuations[f->frames[frame].continuation].stage = 1;
     return rb_private_request(s,self,name,args,argc,destination);
 }
-static inline int direct_local(const rb_frame *r) {
-    return (r->flags & RB_F_LAZY_ENV) || !r->env || !r->env->cells;
-}
 static rb_value env_get(rb_state *s, rb_frame *r, uint32_t depth, uint32_t slot) {
     rb_env *e = r->env;
     rb_upvalue *u;
@@ -1467,7 +1464,7 @@ dispatch:
         if (c || b % 4 || b >= code->word_count || (op != OP_JUMP && a >= r->nslot))
             return vm_error(s, RB_CORE_RUNTIME_ERROR, "invalid branch target or condition");
         if (op != OP_JUMP)
-            value = a < code->local_count && !direct_local(r) ? rb_local_get(s, f->frame_count - 1, a) : f->values[base + a];
+            value = a < code->local_count && !rb_direct_local(r) ? rb_local_get(s, f->frame_count - 1, a) : f->values[base + a];
         if (op == OP_JUMP || (op == OP_BRANCH_TRUE) == rb_truthy(value)) {
             if (b < r->pc) countdown = 1;
             r->pc = b;
@@ -1495,17 +1492,17 @@ dispatch:
             break;
         }
         status = rb_ivar_set(s, r->self, code->constants[b],
-                             a < code->local_count && !direct_local(r) ? rb_local_get(s, f->frame_count - 1, a) : f->values[base + a]);
+                             a < code->local_count && !rb_direct_local(r) ? rb_local_get(s, f->frame_count - 1, a) : f->values[base + a]);
         if (status != RB_OK) return failed(s, status);
         countdown = 1;
         goto next;
     case OP_GET:
         if (a >= r->nslot || (!b && (c >= code->local_count || c >= r->nslot)))
             return vm_error(s, RB_CORE_RUNTIME_ERROR, "invalid local read operand");
-        if (!b && direct_local(r)) { value = f->values[base + c]; break; }
+        if (!b && rb_direct_local(r)) { value = f->values[base + c]; break; }
         value = env_get(s, r, b, c); break;
     case OP_SET:
-        if (!b && direct_local(r)) { value = f->values[base + a]; a = c; break; }
+        if (!b && rb_direct_local(r)) { value = f->values[base + a]; a = c; break; }
         env_set(s, r, b, c, f->values[base + a]); goto next;
     case OP_SEND: {
         rb_site site; uint32_t args, extra; rb_value receiver;
@@ -1517,7 +1514,7 @@ dispatch:
             site.argc < extra || ((site.flags & RB_ARGS_PACKED) && site.argc != extra + 1))
             return vm_error(s, RB_CORE_RUNTIME_ERROR, "invalid call argument window");
         args = base + site.args; receiver = f->values[base + b];
-        if (!direct_local(r)) {
+        if (!rb_direct_local(r)) {
             if (b < code->local_count) receiver = rb_local_get(s, f->frame_count - 1, b);
             if (site.argc && site.args < code->local_count) {
                 uint32_t tmp = a < code->local_count ? code->local_count : a;
@@ -1540,7 +1537,7 @@ dispatch:
         if (!rb_type(r->block, RB_T_PROC))
             return vm_error(s, RB_CORE_LOCAL_JUMP_ERROR, "no block given");
         args = base + site.args;
-        if (site.argc && site.args < code->local_count && !direct_local(r)) {
+        if (site.argc && site.args < code->local_count && !rb_direct_local(r)) {
             args = base + a;
             rb_register_store(s, f, args, rb_local_get(s, f->frame_count - 1, site.args));
         }
@@ -1570,16 +1567,631 @@ next:
 static RB_NOINLINE int vm_ivar_set_step(rb_state *s, rb_fiber *f, rb_frame *r, rb_code *code,
                                         uint32_t a, uint32_t b) {
     uint64_t debt = s->gc.debt;
-    rb_value val = a < code->local_count && !direct_local(r) ?
+    rb_value val = a < code->local_count && !rb_direct_local(r) ?
         rb_local_get(s, f->frame_count - 1, a) : f->values[r->base + a];
     rb_status status = rb_ivar_set(s, r->self, code->constants[b], val);
     if (status != RB_OK) return -(int)status;
     return s->gc.debt != debt ? 2 : 1;
 }
 
-/* Fast sealed bytecode loop. Keeps ip (slot index), regs, directory words,
- * constants and site table live across same-frame instructions, spilling
- * r->pc only at polls, calls, errors and cold opcodes. */
+#if RB_THREADED_DISPATCH
+static RB_NOINLINE void vm_reg_barrier(rb_state *s, uint32_t slot, rb_value val) {
+    rb_register_store(s, s->current, slot, val);
+}
+
+/* Direct-threaded sealed bytecode loop (GCC/Clang). Keeps exactly six hot
+ * values live across dispatch (s, pc, regs, code, r, cd=(countdown<<1)|direct)
+ * so x86-64/ARM64 keep the entire VM hot state in callee-saved registers. */
+static rb_step vm_run_loop(rb_state *s, uint32_t limit) {
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Winitializer-overrides"
+#elif defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Woverride-init"
+#endif
+    static const void *const dispatch_tab[256] = {
+        [0 ... OP_COUNT - 1] = &&L_abc_cold,
+        [RB_I_AD ... RB_I_PAIR - 1] = &&L_ad_cold,
+        [RB_I_PAIR ... 3 * OP_COUNT - 1] = &&L_wide,
+        [3 * OP_COUNT ... 253] = &&L_bad_pc,
+        [RB_I_WIDE16] = &&L_wide,
+        [RB_I_WIDE32] = &&L_wide,
+        [OP_SEND] = &&L_abc_send,
+        [OP_GET] = &&L_abc_get,
+        [OP_SET] = &&L_abc_set,
+        [OP_BRANCH_FALSE] = &&L_abc_bfalse,
+        [OP_BRANCH_TRUE] = &&L_abc_btrue,
+        [OP_JUMP] = &&L_abc_jump,
+        [OP_CONST] = &&L_abc_const,
+        [OP_MOVE] = &&L_abc_move,
+        [OP_SELF] = &&L_abc_self,
+        [OP_FINISH] = &&L_abc_finish,
+        [OP_YIELD] = &&L_abc_yield,
+        [OP_IVAR_GET] = &&L_abc_ivar_get,
+        [OP_IVAR_SET] = &&L_abc_ivar_set,
+        [OP_HASH] = &&L_abc_hash,
+        [OP_CONSTANT] = &&L_abc_constant,
+        [OP_ARG_CONVERT] = &&L_abc_arg_convert,
+        [RB_I_AD + OP_BRANCH_FALSE] = &&L_ad_bfalse,
+        [RB_I_AD + OP_BRANCH_TRUE] = &&L_ad_btrue,
+        [RB_I_AD + OP_JUMP] = &&L_ad_jump,
+        [RB_I_AD + OP_CONST] = &&L_ad_const,
+        [RB_I_AD + OP_MOVE] = &&L_ad_move,
+        [RB_I_AD + OP_YIELD] = &&L_ad_yield,
+        [RB_I_AD + OP_IVAR_GET] = &&L_ad_ivar_get,
+        [RB_I_AD + OP_IVAR_SET] = &&L_ad_ivar_set,
+        [RB_I_AD + OP_CONSTANT] = &&L_ad_constant,
+    };
+    static const void *const op_tab[OP_COUNT] = {
+        [0 ... OP_COUNT - 1] = &&L_op_cold,
+        [OP_SEND] = &&L_op_send,
+        [OP_GET] = &&L_op_get,
+        [OP_SET] = &&L_op_set,
+        [OP_BRANCH_FALSE] = &&L_op_bfalse,
+        [OP_BRANCH_TRUE] = &&L_op_btrue,
+        [OP_JUMP] = &&L_op_jump,
+        [OP_CONST] = &&L_op_const,
+        [OP_MOVE] = &&L_op_move,
+        [OP_SELF] = &&L_op_self,
+        [OP_FINISH] = &&L_op_finish,
+        [OP_YIELD] = &&L_op_yield,
+        [OP_IVAR_GET] = &&L_op_ivar_get,
+        [OP_IVAR_SET] = &&L_op_ivar_set,
+        [OP_HASH] = &&L_op_hash,
+        [OP_CONSTANT] = &&L_op_constant,
+        [OP_ARG_CONVERT] = &&L_op_arg_convert,
+    };
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#elif defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
+    rb_frame *r;
+    rb_code *code;
+    rb_value *regs;
+    const uint32_t *pc;
+    uint32_t cd, h = 0, op = 0, a = 0, b = 0, c = 0;
+
+/* Keep an empty compiler barrier on GCC so cross-jumping cannot merge
+ * per-opcode indirect jumps back into one shared BTB entry. */
+#if defined(__GNUC__) && !defined(__clang__)
+#define VM_DISPATCH_JUMP() do { \
+    const void *_tgt = dispatch_tab[h & 255u]; \
+    __asm__ volatile("" : "+r"(_tgt)); \
+    goto *_tgt; \
+} while (0)
+#else
+#define VM_DISPATCH_JUMP() goto *dispatch_tab[h & 255u]
+#endif
+
+#define VM_DIRECT() (cd & 1u)
+#define VM_POLL_SOON() (cd = 2u | (cd & 1u))
+#define VM_PC_LOGICAL() ((uint32_t)(pc - code->words) << 2)
+
+#define VM_NEXT() do { \
+    cd -= 2u; \
+    if (RB_UNLIKELY(cd < 2u)) goto do_poll; \
+    ++s->instructions; \
+    h = *pc++; \
+    VM_DISPATCH_JUMP(); \
+} while (0)
+
+#define VM_STORE_NEXT(slot, val) do { \
+    uint32_t _dst = (slot); \
+    rb_value _val = (val); \
+    regs[_dst] = _val; \
+    if (RB_UNLIKELY(rb_gc_marking(s) && (rb_is_heap(_val) || rb_is_symbol(_val)))) \
+        vm_reg_barrier(s, r->base + _dst, _val); \
+    VM_NEXT(); \
+} while (0)
+
+reload_frame: {
+    rb_fiber *f = s->current;
+    uint32_t end_ip, ip;
+    assert(f->request.receiver == RB_NIL && f->request.selector == RB_NIL &&
+        f->request.block == RB_NIL && f->request.keywords == RB_UNDEF &&
+        !f->request.argc && !f->request.lookup_origin);
+    r = &f->frames[f->frame_count - 1];
+    if (RB_UNLIKELY(r->flags & RB_F_BUILTIN)) {
+        rb_gc_poll(s); ++s->instructions;
+        return rb_builtin_step(s, f->frame_count - 1);
+    }
+    code = r->code;
+    if (RB_UNLIKELY(!(code->h.flags & RB_CODE_SEALED) || !(code->flags & C_WORD_MASK)))
+        return vm_exec_general(s, 0, limit);
+    if (RB_LIKELY(!rb_gc_observed && s->gc.phase == RB_GC_IDLE &&
+        !(s->flags & (RB_STRESS | RB_BOOT)) &&
+        (s->gc.debt < 4096 || s->gc.debt < (s->gc.allocated_bytes >> 2)))) {
+        s->gc.metrics.last_step = 0;
+    } else {
+        rb_gc_poll(s);
+    }
+    regs = f->values + r->base;
+    end_ip = rb_code_limit(code) >> 2;
+    ip = r->pc;
+    if (RB_UNLIKELY(ip & 3u)) end_ip = 0;
+    ip >>= 2;
+    cd = ((RB_UNLIKELY(s->flags & RB_STRESS) ? 2u : 65u) << 1) | (uint32_t)rb_direct_local(r);
+    if (RB_UNLIKELY(ip >= end_ip)) {
+        ++s->instructions;
+        r->pc = ip << 2;
+        return vm_error(s, RB_CORE_RUNTIME_ERROR, "invalid instruction position");
+    }
+    pc = code->words + ip;
+    VM_NEXT();
+}
+
+do_poll:
+    if (RB_LIKELY(!rb_gc_observed && s->gc.phase == RB_GC_IDLE &&
+        !(s->flags & (RB_STRESS | RB_BOOT)) &&
+        (s->gc.debt < 4096 || s->gc.debt < (s->gc.allocated_bytes >> 2)))) {
+        s->gc.metrics.last_step = 0;
+    } else {
+        r->pc = VM_PC_LOGICAL();
+        rb_gc_poll(s);
+    }
+    cd = ((RB_UNLIKELY(s->flags & RB_STRESS) ? 1u : 64u) << 1) | (cd & 1u);
+    ++s->instructions;
+    if (RB_UNLIKELY((uint32_t)(pc - code->words) >= (rb_code_limit(code) >> 2))) {
+        r->pc = VM_PC_LOGICAL();
+        return vm_error(s, RB_CORE_RUNTIME_ERROR, "invalid instruction position");
+    }
+    h = *pc++;
+    VM_DISPATCH_JUMP();
+
+L_bad_pc:
+    r->pc = (uint32_t)((pc - 1) - code->words) << 2;
+    return vm_error(s, RB_CORE_RUNTIME_ERROR, "invalid instruction position");
+
+L_abc_send:
+    a = (h >> 8) & 255u; b = (h >> 16) & 255u; c = h >> 24;
+L_op_send: {
+    rb_site site = ((const rb_site *)code->metadata)[c];
+    rb_value receiver = regs[b];
+    const rb_call_cache *resolved = NULL;
+    uint32_t arg_off = site.args;
+    RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
+    if (RB_UNLIKELY(!VM_DIRECT())) {
+        rb_fiber *f = s->current;
+        if (b < code->local_count) receiver = rb_local_get(s, f->frame_count - 1, b);
+        if (site.argc && site.args < code->local_count) {
+            uint32_t tmp = a < code->local_count ? code->local_count : a;
+            if (site.argc != 1 || (site.flags & ~(1u | RB_TEXT_CHAIN)) || tmp >= r->nslot ||
+                (a < code->local_count && tmp == b)) {
+                r->pc = VM_PC_LOGICAL();
+                return vm_error(s, RB_CORE_RUNTIME_ERROR, "invalid local argument");
+            }
+            arg_off = tmp;
+            rb_register_store(s, f, r->base + tmp, rb_local_get(s, f->frame_count - 1, site.args));
+        }
+    }
+#if RB_FAST_FIXNUM && RB_CALL_CACHE_SIZE
+    if (site.argc == 1 && !(site.flags & ~1u)) {
+        rb_value right = regs[arg_off];
+        if (((receiver & right) & UINT64_C(1)) && RB_LIKELY(s->gc.phase != RB_GC_SWEEP) &&
+            RB_LIKELY(s->next_identity != UINT64_MAX)) {
+            uint32_t index = (code->site_base + c) & (RB_CALL_CACHE_SIZE - 1);
+            const rb_call_cache *cache = &s->call_cache[index];
+            if (RB_LIKELY(cache->epoch == s->lookup_epoch &&
+                cache->call_flags == (site.flags | RB_CACHE_SITE) &&
+                cache->code == code && cache->pc == ((uint32_t)((pc - 1) - code->words) << 2) &&
+                cache->cref == r->cref)) {
+                unsigned fop = s->fixnum_op[index];
+                if (RB_LIKELY(fop != 0)) {
+                    RB_CACHE_EVENT(s, RB_CACHE_HIT);
+                    if (fop >= RB_FOP_EQ) {
+                        int yes = fixnum_compare(fop, receiver, right);
+                        rb_value value = yes ? RB_TRUE : RB_FALSE;
+                        ++s->next_identity;
+                        RB_CACHE_EVENT(s, RB_FAST_HIT);
+                        if (RB_LIKELY(VM_DIRECT() || a >= code->local_count)) regs[a] = value;
+                        else rb_local_set(s, s->current->frame_count - 1, a, value);
+                        if (RB_LIKELY(cd >= 4u)) {
+                            uint32_t nh = *pc, nop = nh & 255u, target;
+                            if (((nh >> 8) & 255u) == a && (nop == OP_BRANCH_FALSE || nop == OP_BRANCH_TRUE)) {
+                                target = (nh >> 16) & 255u;
+                            fuse_branch:
+#ifdef RB_PROFILE_VM
+                                if ((pc[-1] & 255u) < RB_I_PAIR)
+                                    RB_PROFILE(RB_PROF_SEND_SUCCESSOR, nop);
+#endif
+                                cd -= 2u; ++s->instructions;
+                                RB_PROFILE(RB_PROF_OPCODE, nop);
+                                ++pc;
+                                if ((nop == OP_BRANCH_TRUE) == yes) {
+                                    const uint32_t *t = code->words + target;
+                                    if (t < pc) VM_POLL_SOON();
+                                    pc = t;
+                                }
+                                VM_NEXT();
+                            }
+                            if (((nh >> 8) & 255u) == a &&
+                                (nop == OP_BRANCH_FALSE + RB_I_AD || nop == OP_BRANCH_TRUE + RB_I_AD)) {
+                                nop -= RB_I_AD; target = nh >> 16;
+                                goto fuse_branch;
+                            }
+                            if ((nop == OP_BRANCH_FALSE + RB_I_PAIR || nop == OP_BRANCH_TRUE + RB_I_PAIR) &&
+                                (code->flags & C_WIDE)) {
+                                const uint32_t *tail = code->words + (code->word_count >> 2);
+                                uint32_t at = nh >> 8;
+                                if (at < *tail) {
+                                    uint32_t p = tail[1 + at];
+                                    if ((p & UINT16_MAX) == a) {
+                                        nop -= RB_I_PAIR; target = p >> 16;
+                                        goto fuse_branch;
+                                    }
+                                }
+                            }
+                        }
+                        VM_NEXT();
+                    }
+                    {
+                        rb_value value = fixnum_arith(fop, receiver, right);
+                        if (RB_LIKELY(value != RB_UNDEF)) {
+                            ++s->next_identity;
+                            RB_CACHE_EVENT(s, RB_FAST_HIT);
+                            if (RB_LIKELY(VM_DIRECT() || a >= code->local_count)) regs[a] = value;
+                            else rb_local_set(s, s->current->frame_count - 1, a, value);
+                            VM_NEXT();
+                        }
+                    }
+                    resolved = cache;
+                    RB_CACHE_EVENT(s, RB_FAST_MISS);
+                }
+            }
+        }
+    }
+#endif
+    r->pc = VM_PC_LOGICAL();
+    {
+        uint32_t base = r->base;
+#if RB_CALL_CACHE_SIZE
+        if (RB_LIKELY(!resolved)) {
+            int fast = rb_fast_send_site(s, r, c, receiver, base + arg_off, base + a);
+            if (RB_LIKELY(fast != 0)) {
+                if (fast == 1) goto reload_frame;
+                if (RB_UNLIKELY(fast < 0)) return failed(s, RB_OOM);
+                if (fast == 3) VM_POLL_SOON();
+                VM_NEXT();
+            }
+        }
+#endif
+        return vm_send_slow(s, s->current, r, code, a, site, receiver, base + arg_off, resolved, 0);
+    }
+}
+
+L_abc_get:
+    a = (h >> 8) & 255u; b = (h >> 16) & 255u; c = h >> 24;
+L_op_get: {
+    rb_value value;
+    RB_PROFILE(RB_PROF_OPCODE, OP_GET);
+    if (RB_LIKELY(!b && VM_DIRECT())) {
+        value = regs[c];
+        VM_STORE_NEXT(a, value);
+    }
+    if (!b) value = rb_local_get(s, s->current->frame_count - 1, c);
+    else if (b == 1 && (r->flags & RB_F_LAZY_ENV)) {
+        rb_upvalue *u = r->env->cells[c];
+        assert(u);
+        value = u->state == RB_UV_CLOSED ? u->closed : u->owner->values[u->slot];
+    } else value = env_get(s, r, b, c);
+    VM_STORE_NEXT(a, value);
+}
+
+L_abc_set:
+    a = (h >> 8) & 255u; b = (h >> 16) & 255u; c = h >> 24;
+L_op_set: {
+    rb_value value = regs[a];
+    RB_PROFILE(RB_PROF_OPCODE, OP_SET);
+    if (RB_LIKELY(!b && VM_DIRECT())) {
+        VM_STORE_NEXT(c, value);
+    }
+    if (!b) rb_local_set(s, s->current->frame_count - 1, c, value);
+    else if (b == 1 && (r->flags & RB_F_LAZY_ENV)) {
+        rb_upvalue *u = r->env->cells[c];
+        assert(u);
+        if (u->state == RB_UV_CLOSED) {
+            if (RB_UNLIKELY(rb_gc_marking(s) && u->h.epoch == s->gc.epoch && (rb_is_heap(value) || rb_is_symbol(value))))
+                rb_gc_shade_value(s, value);
+            u->closed = value;
+        } else {
+            if (RB_UNLIKELY(rb_gc_marking(s) && (rb_is_heap(value) || rb_is_symbol(value))))
+                rb_gc_shade_value(s, value);
+            u->owner->values[u->slot] = value;
+        }
+    } else env_set(s, r, b, c, value);
+    VM_NEXT();
+}
+
+L_ad_bfalse:
+    a = (h >> 8) & 255u; b = h >> 16;
+    goto L_op_bfalse;
+L_abc_bfalse:
+    a = (h >> 8) & 255u; b = (h >> 16) & 255u;
+L_op_bfalse: {
+    rb_value value;
+    RB_PROFILE(RB_PROF_OPCODE, OP_BRANCH_FALSE);
+    value = RB_LIKELY(VM_DIRECT() || a >= code->local_count) ? regs[a] : rb_local_get(s, s->current->frame_count - 1, a);
+    if (!rb_truthy(value)) {
+        const uint32_t *t = code->words + b;
+        if (t < pc) VM_POLL_SOON();
+        pc = t;
+    }
+    VM_NEXT();
+}
+
+L_ad_btrue:
+    a = (h >> 8) & 255u; b = h >> 16;
+    goto L_op_btrue;
+L_abc_btrue:
+    a = (h >> 8) & 255u; b = (h >> 16) & 255u;
+L_op_btrue: {
+    rb_value value;
+    RB_PROFILE(RB_PROF_OPCODE, OP_BRANCH_TRUE);
+    value = RB_LIKELY(VM_DIRECT() || a >= code->local_count) ? regs[a] : rb_local_get(s, s->current->frame_count - 1, a);
+    if (rb_truthy(value)) {
+        const uint32_t *t = code->words + b;
+        if (t < pc) VM_POLL_SOON();
+        pc = t;
+    }
+    VM_NEXT();
+}
+
+L_ad_jump:
+    b = h >> 16;
+    goto L_op_jump;
+L_abc_jump:
+    b = (h >> 16) & 255u;
+L_op_jump: {
+    const uint32_t *t = code->words + b;
+    RB_PROFILE(RB_PROF_OPCODE, OP_JUMP);
+    if (t < pc) VM_POLL_SOON();
+    pc = t;
+    VM_NEXT();
+}
+
+L_ad_const:
+    a = (h >> 8) & 255u; b = h >> 16;
+    goto L_op_const;
+L_abc_const:
+    a = (h >> 8) & 255u; b = (h >> 16) & 255u;
+L_op_const: {
+    rb_value value = code->constants[b];
+    RB_PROFILE(RB_PROF_OPCODE, OP_CONST);
+    if (RB_UNLIKELY(rb_type(value, RB_T_STRING) && !(rb_header_of(value)->flags & RB_OBJ_FROZEN))) {
+        r->pc = VM_PC_LOGICAL();
+        value = rb_string_copy(s, (const rb_string *)rb_header_of(value));
+        if (RB_UNLIKELY(value == RB_UNDEF)) return failed(s, RB_OOM);
+        VM_POLL_SOON();
+    }
+    VM_STORE_NEXT(a, value);
+}
+
+L_ad_move:
+    a = (h >> 8) & 255u; b = h >> 16;
+    goto L_op_move;
+L_abc_move:
+    a = (h >> 8) & 255u; b = (h >> 16) & 255u;
+L_op_move:
+    RB_PROFILE(RB_PROF_OPCODE, OP_MOVE);
+    VM_STORE_NEXT(a, regs[b]);
+
+L_abc_self:
+    a = (h >> 8) & 255u;
+L_op_self:
+    RB_PROFILE(RB_PROF_OPCODE, OP_SELF);
+    VM_STORE_NEXT(a, r->self);
+
+L_abc_finish:
+    a = (h >> 8) & 255u;
+L_op_finish: {
+    rb_fiber *f = s->current;
+    rb_value value = regs[a];
+    uint32_t base = r->base;
+    RB_PROFILE(RB_PROF_OPCODE, OP_FINISH);
+    if (RB_UNLIKELY(f->frame_count - 1 <= limit || r->handler != RB_NO_INDEX || r->destination >= base ||
+        (r->flags & ~(unsigned)(RB_F_LAMBDA | RB_F_CONSTRUCT | RB_F_CONVERT_PROC)) != (RB_F_BYTECODE | RB_F_LAZY_ENV) ||
+        f->transfer.kind != RB_X_NONE)) {
+        r->pc = VM_PC_LOGICAL();
+        return returned(s, value);
+    }
+    --f->frame_count;
+    {
+        rb_value res = (r->flags & RB_F_CONSTRUCT) ? r->self : value;
+        uint32_t dst = r->destination;
+        rb_frame *caller = &f->frames[f->frame_count - 1];
+        if (RB_LIKELY(rb_direct_local(caller))) {
+            f->values[dst] = res;
+            if (RB_UNLIKELY(rb_gc_marking(s) && (rb_is_heap(res) || rb_is_symbol(res))))
+                rb_gc_shade_value(s, res);
+        } else rb_call_store(s, f, dst, res);
+    }
+    f->value_count = base; f->cont_count = r->unwind_base;
+    goto reload_frame;
+}
+
+L_ad_yield:
+    a = (h >> 8) & 255u; b = h >> 16;
+    goto L_op_yield;
+L_abc_yield:
+    a = (h >> 8) & 255u; b = (h >> 16) & 255u;
+L_op_yield: {
+    rb_fiber *f = s->current;
+    rb_site site = ((const rb_site *)code->metadata)[b];
+    uint32_t base = r->base, args;
+    RB_PROFILE(RB_PROF_OPCODE, OP_YIELD);
+    if (RB_UNLIKELY(!rb_type(r->block, RB_T_PROC))) {
+        r->pc = VM_PC_LOGICAL();
+        return vm_error(s, RB_CORE_LOCAL_JUMP_ERROR, "no block given");
+    }
+    args = base + site.args;
+    if (RB_UNLIKELY(!VM_DIRECT() && site.argc && site.args < code->local_count)) {
+        args = base + a;
+        rb_register_store(s, f, args, rb_local_get(s, f->frame_count - 1, site.args));
+    }
+    r->pc = VM_PC_LOGICAL();
+    if (RB_LIKELY(site.flags == RB_META_YIELD &&
+        rb_fast_push_proc(s, f, (rb_proc *)rb_header_of(r->block), args, site.argc, base + a)))
+        goto reload_frame;
+    return vm_yield_slow(s, f, r, site, a, args);
+}
+
+L_ad_ivar_get:
+    a = (h >> 8) & 255u; b = h >> 16; c = 0;
+    goto L_op_ivar_get;
+L_abc_ivar_get:
+    a = (h >> 8) & 255u; b = (h >> 16) & 255u; c = h >> 24;
+L_op_ivar_get: {
+    rb_value self = r->self, name = code->constants[b], value;
+    rb_table *table = rb_is_heap(self) ? rb_header_of(self)->ivars : NULL;
+    RB_PROFILE(RB_PROF_OPCODE, OP_IVAR_GET);
+    if (RB_LIKELY(table && (table->h.flags & RB_TABLE_SHAPED))) {
+        const rb_shape *shape = table->shape;
+        while (shape && shape->name != name) shape = shape->parent;
+        value = shape ? table->shaped_values[shape->slot] : RB_UNDEF;
+    } else value = table ? rb_table_get(table, name) : RB_UNDEF;
+    value = c ? (value == RB_UNDEF ? RB_FALSE : RB_TRUE) : (value == RB_UNDEF ? RB_NIL : value);
+    VM_STORE_NEXT(a, value);
+}
+
+L_ad_ivar_set:
+    a = (h >> 8) & 255u; b = h >> 16;
+    goto L_op_ivar_set;
+L_abc_ivar_set:
+    a = (h >> 8) & 255u; b = (h >> 16) & 255u;
+L_op_ivar_set: {
+    int res;
+    RB_PROFILE(RB_PROF_OPCODE, OP_IVAR_SET);
+    r->pc = VM_PC_LOGICAL();
+    res = vm_ivar_set_step(s, s->current, r, code, a, b);
+    if (RB_UNLIKELY(res <= 0)) return failed(s, (rb_status)(-res));
+    if (res == 2) VM_POLL_SOON();
+    VM_NEXT();
+}
+
+L_abc_hash:
+    a = (h >> 8) & 255u;
+L_op_hash: {
+    rb_value value;
+    RB_PROFILE(RB_PROF_OPCODE, OP_HASH);
+    r->pc = VM_PC_LOGICAL();
+    value = rb_hash_new(s);
+    if (RB_UNLIKELY(value == RB_UNDEF)) return failed(s, RB_OOM);
+    VM_POLL_SOON();
+    VM_STORE_NEXT(a, value);
+}
+
+L_ad_constant:
+    a = (h >> 8) & 255u; b = h >> 16;
+    goto L_op_constant;
+L_abc_constant:
+    a = (h >> 8) & 255u; b = (h >> 16) & 255u;
+L_op_constant:
+    RB_PROFILE(RB_PROF_OPCODE, OP_CONSTANT);
+#if RB_CALL_CACHE_SIZE
+    {
+        rb_value name = code->constants[b];
+        if (RB_LIKELY(s->gc.phase != RB_GC_SWEEP)) {
+            uint32_t idx = (rb_symbol_index(name) ^ (uint32_t)((uintptr_t)r->cref >> 5)) & (RB_CONST_CACHE_SIZE - 1);
+            const rb_const_cache *cc = &s->const_cache[idx];
+            if (RB_LIKELY(cc->epoch == s->lookup_epoch && cc->cref == r->cref && cc->name == name)) {
+                VM_STORE_NEXT(a, cc->value);
+            }
+        }
+    }
+#endif
+    op = OP_CONSTANT; c = 0;
+    goto cold_logical;
+
+L_abc_arg_convert:
+    a = (h >> 8) & 255u; b = (h >> 16) & 255u; c = h >> 24;
+L_op_arg_convert:
+    RB_PROFILE(RB_PROF_OPCODE, OP_ARG_CONVERT);
+    if (c == 1 && (pc[-1] & 255u) < RB_I_PAIR && !(s->flags & RB_STRESS) &&
+        *pc == (OP_ARG_CHECK | a << 8 | b << 16 | 1u << 24) &&
+        (VM_DIRECT() || b >= code->local_count)) {
+        rb_value value = regs[b];
+        if (value == RB_NIL || rb_type(value, RB_T_PROC)) {
+            ++pc;
+            VM_STORE_NEXT(a, value);
+        }
+    }
+    op = OP_ARG_CONVERT;
+    goto cold_logical;
+
+L_wide: {
+    uint32_t at = h >> 8, extent;
+    const uint32_t *tail;
+    op = h & 255u;
+    if (RB_UNLIKELY(!(code->flags & C_WIDE))) goto L_bad_pc;
+    tail = code->words + (code->word_count >> 2);
+    extent = *tail++;
+    if (RB_UNLIKELY(at >= extent)) goto L_bad_pc;
+    if (op == RB_I_WIDE16 && extent - at >= 2) {
+        uint32_t p = tail[at], q = tail[at + 1];
+        op = p & UINT16_MAX;
+        if (RB_UNLIKELY(op >= OP_COUNT)) goto L_bad_pc;
+        a = p >> 16; b = q & UINT16_MAX; c = q >> 16;
+    } else if (op < 3 * OP_COUNT) {
+        uint32_t p = tail[at];
+        op -= RB_I_PAIR;
+        a = p & UINT16_MAX;
+        if (rb_pair_third(op)) { b = 0; c = p >> 16; }
+        else { b = p >> 16; c = 0; }
+    } else if (op == RB_I_WIDE32 && extent - at >= 4) {
+        op = tail[at]; a = tail[at + 1]; b = tail[at + 2]; c = tail[at + 3];
+        if (RB_UNLIKELY(op >= OP_COUNT)) goto L_bad_pc;
+        if (op == OP_SEND) c >>= 4;
+        else if (op == OP_YIELD) b >>= 4;
+        else if (op >= OP_CLASS_EXT) {
+            if (op == OP_JUMP || op == OP_BRANCH_FALSE || op == OP_BRANCH_TRUE) b >>= 2;
+            else if (rb_b_shift(op, c)) {
+                RB_PROFILE(RB_PROF_OPCODE, op);
+                goto cold_logical;
+            }
+        }
+    } else goto L_bad_pc;
+    goto *op_tab[op];
+}
+
+L_abc_cold:
+    op = h & 255u; a = (h >> 8) & 255u; b = (h >> 16) & 255u; c = h >> 24;
+    goto L_op_cold;
+L_ad_cold:
+    op = (h & 255u) - RB_I_AD; a = (h >> 8) & 255u; b = h >> 16; c = 0;
+L_op_cold:
+    RB_PROFILE(RB_PROF_OPCODE, op);
+    if (op >= OP_CLASS_EXT) b <<= rb_b_shift(op, c);
+cold_logical:
+    r->pc = VM_PC_LOGICAL();
+    {
+        rb_fiber *f = s->current;
+        int stay = 0;
+        rb_step step = vm_cold_op(s, f, r, code, op, a, b, c, &stay);
+        if (!stay) return step;
+        if (stay == 2) VM_POLL_SOON();
+        r = &f->frames[f->frame_count - 1];
+        regs = f->values + r->base;
+        cd = (cd & ~1u) | (uint32_t)rb_direct_local(r);
+        pc = code->words + (r->pc >> 2);
+        if (RB_UNLIKELY((r->pc >> 2) >= (rb_code_limit(code) >> 2))) {
+            cd -= 2u;
+            if (cd < 2u) goto do_poll;
+            ++s->instructions;
+            return vm_error(s, RB_CORE_RUNTIME_ERROR, "invalid instruction position");
+        }
+        VM_NEXT();
+    }
+#undef VM_STORE_NEXT
+#undef VM_NEXT
+#undef VM_PC_LOGICAL
+#undef VM_POLL_SOON
+#undef VM_DIRECT
+#undef VM_DISPATCH_JUMP
+}
+#else
+/* Portable C11 switch fallback for compilers without computed goto (e.g. MSVC). */
 static rb_step vm_run_loop(rb_state *s, uint32_t limit) {
     rb_fiber *f = s->current;
     rb_frame *r;
@@ -1590,6 +2202,7 @@ static rb_step vm_run_loop(rb_state *s, uint32_t limit) {
     const rb_site *sites;
     uint32_t base, ip, end_ip;
     unsigned countdown;
+    int direct;
 reload_frame:
     assert(f->request.receiver == RB_NIL && f->request.selector == RB_NIL &&
         f->request.block == RB_NIL && f->request.keywords == RB_UNDEF &&
@@ -1615,6 +2228,7 @@ reload_frame:
     constants = code->constants;
     sites = (const rb_site *)code->metadata;
     end_ip = rb_code_limit(code) >> 2;
+    direct = rb_direct_local(r);
     ip = r->pc;
     if (ip & 3u) end_ip = 0;
     ip >>= 2;
@@ -1689,7 +2303,7 @@ dispatch:
             uint32_t args = base + site.args;
             rb_value receiver = regs[b];
             const rb_call_cache *resolved = NULL;
-            if (!direct_local(r)) {
+            if (!direct) {
                 if (b < code->local_count) receiver = rb_local_get(s, f->frame_count - 1, b);
                 if (site.argc && site.args < code->local_count) {
                     uint32_t tmp = a < code->local_count ? code->local_count : a;
@@ -1721,7 +2335,7 @@ dispatch:
                                 value = yes ? RB_TRUE : RB_FALSE;
                                 ++s->next_identity;
                                 RB_CACHE_EVENT(s, RB_FAST_HIT);
-                                if (a < code->local_count && !direct_local(r)) rb_local_set(s, f->frame_count - 1, a, value);
+                                if (!direct && a < code->local_count) rb_local_set(s, f->frame_count - 1, a, value);
                                 else regs[a] = value;
                                 if (countdown > 1 && ip < end_ip) {
                                     uint32_t nh = words[ip], nop = nh & 255u, target;
@@ -1765,7 +2379,7 @@ dispatch:
                             if (value != RB_UNDEF) {
                                 ++s->next_identity;
                                 RB_CACHE_EVENT(s, RB_FAST_HIT);
-                                if (a < code->local_count && !direct_local(r)) rb_local_set(s, f->frame_count - 1, a, value);
+                                if (!direct && a < code->local_count) rb_local_set(s, f->frame_count - 1, a, value);
                                 else regs[a] = value;
                                 goto dispatch;
                             }
@@ -1791,7 +2405,7 @@ dispatch:
             return vm_send_slow(s, f, r, code, a, site, receiver, args, resolved, 0);
         }
         case OP_GET:
-            if (!b) value = direct_local(r) ? regs[c] : rb_local_get(s, f->frame_count - 1, c);
+            if (!b) value = direct ? regs[c] : rb_local_get(s, f->frame_count - 1, c);
             else if (b == 1 && (r->flags & RB_F_LAZY_ENV)) {
                 rb_upvalue *u = r->env->cells[c];
                 assert(u);
@@ -1801,7 +2415,7 @@ dispatch:
         case OP_SET:
             value = regs[a];
             if (!b) {
-                if (direct_local(r)) { a = c; goto store; }
+                if (direct) { a = c; goto store; }
                 rb_local_set(s, f->frame_count - 1, c, value);
             } else if (b == 1 && (r->flags & RB_F_LAZY_ENV)) {
                 rb_upvalue *u = r->env->cells[c];
@@ -1818,14 +2432,14 @@ dispatch:
             } else env_set(s, r, b, c, value);
             goto dispatch;
         case OP_BRANCH_FALSE:
-            value = a < code->local_count && !direct_local(r) ? rb_local_get(s, f->frame_count - 1, a) : regs[a];
+            value = !direct && a < code->local_count ? rb_local_get(s, f->frame_count - 1, a) : regs[a];
             if (!rb_truthy(value)) {
                 if (b < ip) countdown = 1;
                 ip = b;
             }
             goto dispatch;
         case OP_BRANCH_TRUE:
-            value = a < code->local_count && !direct_local(r) ? rb_local_get(s, f->frame_count - 1, a) : regs[a];
+            value = !direct && a < code->local_count ? rb_local_get(s, f->frame_count - 1, a) : regs[a];
             if (rb_truthy(value)) {
                 if (b < ip) countdown = 1;
                 ip = b;
@@ -1863,7 +2477,7 @@ dispatch:
                 rb_value res = (r->flags & RB_F_CONSTRUCT) ? r->self : value;
                 uint32_t dst = r->destination;
                 rb_frame *caller = &f->frames[f->frame_count - 1];
-                if (caller->flags & RB_F_LAZY_ENV) {
+                if (rb_direct_local(caller)) {
                     f->values[dst] = res;
                     if (rb_gc_marking(s) && (rb_is_heap(res) || rb_is_symbol(res)))
                         rb_gc_shade_value(s, res);
@@ -1879,7 +2493,7 @@ dispatch:
                 return vm_error(s, RB_CORE_LOCAL_JUMP_ERROR, "no block given");
             }
             args = base + site.args;
-            if (site.argc && site.args < code->local_count && !direct_local(r)) {
+            if (!direct && site.argc && site.args < code->local_count) {
                 args = base + a;
                 rb_register_store(s, f, args, rb_local_get(s, f->frame_count - 1, site.args));
             }
@@ -1931,7 +2545,7 @@ dispatch:
         case OP_ARG_CONVERT:
             if (c == 1 && (words[ip - 1] & 255u) < RB_I_PAIR && !(s->flags & RB_STRESS) &&
                 ip < end_ip && words[ip] == (OP_ARG_CHECK | a << 8 | b << 16 | 1u << 24) &&
-                (b >= code->local_count || direct_local(r))) {
+                (direct || b >= code->local_count)) {
                 value = regs[b];
                 if (value == RB_NIL || rb_type(value, RB_T_PROC)) { ++ip; goto store; }
             }
@@ -1947,6 +2561,7 @@ dispatch:
                 if (stay == 2) countdown = 1;
                 r = &f->frames[f->frame_count - 1];
                 regs = f->values + base;
+                direct = rb_direct_local(r);
                 ip = r->pc >> 2;
                 goto dispatch;
             }
@@ -1958,6 +2573,7 @@ dispatch:
         goto dispatch;
     }
 }
+#endif
 
 static rb_step vm_exec(rb_state *s, int single, uint32_t limit) {
     return single ? vm_exec_general(s, 1, limit) : vm_run_loop(s, limit);

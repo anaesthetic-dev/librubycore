@@ -8,10 +8,24 @@
 
 #if defined(__GNUC__) || defined(__clang__)
 #define RB_NOINLINE __attribute__((noinline))
+#define RB_LIKELY(x) __builtin_expect(!!(x), 1)
+#define RB_UNLIKELY(x) __builtin_expect(!!(x), 0)
 #elif defined(_MSC_VER)
 #define RB_NOINLINE __declspec(noinline)
+#define RB_LIKELY(x) (x)
+#define RB_UNLIKELY(x) (x)
 #else
 #define RB_NOINLINE
+#define RB_LIKELY(x) (x)
+#define RB_UNLIKELY(x) (x)
+#endif
+
+#ifndef RB_THREADED_DISPATCH
+#if defined(__GNUC__) || defined(__clang__)
+#define RB_THREADED_DISPATCH 1
+#else
+#define RB_THREADED_DISPATCH 0
+#endif
 #endif
 
 #ifdef RB_PROFILE_VM
@@ -390,12 +404,15 @@ static inline void rb_register_store(rb_state *s, rb_fiber *f, rb_index slot, rb
         s->gc.remembered = f;
     }
 }
+static inline int rb_direct_local(const rb_frame *r) {
+    return (r->flags & RB_F_LAZY_ENV) || !r->env || !r->env->cells;
+}
 /* A callee can close the caller's locals by capturing a Binding. Resolve
  * the destination against the surviving caller at publication time. */
 static inline void rb_call_store(rb_state *s,rb_fiber *f,uint32_t dst,rb_value value) {
     rb_frame *r=f->frame_count ? &f->frames[f->frame_count-1] : NULL;
-    if (r && (r->flags&RB_F_LAZY_ENV) && s->gc.phase==RB_GC_IDLE)
-        f->values[dst]=value;
+    if (RB_LIKELY(r && rb_direct_local(r)))
+        rb_register_store(s,f,dst,value);
     else if (r && r->code && dst-r->base<r->code->local_count)
         rb_local_set(s,f->frame_count-1,dst-r->base,value);
     else rb_root_store(s,&f->values[dst],value);

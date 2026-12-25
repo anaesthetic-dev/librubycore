@@ -550,9 +550,9 @@ static inline int finish_leaf(rb_state *s, rb_fiber *f, const rb_frame *caller, 
                               rb_value receiver, uint32_t args, rb_leaf_args call, uint32_t destination) {
     rb_value out; uint32_t effects;
     int fast=rb_leaf_call(s,id,receiver,args,call,&out,&effects);
-    if (fast<=0) return fast;
+    if (RB_UNLIKELY(fast<=0)) return fast;
     ++s->next_identity;
-    if (caller->flags&RB_F_LAZY_ENV) rb_register_store(s,f,destination,out);
+    if (RB_LIKELY(rb_direct_local(caller))) rb_register_store(s,f,destination,out);
     else rb_call_store(s,f,destination,out);
     return effects & RB_E_ALLOCATE ? 3 : 2;
 }
