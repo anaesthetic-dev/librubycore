@@ -155,7 +155,7 @@ static rb_step hash_key_error(rb_state *s, rb_index frame) {
     rb_gc_store(s,&payload->h,&payload->items[1],f->values[r->base]); payload->length=2;
     return hash_fail(s,RB_EXCEPTION);
 }
-static int hash_fast_key(rb_state *s, rb_value key, uint64_t *code, int *kind) {
+static RB_ALWAYS_INLINE int hash_fast_key(rb_state *s, rb_value key, uint64_t *code, int *kind) {
     if (rb_is_symbol(key)) { *code=rb_hash_symbol_code(key); *kind=1; return 1; }
     if (rb_type(key,RB_T_STRING)) {
         const rb_string *str=(const rb_string *)rb_header_of(key);
@@ -172,7 +172,7 @@ static int hash_fast_key(rb_state *s, rb_value key, uint64_t *code, int *kind) {
     return 0;
 }
 /* Returns entry index, RB_NO_INDEX if absent, or RB_NO_INDEX-1 to fall back. */
-static uint32_t hash_fast_find(rb_table *t, rb_value key, uint64_t code, int kind) {
+static RB_ALWAYS_INLINE uint32_t hash_fast_find(rb_table *t, rb_value key, uint64_t code, int kind) {
     uint32_t i;
     if (!t || !t->live) return RB_NO_INDEX;
     for (i=bucket_first(t,code); i!=RB_NO_INDEX; i=bucket_next(t,i)) {

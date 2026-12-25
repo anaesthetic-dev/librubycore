@@ -1917,15 +1917,15 @@ enter_simple: {
     VM_NEXT();
 }
 
-enter_hot: {
-    rb_fiber *f = s->current;
-    r = &f->frames[f->frame_count - 1];
-    code = r->code;
-    regs = f->values + r->base;
-    pc = code->words + (r->pc >> 2);
-    cd = (cd & ~3u) | vm_quick_bit(s, r, code, 1u) | 1u;
-    VM_NEXT();
-}
+#define VM_ENTER_FRAME(fib, nf) do { \
+    if (RB_UNLIKELY(rb_gc_observed)) goto enter_simple; \
+    r = (nf); \
+    code = r->code; \
+    regs = (fib)->values + r->base; \
+    pc = code->words + (r->pc >> 2); \
+    cd = (cd & ~3u) | vm_quick_bit(s, r, code, 1u) | 1u; \
+    VM_NEXT(); \
+} while (0)
 
 do_poll:
     if (RB_LIKELY(!rb_gc_observed && s->gc.phase == RB_GC_IDLE &&
@@ -2200,12 +2200,16 @@ L_q_send_ruby:
                 if (RB_UNLIKELY(rb_is_sblock(blk) && !(ic->target->h.flags & RB_CODE_BLOCK_BORROW)))
                     goto L_abc_send;
             }
-            r->pc = VM_PC_LOGICAL();
-            if (RB_LIKELY(rb_quick_push_ruby(s, s->current, ic, recv, blk, fl, r->base + sp->args, argc, r->base + qa))) {
-                if ((fl & 2u) && rb_is_sblock(blk)) regs[sp->args + argc] = RB_NIL;
-                RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
-                if (RB_UNLIKELY(rb_gc_observed)) goto enter_simple;
-                goto enter_hot;
+            {
+                rb_fiber *f = s->current;
+                rb_frame *nr;
+                r->pc = VM_PC_LOGICAL();
+                nr = rb_quick_push_ruby(s, f, ic, recv, blk, fl, r->base + sp->args, argc, r->base + qa);
+                if (RB_LIKELY(nr != NULL)) {
+                    if ((fl & 2u) && rb_is_sblock(blk)) regs[sp->args + argc] = RB_NIL;
+                    RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
+                    VM_ENTER_FRAME(f, nr);
+                }
             }
         }
     }
@@ -2217,12 +2221,14 @@ L_q_send_proc:
         rb_value recv = regs[qb];
         if (RB_LIKELY(rb_is_heap(recv) && rb_header_of(recv)->klass == (rb_class *)rb_header_of(s->core[RB_CORE_PROC]))) {
             const rb_site *sp = &((const rb_site *)code->metadata)[qc];
+            rb_fiber *f = s->current;
+            rb_frame *nr;
             r->pc = VM_PC_LOGICAL();
-            if (RB_LIKELY(rb_fast_push_proc_call(s, s->current, (rb_proc *)rb_header_of(recv),
-                                                 r->base + sp->args, sp->argc, r->base + qa))) {
+            nr = rb_fast_push_proc_call(s, f, (rb_proc *)rb_header_of(recv),
+                                        r->base + sp->args, sp->argc, r->base + qa);
+            if (RB_LIKELY(nr != NULL)) {
                 RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
-                if (RB_UNLIKELY(rb_gc_observed)) goto enter_simple;
-                goto enter_hot;
+                VM_ENTER_FRAME(f, nr);
             }
         }
     }
@@ -2809,9 +2815,17 @@ L_op_get: {
                 owner = &f->frames[idx];
                 --d;
             }
-            if (RB_LIKELY(!d))
+            if (!d) {
                 value = RB_LIKELY(rb_direct_local(owner)) ? f->values[owner->base + c] : rb_local_get(s, idx, c);
-            else value = env_get(s, r, b, c);
+            } else {
+                rb_env *e = owner->env;
+                rb_upvalue *u;
+                if (owner->flags & RB_F_LAZY_ENV) --d;
+                while (d--) e = e->outer;
+                u = e->cells[c];
+                assert(u);
+                value = u->state == RB_UV_CLOSED ? u->closed : u->owner->values[u->slot];
+            }
         }
     } else if (b == 1 && (r->flags & RB_F_LAZY_ENV)) {
         rb_upvalue *u = r->env->cells[c];
@@ -2969,8 +2983,7 @@ L_op_finish: {
             f->value_count = base; f->cont_count = r->unwind_base;
             if (RB_LIKELY((caller->flags & RB_F_BYTECODE) && (caller->code->h.flags & RB_CODE_SEALED) &&
                 (caller->code->flags & C_WORD_MASK) && !(caller->pc & 3u))) {
-                if (RB_UNLIKELY(rb_gc_observed)) goto enter_simple;
-                goto enter_hot;
+                VM_ENTER_FRAME(f, caller);
             }
             goto reload_frame;
         }
@@ -2997,10 +3010,9 @@ L_op_yield: {
             rb_register_store(s, f, args, rb_local_get(s, f->frame_count - 1, site.args));
         }
         r->pc = VM_PC_LOGICAL();
-        if (RB_LIKELY(site.flags == RB_META_YIELD &&
-            rb_fast_push_sblock(s, f, r, args, site.argc, base + a))) {
-            if (RB_UNLIKELY(rb_gc_observed)) goto enter_simple;
-            goto enter_hot;
+        if (RB_LIKELY(site.flags == RB_META_YIELD)) {
+            rb_frame *nr = rb_fast_push_sblock(s, f, r, args, site.argc, base + a);
+            if (RB_LIKELY(nr != NULL)) VM_ENTER_FRAME(f, nr);
         }
         return vm_yield_slow(s, f, r, site, a, args);
     }
@@ -3362,6 +3374,7 @@ cold_logical:
         }
         VM_NEXT();
     }
+#undef VM_ENTER_FRAME
 #undef VM_STORE_NEXT
 #undef VM_NEXT
 #undef VM_PC_LOGICAL

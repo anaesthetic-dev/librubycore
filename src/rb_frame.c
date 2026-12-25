@@ -329,14 +329,14 @@ static rb_status push_code(rb_state *s, rb_code *code, rb_env *outer, rb_binding
 /* Callers have validated the indexed argument window and the sealed
  * signature. The two windows cannot overlap. No poll or allocation until
  * the new frame, including the caller-specific fields, is published. */
-static rb_frame *simple_frame(rb_state *s, rb_fiber *f, rb_code *code,
+static RB_ALWAYS_INLINE rb_frame *simple_frame(rb_state *s, rb_fiber *f, rb_code *code,
                               uint32_t args, uint32_t argc, uint32_t destination) {
     uint32_t base=f->value_count, nslot=code->register_count, i;
     rb_value *dst;
     const rb_value *src;
     rb_frame *r;
-    if (s->next_identity==UINT64_MAX ||
-        f->frame_count==f->frame_capacity || nslot>f->value_capacity-base) return NULL;
+    if (RB_UNLIKELY(s->next_identity==UINT64_MAX ||
+        f->frame_count==f->frame_capacity || nslot>f->value_capacity-base)) return NULL;
     r=&f->frames[f->frame_count];
     /* Each publisher fills its own context and homes before the slot
      * becomes visible. Do not clear the entire frame just to rewrite it. */
@@ -353,11 +353,31 @@ static rb_frame *simple_frame(rb_state *s, rb_fiber *f, rb_code *code,
     r->keywords=RB_UNDEF;
     dst=f->values+base;
     src=f->values+args;
-    for (i=0;i<argc;++i) dst[i]=src[i];
-    for (;i<nslot;++i) dst[i]=RB_NIL;
+    if (argc) {
+        if (RB_LIKELY(argc<=4)) {
+            dst[0]=src[0];
+            if (argc>1) {
+                dst[1]=src[1];
+                if (argc>2) {
+                    dst[2]=src[2];
+                    if (argc>3) dst[3]=src[3];
+                }
+            }
+        } else {
+            for (i=0;i<argc;++i) dst[i]=src[i];
+        }
+    }
+    {
+        rb_value *p=dst+argc, *end=dst+nslot;
+        while (p+4<=end) {
+            p[0]=RB_NIL; p[1]=RB_NIL; p[2]=RB_NIL; p[3]=RB_NIL;
+            p+=4;
+        }
+        while (p<end) *p++=RB_NIL;
+    }
     /* Sealing checked the prefix. Redo and stress still dispatch the loads. */
     r->pc=0;
-    if (!(s->flags&RB_STRESS)) {
+    if (RB_LIKELY(!(s->flags&RB_STRESS))) {
         uint32_t sc=code->seed_count;
         if (sc) {
             const uint32_t *w=code->words;
@@ -394,7 +414,7 @@ static RB_NOINLINE void publish_frame_mark(rb_state *s, rb_fiber *f, rb_frame *r
     }
 }
 
-static inline void publish_frame(rb_state *s, rb_fiber *f, rb_frame *r) {
+static RB_ALWAYS_INLINE void publish_frame(rb_state *s, rb_fiber *f, rb_frame *r) {
     /* Constructors only know self here. The frame's self barrier below
      * shades both copies. Stress and redo execute the explicit SELF. */
     if (r->pc && r->code->seed_self) {
@@ -405,29 +425,29 @@ static inline void publish_frame(rb_state *s, rb_fiber *f, rb_frame *r) {
     ++f->frame_count;
     RB_PROFILE(RB_PROF_FRAME,r->code->flags & (C_METHOD|C_PROC));
     RB_PROFILE(RB_PROF_FAST_FRAME,(r->code->flags&C_PROC)!=0);
-    if (rb_gc_marking(s)) publish_frame_mark(s,f,r);
+    if (RB_UNLIKELY(rb_gc_marking(s))) publish_frame_mark(s,f,r);
 }
 
-static uint32_t simple_arity(const rb_code *code) {
+static RB_ALWAYS_INLINE uint32_t simple_arity(const rb_code *code) {
     return (code->flags&0xffffu)-((code->flags&C_ARGMAP)!=0);
 }
 
-static int simple_proc(rb_state *s, rb_fiber *f, rb_proc *proc, uint32_t args,
+static RB_ALWAYS_INLINE rb_frame *simple_proc(rb_state *s, rb_fiber *f, rb_proc *proc, uint32_t args,
                        uint32_t argc, uint32_t destination, int extra_id) {
     rb_code *code=proc->code;
     rb_frame *r;
     uint32_t positional;
-    if (s->gc.phase==RB_GC_SWEEP || !code || !(code->h.flags&RB_CODE_SIMPLE_PARAMETERS)) return 0;
-    if (extra_id && s->next_identity>=UINT64_MAX-1) return 0;
+    if (RB_UNLIKELY(s->gc.phase==RB_GC_SWEEP || !code || !(code->h.flags&RB_CODE_SIMPLE_PARAMETERS))) return NULL;
+    if (extra_id && RB_UNLIKELY(s->next_identity>=UINT64_MAX-1)) return NULL;
     positional=simple_arity(code);
     if (proc->flags&RB_PROC_LAMBDA) {
-        if (argc!=positional) return 0;
+        if (RB_UNLIKELY(argc!=positional)) return NULL;
     } else {
-        if (argc==1 && positional>1) return 0;
+        if (RB_UNLIKELY(argc==1 && positional>1)) return NULL;
         if (argc>positional) argc=positional;
     }
     r=simple_frame(s,f,code,args,argc,destination);
-    if (!r) return 0;
+    if (RB_UNLIKELY(!r)) return NULL;
     if (extra_id) r->invocation=++s->next_identity;
     r->env=proc->env;
     r->cref=proc->cref;
@@ -444,15 +464,15 @@ static int simple_proc(rb_state *s, rb_fiber *f, rb_proc *proc, uint32_t args,
         r->break_home=proc->break_home;
     }
     publish_frame(s,f,r);
-    return 1;
+    return r;
 }
 
 int rb_fast_push_proc(rb_state *s, rb_fiber *f, rb_proc *proc, uint32_t args,
                       uint32_t argc, uint32_t destination) {
-    return simple_proc(s,f,proc,args,argc,destination,0);
+    return simple_proc(s,f,proc,args,argc,destination,0)!=NULL;
 }
 
-int rb_fast_push_proc_call(rb_state *s, rb_fiber *f, rb_proc *proc, uint32_t args,
+RB_NOINLINE rb_frame *rb_fast_push_proc_call(rb_state *s, rb_fiber *f, rb_proc *proc, uint32_t args,
                            uint32_t argc, uint32_t destination) {
     return simple_proc(s,f,proc,args,argc,destination,1);
 }
@@ -492,7 +512,7 @@ RB_NOINLINE rb_status rb_materialize_sblock(rb_state *s, rb_fiber *f, rb_value s
     return RB_OK;
 }
 
-int rb_fast_push_sblock(rb_state *s, rb_fiber *f, const rb_frame *caller,
+RB_NOINLINE rb_frame *rb_fast_push_sblock(rb_state *s, rb_fiber *f, const rb_frame *caller,
                         uint32_t args, uint32_t argc, uint32_t destination) {
     uint32_t owner_idx = rb_sblock_frame(caller->block);
     uint32_t kidx = rb_sblock_const(caller->block);
@@ -500,12 +520,12 @@ int rb_fast_push_sblock(rb_state *s, rb_fiber *f, const rb_frame *caller,
     rb_code *bcode = (rb_code *)rb_header_of(owner->code->constants[kidx]);
     uint32_t positional;
     rb_frame *r;
-    if (!(bcode->h.flags & RB_CODE_SIMPLE_PARAMETERS)) return 0;
+    if (RB_UNLIKELY(!(bcode->h.flags & RB_CODE_SIMPLE_PARAMETERS))) return NULL;
     positional = simple_arity(bcode);
-    if (argc == 1 && positional > 1) return 0;
+    if (RB_UNLIKELY(argc == 1 && positional > 1)) return NULL;
     if (argc > positional) argc = positional;
     r = simple_frame(s, f, bcode, args, argc, destination);
-    if (!r) return 0;
+    if (RB_UNLIKELY(!r)) return NULL;
     r->flags |= RB_F_LIVE_OUTER;
     r->outer_frame = owner_idx;
     r->env = owner->env;
@@ -516,10 +536,10 @@ int rb_fast_push_sblock(rb_state *s, rb_fiber *f, const rb_frame *caller,
     r->return_home = owner->return_home;
     r->break_home = caller->break_home;
     publish_frame(s, f, r);
-    return 1;
+    return r;
 }
 
-static void publish_method(rb_state *s, rb_fiber *f, rb_frame *frame, rb_method *method,
+static RB_ALWAYS_INLINE void publish_method(rb_state *s, rb_fiber *f, rb_frame *frame, rb_method *method,
                            rb_ancestor *origin, rb_value receiver, rb_value block, uint32_t flags) {
     rb_code *code=method->code;
     frame->env=NULL;
@@ -532,21 +552,23 @@ static void publish_method(rb_state *s, rb_fiber *f, rb_frame *frame, rb_method 
     frame->block=block;
     frame->return_home.fiber=f->identity;
     frame->return_home.invocation=frame->invocation;
-    if (rb_is_sblock(block)) {
-        if (flags & RB_CALL_LITERAL) {
-            frame->break_home.fiber=f->identity;
-            frame->break_home.invocation=frame->invocation;
-        } else {
-            frame->break_home=f->frames[frame->previous].break_home;
+    if (RB_UNLIKELY(block!=RB_NIL)) {
+        if (rb_is_sblock(block)) {
+            if (flags & RB_CALL_LITERAL) {
+                frame->break_home.fiber=f->identity;
+                frame->break_home.invocation=frame->invocation;
+            } else {
+                frame->break_home=f->frames[frame->previous].break_home;
+            }
+        } else if (rb_type(block,RB_T_PROC)) {
+            rb_proc *proc=(rb_proc *)rb_header_of(block);
+            if ((proc->code->flags&C_BLOCK) && !proc->break_home.invocation) {
+                proc->break_home.fiber=f->identity;
+                proc->break_home.invocation=frame->invocation;
+            }
         }
-    } else if (rb_type(block,RB_T_PROC)) {
-        rb_proc *proc=(rb_proc *)rb_header_of(block);
-        if ((proc->code->flags&C_BLOCK) && !proc->break_home.invocation) {
-            proc->break_home.fiber=f->identity;
-            proc->break_home.invocation=frame->invocation;
-        }
+        if (code->flags&C_ARGMAP) f->values[frame->base+frame->argc]=block;
     }
-    if (code->flags&C_ARGMAP) f->values[frame->base+frame->argc]=block;
     publish_frame(s,f,frame);
 }
 
@@ -559,7 +581,7 @@ static inline int push_method_fast(rb_state *s, rb_fiber *f, rb_method *method, 
         /* Proc#call consumes both invocation serials even when the builtin
          * frame is elided. Exhaustion must fail at the same logical entry. */
         if (method->builtin_id!=B_CALL || (flags&2u) || !rb_type(receiver,RB_T_PROC)) return 0;
-        return simple_proc(s,f,(rb_proc *)rb_header_of(receiver),args,argc,destination,1);
+        return simple_proc(s,f,(rb_proc *)rb_header_of(receiver),args,argc,destination,1)!=NULL;
     }
     if (!(code->h.flags&RB_CODE_SIMPLE_PARAMETERS) || argc!=simple_arity(code)) return 0;
     frame=simple_frame(s,f,code,args,argc,destination);
@@ -574,16 +596,16 @@ int rb_fast_push_method(rb_state *s, rb_method *method, rb_ancestor *origin,
     return push_method_fast(s,s->current,method,origin,receiver,block,flags,args,argc,destination);
 }
 
-int rb_quick_push_ruby(rb_state *s, rb_fiber *f, const rb_site_ic *ic,
+RB_NOINLINE rb_frame *rb_quick_push_ruby(rb_state *s, rb_fiber *f, const rb_site_ic *ic,
                        rb_value receiver, rb_value block, uint32_t flags,
                        uint32_t args, uint32_t argc, uint32_t destination) {
     rb_frame *frame=simple_frame(s,f,ic->target,args,argc,destination);
-    if (!frame) return 0;
+    if (RB_UNLIKELY(!frame)) return NULL;
     publish_method(s,f,frame,ic->body,ic->origin,receiver,block,flags);
-    return 1;
+    return frame;
 }
 
-int rb_quick_push_new(rb_state *s, rb_fiber *f, const rb_site_ic *ic,
+RB_NOINLINE int rb_quick_push_new(rb_state *s, rb_fiber *f, const rb_site_ic *ic,
                       uint32_t args, uint32_t argc, uint32_t destination) {
     rb_class *klass=ic->klass;
     rb_frame *frame;

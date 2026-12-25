@@ -8,14 +8,17 @@
 
 #if defined(__GNUC__) || defined(__clang__)
 #define RB_NOINLINE __attribute__((noinline))
+#define RB_ALWAYS_INLINE __attribute__((always_inline)) inline
 #define RB_LIKELY(x) __builtin_expect(!!(x), 1)
 #define RB_UNLIKELY(x) __builtin_expect(!!(x), 0)
 #elif defined(_MSC_VER)
 #define RB_NOINLINE __declspec(noinline)
+#define RB_ALWAYS_INLINE __forceinline
 #define RB_LIKELY(x) (x)
 #define RB_UNLIKELY(x) (x)
 #else
 #define RB_NOINLINE
+#define RB_ALWAYS_INLINE inline
 #define RB_LIKELY(x) (x)
 #define RB_UNLIKELY(x) (x)
 #endif
@@ -155,7 +158,7 @@ _Static_assert(sizeof(rb_site)==16 && sizeof(rb_class_site)==16,"metadata record
 typedef struct rb_native_entry { rb_native_function function; void *context; } rb_native_entry;
 #include "rb_core.h"
 
-static inline int rb_eql_string_fast(const rb_string *a, const rb_string *b) {
+static RB_ALWAYS_INLINE int rb_eql_string_fast(const rb_string *a, const rb_string *b) {
     if (a->length != b->length) return 0;
     if (a->encoding == b->encoding) return !a->length || memcmp(a->bytes, b->bytes, a->length) == 0;
     return rb_eql_string(a, b);
@@ -238,7 +241,7 @@ static inline rb_value rb_shape_key(const rb_shape *shape, uint32_t slot) {
 }
 rb_class *rb_class_of(rb_state *s, rb_value value);
 rb_class *rb_lookup_class(rb_state *s, rb_value receiver);
-static inline rb_class *rb_fast_lookup_class(const rb_state *s, rb_value v) {
+static RB_ALWAYS_INLINE rb_class *rb_fast_lookup_class(const rb_state *s, rb_value v) {
     if (rb_is_heap(v)) {
         rb_header *h = (rb_header *)rb_heap_get(v);
         return h->type != RB_T_CLASS ? h->klass : rb_lookup_class((rb_state *)s, v);
@@ -249,13 +252,13 @@ static inline rb_class *rb_fast_lookup_class(const rb_state *s, rb_value v) {
     return (rb_class *)rb_heap_get(s->core[v == RB_NIL ? RB_CORE_NIL_CLASS :
         (v == RB_TRUE ? RB_CORE_TRUE_CLASS : RB_CORE_FALSE_CLASS)]);
 }
-static inline void rb_gc_store_fast(rb_state *s, rb_header *owner, rb_value *slot, rb_value v) {
+static RB_ALWAYS_INLINE void rb_gc_store_fast(rb_state *s, rb_header *owner, rb_value *slot, rb_value v) {
     *slot = v;
-    if (rb_gc_marking(s) && owner->epoch == s->gc.epoch && (rb_is_heap(v) || rb_is_symbol(v)))
+    if (RB_UNLIKELY(rb_gc_marking(s) && owner->epoch == s->gc.epoch && (rb_is_heap(v) || rb_is_symbol(v))))
         rb_gc_shade_value(s, v);
 }
-static inline void rb_gc_link_fast(rb_state *s, rb_header *owner, rb_header *child) {
-    if (child && rb_gc_marking(s) && owner->epoch == s->gc.epoch && child->epoch != s->gc.epoch)
+static RB_ALWAYS_INLINE void rb_gc_link_fast(rb_state *s, rb_header *owner, rb_header *child) {
+    if (RB_UNLIKELY(child && rb_gc_marking(s) && owner->epoch == s->gc.epoch && child->epoch != s->gc.epoch))
         rb_gc_shade(s, child);
 }
 rb_method *rb_lookup(rb_class *klass, rb_value selector);
@@ -289,9 +292,9 @@ void rb_quick_epoch_bump(rb_state *s);
 enum { RB_FAST_STR_KEY = 1u, RB_FAST_INT_KEY = 2u, RB_FAST_HASH_DEFAULT = 4u,
        RB_FAST_NIL_EQ = 8u, RB_FAST_INT_EQ = 16u, RB_FAST_BOOL_EQ = 32u };
 uint32_t rb_fast_flags_refresh(rb_state *s);
-static inline uint32_t rb_fast_flags(rb_state *s) {
+static RB_ALWAYS_INLINE uint32_t rb_fast_flags(rb_state *s) {
 #if RB_FAST_FIXNUM
-    if (s->fast_epoch && s->fast_epoch == s->lookup_epoch) return s->fast_flags;
+    if (RB_LIKELY(s->fast_epoch && s->fast_epoch == s->lookup_epoch)) return s->fast_flags;
     return rb_fast_flags_refresh(s);
 #else
     (void)s;
@@ -339,17 +342,17 @@ uint32_t rb_keyword_count(rb_value keywords);
 rb_status rb_keyword_bind(rb_state *s, uint32_t frame, const rb_parameters *params);
 int rb_fast_push_proc(rb_state *s, rb_fiber *f, rb_proc *proc, uint32_t args,
                       uint32_t argc, uint32_t destination);
-int rb_fast_push_proc_call(rb_state *s, rb_fiber *f, rb_proc *proc, uint32_t args,
-                           uint32_t argc, uint32_t destination);
-int rb_quick_push_ruby(rb_state *s, rb_fiber *f, const rb_site_ic *ic,
-                       rb_value receiver, rb_value block, uint32_t flags,
-                       uint32_t args, uint32_t argc, uint32_t destination);
+rb_frame *rb_fast_push_proc_call(rb_state *s, rb_fiber *f, rb_proc *proc, uint32_t args,
+                                 uint32_t argc, uint32_t destination);
+rb_frame *rb_quick_push_ruby(rb_state *s, rb_fiber *f, const rb_site_ic *ic,
+                             rb_value receiver, rb_value block, uint32_t flags,
+                             uint32_t args, uint32_t argc, uint32_t destination);
 int rb_quick_push_new(rb_state *s, rb_fiber *f, const rb_site_ic *ic,
                       uint32_t args, uint32_t argc, uint32_t destination);
 int rb_string_add_quick(rb_state *s, rb_value self, rb_value other, uint32_t flags,
                         rb_value *out, uint32_t *effects);
-int rb_fast_push_sblock(rb_state *s, rb_fiber *f, const rb_frame *caller,
-                        uint32_t args, uint32_t argc, uint32_t destination);
+rb_frame *rb_fast_push_sblock(rb_state *s, rb_fiber *f, const rb_frame *caller,
+                              uint32_t args, uint32_t argc, uint32_t destination);
 rb_status rb_materialize_sblock(rb_state *s, rb_fiber *f, rb_value sblock,
                                 rb_target break_home, rb_value *out);
 int rb_fast_push_method(rb_state *s, rb_method *method, rb_ancestor *origin,

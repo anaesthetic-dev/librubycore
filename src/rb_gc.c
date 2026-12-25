@@ -169,7 +169,14 @@ rb_header *rb_object_alloc(rb_state *s, uint8_t type, size_t bytes, size_t zero_
         h = rb_mem(s, NULL, 0, bytes);
         if (!h) return NULL;
     }
-    memset(h, 0, zero_bytes);
+    switch (zero_bytes) {
+    case 40: memset(h, 0, 40); break;
+    case 56: memset(h, 0, 56); break;
+    case 64: memset(h, 0, 64); break;
+    case 72: memset(h, 0, 72); break;
+    case 80: memset(h, 0, 80); break;
+    default: memset(h, 0, zero_bytes); break;
+    }
     h->bytes = (uint32_t)bytes; h->type = type;
     if (type==RB_T_CLASS || type==RB_T_MODULE) ((rb_class *)h)->cache_id=++s->next_class_id;
     h->epoch = s->gc.epoch; h->color = RB_BLACK;
