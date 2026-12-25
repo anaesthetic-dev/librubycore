@@ -49,28 +49,29 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Check out mruby 3.3.0
+      - name: Check out mruby 4.1.1
         if: env.MODE == 'mruby' || env.COMPARE_INTERPRETERS == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: mruby/mruby
-          ref: 32279e4128527bab4c961854b9cce727a060abea
+          ref: 350774d833c2f44dd3af5b128180e070443ee165
+          submodules: true
           path: reference-mruby
           persist-credentials: false
+
+      - name: Set up CRuby 3.4.1
+        if: env.MODE == 'mruby' || env.COMPARE_INTERPRETERS == 'true'
+        uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1.349.0
+        with:
+          ruby-version: '3.4.1'
 
       - name: Build the optional reference interpreter
         if: env.MODE == 'mruby' || env.COMPARE_INTERPRETERS == 'true'
         working-directory: reference-mruby
         run: |
-          ruby ./minirake
+          rake -m
           ./bin/mruby --version
           echo "$PWD/bin" >> "$GITHUB_PATH"
-
-      - name: Set up CRuby 3.4.1
-        if: env.COMPARE_INTERPRETERS == 'true'
-        uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1.349.0
-        with:
-          ruby-version: '3.4.1'
 
       - name: Build Release binaries on the same host
         shell: bash
@@ -101,7 +102,7 @@ jobs:
           }
           if [[ "$MODE" == mruby || "$COMPARE_INTERPRETERS" == true ]]; then
             git -C reference-mruby rev-parse HEAD > results/mruby.sha
-            mruby --version | grep '^mruby 3\.3\.0 '
+            mruby --version | grep '^mruby 4\.1\.1 '
           fi
           if [[ "$MODE" != mruby && "$MODE" != interpreters ]]; then
             build_revision A "$BASELINE"

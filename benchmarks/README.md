@@ -30,8 +30,8 @@ sequentially on one CPU.
 | `steady` (default) | Warm VM after two warmups. Both revisions need the Linux `ruby-steady` target. |
 | `cli` | Entire process including startup, compilation and exit. Use this to compare with `main` at `44d9ccf`. |
 | `steady-verified`, `cli-verified` | Run the [guarded protocol](#linux-validate-aa-before-comparing-versions) per workload. A rejected A/A skips A/B. A first passing A/B triggers a second window. |
-| `mruby` | Candidate against [mruby 3.3.0](https://github.com/mruby/mruby/tree/32279e4128527bab4c961854b9cce727a060abea) using warm elapsed time. This ignores the baseline input. |
-| `interpreters` | Candidate, mruby 3.3.0 and CRuby 3.4.1 with JIT disabled. This ignores the baseline input. |
+| `mruby` | Candidate against [mruby 4.1.1](https://github.com/mruby/mruby/tree/350774d833c2f44dd3af5b128180e070443ee165) using warm elapsed time. This ignores the baseline input. |
+| `interpreters` | Candidate, mruby 4.1.1 and CRuby 3.4.1 with JIT disabled. This ignores the baseline input. |
 
 Choose `all` for the mode's supported workloads, `primary` for the four above,
 or a space-separated list such as `numeric_while calls`. For a first look at
