@@ -118,14 +118,22 @@ rb_status rb_capture_local(rb_state *s, rb_index frame, rb_index local, rb_handl
     rb_status status = capture(s, frame, local, &u);
     return status == RB_OK ? rb_handle_push(&scope, rb_heap_value(u), out) : status;
 }
+enum { RB_ENV_CAPTURED = 1u << 16 };
 rb_status rb_capture_environment(rb_state *s, uint32_t frame) {
+    rb_fiber *f = s->current;
+    rb_frame *r = &f->frames[frame];
     rb_env *e;
-    rb_status status = rb_frame_environment(s, frame);
+    rb_status status;
+    if (!(r->flags & RB_F_LAZY_ENV) && r->env && (r->env->flags & RB_ENV_CAPTURED))
+        return RB_OK;
+    status = rb_frame_environment(s, frame);
     if (status != RB_OK) return status;
-    for (e = s->current->frames[frame].env; e; e = e->outer) {
+    for (e = s->current->frames[frame].env; e && !(e->flags & RB_ENV_CAPTURED); e = e->outer) {
         uint32_t i, owner = RB_NO_INDEX;
-        for (i = 0; i < s->current->frame_count; ++i)
-            if (!(s->current->frames[i].flags & RB_F_LAZY_ENV) && s->current->frames[i].env == e) { owner = i; break; }
+        f = s->current;
+        if (e == f->frames[frame].env) owner = frame;
+        else for (i = 0; i < f->frame_count; ++i)
+            if (!(f->frames[i].flags & RB_F_LAZY_ENV) && f->frames[i].env == e) { owner = i; break; }
         if (owner == RB_NO_INDEX) continue;
         for (i = 0; i < e->nlocal; ++i) {
             rb_upvalue *u;
@@ -133,6 +141,8 @@ rb_status rb_capture_environment(rb_state *s, uint32_t frame) {
             if (status != RB_OK) return status;
         }
     }
+    for (e = s->current->frames[frame].env; e && !(e->flags & RB_ENV_CAPTURED); e = e->outer)
+        e->flags |= RB_ENV_CAPTURED;
     return RB_OK;
 }
 static void close_one(rb_state *s, rb_header *owner, rb_upvalue **link) {
@@ -343,19 +353,8 @@ static rb_frame *simple_frame(rb_state *s, rb_fiber *f, rb_code *code,
     return r;
 }
 
-static void publish_frame(rb_state *s, rb_fiber *f, rb_frame *r) {
+static RB_NOINLINE void publish_frame_mark(rb_state *s, rb_fiber *f, rb_frame *r) {
     uint32_t i;
-    /* Constructors only know self here. The frame's self barrier below
-     * shades both copies. Stress and redo execute the explicit SELF. */
-    if (r->pc && r->code->seed_self) {
-        f->values[r->base+r->code->seed_self-1]=r->self;
-        r->pc+=4;
-    }
-    f->value_count+=r->nslot;
-    ++f->frame_count;
-    RB_PROFILE(RB_PROF_FRAME,r->code->flags & (C_METHOD|C_PROC));
-    RB_PROFILE(RB_PROF_FAST_FRAME,(r->code->flags&C_PROC)!=0);
-    if (!rb_gc_marking(s)) return;
     if (f->h.epoch==s->gc.epoch) {
         uint8_t epoch=s->gc.epoch;
         rb_header *h;
@@ -374,6 +373,20 @@ static void publish_frame(rb_state *s, rb_fiber *f, rb_frame *r) {
         rb_value v=f->values[r->base+i];
         if (rb_is_heap(v) || rb_is_symbol(v)) rb_register_store(s,f,r->base+i,v);
     }
+}
+
+static inline void publish_frame(rb_state *s, rb_fiber *f, rb_frame *r) {
+    /* Constructors only know self here. The frame's self barrier below
+     * shades both copies. Stress and redo execute the explicit SELF. */
+    if (r->pc && r->code->seed_self) {
+        f->values[r->base+r->code->seed_self-1]=r->self;
+        r->pc+=4;
+    }
+    f->value_count+=r->nslot;
+    ++f->frame_count;
+    RB_PROFILE(RB_PROF_FRAME,r->code->flags & (C_METHOD|C_PROC));
+    RB_PROFILE(RB_PROF_FAST_FRAME,(r->code->flags&C_PROC)!=0);
+    if (rb_gc_marking(s)) publish_frame_mark(s,f,r);
 }
 
 static uint32_t simple_arity(const rb_code *code) {
@@ -473,7 +486,7 @@ int rb_fast_push_method(rb_state *s, rb_method *method, rb_ancestor *origin,
 /* The site already selected Class#new. Resolve private initialize on the
  * actual class every time, including aliases and prepends. Only a plain
  * allocation with no forwarded block can omit the constructor's break home. */
-static int fast_construct(rb_state *s, rb_fiber *f, rb_value receiver,
+static RB_NOINLINE int fast_construct(rb_state *s, rb_fiber *f, rb_value receiver,
                           uint32_t args, uint32_t argc, uint32_t destination) {
     rb_class *klass;
     rb_ancestor *origin;
@@ -552,8 +565,8 @@ int rb_fast_send_site(rb_state *s, const rb_frame *caller, uint32_t ordinal,
     const rb_call_cache *cache;
     rb_class *klass;
     rb_method *body;
-    rb_value block=RB_NIL, selector;
-    uint32_t flags=site.flags, lookup_flags, index;
+    rb_value block=RB_NIL;
+    uint32_t flags=site.flags, lookup_flags, index, pc;
     if (s->next_identity==UINT64_MAX) return 0;
 #if RB_FAST_FIXNUM
     if (flags==RB_CALL_HASH_STORE)
@@ -562,17 +575,18 @@ int rb_fast_send_site(rb_state *s, const rb_frame *caller, uint32_t ordinal,
     if (s->gc.phase==RB_GC_SWEEP || (flags & ~(3u|RB_CALL_LITERAL|RB_ARGS_TEXT|RB_TEXT_CHAIN))) return 0;
     klass=rb_fast_lookup_class(s,receiver);
     lookup_flags=(flags & ~(RB_ARGS_TEXT|RB_TEXT_CHAIN)) | RB_CACHE_SITE;
-    selector=ccode->constants[site.selector];
+    pc=caller->pc-4;
     index=(ccode->site_base+ordinal) & (RB_CALL_CACHE_SIZE-1);
     cache=&s->call_cache[index];
-    if (cache->epoch!=s->lookup_epoch || cache->call_flags!=lookup_flags ||
-        cache->code!=ccode || cache->pc!=caller->pc-4 ||
-        cache->klass!=klass || cache->selector!=selector || cache->cref!=caller->cref) {
+    /* A sealed (code, pc) with RB_CACHE_SITE uniquely fixes its selector. */
+    if (cache->epoch!=s->lookup_epoch || cache->klass!=klass ||
+        cache->code!=ccode || cache->pc!=pc ||
+        cache->call_flags!=lookup_flags || cache->cref!=caller->cref) {
 #if RB_CALL_CACHE_SIZE > 1
         cache=&s->call_cache[index^RB_CACHE_OTHER];
-        if (cache->epoch!=s->lookup_epoch || cache->call_flags!=lookup_flags ||
-            cache->code!=ccode || cache->pc!=caller->pc-4 ||
-            cache->klass!=klass || cache->selector!=selector || cache->cref!=caller->cref)
+        if (cache->epoch!=s->lookup_epoch || cache->klass!=klass ||
+            cache->code!=ccode || cache->pc!=pc ||
+            cache->call_flags!=lookup_flags || cache->cref!=caller->cref)
             return 0;
 #else
         return 0;

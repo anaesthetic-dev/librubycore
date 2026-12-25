@@ -84,7 +84,7 @@ LEAF(string) {
     if (!rb_type(argv[0],RB_T_STRING)) return 0;
     right=(rb_string *)rb_header_of(argv[0]);
     if (left->length>256 || right->length>256) return 0;
-    if (id==B_STRING_EQUAL) { *out=boolean(rb_eql_string(left,right)); return 1; }
+    if (id==B_STRING_EQUAL) { *out=boolean(rb_eql_string_fast(left,right)); return 1; }
     if (left->encoding!=right->encoding) return 0;
     total=left->length+right->length;
     /* Both sends must resolve to this leaf. A Ruby method returning an

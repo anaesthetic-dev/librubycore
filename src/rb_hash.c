@@ -181,7 +181,7 @@ static uint32_t hash_fast_find(rb_table *t, rb_value key, uint64_t code, int kin
         if (e->key==key) return i;
         if (kind==2) {
             if (rb_type(e->key,RB_T_STRING) &&
-                rb_eql_string((const rb_string *)rb_header_of(key),(const rb_string *)rb_header_of(e->key)))
+                rb_eql_string_fast((const rb_string *)rb_header_of(key),(const rb_string *)rb_header_of(e->key)))
                 return i;
         } else if (kind==3 && rb_type(e->key,RB_T_BIGINT)) {
             return RB_NO_INDEX-1;
@@ -246,8 +246,8 @@ int rb_hash_leaf(rb_state *s, unsigned id, rb_value self, const rb_value *argv,
         *effects=RB_E_ALLOCATE;
     }
     bucket=(uint32_t)(code & (t->bucket_count-1));
-    e=&t->entries[t->used]; memset(e,0,sizeof(*e));
-    e->key=e->value=RB_NIL; e->hash=code;
+    e=&t->entries[t->used];
+    e->hash=code;
     rb_gc_store_fast(s,&t->h,&e->key,key); rb_gc_store_fast(s,&t->h,&e->value,value);
     e->state=1; bucket_append(t->entries,&t->buckets[bucket],t->used++);
     ++t->live; ++t->mutation; *out=value; return 1;

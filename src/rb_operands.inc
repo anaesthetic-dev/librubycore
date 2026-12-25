@@ -227,16 +227,40 @@ static rb_status fold_operands(compiler *c) {
      * point counts are dead, so a tagged PC needs no extra scratch array. */
     {
         const uint32_t def=TEMP>>1; /* Builder PCs occupy at most 22 bits. */
-        uint32_t start=4,self=RB_NO_INDEX;
+        uint32_t start=4,self=RB_NO_INDEX,last_set=RB_NO_INDEX;
         for (i=4;i<n;i+=4) {
             uint32_t op=w[i],a=w[i+1],r=w[i+2];
-            if (map[i/4]) start=i;
+            if (map[i/4]) { start=i; last_set=RB_NO_INDEX; }
+            if (op==OP_COUNT) continue;
             /* A conditional's MOVE destination starts at nil in a fresh,
              * forward-only method or redo-free block. Keep explicit literals. */
             if (fresh && op==OP_CONST && a>=b->local_count && (refs[a]&TEMP) && b->constants[r]==RB_NIL) {
                 if (compact_ok) fresh_nil[a]=1;
                 w[i]=OP_COUNT; continue;
             }
+            if (op==OP_GET && last_set!=RB_NO_INDEX && w[last_set+2]==r && w[last_set+3]==w[i+3] &&
+                a>=b->local_count && refs[a]==2) {
+                uint32_t k=i+4;
+                while (k<n && !map[k/4] && w[k]==OP_COUNT) k+=4;
+                if (k<n && !map[k/4]) {
+                    uint32_t src=w[last_set+1], next_op=w[k];
+                    int ok=0;
+                    if (next_op==OP_SEND && w[k+2]==a) {
+                        rb_site site;
+                        memcpy(&site,b->metadata+w[k+3],sizeof(site));
+                        if (!(site.flags & RB_TEXT_CONSUME)) { w[k+2]=src; ok=1; }
+                    } else if ((next_op==OP_BRANCH_FALSE || next_op==OP_BRANCH_TRUE || next_op==OP_FINISH) &&
+                               w[k+1]==a) {
+                        w[k+1]=src; ok=1;
+                    }
+                    if (ok) {
+                        refs[a]=RB_NO_INDEX; refs[src]=3;
+                        w[i]=OP_COUNT; last_set=RB_NO_INDEX;
+                        continue;
+                    }
+                }
+            }
+            last_set=(op==OP_SET && a>=b->local_count) ? i : RB_NO_INDEX;
             if ((op==OP_MOVE || op==OP_SEND) && r>=b->local_count &&
                 (refs[r]&(TEMP|def))==def && (refs[r]^def)>=start) {
                 uint32_t pc=refs[r]^def;

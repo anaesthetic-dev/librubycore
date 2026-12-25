@@ -284,8 +284,16 @@ static RB_NOINLINE rb_value edge(rb_header *h, uint64_t *cursor, int *done) {
     return p ? rb_heap_value(p) : RB_NIL;
 }
 
+static inline void free_mem(rb_state *s, void *p, size_t bytes) {
+    s->flags |= RB_IN_ALLOCATOR;
+    RB_PROFILE(RB_PROF_ALLOC, 0);
+    s->allocator(s->allocator_context, p, bytes, 0);
+    s->flags &= ~RB_IN_ALLOCATOR;
+    s->gc.allocated_bytes -= bytes;
+}
+
 void rb_object_free(rb_state *s, rb_header *h) {
-#define FREE(p, n) do { if (p) rb_mem(s, (p), (n), 0); } while (0)
+#define FREE(p, n) do { if (p) free_mem(s, (p), (n)); } while (0)
     switch (storage_type(h)) {
     case RB_T_STRING: { rb_string *v = (rb_string *)h;
         if (v->flags & RB_STR_INTERNED) {
@@ -331,7 +339,7 @@ void rb_object_free(rb_state *s, rb_header *h) {
         break; }
     default: break;
     }
-    rb_mem(s, h, h->bytes, 0);
+    free_mem(s, h, h->bytes);
 #undef FREE
 }
 
@@ -382,8 +390,17 @@ void rb_gc_step(rb_state *s, uint32_t budget) {
                 rb_header *next = h->alloc_next;
                 --budget; ++swept;
                 if (h->epoch != epoch) {
+                    uint8_t type = h->type;
                     g->unswept = next; g->objects = objs;
-                    rb_object_free(s, h);
+                    if ((type == RB_T_STRING && (((rb_string *)h)->flags & (RB_STR_EMBEDDED | RB_STR_INTERNED)) == RB_STR_EMBEDDED) ||
+                        type == RB_T_HASH || type == RB_T_PROC || type == RB_T_UPVALUE ||
+                        (type == RB_T_OBJECT && !(h->flags & (RB_TABLE_SHAPED | RB_TABLE_PAIRS))) ||
+                        type == RB_T_FLOAT || type == RB_T_RANGE || type == RB_T_METHOD ||
+                        type == RB_T_ANCESTOR || type == RB_T_CREF || type == RB_T_EXCEPTION) {
+                        free_mem(s, h, h->bytes);
+                    } else {
+                        rb_object_free(s, h);
+                    }
                     h = g->unswept; objs = g->objects;
                 } else {
                     h->alloc_next = objs; objs = h; h = next;

@@ -305,13 +305,13 @@ enum { RB_SITE_FLAG_BIT=31, RB_CACHE_OTHER=RB_CALL_CACHE_SIZE>1 };
 typedef struct rb_call_cache {
     uint64_t epoch;
     rb_class *klass;
-    rb_value selector;
-    rb_cref *cref;
     union { rb_ancestor *super_origin; const rb_code *code; };
-    rb_method *entry, *body;
-    rb_ancestor *origin;
+    rb_cref *cref;
     uint32_t call_flags;
     union { uint32_t kind, pc; };
+    rb_method *body, *entry;
+    rb_ancestor *origin;
+    rb_value selector;
 } rb_call_cache;
 
 enum { RB_CONST_CACHE_SIZE = 16, RB_INIT_CACHE_SIZE = 8 };

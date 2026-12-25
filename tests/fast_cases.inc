@@ -343,3 +343,14 @@ FAST_CASE("class BadBlock; def initialize(v); @v=v; end; def to_proc; @v.eval('b
 FAST_CASE("class CellIvar; def initialize(x,y); view=binding; view.eval('x=x+10; y=y+20'); "
           "@x=x; @y=y; @k=7; end; def sum; @x+@y+@k; end; end; "
           "CellIvar.new(1,2).sum==40 && CellIvar.new(3,4).sum==44")
+FAST_CASE("module ConstMix; class Box; def v; 41; end; end; end; "
+          "class ConstBase; class Box; def v; 11; end; end; end; "
+          "class ConstSub < ConstBase; def self.pick; Box.new.v; end; end; "
+          "a=ConstSub.pick; b=ConstSub.pick; "
+          "class ConstSub; include ConstMix; end; "
+          "c=ConstSub.pick; a==11 && b==11 && c==41")
+FAST_CASE("def run_set_get; v=1; total=0; fn=proc {|s| v=(v*5+s+3)%97; if v<50; total=total+v; else; total=total+v*2; end}; "
+          "i=0; while i<8; fn.call(i); i=i+1; end; [v,total]; end; "
+          "def run_set_get_bind; v=1; view=binding; fn=proc {|s| v=v+s; if v<10; view.eval('v=v+100'); else; v; end}; "
+          "[fn.call(2),fn.call(3),v]; end; "
+          "run_set_get()==[2,583] && run_set_get_bind()==[103,106,106]")

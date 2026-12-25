@@ -1777,6 +1777,13 @@ reload_frame:
     code = r->code;
     if (!(code->h.flags & RB_CODE_SEALED) || !(code->flags & C_WORD_MASK))
         return vm_exec_general(s, 0, limit);
+    if (!rb_gc_observed && s->gc.phase == RB_GC_IDLE &&
+        !(s->flags & (RB_STRESS | RB_BOOT)) &&
+        (s->gc.debt < 4096 || s->gc.debt < (s->gc.allocated_bytes >> 2))) {
+        s->gc.metrics.last_step = 0;
+    } else {
+        rb_gc_poll(s);
+    }
     base = r->base;
     regs = f->values + base;
     words = code->words;
@@ -1786,7 +1793,7 @@ reload_frame:
     ip = r->pc;
     if (ip & 3u) end_ip = 0;
     ip >>= 2;
-    countdown = 1;
+    countdown = s->flags & RB_STRESS ? 2u : 65u;
 dispatch:
     if (!--countdown) {
         if (!rb_gc_observed && s->gc.phase == RB_GC_IDLE &&
@@ -1808,12 +1815,15 @@ dispatch:
     {
         uint32_t h = words[ip], op = h & 255u, a, b, c;
         rb_value value;
-        if (op < RB_I_PAIR) {
-            int ad = op >= RB_I_AD;
-            op -= ad ? RB_I_AD : 0u;
+        if (op < RB_I_AD) {
             a = (h >> 8) & 255u;
-            b = ad ? (h >> 16) : ((h >> 16) & 255u);
-            c = ad ? 0u : (h >> 24);
+            b = (h >> 16) & 255u;
+            c = h >> 24;
+        } else if (op < RB_I_PAIR) {
+            op -= RB_I_AD;
+            a = (h >> 8) & 255u;
+            b = h >> 16;
+            c = 0;
         } else {
             uint32_t at = h >> 8, extent;
             const uint32_t *tail;
@@ -1874,11 +1884,10 @@ dispatch:
                     s->next_identity != UINT64_MAX) {
                     uint32_t index = (code->site_base + c) & (RB_CALL_CACHE_SIZE - 1);
                     const rb_call_cache *cache = &s->call_cache[index];
-                    rb_value selector = constants[site.selector];
                     if (cache->epoch == s->lookup_epoch &&
                         cache->call_flags == (site.flags | RB_CACHE_SITE) &&
                         cache->code == code && cache->pc == (ip - 1) * 4 &&
-                        cache->selector == selector && cache->cref == r->cref) {
+                        cache->cref == r->cref) {
                         unsigned fop = s->fixnum_op[index];
                         if (fop) {
                             RB_CACHE_EVENT(s, RB_CACHE_HIT);
@@ -2074,6 +2083,12 @@ dispatch:
             if (res == 2) countdown = 1;
             goto dispatch;
         }
+        case OP_HASH:
+            r->pc = ip << 2;
+            value = rb_hash_new(s);
+            if (value == RB_UNDEF) return failed(s, RB_OOM);
+            countdown = 1;
+            goto store;
         case OP_CONSTANT: {
 #if RB_CALL_CACHE_SIZE
             rb_value name = constants[b];
