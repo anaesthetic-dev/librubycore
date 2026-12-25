@@ -1,5 +1,4 @@
 #include "rb_internal.h"
-#include "rb_send_probe.h"
 
 /* Visibility forwarding continues after the selected stable occurrence. */
 rb_method *rb_method_body(rb_method *m, rb_ancestor **origin) {
@@ -438,68 +437,6 @@ fallback:
 }
 #endif
 
-#if (defined(RB_WIN64_SLICE) || defined(RB_COUNT_SLICE)) && RB_FAST_FIXNUM && RB_CALL_CACHE_SIZE
-#define DECLINE(why) (RB_SEND_GUARD(s,r,selector,why),RB_UNDEF)
-static rb_value guarded_send(rb_state *s, const rb_frame *r, rb_value selector,
-                             uint32_t flags, uint32_t offset, rb_value left, rb_value right,
-                             const rb_call_cache **resolved) {
-    const rb_call_cache *cache;
-    uint32_t index, fop;
-    rb_value result;
-    if (!((left & right) & UINT64_C(1))) return DECLINE(SG_OPERANDS);
-    if (s->gc.phase==RB_GC_SWEEP) return DECLINE(SG_SWEEP);
-    if (s->next_identity==UINT64_MAX) return DECLINE(SG_SERIAL);
-    /* Keep only the primary way in the arithmetic loop. Paired lookup
-     * remains available on the ordinary send path below. */
-    index=rb_site_index(r->code,offset);
-    cache=&s->call_cache[index];
-    if (cache->epoch!=s->lookup_epoch) return DECLINE(cache->epoch ? SG_STALE : SG_KEY);
-    if (cache->call_flags!=(flags|RB_CACHE_SITE) || cache->code!=r->code || cache->pc!=r->pc-4 ||
-        cache->selector!=selector || cache->cref!=r->cref)
-        return DECLINE(SG_KEY);
-    fop=s->fixnum_op[index];
-    if (!fop) return DECLINE(SG_TARGET);
-    result=fixnum_result(fop,left,right);
-    RB_CACHE_EVENT(s,RB_CACHE_HIT);
-    if (result!=RB_UNDEF) {
-        ++s->next_identity;
-        RB_CACHE_EVENT(s,RB_FAST_HIT);
-    } else {
-        *resolved=cache;
-        RB_CACHE_EVENT(s,RB_FAST_MISS);
-    }
-    RB_SEND_BODY(s,r,selector,result!=RB_UNDEF ? SG_INLINE : SG_RESULT,cache->body->builtin_id);
-    return result;
-}
-#undef DECLINE
-#endif
-
-#if (defined(RB_WIN64_SLICE) || defined(RB_COUNT_SLICE)) && RB_FAST_FIXNUM && RB_CALL_CACHE_SIZE && defined(RB_PROFILE_VM)
-/* Count compact successors eligible for dispatch fusion. A poll due before
- * the successor or a captured local requires the ordinary dispatch path. */
-static unsigned send_successor(const rb_frame *r, uint32_t destination, rb_value value) {
-    uint32_t head, op, field;
-    if (r->pc>=r->code->word_count) return OP_COUNT;
-    head=r->code->words[r->pc/4];
-    if (((head>>8)&255u)!=destination) return OP_COUNT;
-    op=head&255u;
-    field=head>>16;
-    if (op>=RB_I_AD && op<RB_I_PAIR) {
-        op-=RB_I_AD;
-    } else if (op==OP_SET) {
-        if ((field&255u) || !rb_is_fixnum(value) ||
-            (!(r->flags & RB_F_LAZY_ENV) && r->env && r->env->cells)) return OP_COUNT;
-        return (field>>8)<r->code->local_count ? OP_SET : OP_COUNT;
-    } else {
-        if (field>255u) return OP_COUNT;
-    }
-    if ((op==OP_BRANCH_FALSE || op==OP_BRANCH_TRUE) && (value==RB_TRUE || value==RB_FALSE) &&
-        (field<<2)<r->code->word_count) return op;
-    return OP_COUNT;
-}
-#endif
-
-
 static rb_status prepare_call(rb_state *s, int site, const rb_call_cache *resolved) {
     rb_fiber *f = s->current;
     rb_request q = f->request;
@@ -625,14 +562,10 @@ static rb_status prepare_call(rb_state *s, int site, const rb_call_cache *resolv
 }
 
 static rb_status start_call(rb_state *s, int site, const rb_call_cache *resolved) {
-#ifdef RB_COUNT_SLICE
-    uint32_t callers=s->current->frame_count;
-#endif
     rb_status status=prepare_call(s,site,resolved);
     /* A published packet owns its roots through lookup and setup. No
      * success or failure path may carry them into the next dispatch. */
     rb_request_clear(s);
-    if (site) RB_SEND_SETUP(s,callers,status);
     return status;
 }
 
@@ -1034,36 +967,6 @@ rb_status rb_start_call(rb_state *s) {
     return start_call(s,0,NULL);
 }
 
-#ifdef RB_WIN64_SLICE
-#include "rb_win64_slice.h"
-unsigned RB_WIN64_SLICE(rb_slice_owner *, rb_frame *, unsigned);
-/* Admission is read-only. Inspect the decoder's logical operands before
- * publishing the next PC; a rejected instruction is already decoded for C. */
-static inline int slice_accepts(const rb_fiber *f,const rb_frame *r,const uint32_t w[4]) {
-    uint32_t op=w[0],a=w[1],b=w[2]; rb_value v;
-    if (op==OP_GET) {
-        uint32_t local=w[3];
-        if (b || local>=r->code->local_count) return 0;
-        /* A lazy frame borrows its outer; those cells are not its locals. */
-        if (!(r->flags&RB_F_LAZY_ENV) && r->env && r->env->cells && r->env->cells[local]) return 0;
-        b=local; op=OP_MOVE;
-    } else if (w[3]) return 0;
-    switch (op) {
-    case OP_CONST:
-        if (a>=r->nslot || b>=r->code->constant_count) return 0;
-        v=r->code->constants[b]; break;
-    case OP_MOVE:
-        if (a>=r->nslot || b>=r->nslot) return 0;
-        v=f->values[r->base+b]; break;
-    case OP_JUMP: case OP_BRANCH_FALSE: case OP_BRANCH_TRUE:
-        /* Compact branch fields were expanded from instruction ordinals. */
-        return b>r->pc && b<r->code->word_count && (w[0]==OP_JUMP || (a>=r->code->local_count && a<r->nslot));
-    default: return 0;
-    }
-    return rb_is_fixnum(v) || v==RB_NIL || v==RB_FALSE || v==RB_TRUE;
-}
-#endif
-
 static RB_NOINLINE rb_step vm_send_slow(rb_state *s, rb_fiber *f, rb_frame *r, rb_code *code,
                                         uint32_t a, rb_site site, rb_value receiver, uint32_t args,
                                         const rb_call_cache *resolved, int single) {
@@ -1092,7 +995,7 @@ static RB_NOINLINE rb_step vm_send_slow(rb_state *s, rb_fiber *f, rb_frame *r, r
     keywords = site.flags & RB_ARGS_KEYWORDS ? f->values[args + count] : RB_UNDEF;
     if (site.flags & RB_ARGS_PACKED) {
         status = rb_argument_window(s, f->frame_count - 1, f->values[args], &args, &count);
-        if (status != RB_OK) { RB_SEND_SETUP(s, f->frame_count, status); return failed(s, status); }
+        if (status != RB_OK) return failed(s, status);
     }
     rb_root_store(s, &f->request.receiver, receiver);
     rb_root_store(s, &f->request.selector, code->constants[site.selector]);
@@ -1534,12 +1437,7 @@ static RB_NOINLINE rb_step vm_exec_general(rb_state *s, int single, uint32_t lim
     int form;
     rb_value value;
     rb_status status;
-#if !defined(RB_WIN64_SLICE) && !defined(RB_COUNT_SLICE)
     (void)limit;
-#endif
-#if defined(RB_WIN64_SLICE) || defined(RB_COUNT_SLICE)
-reload_frame:
-#endif
     assert(single || (f->request.receiver == RB_NIL && f->request.selector == RB_NIL &&
         f->request.block == RB_NIL && f->request.keywords == RB_UNDEF &&
         !f->request.argc && !f->request.lookup_origin));
@@ -1559,17 +1457,6 @@ dispatch:
         ++s->instructions;
     }
     form = rb_fetch_at(code, r->pc, endpc, instruction);
-#ifdef RB_WIN64_SLICE
-    if (!single && form == RB_FETCH_COMPACT && slice_accepts(f, r, instruction)) {
-        unsigned retired = RB_WIN64_SLICE(RB_SLICE_OWNER(s, f), r, countdown);
-        if (retired) {
-            if (retired == countdown) { s->instructions += retired - 1; countdown = 1; goto dispatch; }
-            s->instructions += retired;
-            countdown -= retired;
-            form = rb_fetch_at(code, r->pc, endpc, instruction);
-        }
-    }
-#endif
     if (!form) return vm_error(s, RB_CORE_RUNTIME_ERROR, "invalid instruction position");
     op = instruction[0]; a = instruction[1]; b = instruction[2]; c = instruction[3];
     RB_PROFILE(RB_PROF_OPCODE, op);
@@ -1622,18 +1509,13 @@ dispatch:
         env_set(s, r, b, c, f->values[base + a]); goto next;
     case OP_SEND: {
         rb_site site; uint32_t args, extra; rb_value receiver;
-        const rb_call_cache *resolved = NULL;
-        if (a >= r->nslot || b >= r->nslot || c > code->metadata_bytes || sizeof(site) > code->metadata_bytes - c) {
-            RB_SEND_GUARD(s, r, RB_UNDEF, SG_INVALID);
+        if (a >= r->nslot || b >= r->nslot || c > code->metadata_bytes || sizeof(site) > code->metadata_bytes - c)
             return vm_error(s, RB_CORE_RUNTIME_ERROR, "invalid call metadata");
-        }
         memcpy(&site, code->metadata + c, sizeof(site));
         extra = ((site.flags & 2u) != 0) + ((site.flags & RB_ARGS_KEYWORDS) != 0);
         if (site.selector >= code->constant_count || site.args > r->nslot || site.argc > r->nslot - site.args ||
-            site.argc < extra || ((site.flags & RB_ARGS_PACKED) && site.argc != extra + 1)) {
-            RB_SEND_GUARD(s, r, RB_UNDEF, SG_INVALID);
+            site.argc < extra || ((site.flags & RB_ARGS_PACKED) && site.argc != extra + 1))
             return vm_error(s, RB_CORE_RUNTIME_ERROR, "invalid call argument window");
-        }
         args = base + site.args; receiver = f->values[base + b];
         if (!direct_local(r)) {
             if (b < code->local_count) receiver = rb_local_get(s, f->frame_count - 1, b);
@@ -1646,39 +1528,7 @@ dispatch:
                 rb_register_store(s, f, args, rb_local_get(s, f->frame_count - 1, site.args));
             }
         }
-#if defined(RB_WIN64_SLICE) || defined(RB_COUNT_SLICE)
-#if RB_FAST_FIXNUM && RB_CALL_CACHE_SIZE
-        if (!single && site.argc == 1 && !(site.flags & ~1u)) {
-            value = guarded_send(s, r, code->constants[site.selector], site.flags, c, receiver, f->values[args], &resolved);
-            if (value != RB_UNDEF) {
-                if (a < code->local_count && !direct_local(r)) rb_local_set(s, f->frame_count - 1, a, value);
-                else f->values[base + a] = value;
-#ifdef RB_PROFILE_VM
-                if (form == RB_FETCH_COMPACT && countdown > 1) {
-                    unsigned successor = send_successor(r, a, value);
-                    if (successor != OP_COUNT) RB_PROFILE(RB_PROF_SEND_SUCCESSOR, successor);
-                }
-#endif
-                goto next;
-            }
-        } else RB_SEND_GUARD(s, r, code->constants[site.selector], SG_PACKET);
-#else
-        RB_SEND_GUARD(s, r, code->constants[site.selector], SG_DISABLED);
-#endif
-#if RB_CALL_CACHE_SIZE
-        if (!single && !resolved) {
-            int fast = rb_fast_send_site(s, r, c >> 4, receiver, args, base + a);
-            if (fast) {
-                if (fast == 1) { RB_SEND_SETUP(s, f->frame_count - 1, RB_OK); goto reload_frame; }
-                RB_SEND_SETUP(s, f->frame_count, fast > 0 ? RB_OK : RB_OOM);
-                if (fast < 0) return failed(s, RB_OOM);
-                if (fast == 3) countdown = 1;
-                goto next;
-            }
-        }
-#endif
-#endif
-        return vm_send_slow(s, f, r, code, a, site, receiver, args, resolved, single);
+        return vm_send_slow(s, f, r, code, a, site, receiver, args, NULL, single);
     }
     case OP_YIELD: {
         rb_site site; uint32_t args;
@@ -1694,37 +1544,13 @@ dispatch:
             args = base + a;
             rb_register_store(s, f, args, rb_local_get(s, f->frame_count - 1, site.args));
         }
-#if defined(RB_WIN64_SLICE) || defined(RB_COUNT_SLICE)
-        if (!single && site.flags == RB_META_YIELD &&
-            rb_fast_push_proc(s, f, (rb_proc *)rb_header_of(r->block), args, site.argc, base + a))
-            goto reload_frame;
-#endif
         return vm_yield_slow(s, f, r, site, a, args);
     }
     case OP_ARG_CONVERT:
-#if defined(RB_WIN64_SLICE) || defined(RB_COUNT_SLICE)
-        if (!single && c == 1 && form == RB_FETCH_COMPACT && !(s->flags & RB_STRESS) &&
-            a < r->nslot && b < r->nslot && r->pc < code->word_count &&
-            code->words[r->pc / 4] == (OP_ARG_CHECK | a << 8 | b << 16 | 1u << 24)) {
-            value = b < code->local_count && !direct_local(r) ? rb_local_get(s, f->frame_count - 1, b) : f->values[base + b];
-            if (value == RB_NIL || rb_type(value, RB_T_PROC)) { r->pc += 4; break; }
-        }
-#endif
         goto cold;
     case OP_FINISH:
         value = f->values[base + a];
-#if defined(RB_WIN64_SLICE) || defined(RB_COUNT_SLICE)
-        if (single || f->frame_count - 1 <= limit || r->handler != RB_NO_INDEX || r->destination >= base ||
-            (r->flags & ~(unsigned)(RB_F_LAMBDA | RB_F_CONSTRUCT | RB_F_CONVERT_PROC)) != (RB_F_BYTECODE | RB_F_LAZY_ENV) ||
-            f->transfer.kind != RB_X_NONE)
-            return returned(s, value);
-        --f->frame_count;
-        rb_call_store(s, f, r->destination, (r->flags & RB_F_CONSTRUCT) ? r->self : value);
-        f->value_count = base; f->cont_count = r->unwind_base;
-        goto reload_frame;
-#else
         return returned(s, value);
-#endif
     default:
     cold: {
         int stay = 0;
@@ -1741,7 +1567,6 @@ next:
     return RB_STEP_DISPATCH;
 }
 
-#if !defined(RB_WIN64_SLICE) && !defined(RB_COUNT_SLICE)
 static RB_NOINLINE int vm_ivar_set_step(rb_state *s, rb_fiber *f, rb_frame *r, rb_code *code,
                                         uint32_t a, uint32_t b) {
     uint64_t debt = s->gc.debt;
@@ -2133,13 +1958,9 @@ dispatch:
         goto dispatch;
     }
 }
-#endif
 
 static rb_step vm_exec(rb_state *s, int single, uint32_t limit) {
-#if !defined(RB_WIN64_SLICE) && !defined(RB_COUNT_SLICE)
-    if (!single) return vm_run_loop(s, limit);
-#endif
-    return vm_exec_general(s, single, limit);
+    return single ? vm_exec_general(s, 1, limit) : vm_run_loop(s, limit);
 }
 
 rb_step rb_vm_step(rb_state *s) {

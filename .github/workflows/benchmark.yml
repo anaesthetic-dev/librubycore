@@ -19,6 +19,11 @@ on:
         description: Space-separated workload names, primary or all
         type: string
         default: all
+      cc:
+        description: C compiler for both arms (gcc or clang)
+        type: choice
+        options: [gcc, clang]
+        default: gcc
   # Opt in from a feature branch before this file reaches the default branch.
   push:
     branches: ['bench/**']
@@ -31,7 +36,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
-      CC: gcc
+      CC: ${{ inputs.cc || 'gcc' }}
       MODE: ${{ inputs.mode || 'steady' }}
       COMPARE_INTERPRETERS: ${{ github.event_name == 'push' || inputs.mode == 'interpreters' }}
       # Measure the full change since the last push on an existing benchmark branch.
@@ -73,7 +78,7 @@ jobs:
           set -eu -o pipefail
           mkdir results
           git rev-parse HEAD > results/harness.sha
-          { uname -a; lscpu; gcc --version; cmake --version; } > results/host.txt
+          { uname -a; lscpu; "$CC" --version; cmake --version; } > results/host.txt
           build_revision() {
             local arm="$1" ref="$2" sha src="$RUNNER_TEMP/source-$1" build="$RUNNER_TEMP/build-$1"
             sha=$(git rev-parse --verify --quiet --end-of-options "refs/remotes/origin/$ref^{commit}" ||
