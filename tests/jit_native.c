@@ -63,41 +63,121 @@ static int64_t eval(rb_state *s, const char *src) {
     return n;
 }
 
-enum { NATIVE, GUARD, OVERFLOW, RETIRED, INTERPRETED, EXHAUSTED, SINGLE_SITE };
+enum { NATIVE, GUARD, OVERFLOW, RETIRED, INTERPRETED, EXHAUSTED, SINGLE_SITE,
+       COLD, SIDE, EXPANDED, EVICTED, POLYMORPHIC, BACKOFF, TYPE_BACKOFF };
 
 /* The largest differential loop has 14 sends. In small cache builds
  * sites can stay unspecialized due to displacement or a secondary-way hit.
  * Still require native execution for the isolated single-site loop, check
  * every result and serial, and validate all regions that did compile. */
 enum { LOOP_SENDS = 14 };
-static void compare(unsigned mode, const char *src, int64_t expected, int kind) {
-    rb_state *a = open_vm(0), *b = open_vm(mode);
-    int64_t plain = eval(a, src), actual = eval(b, src);
-    if (plain != expected || plain != actual || a->instructions != b->instructions ||
+static void check_execution(const rb_state *a, rb_state *b, const char *src, int64_t plain) {
+    int64_t actual = eval(b, src);
+    if (plain != actual || a->instructions != b->instructions ||
         a->next_identity != b->next_identity) {
-        fprintf(stderr, "%s\nvalue=%" PRId64 "/%" PRId64 " steps=%" PRIu64 "/%" PRIu64
-                " identity=%" PRIu64 "/%" PRIu64 "\n", src, plain, actual, a->instructions,
+        fprintf(stderr, "%s\nbackend=%u value=%" PRId64 "/%" PRId64 " steps=%" PRIu64 "/%" PRIu64
+                " identity=%" PRIu64 "/%" PRIu64 "\n", src, b->jit_mode, plain, actual, a->instructions,
                 b->instructions, a->next_identity, b->next_identity);
         exit(1);
     }
+    CHECK(b->jit && !a->jit);
+}
+
+static void check_result(rb_state *b, const char *src, int64_t expected) {
+    rb_state *a = open_vm(0);
+    CHECK(eval(a, src) == expected);
+    check_execution(a, b, src, expected);
+    rb_close(a);
+}
+
+/* Optional source corpus, one self-contained integer-valued Ruby program
+ * per line. Keep the ordinary CTest suite independent of the generator. */
+static void corpus(void) {
+    struct totals {
+        uint64_t native, trips, published, recompiled, exits, guards;
+    } totals[RB_JIT_COPY + 1] = {{0}};
+    const unsigned last = RB_JIT_TEMPLATES ? RB_JIT_COPY : RB_JIT_DIRECT;
+    char line[1024];
+    unsigned count = 0;
+    while (fgets(line, sizeof(line), stdin)) {
+        CHECK(strchr(line, '\n'));
+        rb_state *a = open_vm(0);
+        int64_t plain = eval(a, line);
+        for (unsigned mode = RB_JIT_DIRECT; mode <= last; ++mode) {
+            rb_state *b = open_vm(mode);
+            check_execution(a, b, line, plain);
+            const rb_jit_cache *cache = (const rb_jit_cache *)b->jit;
+            CHECK(cache->committed <= cache->peak && cache->peak <= RB_JIT_PAGE);
+            for (unsigned i = 0; i < RB_JIT_CAPACITY; ++i)
+                CHECK(cache->loops[i].versions <= RB_JIT_VERSIONS);
+            struct totals *t = &totals[mode];
+            t->native += cache->iterations != 0;
+            t->trips += cache->iterations;
+            t->published += cache->compiled;
+            t->recompiled += cache->recompiled;
+            t->exits += cache->side_exits;
+            t->guards += cache->guards;
+            rb_close(b);
+        }
+        rb_close(a);
+        ++count;
+    }
+    CHECK(!ferror(stdin) && count);
+    for (unsigned mode = RB_JIT_DIRECT; mode <= last; ++mode) {
+        const struct totals *t = &totals[mode];
+        printf("jit_corpus backend=%s cases=%u native_cases=%" PRIu64 " iterations=%" PRIu64
+               " compiled=%" PRIu64 " recompiled=%" PRIu64 " side_exits=%" PRIu64
+               " guards=%" PRIu64 "\n", mode == RB_JIT_DIRECT ? "direct" : "copy",
+               count, t->native, t->trips, t->published, t->recompiled, t->exits, t->guards);
+    }
+}
+
+static void compare(unsigned mode, const char *src, int64_t expected, int kind) {
+    rb_state *b = open_vm(mode);
+    check_result(b, src, expected);
     rb_jit_cache *cache = (rb_jit_cache *)b->jit;
-    CHECK(cache && !a->jit);
     if (RB_CALL_CACHE_SIZE < LOOP_SENDS && kind != SINGLE_SITE && !cache->compiled) {
         CHECK(!cache->peak && !cache->denied);
         kind = INTERPRETED;
+    }
+    /* With four cache entries the subtraction in the signed case can stay
+     * unquickened until hit 512. The divisor is already negative then, so
+     * the first published body handles signed operands without a replacement. */
+    if (RB_CALL_CACHE_SIZE < LOOP_SENDS && kind == POLYMORPHIC && cache->compiled == 1) {
+        CHECK(cache->attempts >= 4 && !cache->mismatches && !cache->recompiled && !cache->retired);
+        kind = NATIVE;
     }
     if ((kind == INTERPRETED) != (cache->compiled == 0))
         fprintf(stderr, "unexpected compilation count %" PRIu64 " for %s\n", cache->compiled, src);
     if (kind == INTERPRETED) CHECK(!cache->entries && !cache->compiled);
     else {
-        CHECK(cache->compiled == 1 && cache->peak == RB_JIT_PAGE && cache->iterations > 0);
+        if (kind == EXPANDED || kind == EVICTED || kind == POLYMORPHIC) {
+            if (cache->compiled != 2 || cache->retired != 1)
+                fprintf(stderr, "attempts=%" PRIu64 " compiled=%" PRIu64 " retired=%" PRIu64
+                        " side=%" PRIu64 " ranked=%" PRIu64 " denied=%" PRIu64 " %s\n",
+                        cache->attempts, cache->compiled, cache->retired, cache->side_exits,
+                        cache->ranked, cache->denied, src);
+            CHECK(cache->compiled == 2 && cache->retired == 1);
+            if (kind == EXPANDED)
+                CHECK(cache->recompiled == 1 && cache->side_exits == 4 && !cache->evicted);
+            if (kind == EVICTED)
+                CHECK(cache->evicted == 1 && cache->ranked && !cache->recompiled);
+            if (kind == POLYMORPHIC)
+                CHECK(cache->mismatches == 1 && cache->recompiled == 1 && !cache->evicted);
+        } else CHECK(cache->compiled == 1);
+        CHECK(cache->peak == RB_JIT_PAGE && cache->iterations > 0);
         CHECK(cache->steps > cache->iterations);
+        if (kind == COLD) CHECK(cache->skipped && !cache->side_exits);
+        if (kind == SIDE) CHECK(cache->skipped && cache->side_exits && !cache->recompiled);
+        if (kind == BACKOFF) CHECK(cache->attempts == 2 && cache->backoffs &&
+                                   cache->side_exits < 32 && !cache->recompiled);
+        if (kind == TYPE_BACKOFF) CHECK(cache->backoffs && cache->guards && cache->guards < 32 &&
+                                        !cache->recompiled && cache->iterations > 100);
         if (kind == GUARD) CHECK(cache->guards);
         if (kind == OVERFLOW) CHECK(cache->overflows == 1);
         if (kind == RETIRED) CHECK(cache->retired == 1 && !cache->committed);
         if (kind == EXHAUSTED) CHECK(cache->denied == 1);
     }
-    rb_close(a);
     rb_close(b);
 }
 
@@ -118,7 +198,7 @@ static void differential(unsigned mode) {
     compare(mode, "i=0; while i<=176; i=i+1; end; i", 177, NATIVE);
     compare(mode, "i=180; while i>=1; i=i-1; end; i", 0, NATIVE);
     compare(mode, "i=0; z=0; while i<330; i=i+1; if i<200; z=z+i; else; z=z-i; end; end; z",
-            -14815, NATIVE);
+            -14815, EXPANDED);
     compare(mode, "a=0; b=0; c=0; d=0; i=0; while i<300; a=a+i; b=b+a; c=c+b; "
             "d=d+c; i=i+1; end; d", INT64_C(20588621235), NATIVE);
     compare(mode, "i=0; s=0; while i<220; s=s+(i+i+1)%31; i=i+1; end; s", 3264, NATIVE);
@@ -128,8 +208,20 @@ static void differential(unsigned mode) {
             "x+4611686018427387904+i", 100, OVERFLOW);
     compare(mode, "def f(x,m,n); i=0; while i<n; i=i+1; x=x*m; end; x; end; "
             "f(0,3,90); f(4611686018427387903,2,1)", INT64_C(9223372036854775806), OVERFLOW);
+    /* A fixed remainder bounds a following product only if every incoming
+     * path defined its operand that way. Exercise another writer and a path
+     * with no writer, including the first trip of a new invocation. */
+    compare(mode, "def f(x,n); i=0; z=0; y=0; while i<n; if i%2==0; y=i%97; else; y=x; end; "
+            "z=y*3; i=i+1; end; z; end; f(5,180); f(2000000000000000000,2)",
+            INT64_C(6000000000000000000), OVERFLOW);
+    compare(mode, "def f(y,n); i=0; z=0; while i<n; if i%2==1; y=i%97; end; z=y*3; "
+            "i=i+1; end; z; end; f(5,180); f(2000000000000000000,1)",
+            INT64_C(6000000000000000000), OVERFLOW);
+    compare(mode, "i=0; s=0; while i<350; x=(i*19)%13; s=s+x*9+x*5+x*3+x*2-x*17; "
+            "i=i+1; end; s", 4198, NATIVE);
     compare(mode, "x=101; i=0; z=0; while i<130; x=x-1; z=z+x%31; i=i+1; end; z", 1887, GUARD);
     compare(mode, "i=0; z=0; while i<300; z=z+i%8; i=i+1; end; z", 1042, NATIVE);
+    compare(mode, "i=0; z=0; while i<500; z=z+(4294967296+i)%4; i=i+1; end; z", 750, NATIVE);
     compare(mode, "def f(x,n); i=0; while i<n; x=x+1; i=i+1; end; x; end; "
             "f(0,130); f(0.5,10).to_i", 10, GUARD);
     compare(mode, "def f(x,n); i=0; while i<n; x=x+1; i=i+1; end; x; end; "
@@ -147,16 +239,134 @@ static void differential(unsigned mode) {
     compare(mode, "i=0; while i<220; i=i+1; end; binding.eval('i')", 220, NATIVE);
     compare(mode, "def f(n); i=0; while i<n; i=i+1; end; Fiber.yield(i); i+2; end; "
             "fiber=Fiber.new { f(210) }; fiber.resume + fiber.resume", 422, NATIVE);
-    compare(mode, "f=Fiber.new { i=0; while i<120; i=i+1; Fiber.yield(i) if i==80; end; i }; "
-            "f.resume+f.resume", 200, INTERPRETED);
+    /* Yield the live sum and resume with its replacement. Weight the two
+     * halves differently so moving the exit by one trip changes the result. */
+    compare(mode, "f=Fiber.new { i=0; s=0; while i<500; i=i+1; if i==105; s=Fiber.yield(s); "
+            "end; s=s+i; end; s }; a=f.resume; b=f.resume(5); a*2+b", 130715, SIDE);
+    compare(mode, "def f; i=0; begin; while i<400; i=i+1; return 7 if i==130; end; "
+            "ensure; $seen=i; end; end; f+$seen", 137, SIDE);
+    compare(mode, "def f; 2.times { i=0; while i<500; i=i+1; return i if i==111; end }; "
+            "-1; end; f", 111, SIDE);
+    compare(mode, "def f(n); i=0; s=0; while i<n; i=i+1; if i==121; s=s+f(10); end; "
+            "s=s+i; end; s; end; f(300)", 45205, SIDE);
     compare(mode, "def f(n); i=0; x=0; while i<n; x=x*3; i=i+1; end; x; end; "
             "t=Fiber.new { Fiber.yield(f(130)); f(130) }; t.resume; "
             "class Integer; def *(v); 9; end; end; t.resume", 9, RETIRED);
     compare(mode, "i=0; s=0; while i<180; i=i+1; redo if i==68; next if i==77; "
-            "break if i==129; s=s+i; end; s", 8111, INTERPRETED);
+            "break if i==129; s=s+i; end; s", 8111, SIDE);
     compare(mode, "i=0; while i<150; i=i+1; end; j=0; while j<160; j=j+1; end; i+j", 310, EXHAUSTED);
+    compare(mode, "i=0; while i<90; i=i+1; end; j=0; while j<6000; j=j+1; end; i+j", 6090, EVICTED);
+    compare(mode, "i=0; s=0; while i<5000; if i==8000; raise 'cold'; end; "
+            "s=s+i; i=i+1; end; s", 12497500, COLD);
+    compare(mode, "i=0; s=0; while i<5000; if i==4100; s=s+5; else; s=s+i; end; "
+            "i=i+1; end; s", 12493405, SIDE);
+    compare(mode, "i=0; s=0; while i<500; if i==180; binding.eval('s=300'); end; "
+            "s=s+i; i=i+1; end; s", 108940, SIDE);
+    compare(mode, "def f(x,n); i=0; s=0; while i<n; s=s+i%x; i=i+1; end; s; end; "
+            "f(97,5000)+f(101,5000)", 487559, POLYMORPHIC);
+    compare(mode, "def f(x,n); i=0; s=0; while i<n; s=s+(i-203)%x; i=i+1; end; s; end; "
+            "f(13,350)+f(-101,500)+f(1,400)+f(37,200)+f(9999999999,300)",
+            INT64_C(2029999964339), POLYMORPHIC);
+    compare(mode, "def f(x,n); i=0; s=0; while i<n; s=s+i%x; i=i+1; end; s; end; "
+            "f(5,200); f(7,200); begin; f(0,10); rescue ZeroDivisionError; 77; end", 77, POLYMORPHIC);
+    compare(mode, "def f(d,x,n); i=0; z=0; while i<n; z=z+(x+i)%d; i=i+1; end; z; end; "
+            "z=f(13,0,130)+f(97,0,150); z=z+f(4294967295,4294967200,105)+f(2147483647,2147483647,91); "
+            "z=z+f(4294967296,1,101)+f(-7,-95,195)+f(1,200,145); z+f(289,21,260)+f(2,1,260)",
+            INT64_C(408021943247), POLYMORPHIC);
+    compare(mode, "s=0; i=0; d=1; while i<800; d=d+1; s=s+(i-450)%d; i=i+1; end; s",
+            126615, NATIVE);
+    compare(mode, "i=0; k=0; begin; while i<400; i=i+1; if i==240; raise 'stop'; end; "
+            "k=k+1; end; rescue => e; k=k+1; ensure; k=k+i; end; k", 480, SIDE);
+    compare(mode, "i=0; s=0; while i<20000; i=i+1; if i>99; s=s+'a'.bytesize; end; end; s",
+            19901, BACKOFF);
+    compare(mode, "def f(x,n); i=0; while i<n; x=x+1; i=i+1; end; x; end; "
+            "f(0,100); 100.times { f(0.5,100) }; f(7,5000)", 5007, TYPE_BACKOFF);
+    compare(mode, "i=0; x=0; while i<300; i=i+1; if i==100; "
+            "eval('class Integer; def *(other); 41; end; end'); end; x=x*3; end; x", 41, RETIRED);
     compare(mode, "def f(n); i=0; s=2; while i<n; s=s+i; i=i+1; end; s; end; f(128); f(0)",
             2, NATIVE);
+}
+
+static rb_status collect_and_eval(rb_handle_scope *scope, rb_handle recv, uint32_t argc,
+                                  const rb_handle *args, rb_handle *out, void *opaque) {
+    (void)recv;
+    int64_t i;
+    CHECK(argc == 1);
+    OK(rb_get_integer(scope, args[0], &i));
+    CHECK(i == 140 && ++*(unsigned *)opaque == 1);
+    rb_collect(scope->state);
+    return rb_eval(scope, "40+2", 4, NULL, out);
+}
+
+static void reentry(unsigned mode) {
+    const char *src = "i=0; z=0; while i<360; i=i+1; if i==140; z=z+collect_here(i); end; "
+                      "z=z+1; end; z";
+    rb_state *a = open_vm(0), *b = open_vm(mode);
+    unsigned first = 0, second = 0;
+    OK(rb_define_native(a, "collect_here", collect_and_eval, &first));
+    OK(rb_define_native(b, "collect_here", collect_and_eval, &second));
+    CHECK(eval(a, src) == 402 && eval(b, src) == 402 && first == 1 && second == 1);
+    CHECK(a->instructions == b->instructions && a->next_identity == b->next_identity);
+    rb_jit_cache *cache = (rb_jit_cache *)b->jit;
+    CHECK(cache && cache->compiled == 1 && cache->side_exits == 1 && cache->iterations > 240);
+    rb_close(a);
+    rb_close(b);
+}
+
+static void competition(unsigned mode) {
+    if (RB_CALL_CACHE_SIZE < LOOP_SENDS) return;
+    rb_state *s = open_vm(mode);
+    OK(rb_set_jit_limit(s, 2 * RB_JIT_PAGE));
+    s->jit_mode = (uint8_t)mode;
+    /* b overwrites the scratch that recorded a's first path. The second
+     * version must retain that path, including on a fresh invocation. */
+    check_result(s, "def a(n); i=0; v=0; while i<n; if i<110; v=v+i; else; v=v-i; end; "
+                 "i=i+1; end; v; end; def b; j=0; while j<120; j=j+1; end; j; end; "
+                 "a(80)+b+a(300)+a(80)", -26420);
+    rb_jit_cache *cache = (rb_jit_cache *)s->jit;
+    CHECK(cache->compiled == 3 && cache->recompiled == 1 && cache->side_exits == 4);
+    CHECK(cache->peak == 2 * RB_JIT_PAGE && !cache->evicted && !cache->denied);
+    rb_close(s);
+
+    s = open_vm(mode);
+    check_result(s, "def a(n); i=0; while i<n; i=i+1; end; i; end; "
+                 "def b(n); j=0; while j<n; j=j+1; end; j; end; "
+                 "a(90)+b(6000)+a(45000)+b(100000)+a(200000)", 351090);
+    cache = (rb_jit_cache *)s->jit;
+    CHECK(cache->peak == RB_JIT_PAGE && cache->committed == RB_JIT_PAGE);
+    CHECK(cache->compiled >= 2 && cache->compiled <= 2 * RB_JIT_VERSIONS);
+    CHECK(cache->evicted == cache->compiled - 1 && cache->ranked >= cache->evicted);
+    CHECK(cache->recompiled == cache->compiled - 2 && cache->attempts < 24);
+    for (unsigned i = 0; i < RB_JIT_CAPACITY; ++i)
+        CHECK(cache->loops[i].versions <= RB_JIT_VERSIONS);
+    rb_close(s);
+}
+
+static void boundaries(unsigned mode) {
+    if (RB_CALL_CACHE_SIZE < LOOP_SENDS) return;
+    reentry(mode);
+    /* Two full batches. At least 16 instructions per trip give a batch
+     * count larger than the 16-bit counter of an individual native slice. */
+    rb_state *s = open_vm(mode);
+    check_result(s, "i=0; s=0; while i<9216; s=s+1; s=s+1; s=s+1; s=s+1; s=s+1; s=s+1; "
+                 "s=s+1; s=s+1; s=s+1; s=s+1; s=s+1; s=s+1; i=i+1; end; s", 110592);
+    rb_jit_cache *cache = (rb_jit_cache *)s->jit;
+    CHECK(cache->iterations == 9216 - RB_JIT_HOT - 2);
+    CHECK(cache->yields == cache->iterations / 64 && cache->entries == cache->yields + 1);
+    CHECK(cache->steps >= cache->iterations * 16 && !cache->guards && !cache->side_exits);
+    rb_close(s);
+    /* The first trip after a poll must still take the exact cold exit. */
+    compare(mode, "i=0; s=0; while i<500; i=i+1; if i==129; s=s+10; end; s=s+i; end; s",
+            125260, SIDE);
+    /* An operator replacement invalidates the generic second version and
+     * the associated quickened interpreter instruction together. */
+    s = open_vm(mode);
+    check_result(s, "def f(d,n); i=0; z=0; while i<n; z=z+i%d; i=i+1; end; z; end; "
+                 "f(17,300); f(19,300); class Integer; def %(v); 500; end; end; f(17,3)", 1500);
+    cache = (rb_jit_cache *)s->jit;
+    CHECK(cache->compiled == 2 && cache->recompiled == 1 && cache->retired == 2);
+    CHECK(!cache->committed && !cache->used && !s->jit_trace && !cache->recorded);
+    rb_close(s);
 }
 
 static void lifetime(void) {
@@ -168,6 +378,8 @@ static void lifetime(void) {
     CHECK(eval(s, "i=0; while i<63; i=i+1; end; i") == 63);
     rb_jit_cache *cache = (rb_jit_cache *)s->jit;
     CHECK(cache && !cache->attempts && !cache->committed);
+    rb_collect(s);
+    CHECK(!s->jit_trace && !cache->recorded);
     size_t retained = 0;
     for (unsigned i = 0; i < 256; ++i) {
         CHECK(eval(s, loop) == 300 && cache->committed == RB_JIT_PAGE);
@@ -257,11 +469,32 @@ static void limits(void) {
     }
     deny = 0;
     CHECK(mapped && protected && unmapped == mapped && mapped == protected + 1);
+    if (RB_CALL_CACHE_SIZE >= LOOP_SENDS) {
+        /* A failed replacement already released its old page. No stale
+         * entry may run, or be released a second time by the next sweep. */
+        for (unsigned reason = 1; reason <= 2; ++reason) {
+            s = open_vm(RB_JIT_DIRECT);
+            CHECK(eval(s, "def f(d); i=0; z=0; while i<300; z=z+i%d; i=i+1; end; z; end; "
+                       "f(17)") == 2367);
+            rb_jit_cache *cache = (rb_jit_cache *)s->jit;
+            CHECK(cache->compiled == 1 && cache->committed == RB_JIT_PAGE);
+            deny = reason;
+            CHECK(eval(s, "f(19)") == 2670);
+            deny = 0;
+            CHECK(cache->retired == 1 && !cache->used && !cache->committed && cache->denied == 1);
+            CHECK(eval(s, "f(17)") == 2367 && cache->attempts == 2 && s->pending_error == RB_NIL);
+            rb_collect(s);
+            rb_close(s);
+            CHECK(!writing && mapped == unmapped);
+        }
+    }
 #endif
 }
 #endif
 
-int main(void) {
+int main(int argc, char **argv) {
+    int run_corpus = argc == 2 && !strcmp(argv[1], "--corpus");
+    CHECK(argc == 1 || run_corpus);
     rb_state *s;
     OK(rb_open(NULL, &s));
     CHECK(rb_set_jit_limit(NULL, 4096) == RB_BAD_HANDLE);
@@ -269,9 +502,14 @@ int main(void) {
 #if RB_JIT_X64
     if (s->fast_alloc) {
         rb_close(s);
+        if (run_corpus) { corpus(); return 0; }
         differential(RB_JIT_DIRECT);
+        competition(RB_JIT_DIRECT);
+        boundaries(RB_JIT_DIRECT);
 #if RB_JIT_TEMPLATES
         differential(RB_JIT_COPY);
+        competition(RB_JIT_COPY);
+        boundaries(RB_JIT_COPY);
 #endif
         if (RB_CALL_CACHE_SIZE > 1) {
             lifetime();
@@ -282,5 +520,9 @@ int main(void) {
 #endif
     CHECK(rb_set_jit_limit(s, 4096) == RB_LIMIT);
     rb_close(s);
+    if (run_corpus) {
+        fputs("The differential corpus requires native JIT support.\n", stderr);
+        return 1;
+    }
     return 0;
 }

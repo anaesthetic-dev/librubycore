@@ -6,7 +6,8 @@ typedef struct {
     uint8_t left, rhs, dst, fault, magic, size;
     uint8_t bytes[60];
 } stencil;
-enum { T_CONST, T_MOVE, T_CMP, T_CMP_K, T_ADD, T_ADD_K, T_SUB, T_SUB_K, T_MUL, T_MUL_K, T_MOD };
+enum { T_CONST, T_MOVE, T_CMP, T_CMP_K, T_ADD, T_ADD_K, T_SUB, T_SUB_K, T_MUL, T_MUL_K,
+       T_MOD, T_MASK_MOD, T_SIGNED_MOD, T_ARG_MOD };
 #define D32 0,0,0,0
 #define D64 D32,D32
 #define LOAD 0x48,0x8b,0x87,D32
@@ -29,7 +30,17 @@ static const stencil templates[] = {
                         OVERFLOW, 0x48,0xff,0xc0, STORE),
     [T_MOD]   = STENCIL(3,38,53,19,25, LOAD, 0x48,0xd1,0xe8, 0x48,0x89,0xc1, 0x48,0xc1,0xe9,0x20,
                         0x0f,0x85,D32, 0x48,0xb9,D64, 0x48,0x0f,0xaf,0xc1,
-                        0xb9,D32, 0x48,0xf7,0xe1, 0x48,0x8d,0x44,0x12,0x01, STORE)
+                        0xb9,D32, 0x48,0xf7,0xe1, 0x48,0x8d,0x44,0x12,0x01, STORE),
+    /* A power-of-two mask works over the full nonnegative Fixnum range. */
+    [T_MASK_MOD] = STENCIL(3,18,25,12,0, LOAD, 0x48,0x85,0xc0, 0x0f,0x88,D32,
+                          0x48,0x25,D32, STORE),
+    [T_SIGNED_MOD] = STENCIL(3,10,55,22,0, LOAD, RHS, 0x48,0xd1,0xf8, 0x48,0xd1,0xf9,
+                        0x0f,0x84,D32, 0x48,0x99, 0x48,0xf7,0xf9, 0x48,0x85,0xd2, 0x74,0x0b,
+                        0x48,0x89,0xd0, 0x48,0x31,0xc8, 0x79,0x03, 0x48,0x01,0xca,
+                        0x48,0x8d,0x44,0x12,0x01, STORE),
+    [T_ARG_MOD] = STENCIL(3,0,38,19,0, LOAD, 0x48,0xd1,0xe8, 0x48,0x89,0xc1, 0x48,0xc1,0xe9,0x20,
+                        0x0f,0x85,D32, 0x49,0x0f,0xaf,0xc3, 0x49,0xf7,0xe2,
+                        0x48,0x8d,0x44,0x12,0x01, STORE)
 };
 #undef STENCIL
 #undef OVERFLOW
@@ -41,7 +52,8 @@ static const stencil templates[] = {
 
 size_t rb_jit_template_bytes(void) { return sizeof(templates); }
 
-static void copy_patch(buffer *b, const operation *ins, int fixed, int32_t tag, unsigned failure) {
+static void copy_patch(buffer *b, const operation *ins, int fixed, int32_t tag,
+                       unsigned failure, unsigned divisor) {
     unsigned kind;
     uint32_t left = ins->left * 8u, dst = ins->dst * 8u, rhs = ins->right * 8u;
     switch (ins->op) {
@@ -61,7 +73,9 @@ static void copy_patch(buffer *b, const operation *ins, int fixed, int32_t tag, 
         break;
     case RB_Q_FIX_MOD_K:
         kind = T_MOD; rhs = (uint32_t)(tag - 1) / 2;
+        if (!(rhs & (rhs - 1))) { kind = T_MASK_MOD; rhs = 2 * rhs - 1; }
         break;
+    case RB_Q_FIX_MOD: kind = (unsigned)ins->right + 1 == divisor ? T_ARG_MOD : T_SIGNED_MOD; break;
     default: b->failed = 1; return;
     }
     const stencil *t = &templates[kind];

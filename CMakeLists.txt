@@ -196,7 +196,7 @@ if(RB_BUILD_TESTS)
       set_tests_properties(jit-native-test PROPERTIES TIMEOUT 60)
       add_test(NAME jit-profile COMMAND "${CMAKE_COMMAND}" "-DCORE=$<TARGET_FILE:ruby-core>"
         "-DRUBYC=$<TARGET_FILE:rubyc>" "-DROOT=${PROJECT_BINARY_DIR}/jit tests"
-        "-DTEMPLATES=${RB_JIT_TEMPLATES}"
+        "-DTEMPLATES=${RB_JIT_TEMPLATES}" "-DCACHE_SIZE=${RB_CALL_CACHE_SIZE}"
         -P "${PROJECT_SOURCE_DIR}/cmake/check_jit.cmake")
     endif()
     add_test(NAME file-loading COMMAND "${CMAKE_COMMAND}" "-DCORE=$<TARGET_FILE:ruby-core>"

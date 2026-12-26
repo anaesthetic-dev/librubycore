@@ -10,21 +10,7 @@ from tempfile import TemporaryDirectory
 
 from benchmark_contract import (BENCH, binary, digest, load_manifest,
                                 require, source_identity, write_json)
-from jit_common import core_sample, environment, lua_sample, order, startup
-
-
-def diagnostics(stderr, mode):
-    lines = stderr.decode().splitlines()
-    require(all(line.startswith(("jit_site ", "jit_native ", "jit_profile ")) for line in lines),
-            f"unexpected diagnostic: {stderr[:240]!r}")
-    native = [line.split()[1:] for line in lines if line.startswith("jit_native ")]
-    require(len(native) == 1 and lines[-1].startswith("jit_profile "), f"missing {mode} report")
-    stats = dict(field.split("=") for field in native[0])
-    require(stats.pop("backend") == mode, "incorrect backend")
-    counters = dict(field.split("=") for field in lines[-1].split()[1:])
-    require(counters["enabled"] == "1" and counters["dropped"] == "0", "incomplete site data")
-    return dict(**{key: int(value) for key, value in stats.items()},
-                counters=int(counters["bytes"]), heap_peak=int(counters["heap_peak"]))
+from jit_common import core_sample, diagnostics, environment, lua_sample, order, startup
 
 
 def sample(program, mode, entry, count, *, cold=False, profile=False, memory=False):

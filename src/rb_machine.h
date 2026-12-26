@@ -497,6 +497,7 @@ struct rb_state {
     uint8_t jit_enabled, jit_mode;
     uint32_t jit_limit;
     struct rb_jit_profile *jit;
+    struct rb_jit_site *jit_trace; /* Weak site in the current native cache. */
 #endif
 };
 

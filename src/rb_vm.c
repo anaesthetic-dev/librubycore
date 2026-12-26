@@ -2703,6 +2703,11 @@ static rb_step vm_run_loop(rb_state *s, uint32_t limit) {
     } \
 } while (0)
 #if RB_ENABLE_JIT && RB_JIT_X64
+/* Sample the comparison even when a poll splits it from its branch. */
+#define VM_JIT_BRANCH(yes) do { \
+    if (RB_UNLIKELY(s->jit_trace)) \
+        rb_jit_branch(s, code, (uint32_t)(pc - code->words - 1), (yes)); \
+} while (0)
 /* A native slice never allocates or calls out. It can only skip idle polls,
  * and returns after at most 64 backedges. Keep the remaining VM poll budget
  * and include the entering bytecode exactly once. */
@@ -2719,6 +2724,7 @@ static rb_step vm_run_loop(rb_state *s, uint32_t limit) {
 } while (0)
 #else
 #define VM_NATIVE_LOOP(t,back) ((void)0)
+#define VM_JIT_BRANCH(yes) ((void)0)
 #endif
 #if RB_ENABLE_JIT
 #define VM_BACKEDGE(t) do { \
@@ -3008,6 +3014,15 @@ L_q_fix_mod_k:
             regs[(h >> 8) & 255u] = rb_fixnum(rem);
             VM_NEXT();
         }
+        /* A different divisor invalidates the reciprocal, not Integer#%.
+         * Keep this a quickened integer operation, including its invocation
+         * count. A sibling cache refresh can have cleared ic->mod_arg. */
+        uint32_t arg = ((const rb_site *)code->metadata)[h >> 24].args;
+        if ((left & regs[arg]) & UINT64_C(1)) {
+            h = RB_Q_FIX_MOD | (h & 0x00ffff00u) | (arg << 24);
+            if (regs[arg] != ic->mod_rhs) code->words[pc - code->words - 1] = h;
+            goto L_q_fix_mod;
+        }
     }
     goto L_q_fallback;
 
@@ -3051,6 +3066,7 @@ L_q_fix_lt_bf:
             RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
             RB_PROFILE(RB_PROF_OPCODE, OP_BRANCH_FALSE);
             cd -= 4;
+            VM_JIT_BRANCH((int64_t)left < (int64_t)right);
             if ((int64_t)left >= (int64_t)right) pc = code->words + (h >> 24);
             else ++pc;
             VM_NEXT();
@@ -3065,6 +3081,7 @@ L_q_fix_gt_bf:
             RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
             RB_PROFILE(RB_PROF_OPCODE, OP_BRANCH_FALSE);
             cd -= 4;
+            VM_JIT_BRANCH((int64_t)left > (int64_t)right);
             if ((int64_t)left <= (int64_t)right) pc = code->words + (h >> 24);
             else ++pc;
             VM_NEXT();
@@ -3080,6 +3097,7 @@ L_q_fix_lt:
             int yes = (int64_t)left < (int64_t)right;
             RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
             regs[qa] = yes ? RB_TRUE : RB_FALSE;
+            VM_JIT_BRANCH(yes);
             if (RB_LIKELY(cd >= 8)) {
                 uint32_t nh = *pc, nop = nh & 255u;
                 if (((nh >> 8) & 255u) == qa && (nop == OP_BRANCH_FALSE || nop == OP_BRANCH_TRUE)) {
@@ -3134,6 +3152,7 @@ L_q_cmp_done: {
     int yes = (int)b;
     RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
     regs[qa] = yes ? RB_TRUE : RB_FALSE;
+    VM_JIT_BRANCH(yes);
     if (RB_LIKELY(cd >= 8)) {
         uint32_t nh = *pc, nop = nh & 255u;
         if (((nh >> 8) & 255u) == qa && (nop == OP_BRANCH_FALSE || nop == OP_BRANCH_TRUE)) {
@@ -4634,6 +4653,7 @@ cold_logical:
 #undef VM_STORE_NEXT
 #undef VM_NEXT
 #undef VM_PC_LOGICAL
+#undef VM_JIT_BRANCH
 #undef VM_NATIVE_LOOP
 #undef VM_TAKEN_BRANCH
 #undef VM_BACKEDGE

@@ -59,10 +59,15 @@ static void jit_profile_report(const rb_state *s) {
                 " retired=%" PRIu64 " denied=%" PRIu64 " compile_ns=%" PRIu64
                 " entries=%" PRIu64 " iterations=%" PRIu64 " steps=%" PRIu64
                 " guards=%" PRIu64 " overflows=%" PRIu64 " polls=%" PRIu64
+                " side_exits=%" PRIu64 " recompiled=%" PRIu64 " evicted=%" PRIu64
+                " backoffs=%" PRIu64 " ranked=%" PRIu64 " mismatches=%" PRIu64 " skipped=%" PRIu64
+                " guard_tests=%" PRIu64 " combined=%" PRIu64 " forwarded=%" PRIu64
                 " code_bytes=%u committed=%u peak=%u limit=%u metadata=%zu scratch=%zu templates=%zu\n",
                 s->jit_mode == RB_JIT_COPY ? "copy" : "direct", cache->attempts, cache->compiled,
                 cache->retired, cache->denied, cache->compile_ns, cache->entries, cache->iterations,
-                cache->steps, cache->guards, cache->overflows, cache->yields, cache->used,
+                cache->steps, cache->guards, cache->overflows, cache->yields, cache->side_exits,
+                cache->recompiled, cache->evicted, cache->backoffs, cache->ranked, cache->mismatches,
+                cache->skipped, cache->guard_tests, cache->combined, cache->forwarded, cache->used,
                 cache->committed, cache->peak, s->jit_limit, sizeof(*cache) - sizeof(*profile),
                 rb_jit_scratch_bytes(), rb_jit_template_bytes());
     }
