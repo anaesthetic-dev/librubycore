@@ -648,7 +648,10 @@ static RB_NOINLINE rb_frame *rb_fast_push_sblock_cold(rb_state *s, rb_fiber *f, 
     rb_code *bcode = (rb_code *)rb_header_of(owner->code->constants[kidx]);
     uint32_t positional;
     rb_frame *r;
-    if (RB_UNLIKELY(!(bcode->h.flags & RB_CODE_SIMPLE_PARAMETERS))) return NULL;
+    /* Slow yield still borrows caller on a miss. Reject an exhausted
+     * invocation serial before reserving space can move the frame stack. */
+    if (RB_UNLIKELY(s->next_identity == UINT64_MAX ||
+        !(bcode->h.flags & RB_CODE_SIMPLE_PARAMETERS))) return NULL;
     positional = bcode->simple_arity;
     if (RB_UNLIKELY(argc == 1 && positional > 1)) return NULL;
     if (argc > positional) argc = positional;

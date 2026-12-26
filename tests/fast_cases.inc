@@ -582,3 +582,15 @@ FAST_CASE("def row_key(h,k,v); h[k]=v; h[k]; end; a='du'+'p'; b='dup'; h={'a'=>1
           "row_key(h,'a',3); row_key(h,'b',4); row_key(h,a,5); row_key(h,b,6); "
           "d={}.compare_by_identity; row_key(d,a,7); row_key(d,b,8); gc; "
           "h.size==3 && h['dup']==6 && h.keys[2].frozen? && d.size==2 && d[a]==7 && d[b]==8")
+FAST_CASE("def parts(x); [x/2,x%2,x/8,x%8,x/2305843009213693952,x%128]; end; "
+          "parts(1); parts(17); a=parts(-1); b=parts(-8); c=parts(-129); gc; "
+          "d=parts(-4611686018427387904); e=parts(4611686018427387903); "
+          "a==[-1,1,-1,7,-1,127] && b==[-4,0,-1,0,-1,120] && c==[-65,1,-17,7,-1,127] && "
+          "d==[-2305843009213693952,0,-576460752303423488,0,-2,0] && "
+          "e==[2305843009213693951,1,576460752303423487,7,1,127]")
+FAST_CASE("def div8(x); x/8; end; def rem8(x); x%8; end; def pair8(x); [div8(x),rem8(x)]; end; "
+          "pair8(8); pair8(17); a=pair8(-9); b=pair8(-16); c=pair8(4.5); gc; "
+          "d=pair8(-4611686018427387904); e=pair8(0); "
+          "eval('class Integer; def /(x); 41; end; def %(x); 42; end; end'); "
+          "f=pair8(-7); a==[-2,7] && b==[-2,0] && c==[0.5625,4.5] && "
+          "d==[-576460752303423488,0] && e==[0,0] && f==[41,42]")

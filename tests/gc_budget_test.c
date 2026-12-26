@@ -46,16 +46,26 @@ static int gb_alive(rb_state *s, uintptr_t address) {
     for (h=s->gc.objects; h; h=h->alloc_next) if ((uintptr_t)h == address) return 1;
     return 0;
 }
-/* Exercise the default slab allocator separately from the moving tracker.
- * An explicit single step still owns its exact budget during sweep. */
-static void gb_sweep_poll(void) {
+/* Only automatic polls on the slab allocator get the higher floor.
+ * Explicit steps and the charge against debt retain their exact budgets. */
+static void gb_active_poll(int custom) {
+    gb_tracker t={0}; rb_config config={gb_allocate,&t,8u*1024u*1024u};
     rb_state *s; rb_handle_scope scope; rb_value keep; uint64_t swept;
     unsigned i;
-    GB(rb_open(NULL,&s)==RB_OK && rb_scope_open(s,&scope)==RB_OK);
+    GB(rb_open(custom ? &config : NULL,&s)==RB_OK && rb_scope_open(s,&scope)==RB_OK);
+    GB(!custom || !s->fast_alloc);
     keep=rb_string_new(s,"kept",4); GB(keep!=RB_UNDEF);
     gb_root(&scope,keep);
     for (i=0;i<256;++i) GB(rb_string_new(s,"dead",4)!=RB_UNDEF);
     s->gc.debt=4096;
+    rb_gc_step(s,1);
+    GB(rb_gc_marking(s) && s->gc.metrics.last_step==1);
+    s->gc.debt=87;
+    rb_gc_poll(s);
+    GB(s->gc.metrics.last_step==(s->fast_alloc ? 64u : 13u) && s->gc.debt==7);
+    GB(rb_gc_marking(s));
+    rb_gc_poll(s);
+    GB(s->gc.metrics.last_step==(s->fast_alloc ? 64u : 8u) && s->gc.debt==7);
     for (i=0;i<1000000 && s->gc.phase!=RB_GC_SWEEP;++i) rb_gc_step(s,1);
     GB(s->gc.phase==RB_GC_SWEEP);
     swept=s->gc.metrics.sweep;
@@ -70,7 +80,7 @@ static void gb_sweep_poll(void) {
         GB(s->gc.metrics.last_step>0 && s->gc.metrics.last_step<=256);
     }
     GB(gb_alive(s,(uintptr_t)rb_header_of(keep)));
-    GB(rb_scope_close(&scope)==RB_OK); rb_close(s);
+    GB(rb_scope_close(&scope)==RB_OK); rb_close(s); GB(!t.bytes);
 }
 static void gb_production(void) {
     gb_tracker t={0}; rb_config config={gb_allocate,&t,8u*1024u*1024u}; rb_state *s;
@@ -290,7 +300,8 @@ void rb_test_gc_budget(void) {
     s->gc.debt = 4096; t.collecting=1; rb_gc_step(s,1); t.collecting=0;
     GB(s->gc.metrics.steps == UINT64_MAX && s->gc.metrics.units == UINT64_MAX && s->gc.metrics.roots == UINT64_MAX);
     rb_close(s); GB(!t.bytes);
-    gb_sweep_poll();
+    gb_active_poll(0);
+    gb_active_poll(1);
     gb_production();
     gb_register_progress();
     gb_vm_safepoints();

@@ -37,24 +37,58 @@ static void fast_semantics(void) {
 #undef REENTRY_CASE
 #undef FAST_CASE
     };
-    size_t i; unsigned stress;
-    for (stress=0;stress<2;++stress) for (i=0;i<sizeof(cases)/sizeof(*cases);++i) {
-        lookup_tracker t={0}; rb_handle_scope scope; rb_state *s=lookup_open(&t,&scope); unsigned count=0,reentries=0;
-        if (!stress) s->flags &= ~RB_STRESS;
+    enum { DEFAULT_ALLOC, TRACKED, STRESS };
+    size_t i; unsigned mode;
+    /* The moving test allocator disables quickening and slab allocation. */
+    for (mode=DEFAULT_ALLOC;mode<=STRESS;++mode) for (i=0;i<sizeof(cases)/sizeof(*cases);++i) {
+        lookup_tracker t={0}; rb_handle_scope scope; rb_state *s; unsigned count=0,reentries=0;
+        if (mode==DEFAULT_ALLOC) {
+            CHECK(rb_open(NULL,&s)==RB_OK && rb_scope_open(s,&scope)==RB_OK);
+        } else {
+            s=lookup_open(&t,&scope);
+            if (mode==TRACKED) s->flags &= ~RB_STRESS;
+        }
         CHECK(rb_define(s,(rb_class *)rb_header_of(s->core[RB_CORE_OBJECT]),rb_intern(s,"gc",2),NULL,B_GC)==RB_OK);
         CHECK(rb_define_native(s,"guard_counter",guard_counter,&count)==RB_OK);
         CHECK(rb_define_native(s,"fast_replace",fast_replace,&reentries)==RB_OK);
         CHECK(rb_define_native(s,"freeze_array",fast_freeze_array,NULL)==RB_OK);
         CHECK(rb_define_native(s,"begin_mark",fast_begin_mark,NULL)==RB_OK);
         if (lookup_value(&scope,lookup_eval(&scope,cases[i].source,NULL))!=RB_TRUE) {
-            fprintf(stderr,"fast dispatch case %zu (stress=%u): %s\n",i,stress,cases[i].source);
+            fprintf(stderr,"fast dispatch case %zu (mode=%u): %s\n",i,mode,cases[i].source);
             CHECK(0);
         }
         CHECK(reentries==cases[i].reentries);
-        lookup_collect(s,&t); lookup_close(&t,&scope);
+        if (mode==DEFAULT_ALLOC) {
+            CHECK(!s->current->frame_count && !s->current->cont_count);
+            rb_collect(s);
+            CHECK(rb_scope_close(&scope)==RB_OK); rb_close(s);
+        } else {
+            lookup_collect(s,&t); lookup_close(&t,&scope);
+        }
     }
-    printf("fast dispatch: %zu mutation/coercion/keyword/block/native/suspended cases, production/stress passed\n",
+    printf("fast dispatch: %zu mutation/coercion/keyword/block/native/suspended cases, default/tracked/stress passed\n",
         sizeof(cases)/sizeof(*cases));
+}
+/* A declined stack-block push must leave the caller valid for slow yield. */
+static void fast_sblock_limit(void) {
+    rb_state *s; rb_handle_scope scope; rb_fiber *f; rb_frame *caller;
+    rb_code *code; rb_target home={0,0}; uint32_t i; uint64_t growths;
+    CHECK(rb_open(NULL,&s)==RB_OK && rb_scope_open(s,&scope)==RB_OK);
+    code=lookup_compile(&scope,"[1].each { 1 }");
+    for (i=0;i<code->constant_count;++i) if (rb_type(code->constants[i],RB_T_CODE)) break;
+    CHECK(i<code->constant_count && (rb_header_of(code->constants[i])->flags&RB_CODE_SIMPLE_PARAMETERS));
+    f=s->current;
+    do {
+        CHECK(rb_push_code(s,code,NULL,NULL,s->core[RB_CORE_TOP_SELF],home,0,0,RB_NO_INDEX)==RB_OK);
+    } while (f->frame_count<f->frame_capacity);
+    caller=&f->frames[f->frame_count-1];
+    caller->block=rb_sblock(0,i);
+    s->next_identity=UINT64_MAX;
+    growths=s->stack_growths;
+    CHECK(!rb_fast_push_sblock(s,f,caller,0,0,0));
+    CHECK(s->stack_growths==growths && f->frame_count==f->frame_capacity);
+    CHECK(s->next_identity==UINT64_MAX && s->pending_error==RB_NIL);
+    CHECK(rb_scope_close(&scope)==RB_OK); rb_close(s);
 }
 static void fast_request_roots(void) {
     lookup_tracker t={0}; rb_handle_scope scope; rb_state *s=lookup_open(&t,&scope);
@@ -262,7 +296,7 @@ static void fast_leaf_guards(void) {
 }
 #endif
 static void fast_tests(void) {
-    fast_semantics(); fast_request_roots(); fast_boundaries(); fast_failures();
+    fast_semantics(); fast_sblock_limit(); fast_request_roots(); fast_boundaries(); fast_failures();
 #if RB_FAST_FIXNUM && RB_CALL_CACHE_SIZE
     fast_constructor_guards();
 #endif

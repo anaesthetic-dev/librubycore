@@ -1000,13 +1000,13 @@ void rb_gc_poll(rb_state *s) {
     }
     if (extra>248) extra=248;
     budget=8+(uint32_t)extra;
-    /* During sweep the VM bypasses weak dispatch caches. Drain a short
-     * batch of slab objects per poll even when allocations have slowed.
-     * Keep the 256-unit ceiling and charge only actual allocation debt. */
-    if (g->phase==RB_GC_SWEEP && s->fast_alloc && budget<64) budget=64;
-    /* Debt starts cycles; during a cycle it also pays for additional tracing.
-     * The eight-unit floor makes progress without further allocations. */
-    if (g->phase!=RB_GC_IDLE) g->debt-=extra*16;
+    /* On the slab allocator, short batches during tracing let many new
+     * objects survive until the next cycle. Give all active phases the
+     * sweep floor, charging only the work backed by allocation debt. */
+    if (g->phase!=RB_GC_IDLE) {
+        if (s->fast_alloc && budget<64) budget=64;
+        g->debt-=extra*16;
+    }
     rb_gc_step(s,budget);
 }
 void rb_collect(rb_state *s) {

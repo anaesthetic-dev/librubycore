@@ -1913,6 +1913,15 @@ check_leaf:
 }
 
 #ifndef RB_PROFILE_VM
+/* Divide the tagged integer by 2**shift, rounding toward negative
+ * infinity as Ruby requires, and restore its tag. The quickener verifies
+ * a positive power of two and a shift in 1..61. Complementing a negative
+ * value before and after a logical shift fills the high bits with ones. */
+static RB_ALWAYS_INLINE rb_value vm_fix_div_pow2(rb_value x, uint32_t shift) {
+    rb_value sign = UINT64_C(0) - (x >> 63);
+    return (((x ^ sign) >> shift) ^ sign) | UINT64_C(1);
+}
+
 static RB_NOINLINE rb_value vm_exec_fix_leaf_other(const uint32_t *ip, rb_value *lr, uint32_t w) {
     for (;;) {
         uint32_t wop = w & 255u, a = (w >> 8) & 255u;
@@ -1944,12 +1953,13 @@ static RB_NOINLINE rb_value vm_exec_fix_leaf_other(const uint32_t *ip, rb_value 
             lr[a] = lr[(w >> 16) & 255u];
         } else if (wop == RB_Q_FIX_MOD_POW2) {
             rb_value l = lr[(w >> 16) & 255u];
-            if (RB_UNLIKELY(!(l & UINT64_C(1)) || (int64_t)l < 1)) return RB_UNDEF;
+            if (RB_UNLIKELY(!(l & UINT64_C(1)))) return RB_UNDEF;
+            /* The tagged mask gives a nonnegative remainder for either sign. */
             lr[a] = l & (uint64_t)(w >> 24);
         } else if (wop == RB_Q_FIX_DIV_POW2) {
             rb_value l = lr[(w >> 16) & 255u];
-            if (RB_UNLIKELY(!(l & UINT64_C(1)) || (int64_t)l < 1)) return RB_UNDEF;
-            lr[a] = (l >> (w >> 24)) | UINT64_C(1);
+            if (RB_UNLIKELY(!(l & UINT64_C(1)))) return RB_UNDEF;
+            lr[a] = vm_fix_div_pow2(l, w >> 24);
         } else if (wop == RB_Q_FIX_AND) {
             rb_value l = lr[(w >> 16) & 255u], rt = lr[w >> 24];
             if (RB_UNLIKELY(!((l & rt) & UINT64_C(1)))) return RB_UNDEF;
