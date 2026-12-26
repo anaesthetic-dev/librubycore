@@ -30,6 +30,35 @@ before and after timing. A tracing-enabled run may still execute interpreted
 code. Keep these short cross-engine comparisons separate from the verified
 Linux A/A and A/B workflow below.
 
+## JIT counter overhead on Linux
+
+Build two Release trees with the same compiler and flags. The candidate still
+executes bytecode. Python 3 and Linux `/proc/<pid>/smaps_rollup` are needed
+only for this comparison.
+
+```sh
+nice -n 10 cmake -S . -B build/ref -DCMAKE_BUILD_TYPE=Release -DRB_BUILD_TOOLS=ON
+nice -n 10 cmake -S . -B build/jit -DCMAKE_BUILD_TYPE=Release -DRB_BUILD_TOOLS=ON -DRB_ENABLE_JIT=ON
+nice -n 10 cmake --build build/ref --target ruby-core ruby-steady -j2
+nice -n 10 cmake --build build/jit --target ruby-core ruby-steady -j2
+nice -n 10 python3 -B benchmarks/jit-profile.py --reference build/ref --candidate build/jit --out build/jit/counters.json
+RB_JIT_PROFILE=1 nice -n 10 build/jit/ruby-core benchmarks/lua_compare/numeric_while.rb
+```
+
+Each of six rounds runs all three modes serially. Order rotates and reverses.
+The driver checks the checksum, the number of VM instructions with idle and
+active hooks, and that the table lost no events. Counts include both warmups.
+The steady driver inserts a wrapper line before the body, so reported line
+numbers inside that body can differ from direct CLI execution.
+The table lists only surviving sites with at least 64 hits. Diagnostic output
+goes to stderr after timing. `heap_peak` is the state's peak requested bytes.
+
+Startup covers 32 fresh `ruby-core --stats` processes per build, including
+launch and exit. Three separate runs per mode sample the sum of private
+clean and dirty pages every 5 ms. The JSON retains each sampled peak.
+A sample can miss a short-lived peak.
+Keep the raw JSON outside version control and choose a new filename each run.
+
 ## Compare speed on GitHub Actions
 
 Open **Actions → Compare speed → Run workflow** after

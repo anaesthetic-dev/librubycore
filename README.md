@@ -8,9 +8,9 @@ small core-library [prelude](prelude/) written in Ruby.
 It runs real Ruby programs today, but implements a subset of Ruby 3.4.
 `eval`, `Binding`, open classes, method replacement, shared closure cells,
 Fiber switches, external Enumerators, and exception unwinding are part of
-the machine contract. The shipping executor is written in C. The
-[optional JIT](docs/PLAN.md#phase-4--native-foundations-and-a-low-memory-jit)
-is planned for the next stages of Phase 4.
+the machine contract. The shipping executor is written in C. The experimental
+[JIT profiler](docs/ARCHITECTURE.md#jit-site-profiling) can identify hot methods
+and loops. Native code generation is planned for Phase 4.4.
 See the [compatibility matrix](docs/COMPATIBILITY.md) before choosing a workload.
 
 ## Build and run
@@ -114,6 +114,7 @@ use native [GitHub Actions jobs](.github/workflows/ci.yml).
 | `RB_FAST_FIXNUM` | `1` | Enable guarded small-integer operations, fast Hash keys and direct leaf builtins. Set to `0` to test their general paths |
 | `RB_CODE_FORCE_WIDE` | `OFF` | Exercise the full-width extension path on every target instruction |
 | `RB_IVAR_SHAPES` | `ON` | Share small instance-variable layouts. `OFF` uses name-pair dictionaries |
+| `RB_ENABLE_JIT` | `OFF` | Build the optional site counters. Set `RB_JIT_PROFILE=1` when running `ruby-core` or `ruby-steady` to collect and print a profile on stderr |
 | `RB_BUILD_TESTS` | top-level only | Register native CTest coverage |
 | `RB_BUILD_TOOLS` | `OFF` | Build measurement and diagnostic executables |
 | `RB_ENABLE_ASAN` | `OFF` | Instrument the selected toolchain |

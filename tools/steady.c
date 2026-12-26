@@ -16,6 +16,9 @@
 #include "../src/rb_internal.h"
 #include <errno.h>
 #include <inttypes.h>
+#if RB_ENABLE_JIT
+#include "jit_profile.h"
+#endif
 #include <stdio.h>
 
 #define CHECK(c) do { if (!(c)) { fprintf(stderr,"steady: %s\n",#c); exit(1); } } while (0)
@@ -217,6 +220,9 @@ int main(int argc,char **argv) {
     rb_root_store(s,&s->roots[proc.index].value,value);
     CHECK(rb_scope_close(&setup)==RB_OK);
     rb_collect(s);
+#if RB_ENABLE_JIT
+    int report_jit = jit_profile_start(s);
+#endif
     run(s,proc,expected,2);
     instructions=s->instructions;
     collections=s->collections;
@@ -272,6 +278,9 @@ int main(int argc,char **argv) {
     putchar('\n');
 #ifdef RB_SAMPLE_CPU
     rb_sample_report();
+#endif
+#if RB_ENABLE_JIT
+    if (report_jit) jit_profile_report(s);
 #endif
     CHECK(rb_scope_close(&scope)==RB_OK);
     rb_close(s);

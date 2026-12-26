@@ -102,6 +102,16 @@ The optional registry can share up to 64 shape descriptors, each representing on
 
 Fiber resume prepares the child's arguments before committing a switch. Yield/completion publishes the result or exception into the resumer before clearing child roots. Dead producers release their vectors; large idle main stacks can be trimmed. External Enumerators lazily drive a producer Fiber and retain lookahead/feed/result; internal iteration runs on the caller's Fiber. Synchronous native callbacks may reenter through protected eval. A Ruby switch across this native boundary raises `FiberError`; a nonlocal `RB_TRANSFER` must propagate unchanged. The decisive integration scenario combines retained Bindings, open/closed cells, relocation, method replacement, native reentry, ensure, collection and allocator failure.
 
+## JIT site profiling
+
+Phase 4.3 measures candidate sites in the interpreter. The default build omits the hooks and their state. With `RB_ENABLE_JIT=ON`, the CLI and steady driver opt in per state through `RB_JIT_PROFILE=1`. The embedding ABI, prelude generator, serialized images and `rb_code` layout stay unchanged. No executable pages are allocated.
+
+Each key combines a weak code pointer with a logical loop header PC or a distinct method-entry sentinel. Taken bytecode jumps and conditional branches to the same or an earlier instruction count once, including fused branches. Different backedges into one header contribute to the same count. Calls count after successful Ruby method setup, including direct constructors and quick sends. A successful frameless Fixnum leaf counts once. A failed leaf probe leaves counting to the ordinary call. Native builtins, Proc entries, iterator frame reuse, nonlocal transfers and Fiber resumes add no method entries.
+
+The first event requests one 4,104-byte table through the state allocator. Each of the 256 slots holds a code pointer, logical PC and saturating 32-bit count. A lookup examines at most eight adjacent slots and searches past holes left by collection. A full probe range increments a saturating dropped-event count. The diagnostic threshold is 64 hits. It has no effect on dispatch.
+
+The collector prunes unmarked keys alongside weak call caches before sweep, while code pointers are still valid. A redefined method gets a distinct counter when it has a new body. The table adds to heap accounting and peak bytes. Its fixed storage is excluded from allocation debt and the live-byte input to GC pacing. Denial of the initial allocation restores the pending exception and disables profiling for the state. When an ordinary allocation would cross the configured heap limit, the allocator releases the profile and checks the limit again. Closing the state releases any remaining table.
+
 ## Incremental collector and allocation
 
 A mutable String constant is a template. Each evaluation copies its bytes and encoding into a fresh object. A leading `frozen_string_literal: true` directive selects shared frozen objects for static literals in that source unit. Interpolation builds a fresh result. `BasicObject#equal?` uses the identity primitive independently of `String#==`.

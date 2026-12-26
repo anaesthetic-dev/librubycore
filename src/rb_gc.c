@@ -69,10 +69,20 @@ static inline void pool_give(rb_state *s, void *p, int cls) {
     s->pools[cls] = p;
 }
 
+static inline int exceeds_limit(rb_state *s, size_t growth) {
+#if RB_ENABLE_JIT
+    /* Ruby allocations have priority over the optional profile. */
+    if (RB_UNLIKELY(growth > s->heap_limit || s->gc.allocated_bytes > s->heap_limit - growth)) {
+        if (s->jit) rb_jit_release(s);
+        else return 1;
+    }
+#endif
+    return growth > s->heap_limit || s->gc.allocated_bytes > s->heap_limit - growth;
+}
+
 void *rb_mem(rb_state *s, void *old, size_t before, size_t after) {
     void *p;
-    if (after > before && (after - before > s->heap_limit ||
-        s->gc.allocated_bytes > s->heap_limit - (after - before))) goto oom;
+    if (after > before && exceeds_limit(s, after - before)) goto oom;
     if (RB_LIKELY(s->fast_alloc)) {
         if (!after) {
             if (old) {
@@ -156,7 +166,7 @@ static RB_ALWAYS_INLINE rb_header *object_alloc(rb_state *s, uint8_t type, size_
     if (RB_UNLIKELY(bytes > UINT32_MAX)) return NULL;
     if (RB_LIKELY(s->fast_alloc && bytes <= 256)) {
         int cls;
-        if (RB_UNLIKELY(bytes > s->heap_limit || s->gc.allocated_bytes > s->heap_limit - bytes)) {
+        if (RB_UNLIKELY(exceeds_limit(s, bytes))) {
             rb_root_store(s, &s->pending_error, s->core[RB_CORE_OOM]);
             return NULL;
         }
@@ -554,6 +564,13 @@ static inline void metric_add(uint64_t *value, uint32_t n) {
     *value = UINT64_MAX - *value < n ? UINT64_MAX : *value + n;
 }
 static inline void metric_inc(uint64_t *value) { if (*value != UINT64_MAX) ++*value; }
+static inline uint64_t gc_live_bytes(const rb_state *s) {
+    uint64_t live = s->gc.allocated_bytes;
+#if RB_ENABLE_JIT
+    if (s->jit) live -= sizeof(*s->jit);
+#endif
+    return live;
+}
 #ifdef RB_MEASURE_GC
 /* Measurement-only linkage: no clock, observer, or extra state in normal builds. */
 uint64_t rb_measure_gc_begin(rb_state *s);
@@ -635,8 +652,7 @@ void rb_gc_step(rb_state *s, uint32_t budget) {
             g->unswept = h; g->objects = objs;
             if (swept) { metric_add(&g->metrics.sweep, swept); spent += swept; }
             if (budget && !h) {
-                uint64_t live = g->allocated_bytes;
-                uint64_t next = live;
+                uint64_t next = gc_live_bytes(s);
                 if (s->heap_limit / 4 < next) next = s->heap_limit / 4;
                 if (next < 4096) next = 4096;
                 --budget; ++spent;
@@ -991,6 +1007,9 @@ void rb_gc_step(rb_state *s, uint32_t budget) {
                 --budget; ++spent;
                 metric_inc(&g->metrics.transitions);
                 rb_call_cache_clear(s);
+#if RB_ENABLE_JIT
+                if (s->jit) rb_jit_prune(s->jit, g->epoch);
+#endif
                 g->phase = RB_GC_SWEEP; g->unswept = g->objects; g->objects = NULL;
                 s->active_quick_epoch = UINT64_MAX;
             }
@@ -1031,6 +1050,6 @@ void rb_collect(rb_state *s) {
     if (s->flags & (RB_BOOT | RB_IN_ALLOCATOR)) return;
     s->gc.debt = 4096;
     do { rb_gc_step(s, 1024); } while (s->gc.phase != RB_GC_IDLE);
-    trigger = s->gc.allocated_bytes >> 2;
+    trigger = gc_live_bytes(s) >> 2;
     s->gc.threshold = trigger < 4096 ? 4096 : trigger;
 }

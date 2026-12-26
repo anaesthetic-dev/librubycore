@@ -1584,7 +1584,7 @@ dispatch:
         if (op != OP_JUMP)
             value = a < code->local_count && !rb_direct_local(r) ? rb_local_get(s, f->frame_count - 1, a) : f->values[base + a];
         if (op == OP_JUMP || (op == OP_BRANCH_TRUE) == rb_truthy(value)) {
-            if (b < r->pc) countdown = 1;
+            if (b < r->pc) { RB_JIT_LOOP(s, code, b); countdown = 1; }
             r->pc = b;
         }
         goto next;
@@ -2696,11 +2696,26 @@ static rb_step vm_run_loop(rb_state *s, uint32_t limit) {
         (s->flags & RB_STRESS) || s->gc.debt >= s->gc.threshold)) \
         VM_POLL_SOON(); \
 } while (0)
+#define VM_TAKEN_BRANCH(t) do { \
+    if ((t) < pc) { \
+        RB_JIT_LOOP(s, code, (uint32_t)((t) - code->words) << 2); \
+        VM_POLL_SOON(); \
+    } \
+} while (0)
+#if RB_ENABLE_JIT
+#define VM_BACKEDGE(t) do { \
+    if ((t) < pc) { \
+        RB_JIT_LOOP(s, code, (uint32_t)((t) - code->words) << 2); \
+        if (RB_UNLIKELY(s->gc.phase != RB_GC_IDLE || rb_gc_observed)) VM_POLL_SOON(); \
+    } \
+} while (0)
+#else
 #define VM_BACKEDGE(t) do { \
     if (RB_UNLIKELY(s->gc.phase != RB_GC_IDLE || rb_gc_observed)) { \
         if ((t) < pc) VM_POLL_SOON(); \
     } \
 } while (0)
+#endif
 #define VM_PC_LOGICAL() ((uint32_t)(pc - code->words) << 2)
 
 #define VM_NEXT() do { \
@@ -3054,7 +3069,7 @@ L_q_fix_lt:
                     ++pc;
                     if ((nop == OP_BRANCH_TRUE) == yes) {
                         const uint32_t *t = code->words + ((nh >> 16) & 255u);
-                        if (t < pc) VM_POLL_SOON();
+                        VM_TAKEN_BRANCH(t);
                         pc = t;
                     }
                     VM_NEXT();
@@ -3067,7 +3082,7 @@ L_q_fix_lt:
                     ++pc;
                     if ((nop == OP_BRANCH_TRUE) == yes) {
                         const uint32_t *t = code->words + (nh >> 16);
-                        if (t < pc) VM_POLL_SOON();
+                        VM_TAKEN_BRANCH(t);
                         pc = t;
                     }
                     VM_NEXT();
@@ -3108,7 +3123,7 @@ L_q_cmp_done: {
             ++pc;
             if ((nop == OP_BRANCH_TRUE) == yes) {
                 const uint32_t *t = code->words + ((nh >> 16) & 255u);
-                if (t < pc) VM_POLL_SOON();
+                VM_TAKEN_BRANCH(t);
                 pc = t;
             }
             VM_NEXT();
@@ -3121,7 +3136,7 @@ L_q_cmp_done: {
             ++pc;
             if ((nop == OP_BRANCH_TRUE) == yes) {
                 const uint32_t *t = code->words + (nh >> 16);
-                if (t < pc) VM_POLL_SOON();
+                VM_TAKEN_BRANCH(t);
                 pc = t;
             }
             VM_NEXT();
@@ -3160,6 +3175,7 @@ L_q_send_ruby:
                     s->next_identity != UINT64_MAX && !rb_gc_observed && cd >= (int32_t)((li + 2u) << 2)) {
                     rb_value lres = vm_exec_fix_leaf(target, regs + sp->args, sp->argc);
                     if (RB_LIKELY(lres != RB_UNDEF)) {
+                        RB_JIT_METHOD(s,target);
                         ++s->next_identity;
                         cd -= (int32_t)(li << 2);
                         VM_STORE_NEXT(qa, lres);
@@ -3717,7 +3733,7 @@ L_op_send: {
                                 ++pc;
                                 if ((nop == OP_BRANCH_TRUE) == yes) {
                                     const uint32_t *t = code->words + target;
-                                    if (t < pc) VM_POLL_SOON();
+                                    VM_TAKEN_BRANCH(t);
                                     pc = t;
                                 }
                                 VM_NEXT();
@@ -3925,7 +3941,7 @@ L_op_bfalse: {
     value = RB_LIKELY(VM_DIRECT() || a >= code->local_count) ? regs[a] : rb_local_get(s, s->current->frame_count - 1, a);
     if (!rb_truthy(value)) {
         const uint32_t *t = code->words + b;
-        if (t < pc) VM_POLL_SOON();
+        VM_TAKEN_BRANCH(t);
         pc = t;
     }
     VM_NEXT();
@@ -3942,7 +3958,7 @@ L_op_btrue: {
     value = RB_LIKELY(VM_DIRECT() || a >= code->local_count) ? regs[a] : rb_local_get(s, s->current->frame_count - 1, a);
     if (rb_truthy(value)) {
         const uint32_t *t = code->words + b;
-        if (t < pc) VM_POLL_SOON();
+        VM_TAKEN_BRANCH(t);
         pc = t;
     }
     VM_NEXT();
@@ -4478,7 +4494,7 @@ L_wide16: {
                                         ++pc;
                                         if ((nop == OP_BRANCH_TRUE + RB_I_PAIR) == yes) {
                                             const uint32_t *t = code->words + (bp >> 16);
-                                            if (t < pc) VM_POLL_SOON();
+                                            VM_TAKEN_BRANCH(t);
                                             pc = t;
                                         }
                                         VM_NEXT();
@@ -4596,6 +4612,7 @@ cold_logical:
 #undef VM_STORE_NEXT
 #undef VM_NEXT
 #undef VM_PC_LOGICAL
+#undef VM_TAKEN_BRANCH
 #undef VM_BACKEDGE
 #undef VM_POLL_ALLOC
 #undef VM_POLL_SOON
@@ -4764,7 +4781,7 @@ dispatch:
                                         RB_PROFILE(RB_PROF_OPCODE, nop);
                                         ++ip;
                                         if ((nop == OP_BRANCH_TRUE) == yes) {
-                                            if (target < ip) countdown = 1;
+                                            if (target < ip) { RB_JIT_LOOP(s, code, target << 2); countdown = 1; }
                                             ip = target;
                                         }
                                         goto dispatch;
@@ -4856,19 +4873,19 @@ dispatch:
         case OP_BRANCH_FALSE:
             value = !direct && a < code->local_count ? rb_local_get(s, f->frame_count - 1, a) : regs[a];
             if (!rb_truthy(value)) {
-                if (b < ip) countdown = 1;
+                if (b < ip) { RB_JIT_LOOP(s, code, b << 2); countdown = 1; }
                 ip = b;
             }
             goto dispatch;
         case OP_BRANCH_TRUE:
             value = !direct && a < code->local_count ? rb_local_get(s, f->frame_count - 1, a) : regs[a];
             if (rb_truthy(value)) {
-                if (b < ip) countdown = 1;
+                if (b < ip) { RB_JIT_LOOP(s, code, b << 2); countdown = 1; }
                 ip = b;
             }
             goto dispatch;
         case OP_JUMP:
-            if (b < ip) countdown = 1;
+            if (b < ip) { RB_JIT_LOOP(s, code, b << 2); countdown = 1; }
             ip = b;
             goto dispatch;
         case OP_CONST:

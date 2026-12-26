@@ -320,10 +320,11 @@ static rb_status push_code(rb_state *s, rb_code *code, rb_env *outer, rb_binding
             /* Argument binding runs without callbacks: no cells can escape a
              * failed preparation, including direct public rb_call entry. */
             f->value_count=r->base; f->cont_count=r->unwind_base; --f->frame_count;
-        } else RB_PROFILE(RB_PROF_FRAME,kind);
-        return status;
+            return status;
+        }
     }
     RB_PROFILE(RB_PROF_FRAME,kind);
+    if (kind == C_METHOD) RB_JIT_METHOD(s,code);
     return RB_OK;
 }
 
@@ -818,6 +819,7 @@ static RB_ALWAYS_INLINE void publish_method(rb_state *s, rb_fiber *f, rb_frame *
         frame->break_home=(rb_target){0,0};
     }
     publish_frame(s,f,frame);
+    RB_JIT_METHOD(s,code);
 }
 
 static inline int push_method_fast(rb_state *s, rb_fiber *f, rb_method *method, rb_ancestor *origin,
@@ -943,6 +945,7 @@ RB_NOINLINE rb_frame *rb_quick_push_ruby_plain(rb_state * restrict s, rb_frame *
     f->frame_count=fc+1;
     RB_PROFILE(RB_PROF_FRAME,C_METHOD);
     RB_PROFILE(RB_PROF_FAST_FRAME,0);
+    RB_JIT_METHOD(s,code);
     if (RB_UNLIKELY(rb_gc_marking(s))) return publish_frame_mark_ret(s,f,frame);
     return frame;
 }
@@ -1037,6 +1040,7 @@ RB_NOINLINE rb_frame *rb_quick_push_ruby_blk(rb_state * restrict s, rb_frame * r
     f->frame_count=fc+1;
     RB_PROFILE(RB_PROF_FRAME,C_METHOD);
     RB_PROFILE(RB_PROF_FAST_FRAME,0);
+    RB_JIT_METHOD(s,code);
     if (RB_UNLIKELY(rb_gc_marking(s))) return publish_frame_mark_ret(s,f,frame);
     return frame;
 }

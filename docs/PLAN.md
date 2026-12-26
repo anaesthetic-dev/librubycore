@@ -145,7 +145,7 @@ Phase 3 initially prototyped a partial Windows x64 Assembly slice (`win64_slice.
 
 ## Phase 4 — native foundations and a low-memory JIT
 
-Stages 4.0–4.2 shipped in `800dcae`. The remaining stages are planned. Ruby Core currently runs the C interpreter only.
+Stages 4.0–4.2 shipped in `800dcae`. Stage 4.3 adds optional site profiling. Execution still uses the C interpreter.
 
 ### 4.0 — native extensions and built-ins
 
@@ -163,7 +163,7 @@ The [loader](LOADING.md) supports per-state search paths and feature tracking, r
 
 The [dual-mode baseline](BENCHMARKS.md#phase-3-close-and-jit-baseline-linux-x86-64) records the gap to LuaJIT with tracing enabled. For each primary workload measure the median Core time divided by the median LuaJIT time at the same lifecycle boundary. Use `-jon` for the JIT target and retain `-joff` for interpreter comparisons. Target a geometric mean at or below 1.0 on warmed execution. Report each workload, cold startup, time to break even, compilation CPU, code size and peak memory. Keep object and container checks separate.
 
-Start with saturating counters at loop backedges and method entries, allocated lazily. Test the cost of counters with compilation disabled. Keep a buildable interpreter reference when introducing `RB_ENABLE_JIT`, defaulting to `OFF`. Preserve the C-only bootstrap.
+The [site profiler](ARCHITECTURE.md#jit-site-profiling) allocates saturating counters lazily at loop backedges and Ruby method entries. The [measurement driver](../benchmarks/README.md#jit-counter-overhead-on-linux) compares the default interpreter, idle hooks and active counters with compilation disabled. `RB_ENABLE_JIT` defaults to `OFF`. The bootstrap remains C-only. The [12-round comparison](BENCHMARKS.md#phase-43-site-counters-linux-x86-64) measured 5.85% CPU overhead for counting over idle hooks and a 4,104-byte table. Native compilation costs and break-even measurements start with 4.4.
 
 **Proposed memory targets per state**, in binary units. Compare with a matched interpreter run of the same workload. The combined target includes the sub-budgets.
 

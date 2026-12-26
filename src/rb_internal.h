@@ -223,6 +223,12 @@ enum { RB_REGION_BODY, RB_REGION_MATCH, RB_REGION_RESCUE, RB_REGION_ELSE, RB_REG
  * OP_JUMP ignores its condition operand. Truth tests never dispatch methods. */
 
 void *rb_mem(rb_state *s, void *old, size_t before, size_t after);
+#if RB_ENABLE_JIT
+#include "rb_jit.h"
+#else
+#define RB_JIT_METHOD(s,code) ((void)0)
+#define RB_JIT_LOOP(s,code,pc) ((void)0)
+#endif
 void rb_pool_drain(rb_state *s);
 rb_header *rb_object_new(rb_state *s, uint8_t type, size_t bytes, unsigned klass);
 rb_header *rb_object_alloc(rb_state *s, uint8_t type, size_t bytes, size_t zero_bytes, unsigned klass);

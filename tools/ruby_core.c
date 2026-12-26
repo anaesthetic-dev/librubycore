@@ -2,6 +2,9 @@
 #include <stdio.h>
 #include <string.h>
 #include <inttypes.h>
+#if RB_ENABLE_JIT
+#include "jit_profile.h"
+#endif
 #include <stdlib.h>
 
 static int print_string(rb_handle_scope *scope, rb_handle value, FILE *stream) {
@@ -44,6 +47,9 @@ int main(int argc, char **argv) {
         if (!*dir) dir=argv[++i];
         if (rb_add_load_path(&scope,dir)!=RB_OK) { rb_close(s); return 1; }
     }
+#if RB_ENABLE_JIT
+    int report_jit = jit_profile_start(s);
+#endif
     status=from_file ? rb_eval_file(&scope,argv[first],&result) :
         rb_eval_named(&scope,argv[first+1],strlen(argv[first+1]),"-e",1,NULL,&result);
     if (status==RB_OK && rb_get_integer(&scope,result,&integer)==RB_OK) printf("%" PRId64 "\n",integer);
@@ -54,6 +60,9 @@ int main(int argc, char **argv) {
         if (!printed) fprintf(stream,"%s\n",status==RB_OK ? "(object)" : "evaluation failed");
         if (printed<0) { fputs("could not write result\n",stderr); status=RB_LIMIT; }
     }
+#if RB_ENABLE_JIT
+    if (report_jit) jit_profile_report(s);
+#endif
     rb_scope_close(&scope); rb_close(s);
     return status==RB_OK ? 0 : 1;
 }

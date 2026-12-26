@@ -397,6 +397,9 @@ void rb_close(rb_state *s) {
     if (!s) return;
     if (s->flags & RB_IN_ALLOCATOR) return;
     s->flags |= RB_BOOT;
+#if RB_ENABLE_JIT
+    rb_jit_release(s);
+#endif
     rb_call_cache_clear(s);
     for (h = s->gc.objects; h; h = next) { next = h->alloc_next; rb_object_free(s, h); }
     for (h = s->gc.unswept; h; h = next) { next = h->alloc_next; rb_object_free(s, h); }

@@ -28,6 +28,44 @@ SIGPROF samples of each workload. It uses GNU `readelf` and `addr2line` to
 resolve sampled instruction pointers to source lines and inline frames.
 Compare candidate timings with the uninstrumented drivers.
 
+### Phase 4.3 site counters (Linux x86-64)
+
+The [counter comparison](../benchmarks/README.md#jit-counter-overhead-on-linux) used matching GCC 14.2 Release LTO builds on the Celeron G1840. The reference had `RB_ENABLE_JIT=OFF`. Idle and counting used the same `ON` binary, with only counting setting `RB_JIT_PROFILE=1`. All three modes ran the C executor. The JIT used zero compilation CPU, executable pages and temporary compiler storage. There is no native break-even point yet.
+
+Twelve rounds per workload rotated and reversed process order at nice level 10. Every process checked two warmups, then four invocations for `numeric_while` and `calls`, two for `numeric` and `records`. The first counter allocation was in warmup. Reports came after timing. Values are median thread CPU milliseconds per invocation with observed ranges. The final column isolates counting within the same binary.
+
+| Workload | Reference | Idle | Counting | Counting vs idle |
+|---|---:|---:|---:|---:|
+| `numeric_while` | 19.70 [19.34–20.18] | 19.99 [19.77–20.69] | 21.78 [21.26–22.76] | +9.0% |
+| `numeric` | 86.29 [85.39–87.70] | 88.91 [88.23–90.81] | 92.00 [90.83–96.71] | +3.5% |
+| `calls` | 29.76 [29.42–30.67] | 30.09 [29.19–30.96] | 33.02 [32.38–33.83] | +9.7% |
+| `records` | 38.21 [36.63–42.64] | 38.32 [36.70–40.74] | 38.86 [37.64–40.56] | +1.4% |
+
+Geometric mean CPU overhead was **1.47%** for idle hooks over the reference, **5.85%** for counting over idle and **7.40%** for counting over the reference. The corresponding elapsed overheads were 2.62%, 4.36% and 7.10%. The host was busy. These diagnostic windows do not establish small speed differences. All 144 timed windows agreed on checksums, VM instructions and collections per workload. GC units matched between idle and counting. In `records` both recorded 1,229,435 units against 1,228,296 for the reference.
+
+No events were dropped. Over all six invocations of each `numeric_while` process, the inner loop had 2,400,000 backedges and the outer loop 150,000. Direct CLI execution identifies lines 10 and 6 respectively. The inner loop is the first 4.4 candidate. Each `calls` process recorded 1,152,000 entries to `bench_affine`, including frameless execution.
+
+Median sampled peak private resident KiB across three extra processes per mode, followed by the peak requested state bytes with counting enabled. Sampling at 5 ms includes private executable and allocator pages and can miss brief peaks.
+
+| Workload | Reference KiB | Idle KiB | Counting KiB | State peak B |
+|---|---:|---:|---:|---:|
+| `numeric_while` | 860 | 868 | 872 | 122,349 |
+| `numeric` | 888 | 896 | 892 | 132,820 |
+| `calls` | 896 | 896 | 900 | 138,431 |
+| `records` | 1,056 | 1,064 | 1,068 | 324,519 |
+
+Across 32 fresh `--stats` processes per build, median launch-to-exit time was 3.64 ms for the reference and 3.02 ms with hooks built in. Child CPU medians were 1.71 and 1.59 ms. Wall times ranged from 1.72 to 11.30 ms across both builds. The spread precludes a startup speed claim.
+
+| Footprint in bytes | Reference | Hooks built in |
+|---|---:|---:|
+| CLI unstripped / stripped | 433,808 / 412,496 | 438,096 / 416,592 |
+| CLI `.text` / `.rodata` | 333,246 / 26,276 | 336,222 / 26,464 |
+| Published requested / usable | 112,155 / 116,688 | 112,163 / 116,688 |
+| Startup peak requested / usable | 121,258 / 126,232 | 121,266 / 126,232 |
+| Counter table before / after first profiled event | 0 / 0 | 0 / 4,104 |
+
+Separate Release builds without LTO passed 16/16 and 18/18 CTests respectively. Both recorded 16 pressure recoveries and zero live CRT blocks at teardown. Seven warning-clean configurations with profiling support passed the CLI checks and counter tests, including the portable C11 switch and forced WIDE decoder.
+
 ### Phase 3 close and JIT baseline (Linux x86-64)
 
 The final Phase 3 executor was B18 (`4ff0a4c`). The first Phase 4 build (`800dcae`) includes the native API, Math and file loading. Both use the C interpreter. On the four primary workloads the geometric mean of the **elapsed** ratios to LuaJIT `-joff` was **1.487×** for B18 and **1.406×** for `800dcae`. The [Core-Fast target](PLAN.md#contract-and-budgets) is 1–1.5×. The aggregate meets that target. Some individual cases remain slower.

@@ -4,6 +4,10 @@
 #include "rb_value.h"
 #include "../include/ruby_core.h"
 
+#ifndef RB_ENABLE_JIT
+#define RB_ENABLE_JIT 0
+#endif
+
 typedef struct rb_state rb_state;
 typedef struct rb_header rb_header;
 typedef struct rb_class rb_class;
@@ -489,6 +493,10 @@ struct rb_state {
     void *pools[8];
     struct rb_slab *slabs;
     uint8_t root_shape_hint, fast_alloc;
+#if RB_ENABLE_JIT
+    uint8_t jit_enabled;
+    struct rb_jit_profile *jit;
+#endif
 };
 
 /* Must never allocate, collect, execute Ruby, or invoke an allocator callback. */

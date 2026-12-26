@@ -2,19 +2,11 @@
  * neither allocation denial nor reraising can publish a partial backtrace. */
 #include <stdio.h>
 #include <inttypes.h>
+#include "rb_location.h"
 static rb_value trace_line(rb_state *s,const rb_frame *r,const rb_frame *location) {
-    const char *path="(eval)",*owner=NULL,*label="<main>"; size_t pn=6,on=0,ln=6;
-    rb_code *code=location->code; uint32_t pc=location->pc>=4 ? location->pc-4 : 0,i,best=0;
-    int64_t line=1; char number[48]; int n; rb_string *str; unsigned char *p; size_t bytes;
-    if (code && code->linemap_offset) for (i=code->linemap_offset-1;i+sizeof(rb_site)<=code->metadata_bytes;i+=sizeof(rb_site)) {
-        rb_site m; memcpy(&m,code->metadata+i,sizeof(m));
-        if ((m.flags & ~RB_LINE_FILE)==RB_META_LINE && m.selector>=best && m.selector<=pc) {
-            uint32_t file=m.flags & RB_LINE_FILE; uint64_t bits=(uint64_t)m.argc<<32|m.args; memcpy(&line,&bits,8);best=m.selector;
-            if (file && file<=code->constant_count && rb_type(code->constants[file-1],RB_T_STRING)) {
-                rb_string *name=(rb_string *)rb_header_of(code->constants[file-1]); path=(const char *)name->bytes;pn=name->length;
-            }
-        }
-    }
+    const char *path,*owner=NULL,*label="<main>"; size_t pn,on=0,ln=6;
+    rb_code *code=location->code; uint32_t pc=location->pc>=4 ? location->pc-4 : 0;
+    int64_t line=rb_code_location(code,pc,&path,&pn); char number[48]; int n; rb_string *str; unsigned char *p; size_t bytes;
     rb_method *method=r->method;
     if (!method && r->code && !(r->code->flags & (C_PROC|C_CLASS))) {
         rb_env *e=r->env; while (e && !e->method) e=e->outer; if (e) method=e->method;
