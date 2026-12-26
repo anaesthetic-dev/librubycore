@@ -28,6 +28,72 @@ SIGPROF samples of each workload. It uses GNU `readelf` and `addr2line` to
 resolve sampled instruction pointers to source lines and inline frames.
 Compare candidate timings with the uninstrumented drivers.
 
+### Object construction and method dispatch (Linux x86-64)
+
+Commit `4ff0a4c` (B18) targets three costs seen in B17 (`d3f523d`). A positional `super` can enter the parent method without materializing an environment. Simple initializers can reserve up to eight inline fields. The weak call cache distributes receiver classes across pairs. The [execution rules](ARCHITECTURE.md) describe the guards and fallback paths.
+
+The geometric mean of B18/B17 CPU time over the 15 object cases was **0.737×** (-26.3%). Four of the 15 cases vary the number of receiver classes. The four primary workloads had a separate geometric mean of **1.004×**. Both comparisons use eight pairs per workload with alternating binary order.
+
+Both binaries used GCC 14.2, Release and LTO on an Intel Celeron G1840. Each process compiled once and ran two warmups. The table reports medians in milliseconds per invocation using `CLOCK_THREAD_CPUTIME_ID`. Each window included three invocations for `object_new`, `object_init`, `object_init_5`, `object_gc` and `object_graph`, two for `numeric` and `records`, and four for all other workloads. Each invocation checked its result. All processes ran serially.
+
+| Workload | B17 ms | B18 ms | Change | B18 wins |
+|---|---:|---:|---:|---:|
+| `ivars` | 7.64 | 7.37 | -3.5% | 6/8 |
+| `object_new` | 5.12 | 4.62 | -9.7% | 4/8 |
+| `object_init` | 7.09 | 7.13 | +0.5% | 3/8 |
+| `object_init_5` | 23.85 | 7.35 | -69.2% | 8/8 |
+| `ivar_read` | 8.00 | 7.79 | -2.6% | 7/8 |
+| `ivar_write` | 6.90 | 7.06 | +2.2% | 0/8 |
+| `method_call` | 6.37 | 6.27 | -1.5% | 6/8 |
+| `inheritance` | 6.31 | 6.23 | -1.2% | 8/8 |
+| `super_call` | 48.17 | 12.46 | -74.1% | 8/8 |
+| `poly_1` | 6.84 | 7.03 | +2.7% | 2/8 |
+| `poly_2` | 8.91 | 7.70 | -13.6% | 8/8 |
+| `poly_4` | 20.04 | 8.56 | -57.3% | 8/8 |
+| `poly_8` | 20.05 | 8.55 | -57.4% | 8/8 |
+| `object_gc` | 17.64 | 16.85 | -4.5% | 5/8 |
+| `object_graph` | 9.37 | 9.21 | -1.7% | 6/8 |
+| `numeric_while` | 19.35 | 18.91 | -2.3% | 8/8 |
+| `numeric` | 82.14 | 85.27 | +3.8% | 0/8 |
+| `calls` | 28.35 | 29.12 | +2.7% | 0/8 |
+| `records` | 39.18 | 38.24 | -2.4% | 5/8 |
+
+#### Object workloads across interpreters
+
+A separate eight-round comparison rotated the four engines so that each ran twice in each position. All 480 windows passed independent checksum and order checks. The geometric mean CPU ratios were 0.158× for Core/mruby, 0.775× for Core/CRuby and 0.833× for Core/LuaJIT. These results describe this selection of object workloads on one machine. Small timing gaps can change order across runs.
+
+All three Ruby engines ran the same Ruby sources. LuaJIT used tables with `__index`, colon calls and a metatable chain for inheritance. In `super_call`, Lua names the parent method explicitly while Ruby resolves it dynamically. CRuby ran with YJIT, ZJIT and gems disabled. The measurements exclude startup, compilation and setup and include automatic collection.
+
+| Workload | Core B18 | mruby 4.1.1 | CRuby 4.0.10 | LuaJIT 2.1 `-joff` |
+|---|---:|---:|---:|---:|
+| `ivars` | 7.36 | 95.78 | 9.28 | 13.46 |
+| `object_new` | 5.47 | 116.97 | 5.42 | 8.40 |
+| `object_init` | 7.22 | 163.40 | 10.73 | 13.74 |
+| `object_init_5` | 7.24 | 168.19 | 11.22 | 17.73 |
+| `ivar_read` | 7.90 | 51.67 | 8.91 | 5.64 |
+| `ivar_write` | 7.12 | 45.97 | 12.01 | 5.59 |
+| `method_call` | 6.24 | 22.85 | 6.56 | 6.42 |
+| `inheritance` | 6.18 | 22.73 | 6.38 | 10.04 |
+| `super_call` | 12.51 | 34.62 | 11.42 | 9.95 |
+| `poly_1` | 6.90 | 31.72 | 9.55 | 7.98 |
+| `poly_2` | 7.63 | 33.55 | 13.72 | 7.93 |
+| `poly_4` | 8.51 | 34.18 | 13.10 | 8.01 |
+| `poly_8` | 8.38 | 34.04 | 13.08 | 8.07 |
+| `object_gc` | 16.90 | 79.35 | 23.19 | 20.00 |
+| `object_graph` | 9.21 | 28.13 | 9.51 | 11.48 |
+
+`ivars` uses the [30,000-object workload](../benchmarks/ivars.rb). Construction retains 40,000 distinct instances in an array and samples three positions in each initialized batch. The read and write loops perform 800,000 field accesses each. Method calls and the four polymorphic cases perform 120,000 calls each. The latter cycle through eight instances at one site with one, two, four or eight classes. Churn creates 100,000 objects while retaining the most recent 256. The graph workload traverses a 1,024-node cycle 128 times.
+
+#### Checks and costs
+
+B18 won all eight pairs for `super_call`, `object_init_5`, `poly_4` and `poly_8`. The `object_gc` median fell by 4.5% after preserving the primary slot for the first receiver. The single-class `poly_1` median rose by 2.7%. Existing field writes rose by 2.2%, `numeric` by 3.8% and `calls` by 2.7%. All eight pairs favored B17 in the last three cases.
+
+In a separate ten-pair control, a call to a named inherited method took 9.74 ms and an explicit `super` took 12.56 ms. Both made two method calls per iteration. The median collection count per invocation of `super_call` fell from 91 in B17 to zero in B18. A separate instrumented invocation recorded 120,000 positive allocator calls in B17 and zero in B18. On `poly_8`, the lookup observer recorded 180,000 collisions in B17 and zero in B18. These counts come from the instrumented paths, which disable quickening.
+
+The separate five-pair iterator check showed a 5.9% slowdown for `array_each` (five losses) and a 3.1% improvement for `array_map` (three wins). The seven container and iterator cases averaged 1.26× LuaJIT `-joff` geometrically.
+
+The Release build passed 13 CTests, including 16/16 pressure recoveries. The ASan build passed six CTests. UBSan covered the fast dispatch and object model suites. Seven warning-clean configurations ran the same object smoke test. The CLI measured 414,800 bytes before stripping and 395,648 bytes after stripping, including 319,521 bytes of `.text` and 25,524 of `.rodata`. The allocator provided 107,368 usable bytes for 103,223 requested at boot and reported zero live blocks at teardown.
+
 ### Active GC budgets and signed Fixnum leaves (Linux x86-64)
 
 Commit `d3f523d` (B17) extends the default allocator's 64-unit sweep minimum to all active phases. The trigger stays at 1.0× live bytes and each automatic step still has a 256-unit cap. Small pure Fixnum methods can divide negative inputs or take their remainder by supported positive powers of two. Stack-block calls check for exhausted invocation serials before growing the stack.
