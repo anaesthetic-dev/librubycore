@@ -28,6 +28,74 @@ SIGPROF samples of each workload. It uses GNU `readelf` and `addr2line` to
 resolve sampled instruction pointers to source lines and inline frames.
 Compare candidate timings with the uninstrumented drivers.
 
+### Active GC budgets and signed Fixnum leaves (Linux x86-64)
+
+Commit `d3f523d` (B17) extends the default allocator's 64-unit sweep minimum to all active phases. The trigger stays at 1.0× live bytes and each automatic step still has a 256-unit cap. Small pure Fixnum methods can divide negative inputs or take their remainder by supported positive powers of two. Stack-block calls check for exhausted invocation serials before growing the stack.
+
+#### Four interpreters
+
+On an Intel Celeron G1840, the four [primary workloads](../benchmarks/workloads.json) took **5.20× as much CPU time in mruby and 2.03× as much in CRuby** as in Ruby Core. Core took **1.31× as much as LuaJIT**. These are geometric means of per-workload ratios.
+
+The time columns report median thread CPU milliseconds per invocation over five rounds. The engine order rotated between rounds. Only one engine ran at a time. Each process compiled and prepared its input once, warmed up twice and timed two calls for `numeric` and `records` or four for every other workload. All 220 windows checked the expected results, including warmups. Each driver read `CLOCK_THREAD_CPUTIME_ID` in its own process. The Ruby interpreters ran the same Ruby sources. CRuby ran without gems or JIT. LuaJIT 2.1.1737090214 ran equivalent Lua sources with `jit.status()` checked off.
+
+| Workload | Core B17 | mruby 4.1.1 | CRuby 4.0.10 | LuaJIT 2.1 `-joff` | Core / LuaJIT |
+|---|---:|---:|---:|---:|---:|
+| `numeric_while` | 20.25 | 206.39 | 43.88 | 20.38 | 0.99× |
+| `numeric` | 85.54 | 396.78 | 151.46 | 64.17 | 1.33× |
+| `calls` | 28.64 | 110.10 | 47.18 | 19.95 | 1.44× |
+| `records` | 36.72 | 148.02 | 99.24 | 23.53 | 1.56× |
+| `array_rw` | 8.80 | 68.98 | 20.35 | 7.10 | 1.24× |
+| `array_push_pop` | 3.15 | 29.24 | 11.37 | 3.59 | 0.88× |
+| `array_each` | 7.24 | 56.86 | 19.96 | 5.13 | 1.41× |
+| `array_map` | 2.38 | 41.84 | 8.45 | 2.07 | 1.15× |
+| `integer_times` | 7.25 | 46.95 | 16.92 | 5.11 | 1.42× |
+| `range_each` | 7.18 | 46.83 | 19.75 | 5.11 | 1.41× |
+| `hash_each` | 3.46 | 30.10 | 9.90 | 2.71 | 1.27× |
+
+For the four Array workloads, the Core / LuaJIT geometric mean was 1.15×. For all seven collection and iterator workloads it was 1.24×. These cases compare Ruby collection methods and blocks with Lua loops and tables. Across all eleven, mruby took 7.20× and CRuby 2.52× Core's time, while Core took 1.27× LuaJIT's time. The overall mean gives equal weight to every case, including several similar loops. The `numeric_while` gap was under 1%.
+
+#### Paired comparison with B16
+
+The frozen B16 binary (`f148ceb`) and B17 used GCC 14.2 Release with LTO. The driver alternated which binary ran first in successive pairs. The table reports medians in CPU milliseconds and the percentage change between medians. The five-pair checks used four invocations for `calls` and `numeric_while`, two for the other short workloads and one for `pipeline` and `sort`. Both long workloads split at `checksum = 0`, leaving input preparation outside the timed body. The 20-pair checks used eight invocations per window. Each process warmed up twice.
+
+| Workload | Pairs | B16 ms | B17 ms | Change | B17 wins |
+|---|---:|---:|---:|---:|---:|
+| `numeric_while` | 5 | 19.32 | 19.24 | −0.38% | 3 |
+| `numeric` | 5 | 82.49 | 81.62 | −1.05% | 4 |
+| `calls` | 5 | 29.03 | 28.86 | −0.59% | 3 |
+| `records` | 5 | 41.04 | 36.64 | −10.71% | 5 |
+| `ivars` | 5 | 7.91 | 7.05 | −10.84% | 5 |
+| `wide` | 5 | 3.79 | 3.73 | −1.54% | 2 |
+| `leaves` | 5 | 6.02 | 5.95 | −1.16% | 4 |
+| `pipeline` | 5 | 4825.66 | 4365.50 | −9.54% | 5 |
+| `sort` | 5 | 1453.09 | 1363.80 | −6.14% | 5 |
+| `records` | 20 | 41.23 | 37.68 | −8.60% | 20 |
+| `calls` | 20 | 28.47 | 28.49 | +0.08% | 13 |
+| `numeric_while` | 20 | 19.27 | 19.30 | +0.16% | 9 |
+
+A separate five-pair check on the seven iterator workloads found changes from −2.5% (`hash_each`) to +1.1% (`array_each` and `array_push_pop`). The four Array medians rose by 0.5% to 1.1%.
+
+The median within-pair change in the longer `records` run was −9.20%. In a separate six-invocation run, both builds returned 165370 and executed 4,011,002 VM instructions per invocation. Collections rose from 325 to 434 and total GC work rose from 2,942,878 to 3,692,680 units. Two diagnostic SIGPROF runs at 1,000 and 1,703 µs attributed 248 of 577 samples to `vm_run_loop`, 52 to `rb_quick_push_ruby_blk` and 33 to `rb_gc_step`. Timing used the uninstrumented driver.
+
+#### GC work and pauses
+
+Two non-LTO observer builds differed only in the tracing minimum. Both kept the 64-unit sweep minimum. Over 15 alternating pairs of 65,536 polls, the higher minimum reduced peak bytes from **720,791 to 564,087**, shortened the longest gap between completed cycles from 1,808 to 1,345 polls and increased completed cycles from 38 to 53. Both passed all 16 recovery injections and kept the largest step at 256 units.
+
+| Wall time per call, median of run percentiles | 8 units | 64 units |
+|---|---:|---:|
+| Whole poll p95 | 0.228 µs | 0.409 µs |
+| Whole poll p99 | 0.744 µs | 0.927 µs |
+| Active step p95 | 0.663 µs | 1.346 µs |
+| Active step p99 | 1.502 µs | 3.128 µs |
+
+These elapsed times include host scheduling delays. The median active-step p99 more than doubled even though cycles finished in fewer polls. A preliminary seven-round sweep of minimum budgets from 8 through 256 found higher active p99 times at 96 units and above.
+
+#### Signed division and remainder
+
+A separate arithmetic check uses `div8(x)` and `rem8(x)` methods whose bodies are `x / 8` and `x % 8`. A loop starts its accumulator at 1,000,000,000 and adds `(i / 8) + (i % 8) + div8(i) + rem8(i)` once for each consecutive integer. With five alternating pairs of four invocations, inputs −50,000 through −1 went from 15.66 to 5.78 ms (−63.12%, 5/5 wins, checksum 687,800,000). The control with inputs 0 through 49,999 went from 2.92 to 2.96 ms (+1.24%, 1/5 wins, checksum 1,312,800,000). In a longer control with 20 pairs of 40 calls per window, the positive-input medians were 2.8886 and 2.8940 ms (+0.19%, 3/20 wins). The median within-pair change was +0.65%. Only the pure leaf executor gained a new path for negative operands.
+
+The stripped CLI measured 391,552 bytes. Boot heap measured 103,223 requested and 107,368 usable bytes with zero blocks live after close. All 13 Release tests, six AddressSanitizer tests and seven strict-warning build variants passed. A targeted UndefinedBehaviorSanitizer build instrumented the three modified runtime files and passed the dispatch, GC budget and signed arithmetic checks. The fast dispatch suite ran 129 cases in each of three modes covering default allocation, moving allocation and GC stress.
+
 ### Short strings, small Hash writes and incremental sweep (Linux x86-64)
 
 Commit `f148ceb` (B16) specializes allocation of Hash and String objects, shares the short concatenation path, and separates inline Hash writes from table growth. With the default slab allocator, automatic polls that start in sweep now budget at least 64 units. The cycle trigger remains at 1.0× live bytes and the cap stays at 256 units. These measurements cover the changes together.
