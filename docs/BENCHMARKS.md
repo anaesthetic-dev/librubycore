@@ -62,9 +62,9 @@ Median first-call CPU in milliseconds. The final columns show median completed n
 
 For `numeric_while`, separate entry guards required 12 tests and 707 bytes. The combined version used one test and 547 bytes. The CPU difference was small at 1.18% across the medians, with 8/12 faster pairs. Forwarding 11 intermediate results cut CPU by 27.32% in 12/12 pairs compared with the 599-byte version that disabled forwarding. Its benefit depends on the workload. In `divisors` the version with forwarding used 6.50% more CPU. Compared with 4.4, the direct body shrank from 754 to 547 bytes and warm CPU fell 3.49%. Elapsed time rose from 6.615 to 6.709 ms with six wins in 12 pairs.
 
-#### Primary LuaJIT comparison
+Before immediate reentry after an idle GC poll, warmed `phase_change` had regressed 2.68% against 4.4. A separate 24-round comparison of 25 timed calls per window isolated this change. Compared with the earlier 4.5 build, `f680624` cut warmed CPU by 14.53% in `cold_arm`, 16.73% in `phase_change`, 13.62% in `divisors` and 19.21% in `one_page`, winning all 24 pairs for each. Each 64-trip slice still commits its live values and polls the collector.
 
-This primary comparison records the build before immediate reentry at idle GC polls. The branch, divisor and cache measurements above and the storage and differential checks below use the final implementation in `f680624`.
+#### Primary LuaJIT comparison
 
 The [primary comparison](../benchmarks/README.md#native-loop-comparison-on-linux) ran serially on a Celeron G1840 with GCC 14.2 Release LTO and OpenResty LuaJIT 2.1.1737090214. Twelve rounds rotated and reversed six modes. Each process ran two checked warmups followed by four timed calls for `numeric_while` and `calls`, two for `numeric` and `records`. Idle, direct and copy used the same binary. The reference omitted JIT support. Each Core mode returned the expected checksum and matched the VM step count.
 
@@ -72,27 +72,29 @@ Median thread CPU in milliseconds per call from `CLOCK_THREAD_CPUTIME_ID`. Ratio
 
 | Workload | Reference | Idle | Direct | Copy and patch | LuaJIT `-joff` | LuaJIT `-jon` | Direct / `-jon` |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| `numeric_while` | 19.762 | 20.197 | 5.571 | 8.405 | 20.039 | 6.720 | 0.829× |
-| `numeric` | 86.199 | 86.816 | 87.476 | 87.483 | 65.595 | 25.903 | 3.377× |
-| `calls` | 29.287 | 30.580 | 30.443 | 30.404 | 19.569 | 7.529 | 4.043× |
-| `records` | 38.564 | 39.291 | 38.903 | 39.243 | 24.164 | 11.665 | 3.335× |
+| `numeric_while` | 19.947 | 20.505 | 5.619 | 8.421 | 20.262 | 6.702 | 0.838× |
+| `numeric` | 85.152 | 88.030 | 87.502 | 87.469 | 66.531 | 25.911 | 3.377× |
+| `calls` | 29.724 | 30.033 | 30.293 | 30.374 | 19.864 | 7.577 | 3.998× |
+| `records` | 37.908 | 40.149 | 39.186 | 39.606 | 23.768 | 11.619 | 3.372× |
 
-The direct emitter used 17.1% less CPU than LuaJIT `-jon` in `numeric_while`, winning all 12 CPU pairs and 10 elapsed pairs. The other three workloads iterate through recursive Ruby calls and blocks. Neither emitter compiled any part of those workloads. Across the four workloads, the direct CPU geometric mean was **2.479×** `-jon` and **0.982×** `-joff`. Copy was 2.752× `-jon`. Idle used 1.023× the CPU of the reference. The target of parity with tracing enabled remains open.
+The direct emitter used 16.2% less CPU than LuaJIT `-jon` in `numeric_while`, winning 12/12 CPU pairs and 12/12 elapsed pairs. The other three workloads iterate through recursive Ruby calls and blocks. Neither emitter compiled any part of those workloads. Across the four workloads, the direct CPU geometric mean was **2.486×** `-jon` and **0.979×** `-joff`. Copy was 2.759× `-jon`. Idle used 1.033× the CPU of the reference. The target of parity with tracing enabled remains open.
 
 Median elapsed milliseconds per call and median sampled peak private resident memory in KiB. The memory runs were separate, three processes per Core mode with samples every 5 ms. Host scheduling affects elapsed time. Sampling can miss brief memory peaks.
 
 | Workload | Direct ms | `-jon` ms | Reference KiB | Idle KiB | Direct KiB | Copy KiB |
 |---|---:|---:|---:|---:|---:|---:|
-| `numeric_while` | 6.643 | 8.304 | 864 | 888 | 900 | 896 |
-| `numeric` | 113.271 | 35.554 | 884 | 916 | 908 | 912 |
-| `calls` | 38.141 | 8.734 | 892 | 916 | 916 | 916 |
-| `records` | 49.476 | 13.770 | 1,056 | 1,080 | 1,080 | 1,084 |
+| `numeric_while` | 6.690 | 8.326 | 864 | 896 | 904 | 904 |
+| `numeric` | 132.343 | 31.327 | 888 | 916 | 916 | 912 |
+| `calls` | 38.429 | 9.061 | 892 | 920 | 920 | 920 |
+| `records` | 48.539 | 13.746 | 1,056 | 1,088 | 1,084 | 1,088 |
 
-Direct elapsed time was 2.515× `-jon` and 0.989× `-joff` by geometric mean. Across 32 alternating `ruby-core --stats` startup pairs the reference and idle medians were 1.462 and 1.495 ms process CPU, 2.207 and 2.074 ms elapsed.
+Direct elapsed time was 2.670× `-jon` and 1.045× `-joff` by geometric mean. Across 32 alternating `ruby-core --stats` startup pairs the reference and idle medians were 1.538 and 1.496 ms process CPU, 2.598 and 3.067 ms elapsed.
 
-On the first call to `numeric_while`, the direct emitter crossed below idle between 64 and 80 outer iterations. At those points direct used 72.55 and 80.75 µs of CPU, versus 69.52 and 82.24 µs idle. Copy crossed between 96 and 128 iterations. At 25,000 iterations direct used 5.654 ms, copy 8.582 ms and idle 20.417 ms. The first-call window excludes parsing and Proc setup.
+On the first call to `numeric_while`, the direct emitter first crossed below idle between 64 and 80 outer iterations. At those points direct used 71.49 and 76.95 µs of CPU, versus 69.75 and 82.25 µs idle. Copy crossed between 80 and 96 iterations. At 25,000 iterations direct used 5.533 ms, copy 8.396 ms and idle 20.059 ms. The first-call window excludes parsing and Proc setup.
 
-Over six calls, each emitter executed 2,399,936 native backedges and 37,528,372 VM steps with zero guard or overflow exits. Direct and copy published 547 and 721 bytes respectively. Compilation attempts including the rejected outer loop cost 28.58 and 27.80 µs of thread CPU by median across three diagnostic processes. Both reported 132,805 peak requested bytes with one code page.
+Over six calls, each emitter executed 2,399,936 native backedges and 37,528,372 VM steps with zero guard or overflow exits. Direct and copy published 547 and 721 bytes respectively. Compilation attempts including the rejected outer loop cost 39.81 and 30.81 µs of thread CPU by median across three diagnostic processes. Both reported 132,805 peak requested bytes with one code page.
+
+A second comparison used the direct-only build for ten rounds. Its `numeric_while` median was 5.550 ms of CPU versus 6.677 ms for LuaJIT `-jon`. The four-workload geometric means were 2.468× `-jon` and 0.981× `-joff`.
 
 #### Code and storage
 
