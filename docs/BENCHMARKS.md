@@ -28,6 +28,41 @@ SIGPROF samples of each workload. It uses GNU `readelf` and `addr2line` to
 resolve sampled instruction pointers to source lines and inline frames.
 Compare candidate timings with the uninstrumented drivers.
 
+### Array operations and iterator frame reuse (Linux x86-64)
+
+Commit `83ae1e0` on `phase-3` reuses the block frame on normal iterator returns and specializes the common in-bounds Array paths. The baseline is the frozen `8369f06` executable (B14). The candidate (B15) and baseline use GCC 14.2 Release with LTO. Timings are medians of five rounds in milliseconds per warmed invocation, using `CLOCK_THREAD_CPUTIME_ID`. Core order alternates A/B and B/A. The percentage compares the two medians. Wins count strictly faster candidate rounds. Both VMs check the checksum after each invocation and warm up twice. LuaJIT is the local OpenResty 2.1 shared library (Debian package 2.1.0+openresty20250117-2) with `jit.off()` and a check that the JIT is inactive.
+
+The local `arr_iter_bench.py` harness times four invocations per round. Array read/write, each, Integer and Range traverse 1,024 items 200 times. Map produces 100 arrays of 1,024 elements. Push/pop fills and empties 256 entries 400 times. Hash walks 256 integer pairs 400 times. These are equivalent checksummed loops with different dispatch costs. Core executes Ruby blocks while Lua uses loops or `pairs`.
+
+| Workload | B14 ms | B15 ms | Change | Wins | LuaJIT `-joff` ms | B15 / LJ |
+|---|---:|---:|---:|---:|---:|---:|
+| `array_rw` | 9.84 | 9.31 | −5.4% | 5/5 | 7.50 | 1.24× |
+| `array_push_pop` | 3.91 | 3.44 | −12.1% | 5/5 | 3.80 | 0.90× |
+| `array_each` | 10.36 | 7.83 | −24.4% | 5/5 | 5.49 | 1.43× |
+| `array_map` | 4.58 | 2.81 | −38.6% | 5/5 | 2.51 | 1.12× |
+| `integer_times` | 10.48 | 7.52 | −28.2% | 5/5 | 5.21 | 1.44× |
+| `range_each` | 11.19 | 8.02 | −28.3% | 5/5 | 5.25 | 1.53× |
+| `hash_each` | 6.68 | 3.66 | −45.2% | 5/5 | 2.87 | 1.27× |
+
+The geometric mean of Core / LuaJIT ratios was **1.16× for the four Array workloads** and **1.26× across all seven**. Ratios use unrounded times. Below 1.00× means less CPU time for Core.
+
+The four primary workloads use [the shared manifest](../benchmarks/workloads.json). Each round measures four invocations for `numeric_while` and `calls`, two for `numeric` and `records`. The Lua comparison runs in a separate five-round window, so the B15 columns can differ.
+
+| Workload | B14 ms | B15 ms | Change | Wins | B15 vs LJ ms | LuaJIT `-joff` ms | B15 / LJ |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `numeric_while` | 20.21 | 19.99 | −1.13% | 5/5 | 19.91 | 20.52 | 0.97× |
+| `numeric` | 89.05 | 87.85 | −1.35% | 5/5 | 85.53 | 66.16 | 1.29× |
+| `calls` | 31.48 | 31.77 | +0.92% | 2/5 | 31.23 | 20.75 | 1.51× |
+| `records` | 56.24 | 54.73 | −2.68% | 4/5 | 57.59 | 25.96 | 2.22× |
+
+The primary geometric mean was **1.43× LuaJIT `-joff`**. The largest remaining gap was `records`. Its paired B15 observations ranged from 51.30 to 58.06 ms. Small differences between medians need cautious interpretation.
+
+The five-pair `calls` result changed sign between windows on the same binary (−0.79% and +0.92%). A separate 20-pair check alternating order with eight invocations per timed run gave **31.117 ms for B14 and 31.116 ms for B15** (10 wins each). Treat the difference as a tie. In the B15 executable GCC kept the register base in `%r15` across the leaf probe. GNU objdump with `--no-show-raw-insn` showed 706 references to `%rsp` inside `vm_run_loop`, compared with 680 for B14. A GDB check on an eight-element map followed by each counted 16 calls to `vm_iter_advance`, two to `rb_fast_push_sblock` and two to `vm_iter_next`.
+
+Two diagnostic SIGPROF windows at 1,000 and 1,703 µs used the separate `ruby-steady-sample` driver. In `records`, 139 of 978 samples resolved directly to `rb_gc_step`, including 75 at the sweep loop's prefetch line. Another 49 resolved to `rb_string_add_quick` and 35 to `rb_hash_get_quick` or `rb_hash_set_quick`. Sampling identifies regions to investigate and cannot isolate the cost of a single instruction. The block-forwarding helper `rb_quick_push_ruby_blk` accounted for 109 of 791 samples in `calls` and 153 of 840 in `numeric`.
+
+The stripped CLI measured **391,552 bytes**. Published boot heap was **103,223 requested / 107,368 usable bytes** and close released all blocks. The 8,522-byte prelude passed snapshot verification. All 13 Release CTests passed, including 16 recovery injections in `gc-pressure` (778,743-byte peak). The sanitizer test build passed its six CTests. Seven `-Wall -Wextra -Werror` configurations compiled and ran Array, Hash and recursive iteration checks (default, C11 switch dispatch, fast Fixnum disabled, cache sizes 0 and 1, forced WIDE and VM/lookup profiling).
+
 ### Direct-call pipeline, pure Fixnum leaf execution, chained returns and `GET` fusion (Linux x86-64)
 
 Commit `8369f06` on `phase-3` attacks the call, return, and outer-local bottlenecks identified by SIGPROF and x86-64 disassembly after `94f0eee`:
