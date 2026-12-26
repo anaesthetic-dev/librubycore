@@ -28,6 +28,28 @@ SIGPROF samples of each workload. It uses GNU `readelf` and `addr2line` to
 resolve sampled instruction pointers to source lines and inline frames.
 Compare candidate timings with the uninstrumented drivers.
 
+### Phase 3 close and JIT baseline (Linux x86-64)
+
+The final Phase 3 executor was B18 (`4ff0a4c`). The first Phase 4 build (`800dcae`) includes the native API, Math and file loading. Both use the C interpreter. On the four primary workloads the geometric mean of the **elapsed** ratios to LuaJIT `-joff` was **1.487×** for B18 and **1.406×** for `800dcae`. The [Core-Fast target](PLAN.md#contract-and-budgets) is 1–1.5×. The aggregate meets that target. Some individual cases remain slower.
+
+The [Linux comparison](../benchmarks/README.md#luajit-with-and-without-tracing-on-linux) ran eight rounds on an Intel Celeron G1840 with GCC 14.2 Release LTO and OpenResty LuaJIT 2.1.1737090214. Each round ran all four executables or modes serially in fresh processes at nice level 10. Order reversed within each pair and rotated between pairs. The 128 windows used two checked warmups each. Timed windows ran four calls for `numeric_while` and `calls`, two for `numeric` and `records`. Every invocation checked the manifest checksum. Startup, source compilation and setup are outside the windows. Automatic GC and any tracing during timed calls are included.
+
+Median thread CPU milliseconds per invocation, with the full observed range in brackets. Ratios use unrounded medians. The final two columns compare `800dcae` with the indicated LuaJIT mode.
+
+| Workload | B18 | 800dcae | LuaJIT off | LuaJIT on | Core/off | Core/on |
+|---|---:|---:|---:|---:|---:|---:|
+| `numeric_while` | 19.90 [19.32–20.82] | 19.85 [19.50–20.18] | 20.48 [20.18–21.14] | 6.97 [6.66–7.24] | 0.969× | 2.848× |
+| `numeric` | 91.51 [89.53–93.86] | 90.72 [88.12–92.52] | 69.53 [67.02–71.77] | 26.97 [26.09–29.59] | 1.305× | 3.363× |
+| `calls` | 32.03 [31.56–32.80] | 31.58 [31.13–32.46] | 21.43 [21.04–22.45] | 8.80 [8.14–8.91] | 1.474× | 3.588× |
+| `records` | 46.15 [44.61–54.43] | 46.67 [42.83–51.28] | 27.16 [25.47–29.44] | 13.91 [12.27–15.15] | 1.719× | 3.355× |
+| **Geometric mean** | | | | | **1.338×** | **3.277×** |
+
+B18's thread CPU ratios against `-joff` were 0.972×, 1.316×, 1.495× and 1.700× in table order, with a geometric mean of 1.343×. A separate five-round check of `800dcae` using the LuaJIT shared library with tracing disabled gave 1.37×. The largest remaining interpreter gap is `records`. With tracing enabled the largest gap is `calls`.
+
+The host was busy. Elapsed medians for `800dcae` were 36.04, 175.34, 57.05 and 95.71 ms, yielding elapsed ratios of 1.017×, 1.401×, 1.531× and 1.794× to `-joff`. Against `-jon` the elapsed geometric mean was 3.366×. Use these results to size the work ahead. The short windows do not establish a significant speed change between the Core binaries or qualify a Linux paired A/A baseline. LuaJIT can fall back to interpretation with tracing enabled.
+
+The local `800dcae` Release build passed 16/16 CTests, 16/16 GC pressure recoveries and seven warning-clean configuration smoke tests. The CLI measured 433,808 bytes unstripped and 412,496 stripped, including 333,182 bytes of `.text` and 26,276 of `.rodata`. The CRT allocator reported 112,155 requested and 116,688 usable bytes at publication, with startup peaks of 121,258 and 126,232 bytes respectively. Teardown left zero live blocks. JIT memory remains a [design target](PLAN.md#43--jit-design-profiling-and-budgets).
+
 ### Object construction and method dispatch (Linux x86-64)
 
 Commit `4ff0a4c` (B18) targets three costs seen in B17 (`d3f523d`). A positional `super` can enter the parent method without materializing an environment. Simple initializers can reserve up to eight inline fields. The weak call cache distributes receiver classes across pairs. The [execution rules](ARCHITECTURE.md) describe the guards and fallback paths.

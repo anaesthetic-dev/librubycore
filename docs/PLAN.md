@@ -12,8 +12,8 @@ Budgets use **decimal bytes**. Measure the stripped shipping CLI including manda
 |---|---:|---:|---|---|
 | Core-Minimal, no full Unicode/Regexp/JIT | 320,000 | 128,000 | 14–20k core C lines; 1–3k Ruby | Phase 2 `R=2–4` |
 | Core-Fast, LJR/Deegen-style C executor (threaded/IC/LTO) | 500,000 | 192,000 | 16–24k core C lines; 1–3k Ruby | Phase 3 `< 1.0×` CRuby 3.4 (no JIT), `R=1–1.5` vs LuaJIT `-joff` |
-| Full-Interpreter, Regexp/Unicode/Fast C executor | 1,000,000 (900,000 stretch) | 256,000 | +4–6k C; 3–10k+ Ruby | Phase 3 `R=1–1.5`; Phase 4 adds surface |
-| Full + optional JIT | 1,250,000 | 256,000 | +6–12k JIT lines; same prelude | Phase 5 `R<1`; 3–10× faster than our interpreter baseline |
+| Full-Interpreter, Regexp/Unicode/Fast C executor | 1,000,000 (900,000 stretch) | 256,000 | +4–6k C; 3–10k+ Ruby | Phase 5 expands language and library coverage |
+| Full + optional JIT | 1,250,000 | 256,000 | +6–12k JIT lines; same prelude | Phase 4 targets parity with LuaJIT `-jon` within a measured memory budget |
 
 `R = median Ruby Core elapsed / median LuaJIT -joff elapsed` for the same checked workload, configuration and lifecycle boundary. Lower is better. Report individual workloads and ranges. Missing a hypothesis calls for measurement and revision, not a compatibility exception. Beating LuaJIT with tracing off is not evidence of YJIT parity.
 
@@ -60,6 +60,10 @@ Gate: Core-Minimal footprint, semantic equivalence, published heap and measured 
 **Step 5 qualification.** The prelude passed the native matrix and the shared MRI 3.4.1 corpus. The [review follow-up](BENCHMARKS.md#phase-2-prelude-review-follow-up) records the additional compatibility checks and allocation reductions. Published footprint remains within Core-Minimal. The [phase-level comparison](BENCHMARKS.md#phase-2-prelude-qualification) shows lower CPU time on all four checked loads since `46db6d5`. The [LuaJIT ratio](BENCHMARKS.md#interpreter-comparison) remains above the `2–4` hypothesis.
 
 ## Phase 3 — High-performance C executor (LJR/Deegen-inspired)
+
+**Closed locally.** B18 (`4ff0a4c`) is the final Phase 3 executor. Its [eight-round comparison](BENCHMARKS.md#phase-3-close-and-jit-baseline-linux-x86-64) on the four primary workloads measured 1.343× LuaJIT `-joff` by thread CPU and 1.487× by elapsed time. The geometric means meet the performance hypothesis. Individual workloads remain uneven, particularly `records`. Keep the C executor as the reference for JIT work and continue correcting interpreter regressions.
+
+The first Phase 4 build (`800dcae`) also fits Core-Fast. It passed all 16 local CTests and seven compiler configurations, with a 412,496-byte stripped CLI and 116,688 usable bytes at boot. The earlier hosted CRuby gate and local object suite are separate evidence. No new cross-platform qualification is claimed here.
 
 Phase 3 initially prototyped a partial Windows x64 Assembly slice (`win64_slice.S`). Repeated steady-state A/B measurements showed no wall-time win over the shipping C executor while duplicating dispatch semantics per ISA. After surpassing mruby 3.3.0 across all seven steady-state workloads (`59ab181`, ~0.66× mruby / ~1.36×–1.40× CRuby 3.4.1 without JIT), Phase 3 retires hand-written per-ISA Assembly and pivots to an architecture inspired by LuaJIT Remake (LJR / Deegen): a single high-performance C executor using compiler extensions (`C_EXTENSIONS YES`, dropping `-pedantic` on GCC/Clang while keeping `-Wall -Wextra -Werror` and strict MSVC `/W4 /WX` with a portable `switch` fallback).
 
@@ -139,7 +143,9 @@ Phase 3 initially prototyped a partial Windows x64 Assembly slice (`win64_slice.
 
 **Hosted CRuby 3.4.1 gate passed (`8214f79`).** Core now beats CRuby 3.4.1 (JIT off) across **7/7** steady-state workloads on both GCC (`0.605×` CRuby geomean, `0.330×` mruby 3.3.0, stripped CLI `375,000 B`) and Clang 18 (`0.682×` CRuby geomean, `0.233×` mruby 3.3.0, stripped CLI `391,616 B`) with 8/8 native CI green, sitting at `2.40×` local LuaJIT 2.1 `-joff` geomean (`numeric_while` `1.59×`, `numeric` `2.25×`, `calls` `2.56×`, `records` `3.60×`). Follow-ups `25dbd42` and `62a407b` additionally cut `hash_each` −87.6% (GC `1,085 → 3`), `array_each` −74.4%, `hash_each_val` −72.2%, `array_map` −68.6% (cumulative −84% vs `8214f79`, GC `152 → 31`), `range_each` −63.5% (cumulative −79%), `hash_int_grow` −59.3%, `hash_str_mix` −52.9%, and `integer_times` −43.7% (cumulative −58%) locally while keeping stripped CLI at 358,784 B. Commit `6a0382b` upgraded the CI benchmark harness reference from `mruby 3.3.0` to `mruby 4.1.1` (`350774d833c2f44dd3af5b128180e070443ee165`) for upcoming hosted comparisons.
 
-## Phase 4 — full interpreter profile and ecosystem
+## Phase 4 — native foundations and a low-memory JIT
+
+Stages 4.0–4.2 shipped in `800dcae`. The remaining stages are planned. Ruby Core currently runs the C interpreter only.
 
 ### 4.0 — native extensions and built-ins
 
@@ -153,7 +159,46 @@ The C executable `rubyc` compiles a source unit into an external `.rbc` v1 file.
 
 The [loader](LOADING.md) supports per-state search paths and feature tracking, relative imports, explicit reloads, deferred constants and `LoadError`. Tests exercise compiled versions of the 41 examples alongside their source versions, corrupt images, suspended loads and failed imports.
 
-### Later Phase 4 work
+### 4.3 — JIT design, profiling and budgets
+
+The [dual-mode baseline](BENCHMARKS.md#phase-3-close-and-jit-baseline-linux-x86-64) records the gap to LuaJIT with tracing enabled. For each primary workload measure the median Core time divided by the median LuaJIT time at the same lifecycle boundary. Use `-jon` for the JIT target and retain `-joff` for interpreter comparisons. Target a geometric mean at or below 1.0 on warmed execution. Report each workload, cold startup, time to break even, compilation CPU, code size and peak memory. Keep object and container checks separate.
+
+Start with saturating counters at loop backedges and method entries, allocated lazily. Test the cost of counters with compilation disabled. Keep a buildable interpreter reference when introducing `RB_ENABLE_JIT`, defaulting to `OFF`. Preserve the C-only bootstrap.
+
+**Proposed memory targets per state**, in binary units. Compare with a matched interpreter run of the same workload. The combined target includes the sub-budgets.
+
+| Resource | Initial target |
+|---|---:|
+| Extra published heap at startup | ≤ 16 KiB |
+| Executable pages committed before a hot site | 0 B |
+| First code allocation | ≤ 64 KiB |
+| Temporary compiler storage | ≤ 64 KiB |
+| Default committed code cache | ≤ 1 MiB |
+| Total additional peak memory | Aim for 1 MiB, stay within 2 MiB |
+
+Count committed code pages, metadata, counters, inline caches, exit maps, compiler scratch and retired code awaiting reclamation. Measure private resident memory separately, including fragmentation. Report shared template pages and virtual reservations independently. Keep both the existing host heap limit and a configurable code limit. If either cannot be met, resume interpretation without changing the Ruby result.
+
+### 4.4 — first native loop on x86-64
+
+Start with a bounded integer loop in `numeric_while`. Compare copy-and-patch templates against a small direct emitter for the same operations. Share cold paths with the interpreter, keep its frame layout and measure the full template inventory in the stripped binary. Include overflow, type changes and operator redefinition in the first differential tests. Use W^X code publication and safe retirement from the first executable allocation.
+
+### 4.5 — specialization and control flow
+
+Compile only reached blocks. Bound versions per site and fall back to a generic path at polymorphic sites. Measure guard elimination and register reuse across adjacent operations. Preserve GC polls at backedges. Experiment with ranking candidates by expected CPU time saved after compilation cost per retained byte. Track eviction and recompilation so a small cache cannot silently spend its time rebuilding code.
+
+### 4.6 — objects, calls and blocks
+
+Use shape and method guards for stable sites. Evaluate guarded inlining of small methods and prelude blocks. Invalidate assumptions on mutation before callbacks can observe stale behavior. Check costs on `calls`, `records` and the separate object workloads. Require evidence of a speed and memory benefit before adding a second optimizing tier.
+
+### 4.7 — recovery and stress qualification
+
+Every native exit must restore the correct logical PC, indexed frames, authoritative cells, precise GC roots, exception and nonlocal target. Never replay side effects. Exercise Binding, reentry, Fiber suspension, ensure, OOM, invalidation and exhaustion of the code cache. Keep code alive while active or suspended frames can return to it. Check that long runs with repeated eval and redefinition reach a memory plateau.
+
+### 4.8 — platform qualification
+
+Measure the benefit of further optimization before expanding it. Add AArch64 instruction-cache synchronization, platform unwind metadata and Apple JIT mapping and write rules. Recheck memory, correctness and time to break even on each target. Unsupported targets keep the C executor.
+
+## Phase 5 — ecosystem and compatibility
 
 Package resolution, dynamic native libraries and optional extension discovery remain separate work. Keep installation at startup distinct from registration for demand loading.
 
@@ -162,7 +207,3 @@ Implement a modular project-owned Regexp engine and compact encodings/Unicode wi
 **Gems and native extensibility policy.** Provide direct compatibility with **pure-Ruby CRuby gems**: `$LOAD_PATH`, `$LOADED_FEATURES`, `require` / `require_relative`, standard `lib/` and `.gemspec` package layout, and an optional pure-Ruby RubyGems/Bundler loader layer. Explicitly **do not copy CRuby's `ruby.h` / `VALUE` C-extension ABI into the core**: CRuby C extensions assume raw `VALUE` layouts, conservative/non-moving C-stack assumptions, and MRI internal structs that conflict with `librubycore`'s opaque handle boundary, incremental GC, custom-allocator OOM recovery, and compact object representations. Keep `include/ruby_core.h` as the sole public native embedding/extension boundary, and evaluate an optional FFI (`ffi` / `fiddle`-compatible) layer for calling external C shared libraries from pure-Ruby gems without exposing VM internals.
 
 Track grammar/core language, standard library and extension ABI claims separately. Threads/Ractors, tracing, weak references and finalizers require explicit compatibility and ownership decisions. Gate on the Full-Interpreter budgets and covered MRI behavior.
-
-## Phase 5 — optional native JIT
-
-No JIT or runtime native code generation in Phases 0–4. Starting in Phase 2 preserve the bytecode/frame/IC/shape and safepoint contracts needed for a later optional backend. In Phase 5 keep `RB_ENABLE_JIT=OFF` as a buildable reference. Evaluate lazy basic block versioning/method compilation with guarded prelude block inlining. Deopt must restore indexed frames, authoritative cells, precise GC roots, current exception and nonlocal target, including during reentrant calls. Invalidate dependencies immediately on mutation and handle code still on stack. Provide platform unwind metadata, instruction-cache synchronization on AArch64, W^X transitions (including Apple JIT mapping/write rules), lazy pages and a configurable code-memory limit. Refused or failed compilation resumes interpretation. Report code-page commitment, cold/warm times and equivalence under GC, OOM, exceptions and invalidation separately from steady-state speed.

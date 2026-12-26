@@ -7,6 +7,29 @@ language semantics, standard library/gem coverage, and C API and binary ABI
 compatibility separately. Similarly, benchmarks against LuaJIT with JIT off
 do not predict performance against its native compilation mode.
 
+## LuaJIT with and without tracing on Linux
+
+Use 64-bit Linux, Python 3 and a local LuaJIT 2.1 executable with FFI.
+The driver reads the four primary pairs from `workloads.json` and invokes
+each engine sequentially. Give it an unused output filename.
+
+```sh
+nice -n 10 cmake -S . -B build/phase3-tools -DCMAKE_BUILD_TYPE=Release -DRB_BUILD_TOOLS=ON
+nice -n 10 cmake --build build/phase3-tools --target ruby-steady -j2
+nice -n 10 python3 -B benchmarks/luajit-baseline.py --core build/phase3-tools/ruby-steady --out build/phase3-tools/luajit.json
+```
+
+Use `--baseline PATH` to include a second `ruby-steady` binary and
+`--luajit PATH` to override the LuaJIT executable. The default is eight
+rounds. The JSON retains executable and fixture fingerprints, each ordered
+window and per-call medians for thread CPU and monotonic elapsed time.
+Each process performs two checked warmups. The Lua driver uses the same
+setup/body split in both modes. For `-jon` it changes only the fixture's mode
+assertion in memory before wrapping the body. It checks the requested mode
+before and after timing. A tracing-enabled run may still execute interpreted
+code. Keep these short cross-engine comparisons separate from the verified
+Linux A/A and A/B workflow below.
+
 ## Compare speed on GitHub Actions
 
 Open **Actions → Compare speed → Run workflow** after
