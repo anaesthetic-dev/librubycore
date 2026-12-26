@@ -28,6 +28,43 @@ SIGPROF samples of each workload. It uses GNU `readelf` and `addr2line` to
 resolve sampled instruction pointers to source lines and inline frames.
 Compare candidate timings with the uninstrumented drivers.
 
+### Short strings, small Hash writes and incremental sweep (Linux x86-64)
+
+Commit `f148ceb` (B16) specializes allocation of Hash and String objects, shares the short concatenation path, and separates inline Hash writes from table growth. With the default slab allocator, automatic polls that start in sweep now budget at least 64 units. The cycle trigger remains at 1.0× live bytes and the cap stays at 256 units. These measurements cover the changes together.
+
+The frozen B15 binary (`83ae1e0`) and B16 used the same GCC 14.2 Release build with LTO. The paired columns report median CPU milliseconds per invocation over five alternating A/B and B/A rounds. Each process warmed up twice and measured four invocations for `numeric_while` and `calls`, two for `numeric` and `records`. The percentage compares medians. Wins count faster B16 rounds. The last three columns come from a separate five-round run against OpenResty LuaJIT 2.1 with `jit.off()`. Both drivers checked the shared checksums and used `CLOCK_THREAD_CPUTIME_ID`.
+
+| Workload | B15 ms | B16 ms | Change | Wins | B16 vs LJ ms | LuaJIT `-joff` ms | B16 / LJ |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `numeric_while` | 19.85 | 20.01 | +0.80% | 0/5 | 19.77 | 20.24 | 0.98× |
+| `numeric` | 85.54 | 86.07 | +0.63% | 2/5 | 85.26 | 67.19 | 1.27× |
+| `calls` | 30.72 | 30.28 | −1.42% | 5/5 | 29.97 | 20.88 | 1.44× |
+| `records` | 54.99 | 49.96 | −9.16% | 5/5 | 56.59 | 26.86 | 2.11× |
+
+The four-workload geometric mean was **1.39× LuaJIT `-joff`**. To check the spread in `records`, a separate run alternated order over 20 pairs with eight invocations per timed window. The medians were **60.78 ms for B15 and 55.31 ms for B16** (−8.99%). The median within-pair change was −7.99% and B16 won 20/20 pairs.
+
+The same 20-pair check on `numeric_while` confirmed a small regression from 19.74 to 19.94 ms (+0.98%, 4/20 wins). The `records` timings varied between windows. The 2.11× LuaJIT ratio uses both medians from the LuaJIT comparison.
+
+The Array and iterator check used five alternating pairs of four invocations each with the same inputs as B15.
+
+| Workload | B15 ms | B16 ms | Change | Wins | LuaJIT `-joff` ms | B16 / LJ |
+|---|---:|---:|---:|---:|---:|---:|
+| `array_rw` | 9.31 | 9.12 | −2.0% | 5/5 | 7.46 | 1.22× |
+| `array_push_pop` | 3.44 | 3.32 | −3.3% | 5/5 | 3.78 | 0.88× |
+| `array_each` | 7.78 | 7.73 | −0.7% | 4/5 | 5.43 | 1.42× |
+| `array_map` | 3.16 | 2.87 | −9.3% | 5/5 | 2.50 | 1.15× |
+| `integer_times` | 7.81 | 7.64 | −2.2% | 3/5 | 5.35 | 1.43× |
+| `range_each` | 7.96 | 7.89 | −0.8% | 3/5 | 5.38 | 1.47× |
+| `hash_each` | 3.80 | 3.72 | −2.2% | 4/5 | 2.88 | 1.29× |
+
+The geometric mean was 1.15× for the four Array cases and 1.25× for all seven.
+
+Two `records` SIGPROF windows at 1,000 and 1,703 µs attributed 314 of 884 samples to `vm_run_loop`, 163 to `rb_gc_step`, 26 to `rb_hash_get_quick`, 19 to `rb_hash_set_quick` and 17 to `rb_string_add_quick`. Sampling used the diagnostic driver. The workload timing tables use the uninstrumented Release executable. A separate six-invocation check returned checksum 165370 and counted 4,011,002 VM instructions per invocation.
+
+The stripped CLI measured 391,552 bytes. Boot heap measured 103,223 requested and 107,368 usable bytes with zero live blocks after close. GC pressure completed 16/16 recoveries with a 720,791-byte peak and a maximum step of 256 units.
+
+A separate pressure experiment compared two non-LTO observer builds of B16 that differed only in the sweep minimum. Across 15 alternating pairs, increasing the minimum from 8 to 64 reduced the peak from 778,743 to 720,791 bytes and the longest gap between completed collections from 2,057 to 1,808 polls. Both completed all 16 recovery injections. The median of the per-run 99th percentiles for whole polls went from 1.991 to 1.912 µs, with the larger budget faster in only 8/15 pairs. The 95th percentile for active steps rose from 1.32 to 1.46 µs. These wall times include host scheduling delays.
+
 ### Array operations and iterator frame reuse (Linux x86-64)
 
 Commit `83ae1e0` on `phase-3` reuses the block frame on normal iterator returns and specializes the common in-bounds Array paths. The baseline is the frozen `8369f06` executable (B14). The candidate (B15) and baseline use GCC 14.2 Release with LTO. Timings are medians of five rounds in milliseconds per warmed invocation, using `CLOCK_THREAD_CPUTIME_ID`. Core order alternates A/B and B/A. The percentage compares the two medians. Wins count strictly faster candidate rounds. Both VMs check the checksum after each invocation and warm up twice. LuaJIT is the local OpenResty 2.1 shared library (Debian package 2.1.0+openresty20250117-2) with `jit.off()` and a check that the JIT is inactive.
