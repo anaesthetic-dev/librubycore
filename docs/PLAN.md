@@ -145,7 +145,7 @@ Phase 3 initially prototyped a partial Windows x64 Assembly slice (`win64_slice.
 
 ## Phase 4 — native foundations and a low-memory JIT
 
-Stages 4.0–4.2 shipped in `800dcae`. Stage 4.3 adds optional site profiling. Execution still uses the C interpreter.
+Stages 4.0–4.2 shipped in `800dcae`. Stage 4.3 added optional site profiling in `bbf7397`. Stage 4.4 adds opt-in native integer loops on Linux x86-64. The C interpreter remains the default executor and the reference for differential tests.
 
 ### 4.0 — native extensions and built-ins
 
@@ -180,7 +180,9 @@ Count committed code pages, metadata, counters, inline caches, exit maps, compil
 
 ### 4.4 — first native loop on x86-64
 
-Start with a bounded integer loop in `numeric_while`. Compare copy-and-patch templates against a small direct emitter for the same operations. Share cold paths with the interpreter, keep its frame layout and measure the full template inventory in the stripped binary. Include overflow, type changes and operator redefinition in the first differential tests. Use W^X code publication and safe retirement from the first executable allocation.
+The [native loop compiler](ARCHITECTURE.md#native-integer-loops) uses the existing VM register window. It compiles the inner loop of `numeric_while` after 64 taken backedges. Both emitters share the guards, checked branch fixups, interpreter exits and W^X page lifecycle. The direct emitter is the default in JIT builds. Copy-and-patch remains available for experiments through `RB_JIT_TEMPLATES`.
+
+The [comparison](BENCHMARKS.md#phase-44-native-integer-loops-linux-x86-64) measures warmed CPU and elapsed times, the first call, compilation cost, private resident memory and both binary layouts. The [differential suite](../tests/jit_native.c) checks results, instruction counts, invocation identities, overflow, type changes, redefinition, suspension, exceptions, collection and rejected allocations. Recursive yields in `numeric`, `calls` and `records` remain interpreter work. The four-workload target is still open.
 
 ### 4.5 — specialization and control flow
 

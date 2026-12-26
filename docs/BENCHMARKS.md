@@ -28,9 +28,81 @@ SIGPROF samples of each workload. It uses GNU `readelf` and `addr2line` to
 resolve sampled instruction pointers to source lines and inline frames.
 Compare candidate timings with the uninstrumented drivers.
 
+### Phase 4.4 native integer loops (Linux x86-64)
+
+The [loop comparison](../benchmarks/README.md#native-loop-comparison-on-linux) ran on a Celeron G1840 with GCC 14.2 Release LTO and LuaJIT 2.1.1737090214. The first experiment used the direct-only build. Ten rounds rotated and reversed five modes. Each fresh process ran two checked warmups and then four calls for `numeric_while` and `calls`, two for `numeric` and `records`. Core results and VM step counts matched across all three Core modes. The reference build omitted JIT support. Idle and direct used the same executable. Diagnostic counters and resident sampling ran separately.
+
+Median thread CPU in milliseconds per call, measured with `CLOCK_THREAD_CPUTIME_ID`. A ratio below one means Core used less CPU.
+
+| Workload | Reference | Idle | Direct | LuaJIT `-joff` | LuaJIT `-jon` | Direct / `-jon` |
+|---|---:|---:|---:|---:|---:|---:|
+| `numeric_while` | 19.514 | 20.068 | 5.927 | 20.194 | 6.747 | 0.878× |
+| `numeric` | 86.994 | 84.712 | 84.153 | 65.964 | 25.241 | 3.334× |
+| `calls` | 29.704 | 30.346 | 30.195 | 20.264 | 7.810 | 3.866× |
+| `records` | 40.400 | 39.809 | 40.353 | 24.676 | 12.428 | 3.247× |
+
+Only the inner loop of `numeric_while` compiled. It took 70.5% less CPU than idle and beat LuaJIT `-jon` in 10/10 CPU pairs. The other three workloads use recursive Ruby iteration. They generated zero native code. Across all four, direct took 2.462× the CPU of `-jon` and 0.977× that of `-joff` by geometric mean. Idle / reference was 1.002×. The four-workload parity target remains open.
+
+Median elapsed milliseconds per call on this shared host.
+
+| Workload | Reference | Idle | Direct | LuaJIT `-joff` | LuaJIT `-jon` |
+|---|---:|---:|---:|---:|---:|
+| `numeric_while` | 24.370 | 22.951 | 8.007 | 24.314 | 7.746 |
+| `numeric` | 114.828 | 100.055 | 94.208 | 80.654 | 29.685 |
+| `calls` | 35.296 | 32.219 | 33.879 | 22.084 | 8.566 |
+| `records` | 49.960 | 46.679 | 46.139 | 29.837 | 13.742 |
+
+Core won 5/10 elapsed pairs against `-jon` on `numeric_while`. Its elapsed geometric mean was 2.569× `-jon`. Scheduling noise made the elapsed results less consistent than thread CPU.
+
+#### First call and memory
+
+The first-call experiment kept the same body and varied only the number of outer iterations. At 64 outer iterations the idle and direct medians were 70.71 and 78.30 µs. At 80 they were 82.32 and 75.64 µs. Those two points bracket the observed break-even point on this host. At the full 25,000 iterations they were 19.942 and 5.782 ms. These timings include hotness detection, compilation and publication. Parsing and Proc setup are outside the window. Across three diagnostic processes, median compiler CPU was 28.71 µs including the rejected outer loop. The inner loop completed 2,399,936 native backedges over six calls, with zero guard or overflow exits.
+
+The direct emitter used 754 bytes of one 4,096-byte executable page. One per-state allocation held 4,104 bytes of counters and 4,200 bytes of additional metadata. Total charged storage was 12,400 bytes. The compiler used a further 10,056-byte stack workspace during compilation. There was no upfront code reservation, separate inline-cache allocation or deferred page retirement. The state reported 130,645 peak requested bytes during this diagnostic workload, including the page. The default 1 MiB code ceiling is a limit on actual committed pages.
+
+Median sampled peak private resident KiB from three additional processes per mode, reading `smaps_rollup` at 5 ms intervals.
+
+| Workload | Reference | Idle | Direct |
+|---|---:|---:|---:|
+| `numeric_while` | 864 | 876 | 892 |
+| `numeric` | 888 | 904 | 904 |
+| `calls` | 892 | 908 | 912 |
+| `records` | 1,060 | 1,072 | 1,072 |
+
+These samples include code and allocator effects and can miss transient peaks. In 32 alternating pairs of `ruby-core --stats`, median process CPU was 1.693 ms for the reference and 1.587 ms for direct-only with execution idle. Median elapsed startup was 3.667 and 3.010 ms. Requested boot bytes were 112,155 and 112,163 respectively. No executable page was committed at startup.
+
+#### Emitter comparison
+
+A second experiment used 12 rounds with both backends in **one executable**. The reference, idle and LuaJIT controls ran in the same rotation. The table gives median CPU milliseconds per call.
+
+| Workload | Reference | Idle | Direct | Copy and patch | LuaJIT `-joff` | LuaJIT `-jon` |
+|---|---:|---:|---:|---:|---:|---:|
+| `numeric_while` | 19.191 | 19.706 | 5.778 | 8.316 | 19.914 | 6.656 |
+| `numeric` | 87.890 | 85.976 | 87.186 | 86.656 | 68.256 | 26.646 |
+| `calls` | 31.578 | 31.720 | 31.919 | 31.799 | 21.265 | 8.379 |
+| `records` | 46.062 | 44.455 | 45.671 | 45.054 | 25.997 | 12.674 |
+
+On `numeric_while`, direct beat both copy and `-jon` in 12/12 CPU pairs. It used 30.5% less CPU than copy and 13.2% less than `-jon`. The corresponding elapsed medians were 6.753, 9.236 and 7.601 ms, with direct winning 7/12 elapsed pairs against `-jon`. The four-workload CPU geometric means were 2.499× `-jon` for direct and 2.721× for copy. Their elapsed ratios were 2.793× and 2.737×, respectively. Host contention was particularly visible on `records`, where direct used 45.671 ms of CPU over 94.816 ms of elapsed time.
+
+Each emitter handled 37,528,372 VM steps in the six-call diagnostic run, approximately 94% of all steps. The direct region occupied 754 bytes and the template region 878 bytes. Both committed one page and reached 892 KiB median sampled private resident memory, versus 880 KiB idle. Compilation attempts took 33.54 µs for direct and 35.81 µs for copy by median thread CPU. With the first call timed, direct crossed below idle between 96 and 128 outer iterations in this run. The shift from the first experiment illustrates the sensitivity of this short window to host and code layout. The direct emitter is the default in JIT builds based on its lower execution time and smaller generated region.
+
+#### Binary inventory
+
+GCC 14.2 Linux Release LTO, sizes in bytes. The two JIT builds differ only in the template option.
+
+| Build | CLI | Stripped | `.text` | `.rodata` | Template table |
+|---|---:|---:|---:|---:|---:|
+| Interpreter | 433,808 | 412,496 | 333,246 | 26,276 | 0 |
+| Direct only | 455,256 | 433,040 | 348,830 | 27,040 | 0 |
+| Direct and copy | 459,384 | 437,136 | 349,918 | 27,776 | 726 |
+
+All 11 stencils, descriptors and row padding occupy 726 bytes of shared read-only data. Including the copy backend increased `.text` by 1,088 bytes and the stripped file by one 4 KiB page. Both JIT builds reserved 10,232 bytes plus six saved registers in the compiler function prologue. The stack workspace above is included in that frame.
+
+The reference and two-emitter CRT measurements both published 116,688 usable bytes at startup, peaked at 126,232 usable bytes and released every block on close. The two-emitter build passed 16/16 GC recovery injections with a 587,683-byte requested peak. These tests measure the runtime and allocator with native execution idle. The separate [native tests](../tests/jit_native.c) check executable page retirement and stable retained heap across 256 evaluation and collection cycles.
+
 ### Phase 4.3 site counters (Linux x86-64)
 
-The [counter comparison](../benchmarks/README.md#jit-counter-overhead-on-linux) used matching GCC 14.2 Release LTO builds on the Celeron G1840. The reference had `RB_ENABLE_JIT=OFF`. Idle and counting used the same `ON` binary, with only counting setting `RB_JIT_PROFILE=1`. All three modes ran the C executor. The JIT used zero compilation CPU, executable pages and temporary compiler storage. There is no native break-even point yet.
+The [counter comparison](../benchmarks/README.md#jit-counter-overhead-on-linux) used matching GCC 14.2 Release LTO builds on the Celeron G1840. The reference had `RB_ENABLE_JIT=OFF`. Idle and counting used the same `ON` binary, with only counting setting `RB_JIT_PROFILE=1`. All three modes ran the C executor. This stage used zero compilation CPU, executable pages and temporary compiler storage.
 
 Twelve rounds per workload rotated and reversed process order at nice level 10. Every process checked two warmups, then four invocations for `numeric_while` and `calls`, two for `numeric` and `records`. The first counter allocation was in warmup. Reports came after timing. Values are median thread CPU milliseconds per invocation with observed ranges. The final column isolates counting within the same binary.
 

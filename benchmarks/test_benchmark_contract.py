@@ -39,6 +39,12 @@ class SampleTests(unittest.TestCase):
         record = self.steady(BASIC, "reference-wall")
         self.assertNotIn("cpu_ms", record)
 
+    def test_first_call_is_separate_from_warmed_runs(self):
+        line = (BASIC.replace("warmups=2", "warmups=0") + COUNTERS + LINUX + "\n").encode()
+        self.assertEqual(parse_steady(line, 245382, 1, 0, "linux-thread")["warmups"], 0)
+        with self.assertRaises(ContractError):
+            parse_steady(line, 245382, 1, 2, "linux-thread")
+
     def test_malformed_record_is_not_a_valid_measurement(self):
         good = BASIC + COUNTERS + LINUX
         for bad in ("instrumented=1\n" + good, good + "\n" + good, good + " checksum=245382",

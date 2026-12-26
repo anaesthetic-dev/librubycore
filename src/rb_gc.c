@@ -567,7 +567,7 @@ static inline void metric_inc(uint64_t *value) { if (*value != UINT64_MAX) ++*va
 static inline uint64_t gc_live_bytes(const rb_state *s) {
     uint64_t live = s->gc.allocated_bytes;
 #if RB_ENABLE_JIT
-    if (s->jit) live -= sizeof(*s->jit);
+    if (s->jit) live -= rb_jit_bytes(s);
 #endif
     return live;
 }
@@ -1008,7 +1008,7 @@ void rb_gc_step(rb_state *s, uint32_t budget) {
                 metric_inc(&g->metrics.transitions);
                 rb_call_cache_clear(s);
 #if RB_ENABLE_JIT
-                if (s->jit) rb_jit_prune(s->jit, g->epoch);
+                if (s->jit) rb_jit_prune(s, g->epoch);
 #endif
                 g->phase = RB_GC_SWEEP; g->unswept = g->objects; g->objects = NULL;
                 s->active_quick_epoch = UINT64_MAX;

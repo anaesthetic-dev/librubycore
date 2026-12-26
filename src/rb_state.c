@@ -415,3 +415,19 @@ void rb_get_stats(const rb_state *s, rb_stats *out) {
     out->collections = s->collections; out->instructions = s->instructions;
     out->stack_growths = s->stack_growths;
 }
+
+rb_status rb_set_jit_limit(rb_state *s, size_t max_code_bytes) {
+    if (!s) return RB_BAD_HANDLE;
+    if (s->flags & (RB_IN_ALLOCATOR | RB_BOOT)) return RB_BUSY;
+#if RB_ENABLE_JIT && RB_JIT_X64
+    if (max_code_bytes && (!s->fast_alloc || rb_gc_observed ||
+        max_code_bytes < RB_JIT_PAGE || max_code_bytes > RB_JIT_LIMIT)) return RB_LIMIT;
+    if (max_code_bytes == s->jit_limit && s->jit_mode == RB_JIT_DIRECT) return RB_OK;
+    rb_jit_release(s);
+    s->jit_limit = (uint32_t)max_code_bytes;
+    if (max_code_bytes) s->jit_mode = RB_JIT_DIRECT;
+    return RB_OK;
+#else
+    return max_code_bytes ? RB_LIMIT : RB_OK;
+#endif
+}

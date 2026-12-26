@@ -5,25 +5,17 @@ import math
 from pathlib import Path
 import shutil
 from statistics import median
-import time
 
-from benchmark_contract import (BENCH, binary, checked_child, digest, load_manifest,
-                                parse_steady, require, source_identity, write_json)
+from jit_common import core_sample, lua_sample, order
+from benchmark_contract import BENCH, binary, digest, load_manifest, require, source_identity, write_json
 
 
 def sample(program, mode, entry, count):
-    expected = entry["checksum"]
     if mode is None:
-        raw = checked_child([program, BENCH / entry["source"], entry["marker"],
-                             str(expected), str(count)], 120)
-        return parse_steady(raw, expected, count, 2, "linux-thread")
-    raw = checked_child([program, "-j" + mode, BENCH / "luajit-steady.lua",
-                         BENCH / entry["lua_source"], entry["lua_marker"], str(expected),
-                         str(count), mode, str(time.CLOCK_THREAD_CPUTIME_ID),
-                         str(time.CLOCK_MONOTONIC)], 120)
-    checksum, iterations, cpu, wall = raw.split()
-    require((int(checksum), int(iterations)) == (expected, count), "invalid LuaJIT result")
-    return dict(checksum=expected, iterations=count, warmups=2, cpu_ms=float(cpu), wall_ms=float(wall))
+        result, stderr, _ = core_sample(program, "idle", entry, count)
+        require(not stderr, f"unexpected output: {stderr[:200]!r}")
+        return result
+    return lua_sample(program, mode, entry, count)
 
 
 def main():
@@ -52,12 +44,8 @@ def main():
         results[name] = {"source": source_identity(entry), "rounds": rows}
         for i in range(args.rounds):
             # Reverse each pair, rotating the starting engine between pairs.
-            offset = (i // 2) % len(names)
-            order = names[offset:] + names[:offset]
-            if i % 2:
-                order.reverse()
             row = {}
-            for key in order:
+            for key in order(names, i):
                 data = sample(*programs[key], entry, count)
                 require(all(math.isfinite(data[k]) and data[k] > 0 for k in ("cpu_ms", "wall_ms")),
                         "invalid timing window")

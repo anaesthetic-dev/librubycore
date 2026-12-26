@@ -8,9 +8,9 @@ small core-library [prelude](prelude/) written in Ruby.
 It runs real Ruby programs today, but implements a subset of Ruby 3.4.
 `eval`, `Binding`, open classes, method replacement, shared closure cells,
 Fiber switches, external Enumerators, and exception unwinding are part of
-the machine contract. The shipping executor is written in C. The experimental
-[JIT profiler](docs/ARCHITECTURE.md#jit-site-profiling) can identify hot methods
-and loops. Native code generation is planned for Phase 4.4.
+the machine contract. The default executor is written in C. An experimental
+[JIT](docs/ARCHITECTURE.md#native-integer-loops) can compile hot integer loops
+on Linux x86-64. The interpreter handles all other code.
 See the [compatibility matrix](docs/COMPATIBILITY.md) before choosing a workload.
 
 ## Build and run
@@ -114,7 +114,8 @@ use native [GitHub Actions jobs](.github/workflows/ci.yml).
 | `RB_FAST_FIXNUM` | `1` | Enable guarded small-integer operations, fast Hash keys and direct leaf builtins. Set to `0` to test their general paths |
 | `RB_CODE_FORCE_WIDE` | `OFF` | Exercise the full-width extension path on every target instruction |
 | `RB_IVAR_SHAPES` | `ON` | Share small instance-variable layouts. `OFF` uses name-pair dictionaries |
-| `RB_ENABLE_JIT` | `OFF` | Build the optional site counters. Set `RB_JIT_PROFILE=1` when running `ruby-core` or `ruby-steady` to collect and print a profile on stderr |
+| `RB_ENABLE_JIT` | `OFF` | Build the optional site counters and, on supported targets, the native loop compiler |
+| `RB_JIT_TEMPLATES` | `OFF` | Include a copy-and-patch backend for comparisons in JIT builds |
 | `RB_BUILD_TESTS` | top-level only | Register native CTest coverage |
 | `RB_BUILD_TOOLS` | `OFF` | Build measurement and diagnostic executables |
 | `RB_ENABLE_ASAN` | `OFF` | Instrument the selected toolchain |
@@ -125,6 +126,28 @@ The target compiler is `CMAKE_C_COMPILER`, initialized from `CC` if supplied.
 The legacy mixed target profile is `-O2` hot and `-Os` for the frontend and
 image loader (`/O2` and `/O1` on MSVC). The host generator is independently
 compiled at `-O2`/`/O2`, without a prelude and with private compiler intrinsics.
+
+### Experimental integer loops
+
+```sh
+nice -n 10 cmake -S . -B build/jit -DCMAKE_BUILD_TYPE=Release -DRB_ENABLE_JIT=ON
+nice -n 10 cmake --build build/jit --target ruby-core -j2
+RB_JIT=direct RB_JIT_PROFILE=1 nice -n 10 build/jit/ruby-core benchmarks/lua_compare/numeric_while.rb
+```
+
+The CLI and `ruby-steady` default to interpretation even in a JIT build.
+Set `RB_JIT=direct` to enable native loops or `RB_JIT=copy` to try the optional
+templates. `RB_JIT_PROFILE=1` adds a diagnostic report on stderr and works
+independently of compilation. The CLI result stays on stdout.
+`RB_JIT_CODE_LIMIT` sets the executable page budget per state in bytes
+(4,096 through 1,048,576, default 1,048,576). Zero, invalid settings and
+unavailable backends leave execution in the interpreter.
+
+Embedders can call `rb_set_jit_limit(state, bytes)` after `rb_open` to enable
+the direct backend. The API ignores environment variables and returns
+`RB_LIMIT` for unavailable configurations or invalid nonzero budgets.
+Passing zero releases the cache. See the [measurement guide](benchmarks/README.md#native-loop-comparison-on-linux)
+for checked runs against both LuaJIT modes.
 
 ### Prelude and cross compilation
 

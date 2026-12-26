@@ -6,6 +6,24 @@
 
 static int jit_profile_start(rb_state *s) {
     const char *setting = getenv("RB_JIT_PROFILE");
+#if RB_JIT_X64
+    const char *mode = getenv("RB_JIT");
+    unsigned backend = RB_JIT_OFF;
+    if (mode && (!strcmp(mode, "direct") || !strcmp(mode, "on"))) backend = RB_JIT_DIRECT;
+#if RB_JIT_TEMPLATES
+    if (mode && !strcmp(mode, "copy")) backend = RB_JIT_COPY;
+#endif
+    if (backend) {
+        const char *limit = getenv("RB_JIT_CODE_LIMIT");
+        size_t bytes = RB_JIT_LIMIT;
+        if (limit) {
+            char *end;
+            unsigned long n = strtoul(limit, &end, 10);
+            bytes = *limit >= '0' && *limit <= '9' && !*end ? n : 0;
+        }
+        if (bytes && rb_set_jit_limit(s, bytes) == RB_OK) s->jit_mode = (uint8_t)backend;
+    }
+#endif
     s->jit_enabled = setting && !strcmp(setting, "1");
     return s->jit_enabled;
 }
@@ -34,8 +52,24 @@ static void jit_profile_report(const rb_state *s) {
         fprintf(stderr, "jit_site kind=%s pc=%" PRIu32 " hits=%" PRIu32 " source=%.*s:%" PRId64 "\n",
                 method ? "method" : "loop", pc, site->hits, (int)length, path, line);
     }
+#if RB_JIT_X64
+    if (profile && s->jit_mode) {
+        const rb_jit_cache *cache = (const rb_jit_cache *)profile;
+        fprintf(stderr, "jit_native backend=%s attempts=%" PRIu64 " compiled=%" PRIu64
+                " retired=%" PRIu64 " denied=%" PRIu64 " compile_ns=%" PRIu64
+                " entries=%" PRIu64 " iterations=%" PRIu64 " steps=%" PRIu64
+                " guards=%" PRIu64 " overflows=%" PRIu64 " polls=%" PRIu64
+                " code_bytes=%u committed=%u peak=%u limit=%u metadata=%zu scratch=%zu templates=%zu\n",
+                s->jit_mode == RB_JIT_COPY ? "copy" : "direct", cache->attempts, cache->compiled,
+                cache->retired, cache->denied, cache->compile_ns, cache->entries, cache->iterations,
+                cache->steps, cache->guards, cache->overflows, cache->yields, cache->used,
+                cache->committed, cache->peak, s->jit_limit, sizeof(*cache) - sizeof(*profile),
+                rb_jit_scratch_bytes(), rb_jit_template_bytes());
+    }
+#endif
     fprintf(stderr, "jit_profile enabled=%u bytes=%zu capacity=%u used=%u hot=%u threshold=%u"
-            " dropped=%" PRIu64 " heap_peak=%zu\n",
+            " dropped=%" PRIu64 " native_available=%u heap_peak=%zu\n",
             (unsigned)s->jit_enabled, profile ? sizeof(*profile) : 0, RB_JIT_CAPACITY,
-            used, hot, RB_JIT_HOT, profile ? profile->dropped : UINT64_C(0), s->peak_bytes);
+            used, hot, RB_JIT_HOT, profile ? profile->dropped : UINT64_C(0),
+            (unsigned)(RB_JIT_X64 && s->fast_alloc && !rb_gc_observed), s->peak_bytes);
 }

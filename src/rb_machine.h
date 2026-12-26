@@ -494,7 +494,8 @@ struct rb_state {
     struct rb_slab *slabs;
     uint8_t root_shape_hint, fast_alloc;
 #if RB_ENABLE_JIT
-    uint8_t jit_enabled;
+    uint8_t jit_enabled, jit_mode;
+    uint32_t jit_limit;
     struct rb_jit_profile *jit;
 #endif
 };

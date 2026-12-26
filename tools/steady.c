@@ -190,8 +190,9 @@ int main(int argc,char **argv) {
     uint64_t start,compile,setup_ticks,cpu,wall,instructions,collections;
     int64_t expected,iterations;
     char *text;
-    if (argc!=5) {
-        fputs("usage: ruby-steady source.rb body-line-prefix checksum iterations\n",stderr);
+    unsigned warmups = argc==6 && !strcmp(argv[5],"--cold") ? 0 : 2;
+    if (argc!=5 && warmups) {
+        fputs("usage: ruby-steady source.rb body-line-prefix checksum iterations [--cold]\n",stderr);
         return 2;
     }
     expected=integer(argv[3]); iterations=integer(argv[4]);
@@ -223,7 +224,7 @@ int main(int argc,char **argv) {
 #if RB_ENABLE_JIT
     int report_jit = jit_profile_start(s);
 #endif
-    run(s,proc,expected,2);
+    run(s,proc,expected,warmups);
     instructions=s->instructions;
     collections=s->collections;
     before=s->gc.metrics;
@@ -256,9 +257,9 @@ int main(int argc,char **argv) {
     puts("instrumented=1");
     report_profile();
 #endif
-    printf("checksum=%" PRId64 " iterations=%" PRId64 " warmups=2 compile_ms=%.6f setup_ms=%.6f"
+    printf("checksum=%" PRId64 " iterations=%" PRId64 " warmups=%u compile_ms=%.6f setup_ms=%.6f"
            " wall_ms=%.6f cpu_ms=%.6f",
-           expected,iterations,1000.0*(double)compile/wall_frequency,
+           expected,iterations,warmups,1000.0*(double)compile/wall_frequency,
            1000.0*(double)setup_ticks/wall_frequency,1000.0*(double)wall/wall_frequency,
            1000.0*(double)cpu/cpu_frequency);
 #ifdef _WIN32

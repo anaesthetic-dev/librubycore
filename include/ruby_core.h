@@ -58,6 +58,11 @@ rb_status rb_copy_string(rb_handle_scope *scope, rb_handle value, char *out,
 rb_status rb_error(rb_handle_scope *scope, rb_handle *out);
 void rb_collect(rb_state *s);
 void rb_get_stats(const rb_state *s, rb_stats *out);
+/* Optional native integer loops. Zero disables and releases the cache.
+ * A supported state accepts 4096..1048576 bytes, charged in whole pages
+ * against both this ceiling and heap_limit. Unsupported/invalid requests
+ * return RB_LIMIT without changing the previous setting. */
+rb_status rb_set_jit_limit(rb_state *s, size_t max_code_bytes);
 rb_status rb_define_native(rb_state *s, const char *name, rb_native_function function, void *context);
 
 /* Extensions always use scoped handles. A NULL namespace selects Object.

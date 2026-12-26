@@ -13,6 +13,9 @@ void rb_quick_epoch_bump(rb_state *s) {
     } else ++s->quick_epoch;
 }
 void rb_lookup_changed(rb_state *s) {
+#if RB_ENABLE_JIT
+    if (s->jit_mode && s->jit) rb_jit_invalidate(s);
+#endif
     RB_CACHE_EVENT(s,RB_CACHE_INVALIDATE);
     if (s->lookup_epoch==UINT64_MAX) {
         rb_header *h;

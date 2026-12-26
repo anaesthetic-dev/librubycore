@@ -92,7 +92,7 @@ static void capacity(void) {
         rb_jit_site *site = &s->jit->sites[i];
         if (site->code && !site->pc) site->code = &dead;
     }
-    rb_jit_prune(s->jit, 1);
+    rb_jit_prune(s, 1);
     RB_JIT_LOOP(s, &code, 4 * RB_JIT_CAPACITY);
     CHECK(sites(s, 0, 0) == 1 && sites(s, 0, 2) == 1);
     rb_close(s);
@@ -115,6 +115,7 @@ static void pressure(void) {
     allocation_log log = {0};
     rb_config config = {deny_profile, &log, 0};
     OK(rb_open(&config, &s));
+    CHECK(rb_set_jit_limit(s, 4096) == RB_LIMIT);
     s->jit_enabled = 1;
     eval_number(s, "n=0; while n<90; n=n+1; end; n", 90);
     CHECK(!s->jit && !s->jit_enabled && log.denials == 1);

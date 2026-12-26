@@ -2702,10 +2702,29 @@ static rb_step vm_run_loop(rb_state *s, uint32_t limit) {
         VM_POLL_SOON(); \
     } \
 } while (0)
+#if RB_ENABLE_JIT && RB_JIT_X64
+/* A native slice never allocates or calls out. It can only skip idle polls,
+ * and returns after at most 64 backedges. Keep the remaining VM poll budget
+ * and include the entering bytecode exactly once. */
+#define VM_NATIVE_LOOP(t,back) do { \
+    uint64_t _result = rb_jit_run(s, r, (uint32_t)((t) - code->words) << 2, (back)); \
+    uint32_t _steps = (uint32_t)(_result >> 32); \
+    if (_steps) { \
+        VM_FLUSH_STEPS(); \
+        s->instructions += _steps; \
+        cd_base = 1 + (int32_t)(((uint32_t)cd_base - 1u - _steps) & 63u); \
+        cd = (cd_base << 2) | (cd & 3); \
+        (t) = code->words + (uint32_t)_result; \
+    } \
+} while (0)
+#else
+#define VM_NATIVE_LOOP(t,back) ((void)0)
+#endif
 #if RB_ENABLE_JIT
 #define VM_BACKEDGE(t) do { \
     if ((t) < pc) { \
-        RB_JIT_LOOP(s, code, (uint32_t)((t) - code->words) << 2); \
+        if (RB_JIT_X64 && s->jit_mode) VM_NATIVE_LOOP(t,1); \
+        else RB_JIT_LOOP(s, code, (uint32_t)((t) - code->words) << 2); \
         if (RB_UNLIKELY(s->gc.phase != RB_GC_IDLE || rb_gc_observed)) VM_POLL_SOON(); \
     } \
 } while (0)
@@ -4385,6 +4404,9 @@ L_abc_loop_enter:
         regs[lh->value_slot] = RB_NIL;
         r->handler = a;
         if (RB_UNLIKELY(b)) pc = code->words + (lh->end_pc >> 2);
+#if RB_ENABLE_JIT && RB_JIT_X64
+        else if (s->jit_mode && s->jit) VM_NATIVE_LOOP(pc,0);
+#endif
         VM_NEXT();
     }
     op = OP_LOOP_ENTER; c = h >> 24;
@@ -4612,6 +4634,7 @@ cold_logical:
 #undef VM_STORE_NEXT
 #undef VM_NEXT
 #undef VM_PC_LOGICAL
+#undef VM_NATIVE_LOOP
 #undef VM_TAKEN_BRANCH
 #undef VM_BACKEDGE
 #undef VM_POLL_ALLOC

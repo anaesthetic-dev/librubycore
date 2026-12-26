@@ -5,9 +5,10 @@ include(cmake/runtime.cmake)
 option(RB_BUILD_TESTS "Build the native CTest suite" ${PROJECT_IS_TOP_LEVEL})
 option(RB_BUILD_TOOLS "Build the measurement tools and probes" OFF)
 option(RB_ENABLE_ASAN "Instrument runtime and native executables" OFF)
-option(RB_ENABLE_JIT "Build the experimental JIT site profiler (interpreter only)" OFF)
+option(RB_ENABLE_JIT "Build the site profiler and experimental native loops on Linux x86-64" OFF)
+option(RB_JIT_TEMPLATES "Include the optional copy-and-patch emitter in JIT builds" OFF)
 if(RB_ENABLE_JIT)
-  list(APPEND rb_sources "${PROJECT_SOURCE_DIR}/src/rb_jit.c")
+  list(APPEND rb_sources "${PROJECT_SOURCE_DIR}/src/rb_jit.c" "${PROJECT_SOURCE_DIR}/src/rb_jit_x64.c")
 endif()
 option(RB_ENABLE_LTO "Enable interprocedural optimization on top-level Release builds" ON)
 if(RB_ENABLE_LTO AND PROJECT_IS_TOP_LEVEL AND CMAKE_BUILD_TYPE STREQUAL "Release"
@@ -82,7 +83,7 @@ endif()
 function(rb_target target)
   rb_flags(${target})
   target_compile_definitions(${target} PRIVATE RB_CALL_CACHE_SIZE=${RB_CALL_CACHE_SIZE}
-    RB_ENABLE_JIT=$<BOOL:${RB_ENABLE_JIT}>
+    RB_ENABLE_JIT=$<BOOL:${RB_ENABLE_JIT}> RB_JIT_TEMPLATES=$<BOOL:${RB_JIT_TEMPLATES}>
     RB_FAST_FIXNUM=${RB_FAST_FIXNUM} RB_CODE_FORCE_WIDE=$<BOOL:${RB_CODE_FORCE_WIDE}>
     RB_IVAR_SHAPES=$<BOOL:${RB_IVAR_SHAPES}>)
 endfunction()
@@ -186,8 +187,16 @@ if(RB_BUILD_TESTS)
     if(RB_ENABLE_JIT)
       rb_program(jit-test tests/jit.c)
       add_test(NAME jit-test COMMAND jit-test)
+      rb_program(jit-native-test tests/jit_native.c)
+      if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
+        target_compile_definitions(jit-native-test PRIVATE RB_TEST_JIT_MAP=1)
+        target_link_options(jit-native-test PRIVATE -Wl,--wrap=mmap,--wrap=mprotect,--wrap=munmap)
+      endif()
+      add_test(NAME jit-native-test COMMAND jit-native-test)
+      set_tests_properties(jit-native-test PROPERTIES TIMEOUT 60)
       add_test(NAME jit-profile COMMAND "${CMAKE_COMMAND}" "-DCORE=$<TARGET_FILE:ruby-core>"
         "-DRUBYC=$<TARGET_FILE:rubyc>" "-DROOT=${PROJECT_BINARY_DIR}/jit tests"
+        "-DTEMPLATES=${RB_JIT_TEMPLATES}"
         -P "${PROJECT_SOURCE_DIR}/cmake/check_jit.cmake")
     endif()
     add_test(NAME file-loading COMMAND "${CMAKE_COMMAND}" "-DCORE=$<TARGET_FILE:ruby-core>"

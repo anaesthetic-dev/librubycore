@@ -104,13 +104,37 @@ Fiber resume prepares the child's arguments before committing a switch. Yield/co
 
 ## JIT site profiling
 
-Phase 4.3 measures candidate sites in the interpreter. The default build omits the hooks and their state. With `RB_ENABLE_JIT=ON`, the CLI and steady driver opt in per state through `RB_JIT_PROFILE=1`. The embedding ABI, prelude generator, serialized images and `rb_code` layout stay unchanged. No executable pages are allocated.
+The default build omits the hooks and their state. With `RB_ENABLE_JIT=ON`, the CLI and steady driver opt in per state through `RB_JIT_PROFILE=1`. Profiling alone allocates no executable pages. The C prelude generator, serialized images, public configuration layouts and `rb_code` layout stay unchanged.
 
 Each key combines a weak code pointer with a logical loop header PC or a distinct method-entry sentinel. Taken bytecode jumps and conditional branches to the same or an earlier instruction count once, including fused branches. Different backedges into one header contribute to the same count. Calls count after successful Ruby method setup, including direct constructors and quick sends. A successful frameless Fixnum leaf counts once. A failed leaf probe leaves counting to the ordinary call. Native builtins, Proc entries, iterator frame reuse, nonlocal transfers and Fiber resumes add no method entries.
 
-The first event requests one 4,104-byte table through the state allocator. Each of the 256 slots holds a code pointer, logical PC and saturating 32-bit count. A lookup examines at most eight adjacent slots and searches past holes left by collection. A full probe range increments a saturating dropped-event count. The diagnostic threshold is 64 hits. It has no effect on dispatch.
+The first event requests one 4,104-byte table through the state allocator in profiling-only mode. Each of the 256 slots holds a code pointer, logical PC and saturating 32-bit count. A lookup examines at most eight adjacent slots and searches past holes left by collection. A full probe range increments a saturating dropped-event count. The diagnostic threshold is 64 hits. With compilation enabled, the counters form the prefix of the native cache. Method counts remain opt-in.
 
 The collector prunes unmarked keys alongside weak call caches before sweep, while code pointers are still valid. A redefined method gets a distinct counter when it has a new body. The table adds to heap accounting and peak bytes. Its fixed storage is excluded from allocation debt and the live-byte input to GC pacing. Denial of the initial allocation restores the pending exception and disables profiling for the state. When an ordinary allocation would cross the configured heap limit, the allocator releases the profile and checks the limit again. Closing the state releases any remaining table.
+
+## Native integer loops
+
+Phase 4.4 provides a Linux SysV x86-64 leaf compiler. It requires threaded dispatch, Fixnum specialization, a nonzero call cache, the default fast allocator and compact bytecode. WIDE, VM or lookup instrumentation and unsupported targets keep the interpreter. The public `rb_set_jit_limit` call enables the direct emitter per state. It accepts a ceiling in bytes from 4,096 to 1,048,576. Replacing the ceiling releases the old cache. Zero disables native execution. The CLI and steady driver can additionally select an optional copy-and-patch emitter built with `RB_JIT_TEMPLATES=ON`.
+
+### Selection and guards
+
+The 64th taken backedge can request compilation. The compiler checks the sealed loop handler and considers at most 96 compact instructions over at most 256 registers. It accepts local moves, Fixnum constants, specialized integer addition, subtraction, multiplication, remainder by a positive invariant divisor, ordered and equality comparisons followed by a conditional branch, and forward joins. The final jump must return to the header. Calls, outer-cell access, nested handlers, unrecognized instructions and ambiguous control flow stay in the VM. An unquickened send can be retried after the hit count doubles. Very small call caches can keep an operator from specializing if the site is displaced repeatedly or hits only the secondary way. Such loops remain interpreted.
+
+A forward pass intersects definitely written slots at joins. A read before a definite write requires an entry tag guard. An immediate substituted for a live-in register requires equality with the original tagged value. Comparison results that the VM materializes use their own slots, disjoint from integer operands. Fused comparisons may omit a boolean only when the VM has proved it dead. The VM also checks the frame's direct locals, lexical context, active lookup epoch and loop handler on entry. A method lookup change retires all compiled regions before another invocation can use stale operators.
+
+### Execution and recovery
+
+The generated function takes a pointer to the current frame's register window. It uses only caller-saved registers and makes no calls. The direct emitter can keep four loop-carried values in registers and forwards recent results inside a basic block. It writes all four back on every exit. The template backend copies one instruction stencil per operation, patches slot offsets, immediates and local branches and writes each result to the VM window. Both use the same analysis, guards, relocation checks and exit protocol.
+
+An exact count of VM steps, completed backedges, exit reason and relative instruction index fit in one 64-bit result. A failed entry guard resumes the header. An overflow or out-of-domain remainder resumes the failing operation, counting only the successful prefix. The bytecode interpreter performs arbitrary precision arithmetic, method dispatch and exception handling. The frame and its logical locations remain authoritative. After a guard miss the VM delays another backedge attempt by up to 64 trips. A fresh loop invocation can enter immediately.
+
+Native execution requires an idle collector below its debt threshold with stress mode off. A slice has no allocations, observable GC work, callbacks or suspension points. After 64 completed backedges it returns to the interpreter. The VM accounts for the steps and restores its idle poll countdown. Active GC, an exhausted budget or an unsuitable frame keeps execution in the interpreter.
+
+### Publication and retirement
+
+Compilation uses bounded C-stack scratch. Dataflow and emitted bytes share space. A candidate must fit one 4 KiB page. The runtime checks both the per-state code ceiling and the host heap limit before requesting an anonymous read/write mapping. It resolves all local relocations before copying and publishes the page only after `mprotect` makes it read/execute. Failure discards the candidate and continues interpreting. Pages contain no heap object pointers. They are process-local and never enter a prelude or `.rbc` image.
+
+The cache uses weak keys. No active or suspended VM frame stores a native return address. Collection of a code object, lookup invalidation, host heap pressure, disabling the cache or closing the state can therefore unmap pages synchronously between slices. The state accounts for the complete page and metadata in heap and peak bytes, outside GC pacing. A full cache keeps existing regions and declines new ones. Diagnostics report published and retired regions, denied allocations, compilation CPU, used code bytes, committed pages, peak commitment and fixed scratch and template sizes separately.
 
 ## Incremental collector and allocation
 

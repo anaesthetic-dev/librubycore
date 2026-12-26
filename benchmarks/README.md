@@ -32,9 +32,9 @@ Linux A/A and A/B workflow below.
 
 ## JIT counter overhead on Linux
 
-Build two Release trees with the same compiler and flags. The candidate still
-executes bytecode. Python 3 and Linux `/proc/<pid>/smaps_rollup` are needed
-only for this comparison.
+Build two Release trees with the same compiler and flags. This driver clears
+native execution settings for every child. The counter and native loop drivers
+require Python 3 and Linux `/proc/<pid>/smaps_rollup`.
 
 ```sh
 nice -n 10 cmake -S . -B build/ref -DCMAKE_BUILD_TYPE=Release -DRB_BUILD_TOOLS=ON
@@ -58,6 +58,41 @@ launch and exit. Three separate runs per mode sample the sum of private
 clean and dirty pages every 5 ms. The JSON retains each sampled peak.
 A sample can miss a short-lived peak.
 Keep the raw JSON outside version control and choose a new filename each run.
+
+## Native loop comparison on Linux
+
+Use Linux x86-64 and LuaJIT 2.1 with FFI. Include both emitters for a comparison.
+The normal JIT build includes only the direct emitter. Use `--direct-only`
+with that build.
+
+```sh
+nice -n 10 cmake -S . -B build/ref -DCMAKE_BUILD_TYPE=Release -DRB_BUILD_TOOLS=ON -DRB_ENABLE_JIT=OFF
+nice -n 10 cmake -S . -B build/both -DCMAKE_BUILD_TYPE=Release -DRB_BUILD_TOOLS=ON -DRB_ENABLE_JIT=ON -DRB_JIT_TEMPLATES=ON
+nice -n 10 cmake --build build/ref --target ruby-core ruby-steady -j2
+nice -n 10 cmake --build build/both --target ruby-core ruby-steady -j2
+nice -n 10 python3 -B benchmarks/jit-loop.py --reference build/ref --candidate build/both --out build/both/loops.json
+```
+
+The default 12 rounds rotate and reverse the order of the engines. Every run
+checks the result. All Core modes must agree on the VM step count. The
+reference binary has no hooks. The other Core runs use one candidate binary
+with native execution off, direct or copy. The LuaJIT modes use the same
+fixtures and clocks as the dual-mode comparison above. CPU and elapsed
+windows exclude profiling, process startup, parsing and two checked warmups.
+
+The driver also runs the first call of `numeric_while` in fresh processes at
+several trip counts. Only the outer iteration limit changes. A plain CLI run
+provides a checksum for each shorter case. Passing `--cold` to `ruby-steady`
+skips both warmups, so this window includes any compilation triggered in the
+first call. Use adjacent measurements to bracket the break-even point. The
+optional reference build adds 32 startup pairs measured with `--stats`.
+
+Three separate runs collect private resident memory per mode. Three further
+runs per emitter collect native diagnostics with `RB_JIT_PROFILE=1`. The
+diagnostics include the two warmups. The table and additional metadata,
+published bytes, executable page commitment, stack scratch and shared template
+inventory have separate fields. `compile_ns` is thread CPU for all compilation
+attempts, including rejected loops. Keep the JSON file for raw measurements.
 
 ## Compare speed on GitHub Actions
 
