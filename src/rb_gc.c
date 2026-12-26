@@ -151,7 +151,7 @@ static RB_NOINLINE void shade_values(rb_state *s, const rb_value *vals, uint32_t
     for (k = 0; k < count; ++k) shade_val(s, vals[k]);
 }
 
-rb_header *rb_object_alloc(rb_state *s, uint8_t type, size_t bytes, size_t zero_bytes, unsigned klass) {
+static RB_ALWAYS_INLINE rb_header *object_alloc(rb_state *s, uint8_t type, size_t bytes, size_t zero_bytes, unsigned klass) {
     rb_header *h;
     if (RB_UNLIKELY(bytes > UINT32_MAX)) return NULL;
     if (RB_LIKELY(s->fast_alloc && bytes <= 256)) {
@@ -198,8 +198,43 @@ rb_header *rb_object_alloc(rb_state *s, uint8_t type, size_t bytes, size_t zero_
     h->alloc_next = s->gc.objects; s->gc.objects = h;
     return h;
 }
+rb_header *rb_object_alloc(rb_state *s, uint8_t type, size_t bytes, size_t zero_bytes, unsigned klass) {
+    return object_alloc(s, type, bytes, zero_bytes, klass);
+}
 rb_header *rb_object_new(rb_state *s, uint8_t type, size_t bytes, unsigned klass) {
     return rb_object_alloc(s, type, bytes, bytes, klass);
+}
+
+/* Keep these constructors next to object_alloc so their fixed header
+ * sizes and core classes specialize even in builds without LTO. */
+rb_value rb_hash_new(rb_state *s) {
+    rb_hash *h=(rb_hash *)object_alloc(s,RB_T_HASH,sizeof(*h),sizeof(*h),RB_CORE_HASH);
+    if (!h) return RB_UNDEF;
+    h->default_value=h->default_proc=RB_NIL; return rb_heap_value(h);
+}
+/* The nonmoving object owns short payloads in its allocation. Only the
+ * header needs to be zeroed before publishing the String. Resumable
+ * copies publish length as they progress, independently of capacity. */
+static RB_ALWAYS_INLINE rb_string *string_alloc(rb_state *s, uint32_t capacity, size_t header) {
+    uint32_t extra=capacity<=512 ? capacity : 0;
+    rb_string *v=(rb_string *)object_alloc(s,RB_T_STRING,header+extra,header,RB_CORE_STRING);
+    if (!v) return NULL;
+    if (extra) {
+        v->bytes=(unsigned char *)v+header;
+        v->flags=RB_STR_EMBEDDED;
+        if (header==sizeof(rb_string) && header+extra<=256) v->h.flags|=RB_GC_FAST_FREE;
+    } else if (capacity) {
+        v->bytes=rb_mem(s,NULL,0,capacity);
+        if (!v->bytes) return NULL;
+    }
+    v->encoding=RB_ENC_UTF8; v->capacity=capacity;
+    return v;
+}
+rb_string *rb_string_alloc(rb_state *s, uint32_t capacity) {
+    return string_alloc(s,capacity,sizeof(rb_string));
+}
+rb_fstring *rb_fstring_alloc(rb_state *s, uint32_t capacity) {
+    return (rb_fstring *)string_alloc(s,capacity,sizeof(rb_fstring));
 }
 
 RB_NOINLINE void rb_gc_shade(rb_state *s, rb_header *h) {
@@ -965,6 +1000,10 @@ void rb_gc_poll(rb_state *s) {
     }
     if (extra>248) extra=248;
     budget=8+(uint32_t)extra;
+    /* During sweep the VM bypasses weak dispatch caches. Drain a short
+     * batch of slab objects per poll even when allocations have slowed.
+     * Keep the 256-unit ceiling and charge only actual allocation debt. */
+    if (g->phase==RB_GC_SWEEP && s->fast_alloc && budget<64) budget=64;
     /* Debt starts cycles; during a cycle it also pays for additional tracing.
      * The eight-unit floor makes progress without further allocations. */
     if (g->phase!=RB_GC_IDLE) g->debt-=extra*16;

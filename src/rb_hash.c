@@ -35,11 +35,6 @@ rb_step rb_hash_callback(rb_state *s, rb_index frame, rb_value receiver, const c
     if (selector==RB_UNDEF) return rb_builtin_fail(s,RB_OOM);
     return hash_request(s,frame,receiver,selector,argument,argc,stage);
 }
-rb_value rb_hash_new(rb_state *s) {
-    rb_hash *h=(rb_hash *)rb_object_new(s,RB_T_HASH,sizeof(*h),RB_CORE_HASH);
-    if (!h) return RB_UNDEF;
-    h->default_value=h->default_proc=RB_NIL; return rb_heap_value(h);
-}
 /* Colliding keys must meet eql? oldest first. Each bucket stores its tail:
  * append is constant work, and walking stops when an index wraps to the head.
  * Resizes rebuild in entry order, without a second array of bucket pointers. */
@@ -362,73 +357,16 @@ int rb_hash_key_quick(rb_state *s, rb_hash *h, rb_value key) {
     if (RB_UNLIKELY(idx == RB_NO_INDEX - 1)) return -1;
     return idx != RB_NO_INDEX ? 1 : 0;
 }
-int rb_hash_set_quick(rb_state *s, rb_hash *h, rb_value key, rb_value value) {
+static RB_NOINLINE int hash_set_table(rb_state *s, rb_hash *h, rb_value key, rb_value value) {
     rb_table *t = h->table;
     uint64_t code; int kind; uint32_t idx, bucket;
     rb_entry *e; rb_status status; int alloc = 0;
-    if (RB_UNLIKELY((h->flags & RB_HASH_IDENTITY) || (h->h.flags & RB_OBJ_FROZEN))) return 0;
-    if (RB_LIKELY(!t)) {
-        uint32_t n = h->small_len;
-        if (rb_type(key, RB_T_STRING)) {
-            const rb_string *ks = (const rb_string *)rb_header_of(key);
-            if (RB_LIKELY((ks->flags & RB_STR_INTERNED) && (rb_fast_flags(s) & RB_FAST_STR_KEY))) {
-                if (n && h->small[0].key == key) {
-                    rb_gc_store_fast(s, &h->h, &h->small[0].value, value);
-                    return 1;
-                }
-                if (n == 2 && h->small[1].key == key) {
-                    rb_gc_store_fast(s, &h->h, &h->small[1].value, value);
-                    return 1;
-                }
-                if (n < RB_HASH_SMALL && !h->iterators &&
-                    (!n || hash_key_disjoint_fstr(h->small[0].key, ks->encoding))) {
-                    rb_gc_store_fast(s, &h->h, &h->small[n].key, key);
-                    rb_gc_store_fast(s, &h->h, &h->small[n].value, value);
-                    h->small_len = (uint16_t)(n + 1);
-                    return 1;
-                }
-            }
-        } else if (rb_is_symbol(key)) {
-            if (n && h->small[0].key == key) {
-                rb_gc_store_fast(s, &h->h, &h->small[0].value, value);
-                return 1;
-            }
-            if (n == 2 && h->small[1].key == key) {
-                rb_gc_store_fast(s, &h->h, &h->small[1].value, value);
-                return 1;
-            }
-            if (n < RB_HASH_SMALL && !h->iterators) {
-                rb_gc_store_fast(s, &h->h, &h->small[n].key, key);
-                rb_gc_store_fast(s, &h->h, &h->small[n].value, value);
-                h->small_len = (uint16_t)(n + 1);
-                return 1;
-            }
-        } else if (rb_is_fixnum(key) && (rb_fast_flags(s) & RB_FAST_INT_KEY)) {
-            if (n && h->small[0].key == key) {
-                rb_gc_store_fast(s, &h->h, &h->small[0].value, value);
-                return 1;
-            }
-            if (n == 2 && h->small[1].key == key) {
-                rb_gc_store_fast(s, &h->h, &h->small[1].value, value);
-                return 1;
-            }
-            if (n < RB_HASH_SMALL && !h->iterators) {
-                rb_gc_store_fast(s, &h->h, &h->small[n].key, key);
-                rb_gc_store_fast(s, &h->h, &h->small[n].value, value);
-                h->small_len = (uint16_t)(n + 1);
-                return 1;
-            }
-        }
-        if (RB_UNLIKELY(!hash_fast_key(s, key, &code, &kind))) return 0;
-        if (n) {
-            if (rb_hash_promote(s, h) != RB_OK) return -1;
-            t = h->table; alloc = 1;
-        }
-        goto after_fast_key;
-    }
-    if (RB_UNLIKELY(t->mutation == UINT64_MAX)) return 0;
+    if (t && RB_UNLIKELY(t->mutation == UINT64_MAX)) return 0;
     if (RB_UNLIKELY(!hash_fast_key(s, key, &code, &kind))) return 0;
-after_fast_key:
+    if (!t && h->small_len) {
+        if (rb_hash_promote(s, h) != RB_OK) return -1;
+        t = h->table; alloc = 1;
+    }
     idx = hash_fast_find(t, key, code, kind);
     if (RB_UNLIKELY(idx == RB_NO_INDEX - 1)) return 0;
     if (idx != RB_NO_INDEX) {
@@ -465,6 +403,34 @@ after_fast_key:
     bucket_append(t->entries, &t->buckets[bucket], t->used++);
     ++t->live; ++t->mutation;
     return alloc ? 2 : 1;
+}
+/* Keep growth, key copies and bucket probes out of the inline-pair path. */
+int rb_hash_set_quick(rb_state *s, rb_hash *h, rb_value key, rb_value value) {
+    uint32_t n;
+    const rb_string *ks = NULL;
+    if (RB_UNLIKELY((h->flags & RB_HASH_IDENTITY) || (h->h.flags & RB_OBJ_FROZEN))) return 0;
+    if (h->table) return hash_set_table(s, h, key, value);
+    n = h->small_len;
+    if (rb_type(key, RB_T_STRING)) {
+        ks = (const rb_string *)rb_header_of(key);
+        if (!(ks->flags & RB_STR_INTERNED) || !(rb_fast_flags(s) & RB_FAST_STR_KEY))
+            return hash_set_table(s, h, key, value);
+    } else if (!rb_is_symbol(key) && !(rb_is_fixnum(key) && (rb_fast_flags(s) & RB_FAST_INT_KEY))) {
+        return 0;
+    }
+    if (n && h->small[0].key == key) {
+        rb_gc_store_fast(s, &h->h, &h->small[0].value, value);
+    } else if (n == 2 && h->small[1].key == key) {
+        rb_gc_store_fast(s, &h->h, &h->small[1].value, value);
+    } else {
+        if (n == RB_HASH_SMALL || h->iterators ||
+            (ks && n && !hash_key_disjoint_fstr(h->small[0].key, ks->encoding)))
+            return hash_set_table(s, h, key, value);
+        rb_gc_store_fast(s, &h->h, &h->small[n].key, key);
+        rb_gc_store_fast(s, &h->h, &h->small[n].value, value);
+        h->small_len = (uint16_t)(n + 1);
+    }
+    return 1;
 }
 int rb_hash_leaf(rb_state *s, unsigned id, rb_value self, const rb_value *argv,
                  rb_leaf_args call, rb_value *out, uint32_t *effects) {

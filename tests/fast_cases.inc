@@ -565,3 +565,20 @@ FAST_CASE("def iter_escape; [1,2,3].each {|x| return x if x==2}; 0; end; "
 FAST_CASE("a=['one','two','three']; b=a.clear; gc; b[2]='new'; "
           "err=begin; a.clear(1); false; rescue ArgumentError; true; end; "
           "err && a==[nil,nil,'new'] && a.clear.empty? && a.clear.empty?")
+FAST_CASE("def join_parts(a,b); [a+b, b+a, a+':'+b+'!']; end; "
+          "parts=['','x','1234567','12345678','123456789','123456789012345','1234567890123456','12345678901234567']; "
+          "ok=true; parts.each {|a| parts.each {|b| x=join_parts(a,b); "
+          "ok=false if x!=[\"#{a}#{b}\",\"#{b}#{a}\",\"#{a}:#{b}!\"] || x[0].equal?(a) || x[1].equal?(b)}}; gc; ok")
+FAST_CASE("def update_row(h,n); h['name']=h['name']+'!'; h['score']=n; [h['name'],h['score']]; end; "
+          "r={'score'=>0,'name'=>'old'}; orig=r['name']; a=update_row(r,1); b=update_row(r,2); "
+          "r['other']=begin_mark('new'+' entry'); c=update_row(r,3); gc; "
+          "orig=='old' && [a,b,c]==[['old!',1],['old!!',2],['old!!!',3]] && "
+          "r.keys==['score','name','other'] && r['other']=='new entry'")
+FAST_CASE("def store_row(h,v); h['score']=v; end; h={'name'=>'a','score'=>1}; "
+          "store_row(h,2); h.each {|k,v| store_row(h,begin_mark(k+'!')) if k=='name'}; gc; "
+          "a=h['score']; err=begin; h.each {|k,v| h['extra']=v}; false; rescue RuntimeError; true; end; "
+          "h['extra']=4; store_row(h,5); a=='name!' && err && h.values==['a',5,4]")
+FAST_CASE("def row_key(h,k,v); h[k]=v; h[k]; end; a='du'+'p'; b='dup'; h={'a'=>1,'b'=>2}; "
+          "row_key(h,'a',3); row_key(h,'b',4); row_key(h,a,5); row_key(h,b,6); "
+          "d={}.compare_by_identity; row_key(d,a,7); row_key(d,b,8); gc; "
+          "h.size==3 && h['dup']==6 && h.keys[2].frozen? && d.size==2 && d[a]==7 && d[b]==8")

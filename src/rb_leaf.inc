@@ -68,7 +68,7 @@ LEAF(array) {
 }
 
 LEAF(string) {
-    rb_string *left,*right,*result; uint32_t total;
+    rb_string *left,*right;
     if (id==B_TO_TEXT) {
         if (rb_type(self,RB_T_STRING)) { *out=self; return 1; }
         if (!rb_is_symbol(self) || ((rb_name *)s->symbols[rb_symbol_index(self)].name)->length>256) return 0;
@@ -81,30 +81,18 @@ LEAF(string) {
         *out=id==B_BYTESIZE ? rb_fixnum(left->length) : boolean(!left->length);
         return 1;
     }
-    if (!rb_type(argv[0],RB_T_STRING)) return 0;
-    right=(rb_string *)rb_header_of(argv[0]);
-    if (left->length>256 || right->length>256) return 0;
-    if (id==B_STRING_EQUAL) { *out=boolean(rb_eql_string_fast(left,right)); return 1; }
-    if (left->encoding!=right->encoding) return 0;
-    total=left->length+right->length;
-    /* Both sends must resolve to this leaf. A Ruby method returning an
-     * existing String supplies no ownership, even at a marked site. */
-    if ((call.flags&RB_TEXT_CONSUME) && (left->flags&RB_STR_TEMPORARY) && total<=left->capacity) {
-        result=left;
-    } else {
-        uint32_t capacity=total;
-        if ((call.flags&RB_TEXT_PRODUCE) && total<=256) capacity+=16-(total&15u);
-        result=rb_string_alloc(s,capacity);
-        if (!result) return -1;
-        *effects=RB_E_ALLOCATE;
-        result->encoding=left->encoding;
-        if (left->length) memcpy(result->bytes,left->bytes,left->length);
+    if (id==B_STRING_EQUAL) {
+        if (!rb_type(argv[0],RB_T_STRING)) return 0;
+        right=(rb_string *)rb_header_of(argv[0]);
+        if (left->length>256 || right->length>256) return 0;
+        *out=boolean(rb_eql_string_fast(left,right));
+        return 1;
     }
-    if (right->length) memcpy(result->bytes+left->length,right->bytes,right->length);
-    result->length=total;
-    if (call.flags&RB_TEXT_CONSUME) left->flags&=~RB_STR_TEMPORARY;
-    if ((call.flags&RB_TEXT_PRODUCE) && total<result->capacity) result->flags|=RB_STR_TEMPORARY;
-    *out=rb_heap_value(result); return 1;
+    {
+        int ok=rb_string_add_quick(s,self,argv[0],call.flags,out);
+        if (ok==2) { *effects=RB_E_ALLOCATE; return 1; }
+        return ok;
+    }
 }
 
 LEAF(bits) {
@@ -219,6 +207,16 @@ static const struct { uint8_t family,arities; } leaves[B_CORE_LAST]={
 #undef M
 #undef GROUP
 
+/* Copy short fragments without reading past either span. For 8..16
+ * bytes the two destination stores may overlap, with identical bytes. */
+static RB_ALWAYS_INLINE void copy_fragment(unsigned char *dst, const unsigned char *src, uint32_t n) {
+    if (n == 1) *dst = *src;
+    else if (n >= 8 && n <= 16) {
+        memcpy(dst, src, 8);
+        memcpy(dst + (n - 8), src + (n - 8), 8);
+    } else if (n) memcpy(dst, src, n);
+}
+
 int rb_string_add_quick(rb_state *s, rb_value self, rb_value other, uint32_t flags, rb_value *out) {
     rb_string *left = (rb_string *)rb_header_of(self), *right, *result;
     uint32_t l_len, r_len, total;
@@ -227,8 +225,10 @@ int rb_string_add_quick(rb_state *s, rb_value self, rb_value other, uint32_t fla
     l_len = left->length; r_len = right->length;
     if (RB_UNLIKELY(l_len > 256 || r_len > 256 || left->encoding != right->encoding)) return 0;
     total = l_len + r_len;
+    /* Only a single-use intermediate produced by the builtin owns its
+     * buffer. A Ruby override may have returned an aliased String. */
     if ((flags & RB_TEXT_CONSUME) && (left->flags & RB_STR_TEMPORARY) && total <= left->capacity) {
-        if (r_len) memcpy(left->bytes + l_len, right->bytes, r_len);
+        if (r_len) copy_fragment(left->bytes + l_len, right->bytes, r_len);
         left->length = total;
         left->flags &= ~RB_STR_TEMPORARY;
         if ((flags & RB_TEXT_PRODUCE) && total < left->capacity) left->flags |= RB_STR_TEMPORARY;
@@ -241,8 +241,8 @@ int rb_string_add_quick(rb_state *s, rb_value self, rb_value other, uint32_t fla
         result = rb_string_alloc(s, capacity);
         if (RB_UNLIKELY(!result)) return -1;
         result->encoding = left->encoding;
-        if (l_len) memcpy(result->bytes, left->bytes, l_len);
-        if (r_len) memcpy(result->bytes + l_len, right->bytes, r_len);
+        copy_fragment(result->bytes, left->bytes, l_len);
+        if (r_len) copy_fragment(result->bytes + l_len, right->bytes, r_len);
         result->length = total;
         if (flags & RB_TEXT_CONSUME) left->flags &= ~RB_STR_TEMPORARY;
         if ((flags & RB_TEXT_PRODUCE) && total < result->capacity) result->flags |= RB_STR_TEMPORARY;
