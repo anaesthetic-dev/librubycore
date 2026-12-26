@@ -1,6 +1,6 @@
 set(rb_sources rb_state rb_gc rb_frame rb_number rb_float rb_compile rb_code rb_vm rb_args
     rb_object rb_dispatch rb_core rb_keys rb_hash rb_fiber rb_enumerator rb_api
-    rb_primitive rb_image rb_ivar)
+    rb_primitive rb_image rb_ivar rb_math rb_load)
 get_filename_component(rb_root "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
 list(TRANSFORM rb_sources PREPEND "${rb_root}/src/")
 list(TRANSFORM rb_sources APPEND ".c")

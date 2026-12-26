@@ -34,12 +34,35 @@ with `%.17g`, Strings by explicit byte length, and other objects as `(object)`.
 It reports evaluation errors on stderr and exits nonzero. Source input is
 limited to 8 MiB. The [41 examples](examples/) have exact output checks.
 
+### Built-ins and file loading
+
+`Math` is installed when a state opens. Application files run on demand.
+The standalone `rubyc` executable compiles a file without running its Ruby code.
+Both executables build with the same C toolchain.
+
+```sh
+build/release/ruby-core -e 'Math.sqrt(144)'
+# 12
+build/release/rubyc compile examples/binding.rb -o build/release/binding.rbc
+build/release/ruby-core build/release/binding.rbc
+# 41
+build/release/ruby-core -I build/release -e 'require "binding"; $LOADED_FEATURES.length'
+# 1
+```
+
+Use `-I dir` for a library directory or `require_relative "helper"` for a
+sibling file. The initial search path is empty. Within each directory,
+`require "helper"` tries `helper.rb` before `helper.rbc`. An explicit suffix
+selects that exact file. The runtime never writes a cache next to the source.
+Run trusted programs only. Both source and compiled files can load other
+files accessible to the host process. See the [loading guide](docs/LOADING.md).
+
 ### Direct bootstrap with `cc`
 
 From the repository root, in a shell/compiler combination supporting wildcards:
 
 ```sh
-cc -std=c11 -O2 src/*.c tools/ruby_core.c -o ruby-core
+cc -std=c11 -O2 src/*.c tools/ruby_core.c -lm -o ruby-core
 ./ruby-core examples/optional_only.rb
 # 42
 ```
@@ -54,7 +77,7 @@ release preset for comparable size and performance measurements.
 
 | Preset | Purpose |
 |---|---|
-| `release` / `default` | Optimized CLI and static `rubycore` library |
+| `release` / `default` | Optimized `ruby-core`, `rubyc` and static `rubycore` library |
 | `test` | Mixed optimization with debug information, tests and measurement tools |
 | `test-general` | Same suite with both the weak call cache and guarded Fixnums disabled |
 | `test-wide` | Same suite with every target instruction stored in a full WIDE record |
@@ -167,6 +190,11 @@ pointers. A native callback may synchronously reenter Ruby; propagate an
 state. See [the public C11 API](include/ruby_core.h) for return and ownership
 rules, and [architecture](docs/ARCHITECTURE.md) for their implementation. Use
 `rb_eval_named` to supply a filename and first line for exception backtraces.
+
+For a file entry point use `rb_eval_file`. Each call to `rb_add_load_path`
+appends a directory to that state's search path. The [Math extension](src/rb_math.c)
+and the [embedding test](tests/phase4.c) show how to register functions,
+classes and GC-owned native payloads through `ruby_core.h`.
 
 ## Qualification and roadmap
 

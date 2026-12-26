@@ -43,6 +43,9 @@ rb_status rb_eval(rb_handle_scope *scope, const char *source, size_t length,
 /* As rb_eval, with a filename and starting line for exception backtraces. */
 rb_status rb_eval_named(rb_handle_scope *scope,const char *source,size_t length,const char *filename,
                         int64_t first_line,const rb_handle *binding,rb_handle *result);
+/* Run a source file or a verified .rbc unit in a fresh top-level frame. */
+rb_status rb_eval_file(rb_handle_scope *,const char *path,rb_handle *result);
+rb_status rb_add_load_path(rb_handle_scope *,const char *directory);
 rb_status rb_call(rb_handle_scope *scope, rb_handle receiver, const char *method,
                   uint32_t argc, const rb_handle *arguments, rb_handle *result);
 rb_status rb_get_integer(rb_handle_scope *scope, rb_handle value, int64_t *out);
@@ -56,4 +59,32 @@ rb_status rb_error(rb_handle_scope *scope, rb_handle *out);
 void rb_collect(rb_state *s);
 void rb_get_stats(const rb_state *s, rb_stats *out);
 rb_status rb_define_native(rb_state *s, const char *name, rb_native_function function, void *context);
+
+/* Extensions always use scoped handles. A NULL namespace selects Object.
+ * Method contexts and type descriptors must outlive their registrations. */
+typedef struct rb_data_type { void (*release)(void *); } rb_data_type;
+typedef rb_status (*rb_extension_init)(rb_handle_scope *);
+rb_status rb_install_builtin(rb_state *, rb_extension_init);
+rb_status rb_define_module(rb_handle_scope *, const rb_handle *owner, const char *name, rb_handle *out);
+rb_status rb_define_class(rb_handle_scope *, const rb_handle *owner, const char *name,
+                          const rb_handle *superclass, rb_handle *out);
+rb_status rb_define_method(rb_handle_scope *, rb_handle owner, const char *, rb_native_function, void *);
+rb_status rb_define_singleton_method(rb_handle_scope *, rb_handle receiver, const char *, rb_native_function, void *);
+rb_status rb_define_module_function(rb_handle_scope *, rb_handle owner, const char *, rb_native_function, void *);
+rb_status rb_define_constant(rb_handle_scope *, const rb_handle *owner, const char *, rb_handle);
+rb_status rb_get_constant(rb_handle_scope *, const rb_handle *owner, const char *, rb_handle *out);
+rb_status rb_raise(rb_handle_scope *, rb_handle exception_class, const char *message);
+rb_status rb_make_integer(rb_handle_scope *, int64_t, rb_handle *);
+rb_status rb_make_float(rb_handle_scope *, double, rb_handle *);
+rb_status rb_get_number(rb_handle_scope *, rb_handle, double *);
+rb_status rb_make_string(rb_handle_scope *, const char *, size_t, rb_handle *);
+rb_status rb_make_array(rb_handle_scope *, uint32_t count, const rb_handle *items, rb_handle *);
+rb_status rb_make_hash(rb_handle_scope *, rb_handle *);
+rb_status rb_make_nil(rb_handle_scope *, rb_handle *);
+rb_status rb_make_bool(rb_handle_scope *, int truth, rb_handle *);
+/* On success ownership passes to the GC. release must not reenter the VM.
+ * The optional reference is traced. Raw payloads may not contain Ruby handles. */
+rb_status rb_wrap_data(rb_handle_scope *, rb_handle klass, const rb_data_type *, void *payload,
+                       const rb_handle *reference, rb_handle *out);
+rb_status rb_get_data(rb_handle_scope *, rb_handle, const rb_data_type *, void **payload, rb_handle *reference);
 #endif

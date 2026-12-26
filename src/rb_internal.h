@@ -48,7 +48,9 @@ void rb_profile_vm(unsigned event,unsigned detail);
 #define RB_IVAR_SHAPES 1
 #endif
 
-enum { RB_BOOT = 1u, RB_STRESS = 2u, RB_IN_ALLOCATOR = 4u, RB_COMPILE_PRELUDE = 8u };
+enum { RB_BOOT = 1u, RB_STRESS = 2u, RB_IN_ALLOCATOR = 4u, RB_COMPILE_PRELUDE = 8u, RB_COMPILE_RBC = 16u };
+#define RB_PORTABLE_CODE (RB_COMPILE_PRELUDE|RB_COMPILE_RBC)
+enum { RB_GLOBAL_READ, RB_GLOBAL_WRITE, RB_CONSTANT_WRITE };
 #define RB_SOURCE_LIMIT (8u * 1024u * 1024u)
 enum { C_PROC = 1u << 16, C_METHOD = 1u << 17, C_CLASS = 1u << 18, C_BLOCK = 1u << 19,
         C_RAW_ARGS = 1u << 20, C_ARGMAP = 1u << 21, C_FORWARD = 1u << 22 }; /* RAW_ARGS: private Enumerator sink. */
@@ -119,6 +121,7 @@ enum { RB_PROBE_CALL, RB_PROBE_IMPLICIT, RB_PROBE_CONST, RB_PROBE_AT, RB_PROBE_Y
 #define RB_CALL_TO_HASH 16384u
 #define RB_CALL_TO_ARY 32768u
 #define RB_CALL_HASH_PAIRS 65536u
+#define RB_CALL_AUTOLOAD 1048576u
 /* A source-only send can borrow the first literal argument until a miss.
  * Clear this flag before lookup or publishing a Ruby request. */
 #define RB_ARGS_TEXT 131072u
@@ -207,7 +210,7 @@ static inline uint8_t rb_fixnum_op(unsigned id) {
 }
 #endif
 #include "rb_prelude.h"
-_Static_assert((unsigned)B_MISSING_DRIVER < (unsigned)B_CORE_FIRST,"basic builtin ID range");
+_Static_assert((unsigned)B_AUTOLOAD_DRIVER < (unsigned)B_CORE_FIRST,"basic builtin ID range");
 _Static_assert((unsigned)B_CORE_LAST <= (unsigned)B_NATIVE, "builtin ID ranges");
 enum { RB_H_ENSURE = 1u, RB_H_RESCUE = 2u, RB_H_LOOP = 4u };
 enum { RB_REGION_BODY, RB_REGION_MATCH, RB_REGION_RESCUE, RB_REGION_ELSE, RB_REGION_ENSURE };
@@ -377,6 +380,14 @@ static inline void rb_sync_quick_epoch(rb_state *s) {
         ? s->lookup_epoch : UINT64_MAX;
 }
 void rb_lookup_changed(rb_state *s);
+rb_cref *rb_new_cref(rb_state *,rb_class *,rb_cref *,unsigned);
+rb_status rb_load_init(rb_state *);
+rb_status rb_file_code(rb_state *,const char *,rb_code **);
+rb_step rb_load_step(rb_state *,uint32_t,unsigned);
+rb_status rb_math_init(rb_handle_scope *);
+rb_status rb_define_private(rb_state *, rb_class *, rb_value, unsigned);
+rb_status rb_const_store(rb_state *, rb_class *, rb_value, rb_value);
+rb_status rb_namespace_new(rb_state *, rb_class *, rb_value, rb_class *, rb_class **);
 rb_status rb_define(rb_state *s, rb_class *klass, rb_value name, rb_code *code, unsigned builtin);
 enum rb_boot_group { RB_BOOT_EARLY, RB_BOOT_OBJECTS, RB_BOOT_DISPATCH, RB_BOOT_CORE, RB_BOOT_KEYS, RB_BOOT_HASH, RB_BOOT_ENUM };
 rb_status rb_install_methods(rb_state *s, enum rb_boot_group group);

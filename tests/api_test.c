@@ -350,14 +350,15 @@ static void api_registration_failures(void) {
     for (point = 1; point <= count; ++point) {
         api_tracker t = {0}; rb_handle_scope scope; rb_handle h, error;
         rb_state *s = api_open(&t, &scope);
+        uint32_t before = s->native_count;
         t.fail_at = t.calls+point; t.fail_rest = 1;
         API_CHECK(rb_define_native(s, "api_registered", api_echo, NULL) == RB_OOM);
-        API_CHECK(s->native_count == 0);
+        API_CHECK(s->native_count == before);
         t.fail_at = 0;
         API_CHECK(rb_error(&scope, &error) == RB_OK); api_exception(&scope, error, RB_CORE_NO_MEMORY_ERROR);
         rb_collect(s); rb_collect(s);
         API_CHECK(rb_define_native(s, "api_registered", api_echo, NULL) == RB_OK);
-        API_CHECK(s->native_count == 1);
+        API_CHECK(s->native_count == before+1);
         h = api_eval(&scope, "api_registered(42)", NULL); API_CHECK(api_integer(&scope, h) == 42);
         api_close(s, &t, &scope);
     }
@@ -627,7 +628,59 @@ static void api_nonlocal_transfer(void) {
     API_CHECK(context.calls == 2); api_close(s, &t, &scope);
 }
 
+/* Standalone RBC v1, one register, an Integer literal and a finish. Mutate
+ * the payload with a valid checksum so the operand verifier runs too. */
+static void api_checksum_image(unsigned char *data,size_t n) {
+    uint32_t hash=UINT32_C(2166136261); size_t i;
+    for (i=16;i<n;++i) hash=(hash^data[i])*UINT32_C(16777619);
+    for (i=0;i<4;++i) data[12+i]=(unsigned char)(hash>>(8*i));
+}
+static void api_image_failures(void) {
+    unsigned char data[]={
+        'R','B','C',0, RB_RBC_VERSION,0,0,0, 36,0,0,0, 0,0,0,0,
+        0,0,1,8,1,0,0,0, OP_CONST,0,0,0, OP_FINISH,0,0,0, I_INTEGER,0,42,0
+    };
+    const unsigned char bad[][2]={{4,2},{18,0},{19,7},{24,OP_CELL_GET},
+        {24,OP_PRIMITIVE},{24,OP_UNIT},{24,OP_ENUM_DRIVE},{24,OP_GET},{25,1},{26,1},
+        {28,OP_MOVE},{32,127},{35,128}};
+    size_t point,limit=0; unsigned persistent;
+    api_checksum_image(data,sizeof(data));
+    for (persistent=0;persistent<=1;++persistent) for (point=0;point<=limit;++point) {
+        api_tracker t={0}; rb_handle_scope scope; rb_code *code=NULL;
+        rb_state *s=api_open(&t,&scope);
+        size_t before=t.calls;
+        rb_status status;
+        if (point) { t.fail_at=t.calls+point; t.fail_rest=(int)persistent; }
+        status=rb_rbc_load(s,data,sizeof(data),"unit.rbc",&code);
+        if (!point) {
+            limit=t.calls-before;
+            API_CHECK(status==RB_OK && code && limit);
+        } else {
+            API_CHECK(status==RB_OOM && !code);
+            t.fail_at=0; rb_collect(s); rb_collect(s);
+            API_CHECK(rb_rbc_load(s,data,sizeof(data),"unit.rbc",&code)==RB_OK);
+        }
+        API_CHECK(code->constants[0]==rb_fixnum(42));
+        api_close(s,&t,&scope);
+    }
+    {
+        api_tracker t={0}; rb_handle_scope scope; rb_code *code=NULL;
+        rb_state *s=api_open(&t,&scope);
+        for (point=0;point<sizeof(bad)/sizeof(*bad);++point) {
+            unsigned index=bad[point][0]; unsigned char saved=data[index];
+            data[index]=bad[point][1]; api_checksum_image(data,sizeof(data));
+            API_CHECK(rb_rbc_load(s,data,sizeof(data),"bad.rbc",&code)==RB_EXCEPTION && !code);
+            API_CHECK(rb_header_of(s->pending_error)->klass==(rb_class *)rb_header_of(s->core[RB_CORE_LOAD_ERROR]));
+            data[index]=saved;
+        }
+        api_checksum_image(data,sizeof(data)); data[12]^=1;
+        API_CHECK(rb_rbc_load(s,data,sizeof(data),"bad.rbc",&code)==RB_EXCEPTION && !code);
+        api_close(s,&t,&scope);
+    }
+}
+
 void rb_test_api(void) {
+    api_image_failures();
     api_aliases_and_handles();
     api_copies_and_errors();
     api_reservation_failures();

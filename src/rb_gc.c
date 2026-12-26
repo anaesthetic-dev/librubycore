@@ -285,6 +285,14 @@ static RB_NOINLINE rb_value edge(rb_header *h, uint64_t *cursor, int *done) {
     else {
         n -= 2;
         switch (storage_type(h)) {
+        case RB_T_AUTOLOAD: {
+            rb_autoload *a=(rb_autoload *)h;
+            if (!n) return a->owner;
+            if (n==1) return a->name;
+            if (n==2) return a->path;
+            *done=1; break;
+        }
+        case RB_T_DATA: if (!n) return ((rb_data *)h)->reference; *done=1; break;
         case RB_T_RANGE: {
             rb_range *r=(rb_range *)h; if (!n) return r->first; if (n==1) return r->last; *done=1; break;
         }
@@ -471,6 +479,15 @@ static inline void free_mem(rb_state *s, void *p, size_t bytes) {
 void rb_object_free(rb_state *s, rb_header *h) {
 #define FREE(p, n) do { if (p) free_mem(s, (p), (n)); } while (0)
     switch (storage_type(h)) {
+    case RB_T_DATA: {
+        rb_data *data=(rb_data *)h;
+        if (data->type && data->type->release) {
+            s->flags|=RB_IN_ALLOCATOR;
+            data->type->release(data->payload);
+            s->flags&=~RB_IN_ALLOCATOR;
+        }
+        break;
+    }
     case RB_T_STRING: { rb_string *v = (rb_string *)h;
         if (v->flags & RB_STR_INTERNED) {
             rb_fstring *entry=(rb_fstring *)v;

@@ -39,7 +39,7 @@ jobs:
         name: Layouts, direct bootstrap, embedding, host generator, cross snapshot and no-op build
         run: |
           cmake --build build/test --target check-layouts
-          cc -std=gnu11 -O2 src/*.c tools/ruby_core.c -o build/direct-cli
+          cc -std=gnu11 -O2 src/*.c tools/ruby_core.c -lm -o build/direct-cli
           cmake -DRUBY_CORE="$PWD/build/direct-cli" -DSOURCE_DIR="$PWD" -P cmake/run_examples.cmake
           cmake -S cmake/embedding -B build/embed -G Ninja -DCMAKE_BUILD_TYPE=Release
           cmake --build build/embed --target embedder --parallel 4

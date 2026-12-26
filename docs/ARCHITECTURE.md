@@ -10,6 +10,18 @@ An immediate Symbol still denotes a GC edge: its 32-bit slot and 24-bit generati
 
 The public API never exposes `rb_value` or object layouts. Handles carry state, serial and index; closed or cross-state handles are rejected. LIFO scope tokens delimit live handles. Result storage can alias an input: reserve a rooted result, finish consuming inputs, publish the result/error/transfer, then restore the saved scope watermark. `rb_copy_string` copies a byte count, including embedded NULs, without adding a terminator. `rb_open` publishes a state only after prelude installation succeeds; failed initialization and `rb_close` must release owned memory.
 
+## Native extensions and loading
+
+A built-in initializer runs under a private handle scope for one state. Native method entries store a function pointer and host context, and method descriptors refer to entries by index. `rb_define_module_function` registers a public singleton method and a private instance method. Native and Ruby namespace creation share ancestor preparation, the frozen qualified name and the constant table write barrier. Constant writes advance the lookup epoch.
+
+`RB_T_DATA` stores a type descriptor, an opaque pointer and one strong Ruby reference. The collector traces the reference as an ordinary edge. The release callback runs during sweep or state teardown with VM reentry disabled. No C stack scanning is required.
+
+The [external image](LOADING.md) stores one logical code tree. The prelude and `rubyc` share a host serializer. Each external code object is rooted during decoding, sealed and repacked for this build. Verification checks the lexical tree and rejects private instructions before the VM receives the root. External images derive redo participation for blocks, class bodies and handler regions. Saved line metadata identifies the source basename under the deployed image directory.
+
+`require` reserves a path slot on a builtin frame. A fresh top-level frame runs the unit with its own locals and the same Fiber. The continuation appends a path only on normal completion. Cycle detection inspects the active chain of loader frames and resumers. An exception can unwind a pending load without editing the published feature list. `load` skips both feature checks and publication.
+
+An autoload entry lives in its owner's constant table and retains the owner, name and frozen path. Constant probes see it without triggering I/O. Reads skip the constant cache for unresolved entries and call a private loader continuation. A successful definition replaces the entry, and the continuation retrieves the new constant. An import that finishes without defining the requested name clears its entry and raises `NameError`.
+
 ## Activations and cells
 
 [`src/rb_machine.h`](../src/rb_machine.h) is authoritative for private layouts. `spec/` forwards to it. The target compiler checks sizes and offsets. Representative records include a 40-byte header, 136-byte code header, 152-byte frame, 72-byte continuation, 272-byte Fiber and 72-byte weak cache entry. Heap object identities do not move. Resizable buffers **do** move. Each Fiber owns indexed value, frame and continuation vectors. Even a partially failed reserve may have moved an earlier vector. Reload pointers after allocation, callbacks, reentry and switching. A transfer identifies a Fiber and invocation by serial, and invocation serials are never reused.

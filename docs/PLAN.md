@@ -141,9 +141,25 @@ Phase 3 initially prototyped a partial Windows x64 Assembly slice (`win64_slice.
 
 ## Phase 4 — full interpreter profile and ecosystem
 
+### 4.0 — native extensions and built-ins
+
+The [public C API](../include/ruby_core.h) supports initialization per state, namespaces, constants, module functions, instance and singleton methods, exceptions, value construction and typed data. [Math](../src/rb_math.c) is the first built-in extension. Its constants and functions are available at startup.
+
+### 4.1 — portable bytecode
+
+The C executable `rubyc` compiles a source unit into an external `.rbc` v1 file. It validates the serialized unit before opening the output. The CLI and the embedding API can execute the file without a source installation. The prelude remains a separate private v2 image.
+
+### 4.2 — loading Ruby libraries
+
+The [loader](LOADING.md) supports per-state search paths and feature tracking, relative imports, explicit reloads, deferred constants and `LoadError`. Tests exercise compiled versions of the 41 examples alongside their source versions, corrupt images, suspended loads and failed imports.
+
+### Later Phase 4 work
+
+Package resolution, dynamic native libraries and optional extension discovery remain separate work. Keep installation at startup distinct from registration for demand loading.
+
 Implement a modular project-owned Regexp engine and compact encodings/Unicode with C-generated, versioned data. Expand prelude iteration, `String`/`Array`/`Hash`/`Range`/`Struct` and `Object`/`Kernel` helpers; complete `IO`/`File`, `Rational`/`Complex`, `Method`, freezing, refinements and pattern matching. Keep core storage, hashing, GC, numeric arithmetic, Fiber/native boundaries and hot iterator loops in C while authoring the broader standard library in `prelude/*.rb` (dogfooding the fast `RB_CODE_BLOCK_BORROW` + `OP_PRIMITIVE` Ruby path rather than writing C bindings for every method).
 
-**Gems and native extensibility policy.** Provide direct compatibility with **pure-Ruby CRuby gems**: `$LOAD_PATH`, `$LOADED_FEATURES`, `require` / `require_relative`, standard `lib/` and `.gemspec` package layout, and an optional pure-Ruby RubyGems/Bundler loader layer. Explicitly **do not copy CRuby's `ruby.h` / `VALUE` C-extension ABI into the core**: CRuby C extensions assume raw `VALUE` layouts, conservative/non-moving C-stack assumptions, and MRI internal structs that conflict with `librubycore`'s opaque handle boundary, incremental GC, custom-allocator OOM recovery, and compact object representations. Keep `include/rubycore.h` as the sole public native embedding/extension boundary, and evaluate an optional FFI (`ffi` / `fiddle`-compatible) layer for calling external C shared libraries from pure-Ruby gems without exposing VM internals.
+**Gems and native extensibility policy.** Provide direct compatibility with **pure-Ruby CRuby gems**: `$LOAD_PATH`, `$LOADED_FEATURES`, `require` / `require_relative`, standard `lib/` and `.gemspec` package layout, and an optional pure-Ruby RubyGems/Bundler loader layer. Explicitly **do not copy CRuby's `ruby.h` / `VALUE` C-extension ABI into the core**: CRuby C extensions assume raw `VALUE` layouts, conservative/non-moving C-stack assumptions, and MRI internal structs that conflict with `librubycore`'s opaque handle boundary, incremental GC, custom-allocator OOM recovery, and compact object representations. Keep `include/ruby_core.h` as the sole public native embedding/extension boundary, and evaluate an optional FFI (`ffi` / `fiddle`-compatible) layer for calling external C shared libraries from pure-Ruby gems without exposing VM internals.
 
 Track grammar/core language, standard library and extension ABI claims separately. Threads/Ractors, tracing, weak references and finalizers require explicit compatibility and ownership decisions. Gate on the Full-Interpreter budgets and covered MRI behavior.
 

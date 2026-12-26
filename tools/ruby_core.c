@@ -4,37 +4,6 @@
 #include <inttypes.h>
 #include <stdlib.h>
 
-static char *read_source(const char *path, size_t *length) {
-    FILE *file=fopen(path,"rb");
-    char *data=NULL;
-    size_t used=0, capacity=0;
-    const size_t limit=8u*1024u*1024u;
-    if (!file) { perror(path); return NULL; }
-    for (;;) {
-        size_t count;
-        if (used==capacity) {
-            size_t next=capacity ? capacity*2 : 4096;
-            char *grown;
-            if (capacity==limit) {
-                int extra=fgetc(file);
-                if (extra==EOF && !ferror(file)) break;
-                fputs("source exceeds the 8 MiB limit or could not be read\n",stderr);
-                free(data); fclose(file); return NULL;
-            }
-            grown=realloc(data,next);
-            if (!grown) { fputs("could not allocate source buffer\n",stderr); free(data); fclose(file); return NULL; }
-            data=grown; capacity=next;
-        }
-        count=fread(data+used,1,capacity-used,file); used+=count;
-        if (!count) {
-            if (ferror(file)) { perror(path); free(data); fclose(file); return NULL; }
-            break;
-        }
-    }
-    if (fclose(file)!=0) { perror(path); free(data); return NULL; }
-    *length=used; return data;
-}
-
 static int print_string(rb_handle_scope *scope, rb_handle value, FILE *stream) {
     char small[512], *buffer=small;
     size_t length=0;
@@ -53,27 +22,30 @@ int main(int argc, char **argv) {
     rb_state *s; rb_handle_scope scope; rb_handle result = {0}; rb_status status;
     int64_t integer;
     double floating;
-    const char *source=NULL;
-    char *owned_source=NULL;
-    size_t length=0;
-    int statistics=argc==2 && !strcmp(argv[1],"--stats");
-    int from_file=argc==2 && argv[1][0]!='-';
-    if (!statistics && !from_file && (argc != 3 || strcmp(argv[1], "-e"))) {
-        fprintf(stderr, "usage: ruby-core -e \"Ruby source\" | file.rb | --stats\n"); return 2;
+    int i=1,first,statistics,from_file;
+    while (i<argc && !strncmp(argv[i],"-I",2)) {
+        if (!argv[i][2]) ++i;
+        ++i;
     }
-    if (from_file) {
-        owned_source=read_source(argv[1],&length);
-        if (!owned_source) return 1;
-        source=owned_source;
-    } else if (!statistics) { source=argv[2]; length=strlen(source); }
-    if (rb_open(NULL,&s)!=RB_OK) { free(owned_source); return 1; }
+    first=i;
+    statistics=i+1==argc && !strcmp(argv[i],"--stats");
+    from_file=i+1==argc && argv[i][0]!='-';
+    if (!statistics && !from_file && (i+2!=argc || strcmp(argv[i],"-e"))) {
+        fprintf(stderr,"usage: ruby-core [-I dir] -e \"Ruby source\" | file.rb | file.rbc | --stats\n"); return 2;
+    }
+    if (rb_open(NULL,&s)!=RB_OK) return 1;
     if (statistics) {
         rb_stats stats; rb_get_stats(s,&stats);
         printf("boot_requested_bytes=%" PRIu64 "\n",(uint64_t)stats.heap_bytes); rb_close(s); return 0;
     }
-    if (rb_scope_open(s,&scope)!=RB_OK) { free(owned_source); rb_close(s); return 1; }
-    status=rb_eval_named(&scope,source,length,argv[1],1,NULL,&result);
-    free(owned_source);
+    if (rb_scope_open(s,&scope)!=RB_OK) { rb_close(s); return 1; }
+    for (i=1;i<first;++i) {
+        const char *dir=argv[i]+2;
+        if (!*dir) dir=argv[++i];
+        if (rb_add_load_path(&scope,dir)!=RB_OK) { rb_close(s); return 1; }
+    }
+    status=from_file ? rb_eval_file(&scope,argv[first],&result) :
+        rb_eval_named(&scope,argv[first+1],strlen(argv[first+1]),"-e",1,NULL,&result);
     if (status==RB_OK && rb_get_integer(&scope,result,&integer)==RB_OK) printf("%" PRId64 "\n",integer);
     else if (status==RB_OK && rb_get_float(&scope,result,&floating)==RB_OK) printf("%.17g\n",floating);
     else {

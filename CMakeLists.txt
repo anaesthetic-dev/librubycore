@@ -53,7 +53,7 @@ elseif(HOST_CC)
     COMMAND "${CMAKE_COMMAND}" -S "${PROJECT_SOURCE_DIR}/cmake/host" -B "${rb_host_dir}" -G Ninja
       "-DCMAKE_C_COMPILER=${HOST_CC}" -DCMAKE_BUILD_TYPE=Release
     COMMAND "${CMAKE_COMMAND}" --build "${rb_host_dir}"
-    DEPENDS ${rb_sources} ${rb_host_headers} tools/prelude.c tools/prelude_fault.h tools/test_align.h
+    DEPENDS ${rb_sources} ${rb_host_headers} tools/prelude.c tools/image_writer.h tools/prelude_fault.h tools/test_align.h
       cmake/runtime.cmake cmake/host/CMakeLists.txt VERBATIM)
   set(rb_gen_dep "${rb_gen}")
 elseif(NOT CMAKE_CROSSCOMPILING)
@@ -92,6 +92,9 @@ if(TARGET rb_image_data)
   add_dependencies(rubycore rb_image_data)
 endif()
 rb_target(rubycore)
+if(UNIX)
+  target_link_libraries(rubycore PUBLIC m)
+endif()
 target_include_directories(rubycore PUBLIC "$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>")
 function(rb_program name)
   add_executable(${name} ${ARGN})
@@ -99,6 +102,7 @@ function(rb_program name)
   target_link_libraries(${name} PRIVATE rubycore)
 endfunction()
 rb_program(ruby-core tools/ruby_core.c)
+rb_program(rubyc tools/rubyc.c)
 
 if(RB_BUILD_TOOLS)
   add_library(rb_gc_observer OBJECT src/rb_gc.c)
@@ -157,6 +161,7 @@ if(RB_BUILD_TESTS)
   rb_target(rb_test_cases)
   target_link_libraries(rb_test_cases PRIVATE rubycore)
   rb_program(core-test $<TARGET_OBJECTS:rb_test_cases>)
+  rb_program(extension-test tests/phase4.c)
   include(CheckSymbolExists)
   check_symbol_exists(fmod "math.h" RB_FMOD_IN_CRT)
   if(NOT RB_FMOD_IN_CRT)
@@ -172,6 +177,13 @@ if(RB_BUILD_TESTS)
   endif()
   if(NOT CMAKE_CROSSCOMPILING)
     add_test(NAME core-test COMMAND core-test)
+    add_test(NAME extension-test COMMAND extension-test)
+    add_test(NAME file-loading COMMAND "${CMAKE_COMMAND}" "-DCORE=$<TARGET_FILE:ruby-core>"
+      "-DRUBYC=$<TARGET_FILE:rubyc>" "-DROOT=${PROJECT_BINARY_DIR}/loader tests"
+      -P "${PROJECT_SOURCE_DIR}/cmake/check_loader.cmake")
+    add_test(NAME compiled-examples COMMAND "${CMAKE_COMMAND}" "-DRUBY_CORE=$<TARGET_FILE:ruby-core>"
+      "-DRUBYC=$<TARGET_FILE:rubyc>" "-DSOURCE_DIR=${PROJECT_SOURCE_DIR}"
+      -P "${PROJECT_SOURCE_DIR}/cmake/run_examples.cmake")
     set_tests_properties(core-test PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
     add_test(NAME value-check COMMAND value-check)
     add_test(NAME examples COMMAND "${CMAKE_COMMAND}" "-DRUBY_CORE=$<TARGET_FILE:ruby-core>"

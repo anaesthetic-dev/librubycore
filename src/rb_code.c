@@ -71,7 +71,7 @@ static int code_can_borrow_block(const rb_code *c, const rb_parameters *params) 
             }
             continue;
         }
-        if (op == OP_BIND || op == OP_PROC || op == OP_SUPER ||
+        if (op == OP_NAMED || op == OP_PROC || op == OP_SUPER ||
             op == OP_FORWARD || op == OP_DEF || op == OP_DEF_EXT ||
             op == OP_CLASS || op == OP_CLASS_EXT || op == OP_PROBE)
             return 0;

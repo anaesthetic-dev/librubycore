@@ -275,7 +275,7 @@ rb_status rb_constants_init(rb_state *s) {
     X(RANGE_ERROR,RangeError) X(SYNTAX_ERROR,SyntaxError) X(STOP_ITERATION,StopIteration) \
     X(RUNTIME_ERROR,RuntimeError) X(ENCODING_ERROR,EncodingError) X(INDEX_ERROR,IndexError) \
     X(FLOAT_DOMAIN_ERROR,FloatDomainError) X(ZERO_DIVISION_ERROR,ZeroDivisionError) \
-    X(KEY_ERROR,KeyError) X(FROZEN_ERROR,FrozenError) X(SCRIPT_ERROR,ScriptError) \
+    X(KEY_ERROR,KeyError) X(FROZEN_ERROR,FrozenError) X(LOAD_ERROR,LoadError) X(SCRIPT_ERROR,ScriptError) \
     X(NIL_CLASS,NilClass) X(TRUE_CLASS,TrueClass) X(FALSE_CLASS,FalseClass)
 #define X(id,name) RB_CORE_##id,
     static const uint8_t ids[]={BOOT_NAMES(X)};
@@ -358,7 +358,7 @@ rb_status rb_open(const rb_config *config, rb_state **out) {
         unsigned parent = RB_CORE_STANDARD_ERROR;
         if (i == RB_CORE_STANDARD_ERROR || i == RB_CORE_NO_MEMORY_ERROR || i == RB_CORE_SCRIPT_ERROR)
             parent = RB_CORE_EXCEPTION;
-        else if (i == RB_CORE_SYNTAX_ERROR) parent = RB_CORE_SCRIPT_ERROR;
+        else if (i == RB_CORE_SYNTAX_ERROR || i == RB_CORE_LOAD_ERROR) parent = RB_CORE_SCRIPT_ERROR;
         else if (i == RB_CORE_NO_METHOD_ERROR) parent = RB_CORE_NAME_ERROR;
         else if (i == RB_CORE_STOP_ITERATION || i == RB_CORE_KEY_ERROR) parent = RB_CORE_INDEX_ERROR;
         else if (i == RB_CORE_FLOAT_DOMAIN_ERROR) parent = RB_CORE_RANGE_ERROR;
@@ -379,6 +379,8 @@ rb_status rb_open(const rb_config *config, rb_state **out) {
     if (rb_fail(s, RB_CORE_NO_MEMORY_ERROR, "out of memory") != RB_EXCEPTION) goto fail;
     s->core[RB_CORE_OOM] = s->pending_error; s->pending_error = RB_NIL;
     status=rb_constants_init(s); if (status!=RB_OK) goto fail;
+    status=rb_load_init(s); if (status!=RB_OK) goto fail;
+    status=rb_install_builtin(s,rb_math_init); if (status!=RB_OK) goto fail;
     s->flags = 0;
 #ifndef RB_NO_PRELUDE
     status=rb_prelude_init(s); if (status!=RB_OK) goto fail;

@@ -84,7 +84,7 @@ static rb_status fold_operands(compiler *c) {
     }
     /* The leading nil has no reader in a nonempty sequence. Retain it
      * at the redo entry and borrow its register only when proven unused. */
-    scratch=w[0]==OP_CONST && !(s->flags&RB_COMPILE_PRELUDE) && w[1]==b->local_count &&
+    scratch=w[0]==OP_CONST && !(s->flags&RB_PORTABLE_CODE) && w[1]==b->local_count &&
         b->constants[w[2]]==RB_NIL && refs[b->local_count]==1;
     /* A short-circuit value used only by a final test needs no copies.
      * Redirect the taken edge to its known outcome and test the RHS on
@@ -186,7 +186,7 @@ static rb_status fold_operands(compiler *c) {
                     }
                 }
                 if (site.argc && !site.flags && !map[i/4] && refs[site.args]==2 &&
-                    !(s->flags&RB_COMPILE_PRELUDE)) {
+                    !(s->flags&RB_PORTABLE_CODE)) {
                     if (freeze_text(c,i,site.args)) site.flags=RB_ARGS_TEXT;
                     if (c->p->status!=RB_OK) { rb_mem(s,map,bytes,0); return c->p->status; }
                 }
@@ -279,7 +279,7 @@ static rb_status fold_operands(compiler *c) {
                         memcpy(p.loads[p.count++],w+pc,sizeof(*p.loads)); self=r;
                     } else { w[i+2]=self; refs[r]=RB_NO_INDEX; }
                     w[pc]=OP_COUNT;
-                } else if (op==OP_SEND && w[pc]==OP_SEND && !(s->flags&RB_COMPILE_PRELUDE))
+                } else if (op==OP_SEND && w[pc]==OP_SEND && !(s->flags&RB_PORTABLE_CODE))
                     text_chain(b,w[pc+3],w[i+3]);
             }
             if ((op==OP_CONST || op==OP_GET || op==OP_SEND || op==OP_SELF ||

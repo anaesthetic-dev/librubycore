@@ -32,7 +32,7 @@ static rb_status api_result(rb_handle_scope *saved, rb_handle slot, rb_status st
     return status;
 }
 
-rb_status rb_eval_named(rb_handle_scope *scope,const char *source,size_t length,const char *filename,int64_t first_line,
+static rb_status evaluate(int from_file,rb_handle_scope *scope,const char *source,size_t length,const char *filename,int64_t first_line,
                         const rb_handle *binding,rb_handle *result) {
     rb_state *s;
     rb_handle_scope roots, saved;
@@ -62,12 +62,13 @@ rb_status rb_eval_named(rb_handle_scope *scope,const char *source,size_t length,
         if (!rb_type(bind, RB_T_BINDING)) status = rb_fail(s, RB_CORE_TYPE_ERROR, "Binding required");
         else { b = (rb_binding *)rb_header_of(bind); home = b->return_home; }
     }
-    if (status == RB_OK) {
+    if (status == RB_OK && !from_file) {
         text = rb_string_new(s, source, length);
         if (text == RB_UNDEF) status = RB_OOM;
         else rb_root_store(s, &s->roots[slot.index].value, text);
     } else text = RB_NIL;
-    if (status==RB_OK) {rb_value file=filename ? rb_string_new(s,filename,strlen(filename)) : RB_NIL;
+    if (status==RB_OK && from_file) status=rb_file_code(s,filename,&code);
+    else if (status==RB_OK) {rb_value file=filename ? rb_string_new(s,filename,strlen(filename)) : RB_NIL;
         status=file==RB_UNDEF ? RB_OOM : rb_compile_named(s,text,b,file,first_line,&code);}
     if (status == RB_OK) {
         rb_root_store(s, &s->roots[slot.index].value, rb_heap_value(code));
@@ -81,6 +82,24 @@ rb_status rb_eval_named(rb_handle_scope *scope,const char *source,size_t length,
     s->current->value_count = base;
     rb_request_clear(s);
     return api_result(&saved, slot, status, v, result);
+}
+rb_status rb_eval_named(rb_handle_scope *scope,const char *source,size_t length,const char *filename,int64_t first_line,
+                        const rb_handle *binding,rb_handle *result) {
+    return evaluate(0,scope,source,length,filename,first_line,binding,result);
+}
+rb_status rb_eval_file(rb_handle_scope *scope,const char *path,rb_handle *out) {
+    if (!path) return RB_BAD_HANDLE;
+    return evaluate(1,scope,NULL,0,path,1,NULL,out);
+}
+rb_status rb_add_load_path(rb_handle_scope *scope,const char *directory) {
+    rb_value path; rb_state *s;
+    rb_status status=api_scope(scope);
+    if (status!=RB_OK) return status;
+    if (!directory) return RB_BAD_HANDLE;
+    s=scope->state;
+    path=rb_string_new(s,directory,strlen(directory));
+    if (path==RB_UNDEF) return RB_OOM;
+    return rb_array_append(s,(rb_array *)rb_header_of(s->core[RB_CORE_LOAD_PATH]),path);
 }
 rb_status rb_eval(rb_handle_scope *scope,const char *source,size_t length,const rb_handle *binding,rb_handle *result) {
     return rb_eval_named(scope,source,length,NULL,1,binding,result);
@@ -189,7 +208,8 @@ rb_status rb_error(rb_handle_scope *scope, rb_handle *out) {
     if (status != RB_OK) return status;
     return rb_handle_push(scope, scope->state->pending_error, out);
 }
-rb_status rb_define_native(rb_state *s, const char *name, rb_native_function function, void *context) {
+static rb_status add_native(rb_state *s, rb_class *owner, const char *name, rb_native_function function,
+                            void *context, int private_method) {
     rb_value symbol;
     uint32_t index;
     rb_status status;
@@ -210,7 +230,8 @@ rb_status rb_define_native(rb_state *s, const char *name, rb_native_function fun
     }
     symbol=rb_intern(s,name,strlen(name));
     if (symbol==RB_UNDEF) return RB_OOM;
-    status=rb_define(s,(rb_class *)rb_header_of(s->core[RB_CORE_OBJECT]),symbol,NULL,B_NATIVE+index);
+    status=private_method ? rb_define_private(s,owner,symbol,B_NATIVE+index) :
+                            rb_define(s,owner,symbol,NULL,B_NATIVE+index);
     if (status!=RB_OK) return status;
     s->natives[index].function=function; s->natives[index].context=context;
     ++s->native_count; return RB_OK;
@@ -262,4 +283,188 @@ rb_status rb_compile_source(rb_handle_scope *scope, rb_handle source, rb_handle 
     if (status == RB_OK && !rb_type(file, RB_T_STRING)) status = rb_fail(s, RB_CORE_TYPE_ERROR, "filename must be String");
     if (status==RB_OK) status=rb_compile_named(s,v,(rb_binding *)rb_header_of(b),file,first_line,&compiled);
     return api_result(&saved, slot, status, status == RB_OK ? rb_heap_value(compiled) : RB_NIL, code);
+}
+
+#define TRY(expr) do { rb_status status_=(expr); if (status_!=RB_OK) return status_; } while (0)
+
+rb_status rb_define_native(rb_state *s,const char *name,rb_native_function fn,void *ctx) {
+    if (!s) return RB_BAD_HANDLE;
+    return add_native(s,(rb_class *)rb_header_of(s->core[RB_CORE_OBJECT]),name,fn,ctx,0);
+}
+rb_status rb_install_builtin(rb_state *s,rb_extension_init init) {
+    rb_handle_scope scope;
+    rb_status status;
+    if (!s || !init) return RB_BAD_HANDLE;
+    TRY(rb_scope_open(s,&scope));
+    status=init(&scope);
+    s->root_count=scope.base; s->scope_token=scope.previous_token; s->scope_depth=scope.depth-1;
+    return status;
+}
+static rb_status api_owner(rb_handle_scope *scope,const rb_handle *owner,rb_class **out) {
+    rb_value v;
+    TRY(api_scope(scope));
+    if (owner) { TRY(rb_handle_get(scope,*owner,&v)); }
+    else v=scope->state->core[RB_CORE_OBJECT];
+    if (!rb_type(v,RB_T_CLASS) && !rb_type(v,RB_T_MODULE))
+        return rb_fail(scope->state,RB_CORE_TYPE_ERROR,"Class or Module required");
+    *out=(rb_class *)rb_header_of(v);
+    return RB_OK;
+}
+static rb_status api_constant(rb_handle_scope *scope,const rb_handle *owner,const char *name,
+                              rb_class **klass,rb_value *key) {
+    TRY(api_owner(scope,owner,klass));
+    if (!name || *name<'A' || *name>'Z') return RB_BAD_HANDLE;
+    *key=rb_intern(scope->state,name,strlen(name));
+    return *key==RB_UNDEF ? RB_OOM : RB_OK;
+}
+rb_status rb_get_constant(rb_handle_scope *scope,const rb_handle *owner,const char *name,rb_handle *out) {
+    rb_class *klass; rb_value key,v;
+    TRY(api_constant(scope,owner,name,&klass,&key));
+    v=rb_table_get(klass->constants,key);
+    if (v==RB_UNDEF || rb_type(v,RB_T_AUTOLOAD)) return rb_fail(scope->state,RB_CORE_NAME_ERROR,"uninitialized constant");
+    return rb_handle_push(scope,v,out);
+}
+rb_status rb_define_constant(rb_handle_scope *scope,const rb_handle *owner,const char *name,rb_handle value) {
+    rb_class *klass; rb_value key,v;
+    TRY(api_constant(scope,owner,name,&klass,&key));
+    TRY(rb_handle_get(scope,value,&v));
+    return rb_const_store(scope->state,klass,key,v);
+}
+static rb_status api_namespace(rb_handle_scope *scope,const rb_handle *owner,const char *name,
+                               const rb_handle *parent,int module,rb_handle *out) {
+    rb_class *space,*superclass=NULL,*klass; rb_value key,v;
+    rb_state *s;
+    if (!out) return RB_BAD_HANDLE;
+    TRY(api_constant(scope,owner,name,&space,&key));
+    s=scope->state;
+    if (!module) {
+        TRY(api_owner(scope,parent,&superclass));
+        if (superclass->h.type!=RB_T_CLASS || superclass->attached!=RB_NIL ||
+            rb_heap_value(superclass)==s->core[RB_CORE_CLASS])
+            return rb_fail(s,RB_CORE_TYPE_ERROR,"invalid superclass");
+    }
+    v=rb_table_get(space->constants,key);
+    if (v==RB_UNDEF) {
+        TRY(rb_namespace_new(s,space,key,superclass,&klass));
+        v=rb_heap_value(klass);
+    } else if (!rb_type(v,module ? RB_T_MODULE : RB_T_CLASS) ||
+               (parent && ((rb_class *)rb_header_of(v))->superclass!=superclass))
+        return rb_fail(s,RB_CORE_TYPE_ERROR,"incompatible namespace");
+    return rb_handle_push(scope,v,out);
+}
+rb_status rb_define_module(rb_handle_scope *sc,const rb_handle *owner,const char *name,rb_handle *out) {
+    return api_namespace(sc,owner,name,NULL,1,out);
+}
+rb_status rb_define_class(rb_handle_scope *sc,const rb_handle *owner,const char *name,const rb_handle *parent,rb_handle *out) {
+    return api_namespace(sc,owner,name,parent,0,out);
+}
+rb_status rb_define_method(rb_handle_scope *sc,rb_handle owner,const char *name,rb_native_function fn,void *ctx) {
+    rb_class *klass;
+    TRY(api_owner(sc,&owner,&klass));
+    if (klass->h.flags&RB_OBJ_FROZEN) return rb_fail(sc->state,RB_CORE_FROZEN_ERROR,"frozen namespace");
+    return add_native(sc->state,klass,name,fn,ctx,0);
+}
+rb_status rb_define_singleton_method(rb_handle_scope *sc,rb_handle recv,const char *name,rb_native_function fn,void *ctx) {
+    rb_class *klass; rb_value v;
+    TRY(api_scope(sc)); TRY(rb_handle_get(sc,recv,&v));
+    if (rb_is_heap(v) && (rb_header_of(v)->flags&RB_OBJ_FROZEN))
+        return rb_fail(sc->state,RB_CORE_FROZEN_ERROR,"frozen receiver");
+    TRY(rb_singleton_class(sc->state,v,&klass));
+    return add_native(sc->state,klass,name,fn,ctx,0);
+}
+rb_status rb_define_module_function(rb_handle_scope *sc,rb_handle owner,const char *name,rb_native_function fn,void *ctx) {
+    rb_class *klass;
+    TRY(api_owner(sc,&owner,&klass));
+    if (klass->h.type!=RB_T_MODULE) return rb_fail(sc->state,RB_CORE_TYPE_ERROR,"Module required");
+    TRY(rb_define_singleton_method(sc,owner,name,fn,ctx));
+    return add_native(sc->state,klass,name,fn,ctx,1);
+}
+rb_status rb_raise(rb_handle_scope *sc,rb_handle exception,const char *message) {
+    rb_class *klass; rb_state *s; rb_status status;
+    if (!message) return RB_BAD_HANDLE;
+    TRY(api_owner(sc,&exception,&klass)); s=sc->state;
+    if (klass->h.type!=RB_T_CLASS || !rb_class_has(klass,(rb_class *)rb_header_of(s->core[RB_CORE_EXCEPTION])))
+        return rb_fail(s,RB_CORE_TYPE_ERROR,"exception class required");
+    status=rb_fail(s,RB_CORE_EXCEPTION,message);
+    if (status==RB_EXCEPTION) {
+        rb_header *h=rb_header_of(s->pending_error);
+        rb_gc_link(s,h,&klass->h); h->klass=klass;
+    }
+    return status;
+}
+static rb_status api_value(rb_handle_scope *sc,rb_value v,rb_handle *out) {
+    return v==RB_UNDEF ? RB_OOM : rb_handle_push(sc,v,out);
+}
+rb_status rb_make_integer(rb_handle_scope *sc,int64_t n,rb_handle *out) {
+    TRY(api_scope(sc));
+    return api_value(sc,rb_integer_literal(sc->state,n<0 ? 0-(uint64_t)n : (uint64_t)n,n<0),out);
+}
+rb_status rb_make_float(rb_handle_scope *sc,double n,rb_handle *out) {
+    uint64_t bits; TRY(api_scope(sc)); memcpy(&bits,&n,sizeof(bits));
+    return api_value(sc,rb_float_new(sc->state,bits),out);
+}
+rb_status rb_get_number(rb_handle_scope *sc,rb_handle h,double *out) {
+    rb_value v;
+    TRY(api_scope(sc)); TRY(rb_handle_get(sc,h,&v));
+    if (!out) return RB_BAD_HANDLE;
+    return rb_number_double(v,out) ? RB_OK : rb_fail(sc->state,RB_CORE_TYPE_ERROR,"Integer or Float required");
+}
+rb_status rb_make_nil(rb_handle_scope *sc,rb_handle *out) {
+    TRY(api_scope(sc)); return rb_handle_push(sc,RB_NIL,out);
+}
+rb_status rb_make_bool(rb_handle_scope *sc,int truth,rb_handle *out) {
+    TRY(api_scope(sc)); return rb_handle_push(sc,truth ? RB_TRUE : RB_FALSE,out);
+}
+rb_status rb_make_string(rb_handle_scope *sc,const char *p,size_t n,rb_handle *out) {
+    TRY(api_scope(sc));
+    if (!p && n) return RB_BAD_HANDLE;
+    if (n>UINT32_MAX) return RB_LIMIT;
+    return api_value(sc,rb_string_new(sc->state,p,n),out);
+}
+rb_status rb_make_array(rb_handle_scope *sc,uint32_t count,const rb_handle *items,rb_handle *out) {
+    rb_array *a; uint32_t i; rb_state *s;
+    TRY(api_scope(sc)); s=sc->state;
+    if (count && !items) return RB_BAD_HANDLE;
+    a=(rb_array *)rb_object_new(s,RB_T_ARRAY,sizeof(*a),RB_CORE_ARRAY);
+    if (!a) return RB_OOM;
+    TRY(rb_array_reserve(s,a,count));
+    for (i=0;i<count;++i) {
+        rb_value v; TRY(rb_handle_get(sc,items[i],&v));
+        rb_gc_store(s,&a->h,a->items+a->length++,v);
+    }
+    return rb_handle_push(sc,rb_heap_value(a),out);
+}
+rb_status rb_make_hash(rb_handle_scope *sc,rb_handle *out) {
+    TRY(api_scope(sc)); return api_value(sc,rb_hash_new(sc->state),out);
+}
+rb_status rb_wrap_data(rb_handle_scope *sc,rb_handle owner,const rb_data_type *type,void *payload,
+                       const rb_handle *reference,rb_handle *out) {
+    rb_data *data; rb_class *klass; rb_value v=RB_NIL;
+    TRY(api_owner(sc,&owner,&klass));
+    if (!type || !out) return RB_BAD_HANDLE;
+    if (klass->h.type!=RB_T_CLASS || klass->attached!=RB_NIL ||
+        klass->superclass!=(rb_class *)rb_header_of(sc->state->core[RB_CORE_OBJECT]))
+        return rb_fail(sc->state,RB_CORE_TYPE_ERROR,"ordinary Object subclass required");
+    for (unsigned i=0;i<RB_CORE_TOP_SELF;++i)
+        if (rb_heap_value(klass)==sc->state->core[i])
+            return rb_fail(sc->state,RB_CORE_TYPE_ERROR,"cannot wrap a built-in class");
+    if (reference) { TRY(rb_handle_get(sc,*reference,&v)); }
+    data=(rb_data *)rb_object_new(sc->state,RB_T_DATA,sizeof(*data),RB_CORE_COUNT);
+    if (!data) return RB_OOM;
+    rb_gc_link(sc->state,&data->h,&klass->h); data->h.klass=klass;
+    rb_gc_store(sc->state,&data->h,&data->reference,v);
+    TRY(rb_handle_push(sc,rb_heap_value(data),out));
+    data->type=type; data->payload=payload;
+    return RB_OK;
+}
+rb_status rb_get_data(rb_handle_scope *sc,rb_handle h,const rb_data_type *type,void **payload,rb_handle *reference) {
+    rb_value v; rb_data *data;
+    TRY(api_scope(sc)); TRY(rb_handle_get(sc,h,&v));
+    if (!payload || !type) return RB_BAD_HANDLE;
+    if (!rb_type(v,RB_T_DATA) || ((rb_data *)rb_header_of(v))->type!=type)
+        return rb_fail(sc->state,RB_CORE_TYPE_ERROR,"wrong native data type");
+    data=(rb_data *)rb_header_of(v);
+    if (reference) { TRY(rb_handle_push(sc,data->reference,reference)); }
+    *payload=data->payload;
+    return RB_OK;
 }

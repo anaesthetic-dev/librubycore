@@ -18,7 +18,14 @@ set(dir "${SOURCE_DIR}/examples")
 while(cases)
   list(POP_FRONT cases name expected)
   list(APPEND manifest "${name}")
-  execute_process(COMMAND "${RUBY_CORE}" "${dir}/${name}" RESULT_VARIABLE rc
+  set(program "${dir}/${name}")
+  if(DEFINED RUBYC)
+    file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/compiled-examples")
+    set(program "${CMAKE_CURRENT_BINARY_DIR}/compiled-examples/${name}c")
+    execute_process(COMMAND "${RUBYC}" compile "${dir}/${name}" -o "${program}"
+      COMMAND_ERROR_IS_FATAL ANY TIMEOUT 60)
+  endif()
+  execute_process(COMMAND "${RUBY_CORE}" "${program}" RESULT_VARIABLE rc
     OUTPUT_VARIABLE out ERROR_VARIABLE err TIMEOUT 60)
   string(REPLACE "\r\n" "\n" out "${out}")
   if(NOT rc STREQUAL "0" OR NOT out STREQUAL "${expected}\n" OR NOT err STREQUAL "")

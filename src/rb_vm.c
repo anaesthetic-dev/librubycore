@@ -53,6 +53,51 @@ static rb_status install_method(rb_state *s, rb_class *owner, rb_value name,
     rb_scope_close(&roots);
     return status;
 }
+rb_status rb_define_private(rb_state *s,rb_class *owner,rb_value name,unsigned builtin) {
+    return install_method(s,owner,name,NULL,builtin,1,0,NULL,NULL);
+}
+rb_status rb_const_store(rb_state *s,rb_class *scope,rb_value name,rb_value value) {
+    if (scope->h.flags & RB_OBJ_FROZEN) return rb_fail(s,RB_CORE_FROZEN_ERROR,"frozen namespace");
+    if (!scope->constants) {
+        rb_table *table=rb_table_new(s,RB_TABLE_PAIRS);
+        if (!table) return RB_OOM;
+        rb_gc_link(s,&scope->h,&table->h); scope->constants=table;
+    }
+    rb_lookup_changed(s);
+    return rb_table_set(s,scope->constants,name,value);
+}
+/* No safepoints before publication. Both Ruby and native definitions use the
+ * same ancestry and fully qualified frozen name. */
+rb_status rb_namespace_new(rb_state *s,rb_class *scope,rb_value name,rb_class *superclass,rb_class **out) {
+    rb_class *klass,*object=(rb_class *)rb_header_of(s->core[RB_CORE_OBJECT]);
+    rb_status status;
+    int module=!superclass;
+    klass = (rb_class *)rb_object_new(s, module ? RB_T_MODULE : RB_T_CLASS, sizeof(*klass), module ? RB_CORE_MODULE : RB_CORE_CLASS);
+    if (!klass) return RB_OOM;
+    klass->attached = klass->name = RB_NIL;
+    if (!module) { rb_gc_link(s, &klass->h, &superclass->h); klass->superclass = superclass; }
+    status=rb_class_prepare(s,klass); if (status!=RB_OK) return status;
+    {
+        rb_name *part = (rb_name *)s->symbols[rb_symbol_index(name)].name;
+        rb_string *prefix = scope != object && rb_type(scope->name, RB_T_STRING) ?
+            (rb_string *)rb_header_of(scope->name) : NULL;
+        size_t offset=prefix ? (size_t)prefix->length+2 : 0;
+        size_t length=offset+part->length;
+        rb_string *text;
+        if (length>UINT32_MAX) return RB_LIMIT;
+        text=rb_string_alloc(s,(uint32_t)length);
+        if (!text) return RB_OOM;
+        if (prefix) {
+            if (prefix->length) memcpy(text->bytes,prefix->bytes,prefix->length);
+            memcpy(text->bytes+prefix->length,"::",2);
+        }
+        if (part->length) memcpy(text->bytes+offset,part->bytes,part->length);
+        text->length=(uint32_t)length; text->h.flags|=RB_OBJ_FROZEN;
+        rb_gc_store(s,&klass->h,&klass->name,rb_heap_value(text));
+    }
+    *out=klass;
+    return rb_const_store(s,scope,name,rb_heap_value(klass));
+}
 static int selector_is(rb_state *s, rb_value symbol, const char *text) {
     uint32_t index;
     rb_name *name;
@@ -65,6 +110,7 @@ static int selector_is(rb_state *s, rb_value symbol, const char *text) {
 }
 rb_status rb_define(rb_state *s, rb_class *owner, rb_value name, rb_code *code, unsigned builtin) {
     unsigned visibility = selector_is(s, name, "initialize") || builtin == B_BINDING ||
+        (builtin>=B_REQUIRE && builtin<=B_AUTOLOAD_P && owner==(rb_class *)rb_header_of(s->core[RB_CORE_OBJECT])) ||
         builtin == B_RAISE || builtin == B_PUBLIC || builtin == B_PRIVATE || builtin == B_PROTECTED ||
         builtin == B_METHOD_ADDED || builtin==B_LAMBDA || builtin==B_PROC_FROM_BLOCK || builtin==B_METHOD_MISSING || builtin==B_RESPOND_MISSING ||
         (builtin>=B_APPEND_FEATURES && builtin<=B_PREPENDED) ||
@@ -108,7 +154,7 @@ rb_status rb_method_mutate(rb_state *s, rb_class *owner, rb_value name, rb_value
     if (status==RB_OK) rb_lookup_changed(s);
     return status;
 }
-static rb_cref *new_cref(rb_state *s, rb_class *scope, rb_cref *outer, unsigned visibility) {
+rb_cref *rb_new_cref(rb_state *s, rb_class *scope, rb_cref *outer, unsigned visibility) {
     rb_cref *cref = (rb_cref *)rb_object_new(s, RB_T_CREF, sizeof(*cref), RB_CORE_COUNT);
     if (!cref) return NULL;
     cref->refinements = RB_NIL; cref->default_visibility = visibility;
@@ -118,7 +164,7 @@ static rb_cref *new_cref(rb_state *s, rb_class *scope, rb_cref *outer, unsigned 
 }
 static rb_cref *visibility_cref(rb_state *s, rb_cref *old, unsigned visibility) {
     rb_class *scope = old ? old->scope : (rb_class *)rb_header_of(s->core[RB_CORE_OBJECT]);
-    rb_cref *cref = new_cref(s, scope, old ? old->outer : NULL, visibility);
+    rb_cref *cref = rb_new_cref(s, scope, old ? old->outer : NULL, visibility);
     if (cref && old) {
         rb_gc_store(s, &cref->h, &cref->refinements, old->refinements);
         cref->flags = old->flags;
@@ -333,6 +379,7 @@ static rb_value constant_lookup(rb_state *s, rb_cref *cref, rb_value name) {
     }
     return RB_UNDEF;
 found:
+    if (rb_type(v,RB_T_AUTOLOAD)) return v;
 #if RB_CALL_CACHE_SIZE
     if (s->gc.phase != RB_GC_SWEEP) {
         uint32_t idx = (rb_symbol_index(name) ^ (uint32_t)((uintptr_t)key_cref >> 5)) & (RB_CONST_CACHE_SIZE - 1);
@@ -456,6 +503,9 @@ static rb_status prepare_call(rb_state *s, int site, const rb_call_cache *resolv
     uint32_t i, count=q.argc, slots; int missing=0;
     if (resolved) {
         entry=resolved->entry; m=resolved->body; origin=resolved->origin;
+    } else if (q.call_flags & RB_CALL_AUTOLOAD) {
+        if (!rb_type(q.receiver,RB_T_AUTOLOAD) || q.argc) return RB_BAD_HANDLE;
+        entry=m=(rb_method *)rb_header_of(s->core[RB_CORE_AUTOLOAD_DRIVER]);
     } else if (q.call_flags & RB_CALL_HASH_STORE) {
         if (!rb_type(q.receiver, RB_T_HASH) || q.argc != 2)
             return rb_fail(s, RB_CORE_RUNTIME_ERROR, "invalid literal Hash insertion");
@@ -666,6 +716,7 @@ rb_step rb_builtin_step(rb_state *s, rb_index frame) {
     if (id>=B_INCLUDE && id<=B_MODULE_NAME) return rb_object_step(s,frame,id);
     if (id>=B_LAMBDA && id<=B_PROC_TO_PROC) return rb_proc_step(s,frame,id);
     if (id>=B_ALIAS_METHOD && id<=B_MISSING_DRIVER) return rb_dispatch_step(s,frame,id);
+    if (id>=B_REQUIRE && id<=B_AUTOLOAD_DRIVER) return rb_load_step(s,frame,id);
     if (id >= B_NATIVE) {
         rb_handle_scope roots;
         rb_handle receiver, args[128], output = {0};
@@ -941,40 +992,10 @@ static rb_step enter_class(rb_state *s, uint32_t destination, rb_class_site site
         }
     }
     found = rb_table_get(scope->constants, name);
-    if (found == RB_UNDEF) {
-        klass = (rb_class *)rb_object_new(s, module ? RB_T_MODULE : RB_T_CLASS, sizeof(*klass), module ? RB_CORE_MODULE : RB_CORE_CLASS);
-        if (!klass) return raised(s);
-        klass->attached = klass->name = RB_NIL;
-        if (!module) { rb_gc_link(s, &klass->h, &superclass->h); klass->superclass = superclass; }
-        rb_root_store(s, &f->values[slot], rb_heap_value(klass));
-        status=rb_class_prepare(s,klass); if (status!=RB_OK) return failed(s,status);
-        {
-            rb_name *part = (rb_name *)s->symbols[rb_symbol_index(name)].name;
-            rb_string *prefix = scope != object && rb_type(scope->name, RB_T_STRING) ?
-                (rb_string *)rb_header_of(scope->name) : NULL;
-            size_t offset=prefix ? (size_t)prefix->length+2 : 0;
-            size_t length=offset+part->length;
-            rb_string *text;
-            if (length>UINT32_MAX) return failed(s,RB_LIMIT);
-            text=rb_string_alloc(s,(uint32_t)length);
-            if (!text) return failed(s,RB_OOM);
-            if (prefix) {
-                if (prefix->length) memcpy(text->bytes,prefix->bytes,prefix->length);
-                memcpy(text->bytes+prefix->length,"::",2);
-            }
-            if (part->length) memcpy(text->bytes+offset,part->bytes,part->length);
-            text->length=(uint32_t)length; text->h.flags|=RB_OBJ_FROZEN;
-            rb_gc_store(s,&klass->h,&klass->name,rb_heap_value(text));
-        }
-        if (!scope->constants) {
-            rb_table *table = rb_table_new(s,RB_TABLE_PAIRS);
-            if (!table) return raised(s);
-            rb_lookup_changed(s);
-            rb_gc_link(s, &scope->h, &table->h); scope->constants = table;
-        }
-        rb_lookup_changed(s);
-        status = rb_table_set(s, scope->constants, name, rb_heap_value(klass));
-        if (status != RB_OK) return failed(s, status);
+    if (found == RB_UNDEF || rb_type(found,RB_T_AUTOLOAD)) {
+        status=rb_namespace_new(s,scope,name,module ? NULL : superclass,&klass);
+        if (status!=RB_OK) return failed(s,status);
+        rb_root_store(s,&f->values[slot],rb_heap_value(klass));
     } else if (!rb_type(found, module ? RB_T_MODULE : RB_T_CLASS)) {
         return vm_error(s,RB_CORE_TYPE_ERROR, module ? "constant is not a module" : "constant is not a class");
     } else {
@@ -985,7 +1006,7 @@ static rb_step enter_class(rb_state *s, uint32_t destination, rb_class_site site
         rb_root_store(s, &f->values[slot], found);
     }
 body_scope:
-    cref = new_cref(s, klass, outer, 0);
+    cref = rb_new_cref(s, klass, outer, 0);
     if (!cref) return raised(s);
     rb_root_store(s, &f->values[slot], rb_heap_value(cref));
     status = rb_push_code(s, body, NULL, NULL, rb_heap_value(klass), home, 0, 0, slot);
@@ -1230,10 +1251,34 @@ static RB_NOINLINE rb_step vm_cold_op(rb_state *s, rb_fiber *f, rb_frame *r, rb_
         rb_gc_store(s, &u->h, &u->closed, f->values[base + a]);
         *stay = 1; return RB_STEP_DISPATCH;
     }
+    case OP_NAMED: {
+        rb_table *globals=(rb_table *)rb_header_of(s->core[RB_CORE_GLOBALS]);
+        rb_value key;
+        if (b>=code->constant_count || !rb_is_symbol(code->constants[b]) || c>RB_CONSTANT_WRITE)
+            return vm_error(s,RB_CORE_RUNTIME_ERROR,"invalid named variable");
+        key=code->constants[b];
+        if (c==RB_GLOBAL_READ) {
+            value=rb_table_get(globals,key);
+            if (value==RB_UNDEF) value=RB_NIL;
+            break;
+        }
+        value=f->values[base+a];
+        if (c==RB_CONSTANT_WRITE)
+            status=rb_const_store(s,r->cref ? r->cref->scope : (rb_class *)rb_header_of(s->core[RB_CORE_OBJECT]),key,value);
+        else {
+            rb_value old=rb_table_get(globals,key);
+            if ((old==s->core[RB_CORE_FEATURES] || old==s->core[RB_CORE_LOAD_PATH]) &&
+                (selector_is(s,key,"$LOAD_PATH") || selector_is(s,key,"$LOADED_FEATURES") ||
+                 selector_is(s,key,"$:") || selector_is(s,key,"$\"")))
+                return vm_error(s,RB_CORE_NAME_ERROR,"read-only global variable");
+            status=rb_table_set(s,globals,key,value);
+        }
+        if (status!=RB_OK) return failed(s,status);
+        *stay=2; return RB_STEP_DISPATCH;
+    }
     case OP_CONSTANT:
         value = constant_lookup(s, r->cref, code->constants[b]);
-        if (value == RB_UNDEF) return vm_error(s, RB_CORE_NAME_ERROR, "uninitialized constant");
-        break;
+        goto resolve_constant;
     case OP_CONSTANT_AT: {
         rb_class *klass; rb_ancestor *at;
         if (a >= r->nslot || b >= r->nslot || c >= code->constant_count || !rb_is_symbol(code->constants[c]))
@@ -1243,7 +1288,15 @@ static RB_NOINLINE rb_step vm_cold_op(rb_state *s, rb_fiber *f, rb_frame *r, rb_
         klass = (rb_class *)rb_header_of(f->values[base + b]); value = rb_table_get(klass->constants, code->constants[c]);
         for (at = klass->lookup_head; value == RB_UNDEF && at; at = rb_ancestor_next(at))
             value = rb_table_get(at->module->constants, code->constants[c]);
+resolve_constant:
         if (value == RB_UNDEF) return vm_error(s, RB_CORE_NAME_ERROR, "uninitialized constant");
+        if (rb_type(value,RB_T_AUTOLOAD)) {
+            rb_request_clear(s);
+            rb_root_store(s,&f->request.receiver,value);
+            f->request.args_base=base; f->request.destination=base+a;
+            f->request.call_flags=RB_CALL_AUTOLOAD;
+            return RB_STEP_CALL;
+        }
         break;
     }
     case OP_SUPER: {

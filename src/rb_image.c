@@ -6,6 +6,7 @@ typedef struct image_reader {
     const unsigned char *bytes;
     size_t position, length;
     rb_status status;
+    const char *path; /* Non-NULL for an external .rbc unit. */
 } image_reader;
 static uint32_t image_u32(const unsigned char *p) {
     return (uint32_t)p[0] | (uint32_t)p[1]<<8 | (uint32_t)p[2]<<16 | (uint32_t)p[3]<<24;
@@ -35,8 +36,12 @@ static rb_code *image_code(image_reader *r, unsigned depth) {
     if (r->status!=RB_OK) return NULL;
     c->flags=image_number(r); locals=image_number(r); c->register_count=image_number(r);
     words=image_number(r); constants=image_number(r); meta=image_number(r); c->argmap_offset=image_number(r); handlers=image_number(r);
-    if (r->status!=RB_OK || (c->flags & (C_WORD_MASK|C_SPARE_MASK)) || locals>128 || !c->register_count || c->register_count>4096 || locals>c->register_count ||
-        !words || words>4096 || words%4 || constants>512 || meta>4096 || meta%16 || handlers>256) { r->status=RB_EXCEPTION; return NULL; }
+    if (r->status!=RB_OK || (c->flags & (C_WORD_MASK|C_SPARE_MASK)) || !c->register_count || locals>c->register_count ||
+        !words || words%4 || meta%16 ||
+        (r->path ? (locals>4096 || c->register_count>65536 || words>1048576 || constants>65536 ||
+                    meta>4194304 || handlers>4096 || (c->flags&0xffffu)>RB_PARAMETER_LIMIT ||
+                    words+locals+constants+meta/4+handlers*8>r->length-r->position)
+                 : (locals>128 || c->register_count>4096 || words>4096 || constants>512 || meta>4096 || handlers>256))) { r->status=RB_EXCEPTION; return NULL; }
     /* Counts become visible to tracing/freeing only after their buffers exist. */
     c->words=rb_mem(r->s,NULL,0,(size_t)words*4);
     if (!c->words) { r->status=RB_OOM; return NULL; }
@@ -83,6 +88,31 @@ static rb_code *image_code(image_reader *r, unsigned depth) {
             rb_gc_step(r->s,8);
         }
     }
+    /* Preserve the original source basename, resolving relative imports
+     * beside the deployed image even after moving an entire directory. */
+    if (r->path && r->status==RB_OK) for (i=0;i<meta;i+=sizeof(rb_site)) {
+        rb_site site; uint32_t file; rb_string *origin,*rebased; size_t dir=0,k;
+        memcpy(&site,c->metadata+i,sizeof(site));
+        if ((site.flags&~RB_LINE_FILE)!=RB_META_LINE) continue;
+        file=site.flags&RB_LINE_FILE;
+        if (!file || file>constants || !rb_type(c->constants[file-1],RB_T_STRING)) {
+            r->status=RB_EXCEPTION; return NULL;
+        }
+        origin=(rb_string *)rb_header_of(c->constants[file-1]);
+        if (!origin->length || memchr(origin->bytes,0,origin->length) ||
+            memchr(origin->bytes,'/',origin->length) || memchr(origin->bytes,'\\',origin->length)) {
+            r->status=RB_EXCEPTION; return NULL;
+        }
+        for (k=0;r->path[k];++k) if (r->path[k]=='/' || r->path[k]=='\\') dir=k+1;
+        if (dir>UINT32_MAX-origin->length) { r->status=RB_LIMIT; return NULL; }
+        rebased=rb_string_alloc(r->s,(uint32_t)dir+origin->length);
+        if (!rebased) { r->status=RB_OOM; return NULL; }
+        memcpy(rebased->bytes,r->path,dir);
+        memcpy(rebased->bytes+dir,origin->bytes,origin->length);
+        rebased->length=(uint32_t)dir+origin->length;
+        rb_gc_store(r->s,&c->h,&c->constants[file-1],rb_heap_value(rebased));
+        break;
+    }
     if (r->status==RB_OK) r->status=rb_code_seal(r->s,c,RB_SEAL_SOURCE);
     return r->status==RB_OK ? c : NULL;
 }
@@ -122,8 +152,16 @@ static int image_constant(rb_code *c, uint32_t i, unsigned type) {
  * Lexical ancestors are derived from tree structure, never image pointers.
  * Private adapters implement native library behavior: their hidden blocks
  * are not language catch sites for a caller's cross-code redo. */
-static int image_verify(rb_code *c, rb_code **ancestors, unsigned depth) {
+static int image_verify(rb_code *c, rb_code **ancestors, unsigned depth, int external) {
     uint32_t i,kind=c->flags & (C_PROC|C_METHOD|C_CLASS),allowed=0xffffu|C_PROC|C_METHOD|C_CLASS|C_BLOCK|C_ARGMAP|C_DECOMPOSE|C_WORD_MASK;
+    if (external) {
+        allowed|=C_FORWARD|C_FOR;
+        if ((c->flags&C_FOR) && rb_code_flags(c)!=(C_PROC|C_BLOCK|C_FOR|1u)) return 0;
+        if ((c->flags&C_FORWARD) && (kind!=C_METHOD || !(c->flags&C_ARGMAP))) return 0;
+        /* Only user code participates in the outward search for a redo
+         * target. Include block headers and loops enclosing nested units. */
+        if (kind==C_PROC || kind==C_CLASS || c->handler_count) c->h.flags|=RB_CODE_REDO_CATCH;
+    }
     if ((c->flags & ~allowed) || (c->flags & C_WORD_MASK)==C_WORD_MASK || (kind && kind!=C_PROC && kind!=C_METHOD && kind!=C_CLASS) ||
         ((c->flags & C_BLOCK) && kind!=C_PROC) || c->argmap_offset%16) return 0;
     if (kind!=C_PROC) depth=0;
@@ -136,6 +174,38 @@ static int image_verify(rb_code *c, rb_code **ancestors, unsigned depth) {
     for (i=0;i<c->word_count;i+=4) {
         uint32_t op=rb_code_word(c,i),a=rb_code_word(c,i+1),b=rb_code_word(c,i+2),d=rb_code_word(c,i+3); rb_site site;
         switch (op) {
+        case OP_NAMED:
+            if (!external || d>RB_CONSTANT_WRITE || !image_constant(c,b,RB_T_NAME)) return 0;
+            break;
+        case OP_BREAK: case OP_NEXT: case OP_OUTER_REDO:
+            if (!external || b || d) return 0;
+            break;
+        case OP_CONSTANT_AT:
+            if (!external || b>=c->register_count || !image_constant(c,d,RB_T_NAME)) return 0;
+            break;
+        case OP_ALIAS: case OP_UNDEF:
+            if (!external || !image_constant(c,b,RB_T_NAME) || (op==OP_ALIAS && !image_constant(c,d,RB_T_NAME))) return 0;
+            break;
+        case OP_FORWARD: case OP_KEY_FORWARD:
+            if (!external || b || d || c->register_count-a<(op==OP_FORWARD ? 4u : 6u)) return 0;
+            break;
+        case OP_DEF_EXT:
+            if (!external || d || b%16 || b>=c->metadata_bytes) return 0;
+            memcpy(&site,c->metadata+b,sizeof(site));
+            if (site.flags!=RB_META_SINGLE_DEF || site.args>=c->register_count || !image_constant(c,site.selector,RB_T_NAME) ||
+                !image_constant(c,site.argc,RB_T_CODE) ||
+                (((rb_code *)rb_header_of(c->constants[site.argc]))->flags & (C_PROC|C_METHOD|C_CLASS))!=C_METHOD) return 0;
+            break;
+        case OP_SUPER: {
+            uint32_t extra;
+            if (!external || d || b%16 || b>=c->metadata_bytes) return 0;
+            memcpy(&site,c->metadata+b,sizeof(site));
+            extra=((site.flags&2u)!=0)+((site.flags&RB_ARGS_KEYWORDS)!=0);
+            if ((site.flags&~(2u|RB_ARGS_PACKED|RB_ARGS_KEYWORDS|RB_CALL_LITERAL))!=RB_META_SUPER ||
+                site.args>c->register_count || site.argc>c->register_count-site.args || site.argc<extra ||
+                ((site.flags&RB_ARGS_PACKED) && site.argc!=1+extra)) return 0;
+            break;
+        }
         case OP_CONST: if (b>=c->constant_count || d || rb_type(c->constants[b],RB_T_CODE)) return 0; break;
         case OP_MOVE: if (b>=c->register_count || d) return 0; break;
         case OP_SELF: case OP_FINISH: case OP_RETURN: case OP_EXCEPTION: case OP_HASH: if (b || d) return 0; break;
@@ -156,7 +226,7 @@ static int image_verify(rb_code *c, rb_code **ancestors, unsigned depth) {
         case OP_LEAVE: case OP_CAUGHT: case OP_LOOP_ENTER: case OP_LOOP_LEAVE: case OP_PATTERN:
         case OP_JUMP: case OP_BRANCH_FALSE: case OP_BRANCH_TRUE: case OP_DEFAULT: case OP_KEY_DEFAULT: break;
         case OP_RESCUE_MATCH: if (b>=c->register_count || d>=c->register_count) return 0; break;
-        case OP_LOOP_CONTROL: if (d==RB_X_REDO) return 0; break; /* no block redo in v2 */
+        case OP_LOOP_CONTROL: if (!external && d==RB_X_REDO) return 0; break; /* no block redo in v2 */
         case OP_KEY_INIT: if (!b || b>c->register_count-a || d) return 0; break;
         case OP_KEY_MERGE: case OP_ARG_APPEND: case OP_ARG_CONVERT: case OP_ARG_CHECK:
             if (b>=c->register_count || d>(op==OP_KEY_MERGE ? 0u : op==OP_ARG_APPEND ? 2u : 3u)) return 0;
@@ -170,7 +240,8 @@ static int image_verify(rb_code *c, rb_code **ancestors, unsigned depth) {
             else if (!image_constant(c,site.selector,RB_T_NAME) ||
                      (site.argc && site.args<c->local_count && a<c->local_count)) return 0;
             extra=(unsigned)((flags & 2u)!=0)+(unsigned)((flags & RB_ARGS_KEYWORDS)!=0);
-            if ((flags & ~(3u|RB_CALL_LITERAL|RB_ARGS_PACKED|RB_ARGS_KEYWORDS|RB_CALL_HASH_STORE)) || site.args>c->register_count ||
+            if ((external && (flags&RB_CALL_LITERAL) && !(flags&2u)) ||
+                (flags & ~(3u|RB_CALL_LITERAL|RB_ARGS_PACKED|RB_ARGS_KEYWORDS|RB_CALL_HASH_STORE)) || site.args>c->register_count ||
                 site.argc>c->register_count-site.args || site.argc<extra || ((flags & RB_ARGS_PACKED) && site.argc!=1+extra) ||
                 ((flags & RB_CALL_HASH_STORE) && (flags!=RB_CALL_HASH_STORE || site.argc!=2))) return 0;
             break;
@@ -190,10 +261,14 @@ static int image_verify(rb_code *c, rb_code **ancestors, unsigned depth) {
             if (d || b%16 || b>c->metadata_bytes || sizeof(site)>c->metadata_bytes-b) return 0;
             memcpy(&site,c->metadata+b,sizeof(site));
             if (op==OP_CLASS_EXT) {
-                if ((site.flags & ~RB_CLASS_MODULE)!=RB_META_CLASS || site.argc ||
-                    !image_constant(c,site.selector,RB_T_NAME) || !image_constant(c,site.args,RB_T_CODE) ||
+                unsigned mode=site.flags & ~RB_META_CLASS;
+                if (!(site.flags&RB_META_CLASS) ||
+                    (mode && mode!=RB_CLASS_MODULE && !(external && (mode==RB_CLASS_SUPER || mode==RB_CLASS_SINGLETON))) ||
+                    ((mode==RB_CLASS_SUPER || mode==RB_CLASS_SINGLETON) ? site.argc>=c->register_count : site.argc!=0) ||
+                    (mode!=RB_CLASS_SINGLETON && !image_constant(c,site.selector,RB_T_NAME)) || !image_constant(c,site.args,RB_T_CODE) ||
                     rb_code_flags((rb_code *)rb_header_of(c->constants[site.args]))!=C_CLASS) return 0;
             } else {
+                if (external) return 0;
                 static const unsigned counts[]={0,0,1,2,2,2,2,2,0,2,1,0,2,1,1,1,1,1,1,3};
                 _Static_assert(sizeof(counts)/sizeof(*counts)==P_COUNT,"prelude primitive arities");
                 uint32_t extra=(site.flags & 2u)!=0;
@@ -211,7 +286,7 @@ static int image_verify(rb_code *c, rb_code **ancestors, unsigned depth) {
     }
     for (i=0;i<c->constant_count;++i) if (rb_type(c->constants[i],RB_T_CODE)) {
         rb_code *branch[32]; memcpy(branch,ancestors,(depth+1)*sizeof(*branch));
-        if (!image_verify((rb_code *)rb_header_of(c->constants[i]),branch,depth+1)) return 0;
+        if (!image_verify((rb_code *)rb_header_of(c->constants[i]),branch,depth+1,external)) return 0;
     }
     return 1;
 }
@@ -230,7 +305,7 @@ static rb_code *image_units(image_reader *r) {
     root->word_count=(n+1)*4; memset(root->words,0,(size_t)root->word_count*sizeof(uint32_t));
     for(i=0;i<n;++i) {
         rb_code *ancestors[32],*unit=image_code(r,0); if (r->status!=RB_OK) return NULL;
-        if (rb_code_flags(unit) || !image_verify(unit,ancestors,0)) {r->status=RB_EXCEPTION;return NULL;}
+        if (rb_code_flags(unit) || !image_verify(unit,ancestors,0,0)) {r->status=RB_EXCEPTION;return NULL;}
         rb_gc_store(r->s,&root->h,&root->constants[i],rb_heap_value(unit)); root->words[4*i]=OP_UNIT;root->words[4*i+2]=i;
     }
     root->words[n*4]=OP_FINISH; r->status=rb_code_seal(r->s,root,RB_SEAL_UNITS); return root;
@@ -252,6 +327,27 @@ rb_status rb_image_load(rb_state *s, const unsigned char *bytes, size_t length, 
     if (reader.status!=RB_EXCEPTION) return reader.status;
 invalid:
     return rb_fail(s,RB_CORE_RUNTIME_ERROR,"invalid prelude image");
+}
+/* External images contain exactly one compilation unit. Never fall through
+ * to the private RBCP decoder, even for an otherwise valid prelude image. */
+rb_status rb_rbc_load(rb_state *s,const unsigned char *bytes,size_t length,const char *path,rb_code **out) {
+    rb_code *unit,*ancestors[32]; image_reader r={0}; uint32_t hash=UINT32_C(2166136261); size_t i;
+    *out=NULL;
+    if (!path || !bytes || length<16 || length>RB_RBC_LIMIT || memcmp(bytes,"RBC\0",4) ||
+        image_u32(bytes+4)!=RB_RBC_VERSION || image_u32(bytes+8)!=length) goto invalid;
+    for (i=16;i<length;++i) hash=(hash^bytes[i])*UINT32_C(16777619);
+    if (hash!=image_u32(bytes+12)) goto invalid;
+    r.s=s; r.bytes=bytes; r.length=length; r.position=16; r.path=path;
+    r.status=rb_scope_open(s,&r.roots);
+    if (r.status!=RB_OK) return r.status;
+    unit=image_code(&r,0);
+    if (r.status==RB_OK && (r.position!=length || rb_code_flags(unit) || !image_verify(unit,ancestors,0,1)))
+        r.status=RB_EXCEPTION;
+    rb_scope_close(&r.roots);
+    if (r.status==RB_OK) { *out=unit; return RB_OK; }
+    if (r.status!=RB_EXCEPTION) return r.status;
+invalid:
+    return rb_fail(s,RB_CORE_LOAD_ERROR,"invalid or incompatible .rbc file");
 }
 #ifndef RB_NO_PRELUDE
 rb_status rb_prelude_init(rb_state *s) {

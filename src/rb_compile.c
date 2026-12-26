@@ -7,7 +7,7 @@ static int digit(unsigned char c) { return c>='0' && c<='9'; }
 
 enum { T_EOF = 256, T_ID, T_INT, T_STRING, T_SYMBOL, T_FLOAT,
        T_EQ, T_NE, T_LE, T_GE, T_SHL, T_AND, T_OR, T_ARROW, T_CASE_EQ, T_EXCEPTION, T_SCOPE, T_LAMBDA,
-       T_LABEL, T_DSTAR, T_FORWARD, T_QUOTED_LABEL, T_OP_ASSIGN, T_SHR, T_RANGE, T_CMP, T_QUOTED_SYMBOL, T_IVAR };
+       T_LABEL, T_DSTAR, T_FORWARD, T_QUOTED_LABEL, T_OP_ASSIGN, T_SHR, T_RANGE, T_CMP, T_QUOTED_SYMBOL, T_IVAR, T_GLOBAL };
 enum { P_RANGE=1, P_OR, P_AND, P_EQUAL, P_ORDER, P_BIT_OR, P_BIT_AND, P_SHIFT, P_ADD, P_MULTIPLY, P_POWER };
 typedef struct parser {
     rb_state *s;
@@ -125,6 +125,11 @@ static void next(parser *p) {
         i = identifier_end(p, i);
         p->token = T_ID;
         if (i<p->size && s[i]==':' && (i+1==p->size || s[i+1]!=':')) { ++i; p->token=T_LABEL; }
+    } else if (p->token=='$' && i<p->size && (s[i]==':' || s[i]=='"')) {
+        ++i; p->token=T_GLOBAL;
+    } else if (p->token=='$' && i<p->size && (alpha(s[i]) || s[i]=='_')) {
+        do { ++i; } while (i<p->size && (alpha(s[i]) || digit(s[i]) || s[i]=='_'));
+        p->token=T_GLOBAL;
     } else if (p->token=='@' && i<p->size && (alpha(s[i]) || s[i]=='_')) {
         do { ++i; } while (i<p->size && (alpha(s[i]) || digit(s[i]) || s[i]=='_'));
         p->token=T_IVAR;
@@ -540,7 +545,7 @@ static void finish(compiler *c,uint32_t body_pc) {
     if (b->word_count>=16 && !c->has_query && (b->words[0]==OP_CONST ||
         (b->words[0]==OP_DECOMPOSE && !(b->flags&C_ARGMAP) && (b->flags&0xffffu)>1 &&
          !b->handler_count && !(b->h.flags&RB_CODE_REDO_CATCH) &&
-         b->words[4]==OP_CONST && !(c->p->s->flags&RB_COMPILE_PRELUDE)))) {
+         b->words[4]==OP_CONST && !(c->p->s->flags&RB_PORTABLE_CODE)))) {
         c->p->status=fold_operands(c);
         if (c->p->status!=RB_OK) return;
     }
@@ -978,7 +983,7 @@ static int command_operand(parser *p) {
     switch (p->token) {
     case T_ID: return !keyword(p) || word(p,"nil") || word(p,"false") || word(p,"true") || word(p,"self") || word(p,"defined?");
     case T_STRING: case T_INT: case T_FLOAT: case T_SYMBOL: case T_QUOTED_SYMBOL: case T_EXCEPTION: case T_LAMBDA:
-    case T_LABEL: case T_QUOTED_LABEL: case T_IVAR: case '[': return 1;
+    case T_LABEL: case T_QUOTED_LABEL: case T_GLOBAL: case T_IVAR: case '[': return 1;
     case T_SHL: return p->position<p->size && (alpha(p->source[p->position]) || strchr("_'\"-~",p->source[p->position]));
     case '+': case '-': case '*': case '&': case T_DSTAR:
         return p->position<p->size && !strchr(" \t\r\n;",p->source[p->position]);
@@ -1061,7 +1066,7 @@ next_argument:
         if (keywords) error(p,"keywords are not allowed in index assignment");
         if (p->token==T_OP_ASSIGN) rhs=update_rhs(c,invocation(c,recv,selector,args,count,flags),&skip);
         else {
-            if (p->status==RB_OK && !flags && count==1 && !c->query && !(p->s->flags&RB_COMPILE_PRELUDE) &&
+            if (p->status==RB_OK && !flags && count==1 && !c->query && !(p->s->flags&RB_PORTABLE_CODE) &&
                 freeze_text(c,c->code->word_count,args[0])) flags=RB_ARGS_TEXT;
             next(p); newlines(p); rhs = expression(c, 0);
         }
@@ -1192,6 +1197,9 @@ static uint32_t primary(compiler *c, int assignable) {
     else if (loop_word(p)) r=prefix_loop(c);
     else if (word(p,"for")) r=scalar_for(c);
     else if (word(p,"class") || word(p,"module")) r=definition(c);
+    else if (p->token==T_GLOBAL) {
+        r=temp(c); emit(c,OP_NAMED,r,constant(c,name(p)),RB_GLOBAL_READ); next(p);
+    }
     else if (take(p, T_EXCEPTION)) { r = temp(c); emit(c, OP_EXCEPTION, r, 0, 0); }
     else if (word(p, "begin")) r = protected_body(c);
     else if (p->token==T_INT || p->token==T_FLOAT) r=number_literal(c,0);
@@ -1336,24 +1344,26 @@ static uint32_t parsed_expression(compiler *c, int precedence) {
     if (p->status != RB_OK) return 0;
     if (++p->depth > 64) { error(p,"parser nesting limit exceeded"); --p->depth; return 0; }
     /* Ruby permits an assignment on the RHS of &&/|| without parentheses. */
-    if (precedence <= P_AND && (p->token==T_IVAR || (p->token==T_ID && !keyword(p)))) {
+    if (precedence <= P_AND && (p->token==T_GLOBAL || p->token==T_IVAR || (p->token==T_ID && !keyword(p)))) {
         int token = peek_token(p);
         if (p->status != RB_OK) { --p->depth; return 0; }
         if (token == '=' || token==T_OP_ASSIGN) {
             rb_value symbol = name(p);
             int ivar=p->token==T_IVAR;
             uint32_t key=0, index=0, skip=RB_NO_INDEX;
-            if (ivar) key=constant(c,symbol);
+            int global=p->token==T_GLOBAL, is_const=p->token==T_ID && upper(p->source[p->start]);
+            if (is_const && (control_context(c,C_METHOD) || method_suffix(p))) error(p,"invalid constant assignment");
+            if (ivar || global || is_const) key=constant(c,symbol);
             else {
-                if (upper(p->source[p->start])) error(p,"constant assignment is not implemented yet");
-                else if (!local_name(p)) error(p,"invalid local assignment name");
+                if (!local_name(p)) error(p,"invalid local assignment name");
                 if (p->status==RB_OK) local_target(c,symbol,&key,&index);
             }
             if (p->status != RB_OK) { --p->depth; return 0; }
             next(p);
-            if (token==T_OP_ASSIGN) { left=temp(c); emit(c,ivar ? OP_IVAR_GET : OP_GET,left,key,index); left=update_rhs(c,left,&skip); }
+            if (token==T_OP_ASSIGN) { left=temp(c); emit(c,global ? OP_NAMED : is_const ? OP_CONSTANT : ivar ? OP_IVAR_GET : OP_GET,left,key,index); left=update_rhs(c,left,&skip); }
             else { next(p); newlines(p); left=expression(c,0); }
-            emit(c,ivar ? OP_IVAR_SET : OP_SET,left,key,index);
+            if (global || is_const) emit(c,OP_NAMED,left,key,global ? RB_GLOBAL_WRITE : RB_CONSTANT_WRITE);
+            else emit(c,ivar ? OP_IVAR_SET : OP_SET,left,key,index);
              if (skip!=RB_NO_INDEX) jump_target(c,skip,c->code->word_count);
              query_record(c,left,start,"assignment",0);
             --p->depth; return left;

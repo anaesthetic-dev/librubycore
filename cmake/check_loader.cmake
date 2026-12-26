@@ -1,0 +1,82 @@
+cmake_minimum_required(VERSION 3.22)
+file(MAKE_DIRECTORY "${ROOT}/lib/nested" "${ROOT}/deploy")
+function(run expected program)
+  execute_process(COMMAND "${CORE}" "-I" "${ROOT}/lib" -e "${program}"
+    WORKING_DIRECTORY "${ROOT}" RESULT_VARIABLE rc OUTPUT_VARIABLE result ERROR_VARIABLE error
+    OUTPUT_STRIP_TRAILING_WHITESPACE TIMEOUT 15)
+  if(NOT rc STREQUAL "0" OR NOT result STREQUAL expected OR NOT error STREQUAL "")
+    message(FATAL_ERROR "${program}\nexpected ${expected}, got [${result}] (exit ${rc}) [${error}]")
+  endif()
+endfunction()
+function(compile name)
+  execute_process(COMMAND "${RUBYC}" compile "${ROOT}/lib/${name}.rb" -o "${ROOT}/lib/${name}.rbc"
+    COMMAND_ERROR_IS_FATAL ANY TIMEOUT 15)
+endfunction()
+file(WRITE "${ROOT}/lib/unit.rb" [=[
+local = 99
+$counter = ($counter || 0) + 1
+module Example
+  ANSWER = 41
+  def self.value
+    ANSWER + 1
+  end
+end
+]=])
+run(42 [=[local=41; raise "first" unless require("unit"); raise "duplicate" if require("unit.rb"); local+$counter]=])
+run(42 [=[require "unit"; load("unit.rb"); 40+$counter]=])
+run(42 [=[require "unit"; $LOADED_FEATURES.clear; require "unit"; $counter + 40]=])
+run(42 [=[load("unit.rb",true); begin; Example; rescue NameError; 42; end]=])
+run(42 [=[module Wrap; end; load("unit.rb",Wrap); Wrap::Example.value]=])
+run(42 [=[begin; require "missing"; rescue LoadError; 42; end]=])
+run(42 [=[begin; require "missing"; rescue StandardError; 0; rescue LoadError; 42; end]=])
+run(42 [=[begin; $LOAD_PATH=[]; rescue NameError; 42; end]=])
+run(42 [=[begin; require 7; rescue TypeError; 42; end]=])
+run(42 [=[begin; require_relative "unit"; rescue LoadError; 42; end]=])
+run(42 [=[module Foo; Answer=40; def self.a; Answer; end; end; Foo.a; module Foo; Answer=42; end; Foo.a]=])
+file(WRITE "${ROOT}/lib/a.rb" [=[require_relative "nested/b"; $a=40]=])
+file(WRITE "${ROOT}/lib/nested/b.rb" [=[raise "cycle" if require_relative("../a.rb"); $b=2]=])
+run(42 [=[require "a"; raise "features" unless $LOADED_FEATURES.length==2; $a+$b]=])
+file(WRITE "${ROOT}/lib/retry.rb" [=[$n=($n || 0)+1; raise "again" if $n==1]=])
+run(42 [=[begin; require "retry"; rescue; raise "leak" unless $LOADED_FEATURES.empty?; require "retry"; end; 40+$n]=])
+file(WRITE "${ROOT}/lib/yield.rb" [=[Fiber.yield(40); $n=2]=])
+run(42 [=[f=Fiber.new {require "yield"}; v=f.resume; raise "early" unless $LOADED_FEATURES.empty?; f.resume; v+$n]=])
+file(WRITE "${ROOT}/lib/lazy.rb" [=[class Lazy; def answer; 42; end; end]=])
+run(42 [=[autoload :Lazy, "lazy"; raise "early" unless $LOADED_FEATURES.empty?; raise "path" unless autoload?(:Lazy)=="lazy"; n=Lazy.new.answer; raise "late" if autoload?(:Lazy); n]=])
+file(WRITE "${ROOT}/lib/value.rb" [=[module Container; Answer=42; end]=])
+run(42 [=[module Container; autoload :Answer, "value"; end; Container::Answer]=])
+run(42 [=[autoload :Absent, "unit"; begin; Absent; rescue NameError; raise "leftover" if autoload?(:Absent); 42; end]=])
+run(42 [=[autoload :Absent, "badpath"; begin; Absent; rescue LoadError; 42; end]=])
+file(WRITE "${ROOT}/lib/broken.rb" "def problem(\n")
+run(42 [=[begin; require "broken"; rescue SyntaxError; 42; end]=])
+execute_process(COMMAND "${RUBYC}" compile "${ROOT}/lib/broken.rb" -o "${ROOT}/lib/broken.rbc"
+  RESULT_VARIABLE rc ERROR_VARIABLE err TIMEOUT 15)
+if(rc STREQUAL "0" OR EXISTS "${ROOT}/lib/broken.rbc")
+  message(FATAL_ERROR "Invalid program accepted by rubyc")
+endif()
+file(WRITE "${ROOT}/lib/entry.rb" [=[require_relative "unit"; Example.value]=])
+compile(unit)
+compile(entry)
+file(COPY "${ROOT}/lib/unit.rbc" "${ROOT}/lib/entry.rbc" DESTINATION "${ROOT}/deploy")
+execute_process(COMMAND "${CORE}" "${ROOT}/deploy/entry.rbc" OUTPUT_VARIABLE result
+  OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY TIMEOUT 15)
+if(NOT result STREQUAL "42")
+  message(FATAL_ERROR "Invalid relocated .rbc result")
+endif()
+run(42 [=[$LOAD_PATH << "deploy"; require "unit.rbc"; Example.value]=])
+file(COPY_FILE "${ROOT}/lib/unit.rbc" "${ROOT}/deploy/only.rbc")
+run(42 [=[$: << "deploy"; require "only"; 41+$".length]=])
+file(WRITE "${ROOT}/lib/unit.rb" "$counter=42")
+run(42 [=[require "unit"; $counter]=])
+file(WRITE "${ROOT}/lib/trace.rb" "a=1\nraise 'trace'\n")
+compile(trace)
+run(42 [=[begin; require "trace.rbc"; rescue => e; $trace=e.backtrace[0]; 42; end]=])
+execute_process(COMMAND "${CORE}" "-I${ROOT}/lib" -e "begin; require 'trace.rbc'; rescue => e; e.backtrace[0]; end"
+  OUTPUT_VARIABLE trace COMMAND_ERROR_IS_FATAL ANY TIMEOUT 15)
+if(NOT trace MATCHES "trace.rb:2:")
+  message(FATAL_ERROR "Source location lost [${trace}]")
+endif()
+file(WRITE "${ROOT}/lib/invalid.rbc" "RBC")
+run(42 [=[begin; require "invalid"; rescue LoadError; 42; end]=])
+file(COPY_FILE "${ROOT}/lib/unit.rbc" "${ROOT}/lib/invalid.rbc")
+file(APPEND "${ROOT}/lib/invalid.rbc" "garbage")
+run(42 [=[begin; load "invalid.rbc"; rescue LoadError; 42; end]=])
