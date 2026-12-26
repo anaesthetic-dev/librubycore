@@ -261,6 +261,17 @@ rb_status rb_ivar_set(rb_state *s, rb_value receiver, rb_value name, rb_value va
 rb_status rb_ivars_copy(rb_state *s, rb_header *destination, rb_table *source);
 void rb_shape_release(rb_state *s, rb_shape *shape);
 static inline uint32_t rb_shape_count(const rb_table *t) { return t->shape ? t->shape->slot+1 : 0; }
+static inline int rb_shape_fits(const rb_table *t, uint32_t slot) {
+    assert(slot<=RB_INLINE_FIELDS);
+    return t->h.bytes>=offsetof(rb_table,shaped_values)+(slot+1)*sizeof(rb_value);
+}
+_Static_assert(offsetof(rb_inline_object,extra)==offsetof(rb_table,shaped_values)+
+               RB_SHAPE_FIELDS*sizeof(rb_value),"contiguous inline ivar slots");
+static inline rb_value *rb_shape_slot(rb_table *t, uint32_t slot) {
+    assert(rb_shape_fits(t,slot));
+    if (RB_LIKELY(slot<RB_SHAPE_FIELDS)) return &t->shaped_values[slot];
+    return &((rb_inline_object *)t)->extra[(size_t)slot-RB_SHAPE_FIELDS];
+}
 static inline rb_value rb_shape_key(const rb_shape *shape, uint32_t slot) {
     while (shape->slot!=slot) shape=shape->parent;
     return shape->name;
@@ -300,10 +311,23 @@ rb_method *rb_call_lookup_site(rb_state *s, rb_class *klass, const rb_request *r
 static inline uint32_t rb_site_index(const rb_code *code, uint32_t offset) {
     return (code->site_base+offset/sizeof(rb_site)) & (RB_CALL_CACHE_SIZE-1);
 }
+/* Keep the first receiver in the site's original pair. Only spread other
+ * classes when the primary way already belongs to this send. Every hit
+ * still checks the complete lookup key, even after an eviction or wrap. */
+static inline uint32_t rb_receiver_index(const rb_state *s, const rb_code *code,
+        uint32_t pc, uint32_t ordinal, const rb_class *klass) {
+    uint32_t index=(code->site_base+ordinal) & (RB_CALL_CACHE_SIZE-1);
+    const rb_call_cache *first=&s->call_cache[index];
+    if (first->klass!=klass && first->epoch==s->lookup_epoch &&
+        (first->call_flags & RB_CACHE_SITE) && first->code==code && first->pc==pc &&
+        klass && klass!=(rb_class *)rb_heap_get(s->core[RB_CORE_INTEGER]))
+        index=(index+klass->cache_id*17u) & (RB_CALL_CACHE_SIZE-1);
+    return index;
+}
 /* The ordinary send guard probes both ways after excluding sweep. */
 static inline const rb_call_cache *rb_call_site_slot(const rb_state *s, const rb_frame *caller,
         uint32_t offset, const rb_class *klass, uint32_t flags, rb_value selector) {
-    uint32_t index=rb_site_index(caller->code,offset), way;
+    uint32_t index=rb_receiver_index(s,caller->code,caller->pc-4,offset/sizeof(rb_site),klass), way;
     for (way=0;way<=RB_CACHE_OTHER;++way) {
         const rb_call_cache *c=&s->call_cache[index^way];
         if (c->epoch==s->lookup_epoch && c->call_flags==(flags|RB_CACHE_SITE) &&

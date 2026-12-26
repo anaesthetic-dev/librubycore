@@ -94,7 +94,7 @@ typedef struct rb_name_pair { rb_value key, value; } rb_name_pair;
  * distinct storage and destruction rules. */
 enum { RB_TABLE_HASH=0, RB_TABLE_PAIRS=4u, RB_TABLE_SHAPED=8u }; /* private table header flags */
 enum { RB_HASH_INLINE=2 }; /* First ordered entries and bucket tails live after rb_table. */
-enum { RB_SHAPE_FIELDS=4, RB_SHAPE_LIMIT=64 };
+enum { RB_SHAPE_FIELDS=4, RB_INLINE_FIELDS=8, RB_SHAPE_LIMIT=64 };
 struct rb_shape {
     rb_shape *parent;
     rb_value name;
@@ -121,6 +121,12 @@ struct rb_table {
         };
     };
 };
+/* Only a constructor with more than four distinct writes reserves a tail.
+ * Standalone tables and small instances retain the original layout. */
+typedef struct rb_inline_object {
+    rb_table table;
+    rb_value extra[];
+} rb_inline_object;
 enum { RB_HASH_SMALL = 2 };
 typedef struct rb_hash {
     rb_header h;
@@ -215,7 +221,8 @@ struct rb_code {
     uint64_t quick_epoch; /* Lookup epoch authorizing zero-weak-pointer quickened tags. */
     uint64_t ic_epoch; /* Sweep+lookup epoch authorizing weak ics[] entries. */
     rb_site_ic *ics; /* Lazy weak per-site IC table, valid only under ic_epoch. */
-    uint32_t ic_count;
+    uint16_t ic_count; /* At most 256 compact sites. */
+    uint16_t instance_bytes; /* Allocation hint for RB_CODE_INITIAL_IVAR. */
     uint16_t simple_arity;
     uint8_t seed_pc, leaf_insns; /* Pre-computed simple entry and pure Fixnum leaf length. */
     uint32_t *orig_words; /* Snapshot of compact directory words prior to quickening. */

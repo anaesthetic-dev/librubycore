@@ -399,19 +399,22 @@ static void om_shape_limits(void) {
     om_close(&t,&scope);
 }
 
-static void om_shape_active_conversion(int embedded) {
+static void om_shape_active_conversion(unsigned embedded_fields) {
     om_tracker t={0}; rb_handle_scope scope; rb_state *s=om_open(&t,&scope);
     rb_header *owner,*later,*incoming,*h;
     rb_table *table;
     rb_value object, tail=RB_UNDEF, extra, later_value, incoming_value;
-    unsigned i,steps=0;
-    if (embedded) {
+    unsigned i,steps=0, fields=embedded_fields ? embedded_fields : RB_SHAPE_FIELDS;
+    size_t bytes=sizeof(rb_table)+(fields-RB_SHAPE_FIELDS)*sizeof(rb_value);
+    if (embedded_fields) {
         s->flags &= ~RB_STRESS;
-        object=om_value(&scope,om_eval(&scope,
-            "class InlineFields; def initialize(v); @a=v; end; end; "
+        object=om_value(&scope,om_eval(&scope,fields==RB_SHAPE_FIELDS ?
+            "class InlineFields; def initialize(v); @a=v; @a=1; @b=v; @c=v; @d=v; end; end; "
+            "def build(v); InlineFields.new(v); end; build(1); build(2); build(3)" :
+            "class InlineFields; def initialize(v); @a=v; @b=v; @c=v; @d=v; @e=v; @f=v; @g=v; @h=v; end; end; "
             "def build(v); InlineFields.new(v); end; build(1); build(2); build(3)",NULL));
         owner=rb_header_of(object);
-        OM(owner->type==RB_T_OBJECT && owner->ivars==(rb_table *)owner);
+        OM(owner->type==RB_T_OBJECT && owner->ivars==(rb_table *)owner && owner->bytes==bytes);
     } else {
         owner=rb_object_new(s,RB_T_OBJECT,sizeof(*owner),RB_CORE_OBJECT); OM(owner);
         object=rb_heap_value(owner); (void)om_root(&scope,object);
@@ -421,13 +424,13 @@ static void om_shape_active_conversion(int embedded) {
     incoming=rb_object_new(s,RB_T_OBJECT,sizeof(*incoming),RB_CORE_OBJECT); OM(incoming);
     later_value=rb_heap_value(later); incoming_value=rb_heap_value(incoming);
     extra=rb_intern(s,"@new_edge",9); OM(rb_is_symbol(extra));
-    for (i=0;i<RB_SHAPE_FIELDS;++i) {
+    for (i=0;i<fields;++i) {
         char name[]="@a"; name[1]=(char)('a'+i);
         tail=rb_intern(s,name,2); OM(rb_is_symbol(tail));
-        OM(rb_ivar_set(s,object,tail,i==RB_SHAPE_FIELDS-1 ? later_value : RB_TRUE)==RB_OK);
+        OM(rb_ivar_set(s,object,tail,i==fields-1 ? later_value : RB_TRUE)==RB_OK);
     }
     table=owner->ivars;
-    OM((table->h.flags & RB_TABLE_SHAPED) && rb_shape_count(table)==RB_SHAPE_FIELDS);
+    OM((table->h.flags & RB_TABLE_SHAPED) && rb_shape_count(table)==fields);
     s->gc.debt=4096;
     do { OM(++steps<100000); rb_gc_step(s,1); } while (s->gc.active!=&table->h || s->gc.scan_cursor!=4);
     OM(later->epoch!=s->gc.epoch && incoming->epoch!=s->gc.epoch);
@@ -438,7 +441,7 @@ static void om_shape_active_conversion(int embedded) {
     OM(rb_ivar_get(object,tail)==later_value && rb_ivar_get(object,extra)==RB_UNDEF);
     rb_root_store(s,&s->pending_error,RB_NIL);
     OM(rb_ivar_set(s,object,extra,incoming_value)==RB_OK);
-    OM(owner->ivars==table && table->h.bytes==sizeof(*table) && (table->h.flags & RB_TABLE_PAIRS));
+    OM(owner->ivars==table && table->h.bytes==bytes && (table->h.flags & RB_TABLE_PAIRS));
     OM(s->gc.active==&table->h && s->gc.scan_cursor==4);
     OM(incoming->epoch==s->gc.epoch && s->symbols[rb_symbol_index(extra)].name->epoch==s->gc.epoch);
     om_collect(s,&t);
@@ -458,7 +461,8 @@ void rb_test_object_model(void) {
     om_shape_limits();
     om_shape_active_conversion(0);
 #if RB_FAST_FIXNUM && RB_CALL_CACHE_SIZE>=16
-    om_shape_active_conversion(1);
+    om_shape_active_conversion(RB_SHAPE_FIELDS);
+    om_shape_active_conversion(RB_INLINE_FIELDS);
 #endif
 #endif
     for (i=1;i<=compiler;++i) { (void)om_compiler_fault(i,0); (void)om_compiler_fault(i,1); }

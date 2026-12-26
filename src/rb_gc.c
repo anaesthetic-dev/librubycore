@@ -314,7 +314,7 @@ static RB_NOINLINE rb_value edge(rb_header *h, uint64_t *cursor, int *done) {
             rb_table *t = (rb_table *)h;
             if (t->h.flags & RB_TABLE_SHAPED) {
                 if (n / 2 < rb_shape_count(t))
-                    return n&1 ? t->shaped_values[n/2] : rb_shape_key(t->shape,(uint32_t)(n/2));
+                    return n&1 ? *rb_shape_slot(t,(uint32_t)(n/2)) : rb_shape_key(t->shape,(uint32_t)(n/2));
                 *done = 1; break;
             }
             if (n / 2 < t->used) {
@@ -850,7 +850,7 @@ void rb_gc_step(rb_state *s, uint32_t budget) {
                                     sh->mark_epoch = 1;
                                 }
                             }
-                            for (k = 0; k < take; ++k) shade_val(s, t->shaped_values[idx + k]);
+                            for (k = 0; k < take; ++k) shade_val(s, *rb_shape_slot(t, idx + k));
                         } else if (t->h.flags & RB_TABLE_PAIRS) {
                             const rb_name_pair *pairs = t->pairs + idx;
                             for (k = 0; k < take; ++k) {

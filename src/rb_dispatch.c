@@ -71,7 +71,7 @@ static rb_method *call_lookup(rb_state *s, rb_class *klass, const rb_request *q,
         if (caller) {
             pc=caller->pc-4;
             flags|=RB_CACHE_SITE;
-            index=rb_site_index(caller->code,rb_code_word(caller->code,pc+3));
+            index=rb_receiver_index(s,caller->code,pc,rb_code_word(caller->code,pc+3)/sizeof(rb_site),klass);
         } else {
             /* The full lexical context and super origin remain key guards. */
             uint32_t hash=rb_symbol_index(q->selector)*31u + klass->cache_id*17u + flags;

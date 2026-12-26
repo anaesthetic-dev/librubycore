@@ -1651,9 +1651,9 @@ static RB_NOINLINE int vm_ivar_set_step(rb_state *s, rb_fiber *f, rb_frame *r, r
         } else {
             const rb_shape *cur = ns;
             while (cur && cur->name != name) cur = cur->parent;
-            slot = cur ? cur->slot : 0;
+            slot = cur ? cur->slot : RB_INLINE_FIELDS;
         }
-        if (ns != old_shape || slot < RB_SHAPE_FIELDS) {
+        if (slot < RB_INLINE_FIELDS) {
             rb_ivar_set_cache *ic = &s->ivar_set_cache[(code->site_base + b) & (RB_IVAR_CACHE_SIZE - 1)];
             ic->old_shape = old_shape;
             ic->new_shape = ns;
@@ -1667,12 +1667,62 @@ static RB_NOINLINE int vm_ivar_set_step(rb_state *s, rb_fiber *f, rb_frame *r, r
 }
 
 #if RB_THREADED_DISPATCH
+/* For an explicit positional super in a method, the lazy frame already
+ * contains exactly the selector and occurrence that its env would expose.
+ * Keep the normal super lookup (including aliases and prepends). Decline
+ * before publishing a frame for blocks, argument adaptation or misses. */
+static RB_NOINLINE rb_frame *vm_push_super(rb_state *s, rb_frame *r, uint32_t h) {
+    uint32_t dst=(h>>8)&255u, ordinal=h>>16;
+    rb_site site;
+    rb_request q={0};
+    rb_method *entry,*body;
+    rb_ancestor *origin;
+    rb_class *klass;
+    if (!(r->flags & RB_F_LAZY_ENV) || !r->method || !r->lookup_origin ||
+        r->block!=RB_NIL || (s->flags & RB_STRESS) || h>>24 ||
+        dst>=r->nslot || ordinal>=r->code->metadata_bytes/sizeof(rb_site)) return NULL;
+    site=((const rb_site *)r->code->metadata)[ordinal];
+    if (site.flags!=RB_META_SUPER || site.args>r->nslot ||
+        site.argc>r->nslot-site.args || s->next_identity==UINT64_MAX) return NULL;
+    klass=rb_fast_lookup_class(s,r->self);
+    if (!klass || !klass->lookup_head) return NULL;
+    q.selector=r->method->selector;
+    q.lookup_origin=r->lookup_origin;
+    q.call_flags=RB_CALL_SUPER|4u;
+    body=rb_call_lookup(s,klass,&q,&entry,&origin);
+    if (!body || !body->code || !(body->code->h.flags & RB_CODE_SIMPLE_PARAMETERS) ||
+        body->code->simple_arity!=site.argc) return NULL;
+    rb_site_ic target={{{klass,body,origin,body->code}}};
+    site.flags=q.call_flags;
+    return rb_quick_push_ruby_plain(s,r,&target,&site,r->self,dst);
+}
+
 static RB_NOINLINE void vm_reg_barrier(rb_state *s, uint32_t slot, rb_value val) {
     rb_register_store(s, s->current, slot, val);
 }
 
 #if RB_FAST_FIXNUM && RB_CALL_CACHE_SIZE && !defined(RB_MEASURE_LOOKUP)
 #define RB_QUICKEN_FIXNUM 1
+/* A different receiver can still have a warm entry in its own pair.
+ * Restrict this second probe to public positional Ruby calls. The primary
+ * IC stays in place, and visibility or argument adaptation uses SEND. */
+static RB_NOINLINE rb_frame *vm_push_other_class(rb_state *s, rb_frame *r,
+                                                rb_class *klass, rb_value recv) {
+    const rb_code *code=r->code;
+    uint32_t h=code->words[(r->pc>>2)-1];
+    uint32_t ordinal=h>>24;
+    const rb_site *site=&((const rb_site *)code->metadata)[ordinal];
+    const rb_call_cache *cache;
+    rb_method *body;
+    if ((site->flags & ~1u) || s->gc.phase==RB_GC_SWEEP) return NULL;
+    cache=rb_call_site_slot(s,r,ordinal*sizeof(rb_site),klass,site->flags,code->constants[site->selector]);
+    if (!cache || !(body=cache->body) || cache->entry->visibility || !body->code ||
+        !(body->code->h.flags & RB_CODE_SIMPLE_PARAMETERS) || body->code->simple_arity!=site->argc)
+        return NULL;
+    rb_site_ic target={{{klass,body,cache->origin,body->code}}};
+    return rb_quick_push_ruby_plain(s,r,&target,site,recv,(h>>8)&255u);
+}
+
 static inline uint32_t vm_quick_bit(const rb_state *s, const rb_frame *r, const rb_code *code, uint32_t direct) {
     return (direct && code->quick_epoch == s->active_quick_epoch && r->cref == code->cref) ? 2u : 0u;
 }
@@ -1866,7 +1916,7 @@ static RB_NOINLINE uint32_t vm_quicken_fixnum(rb_state *s, const rb_frame *r, rb
                             code->ics = rb_mem(s, NULL, 0, (size_t)count * sizeof(*code->ics));
                             if (code->ics) {
                                 memset(code->ics, 0, (size_t)count * sizeof(*code->ics));
-                                code->ic_count = count;
+                                code->ic_count = (uint16_t)count;
                                 code->ic_epoch = s->quick_epoch;
                             } else s->pending_error = saved;
                         }
@@ -2481,6 +2531,7 @@ static rb_step vm_run_loop(rb_state *s, uint32_t limit) {
         [OP_SELF] = &&L_abc_self,
         [OP_FINISH] = &&L_abc_finish,
         [OP_YIELD] = &&L_abc_yield,
+        [OP_SUPER] = &&L_abc_super,
         [OP_IVAR_GET] = &&L_abc_ivar_get,
         [OP_IVAR_SET] = &&L_abc_ivar_set,
         [OP_HASH] = &&L_abc_hash,
@@ -3071,6 +3122,16 @@ L_q_send_ruby:
                     RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
                     VM_ENTER_METHOD(s->current, nr);
                 }
+            }
+        } else if (ic->klass) {
+            /* After sweep a sibling site can refresh ic_epoch while this
+             * slot is still empty. Let normal SEND repopulate it first. */
+            rb_frame *nr;
+            r->pc = VM_PC_LOGICAL();
+            nr = vm_push_other_class(s, r, k, recv);
+            if (RB_LIKELY(nr != NULL)) {
+                RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
+                VM_ENTER_METHOD(s->current, nr);
             }
         }
     }
@@ -4002,6 +4063,18 @@ L_op_finish: {
     goto reload_frame;
 }
 
+L_abc_super: {
+    rb_frame *nr;
+    r->pc = VM_PC_LOGICAL();
+    nr = vm_push_super(s, r, h);
+    if (RB_LIKELY(nr != NULL)) {
+        RB_PROFILE(RB_PROF_OPCODE, OP_SUPER);
+        VM_ENTER_METHOD(s->current, nr);
+    }
+    /* A declined reserve may have relocated the stack. */
+    r = &s->current->frames[s->current->frame_count - 1];
+    goto L_abc_cold;
+}
 L_abc_yield: {
     uint32_t qa = (h >> 8) & 255u, qb = (h >> 16) & 255u;
     rb_fiber *f = s->current;
@@ -4085,13 +4158,13 @@ L_op_ivar_get: {
         if (RB_LIKELY(shape != NULL)) {
             rb_ivar_cache *ic = &s->ivar_cache[(code->site_base + b) & (RB_IVAR_CACHE_SIZE - 1)];
             if (RB_LIKELY(ic->shape == shape && ic->name == name && ic->epoch == s->shape_epoch)) {
-                value = table->shaped_values[ic->slot];
+                value = *rb_shape_slot(table, ic->slot);
             } else {
                 const rb_shape *cur = shape;
                 while (cur && cur->name != name) cur = cur->parent;
                 if (cur) {
                     ic->shape = shape; ic->name = name; ic->slot = cur->slot; ic->epoch = s->shape_epoch;
-                    value = table->shaped_values[cur->slot];
+                    value = *rb_shape_slot(table, cur->slot);
                 } else value = RB_UNDEF;
             }
         } else value = RB_UNDEF;
@@ -4119,22 +4192,26 @@ L_op_ivar_set: {
                 rb_shape *cur = table->shape;
                 rb_value name = code->constants[b];
                 rb_ivar_set_cache *ic = &s->ivar_set_cache[(code->site_base + b) & (RB_IVAR_CACHE_SIZE - 1)];
-                if (RB_LIKELY(ic->epoch == s->shape_epoch && ic->old_shape == cur && ic->name == name && ic->new_shape)) {
+                if (RB_LIKELY(ic->epoch == s->shape_epoch && ic->old_shape == cur && ic->name == name)) {
                     rb_value val = RB_LIKELY(VM_DIRECT() || a >= code->local_count) ? regs[a] : rb_local_get(s, s->current->frame_count - 1, a);
                     rb_shape *ns = ic->new_shape;
-                    if (ns != cur) {
+                    assert(ns);
+                    if (RB_UNLIKELY(ns != cur)) {
+                        /* The same transition may target a smaller receiver. */
+                        if (RB_UNLIKELY(!rb_shape_fits(table, ic->slot))) goto L_ivar_set_slow;
                         ++ns->references;
                         if (cur) --cur->references;
                         table->shape = ns;
                         if (RB_UNLIKELY(rb_gc_marking(s) && table->h.epoch == s->gc.epoch))
                             rb_gc_shade_value(s, name);
                     }
-                    rb_gc_store_fast(s, &table->h, &table->shaped_values[ic->slot], val);
+                    rb_gc_store_fast(s, &table->h, rb_shape_slot(table, ic->slot), val);
                     VM_NEXT();
                 }
             }
         }
     }
+L_ivar_set_slow:
 #endif
     r->pc = VM_PC_LOGICAL();
     res = vm_ivar_set_step(s, s->current, r, code, a, b);
@@ -4816,13 +4893,13 @@ dispatch:
                 if (shape) {
                     rb_ivar_cache *ic = &s->ivar_cache[(code->site_base + b) & (RB_IVAR_CACHE_SIZE - 1)];
                     if (ic->shape == shape && ic->name == name && ic->epoch == s->shape_epoch) {
-                        value = table->shaped_values[ic->slot];
+                        value = *rb_shape_slot(table, ic->slot);
                     } else {
                         const rb_shape *cur = shape;
                         while (cur && cur->name != name) cur = cur->parent;
                         if (cur) {
                             ic->shape = shape; ic->name = name; ic->slot = cur->slot; ic->epoch = s->shape_epoch;
-                            value = table->shaped_values[cur->slot];
+                            value = *rb_shape_slot(table, cur->slot);
                         } else value = RB_UNDEF;
                     }
                 } else value = RB_UNDEF;

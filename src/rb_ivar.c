@@ -40,7 +40,7 @@ rb_value rb_ivar_get(rb_value receiver, rb_value name) {
     rb_table *table=rb_is_heap(receiver) ? rb_header_of(receiver)->ivars : NULL;
     if (table && (table->h.flags & RB_TABLE_SHAPED)) {
         const rb_shape *shape=shape_find(table->shape,name);
-        return shape ? table->shaped_values[shape->slot] : RB_UNDEF;
+        return shape ? *rb_shape_slot(table,shape->slot) : RB_UNDEF;
     }
     return rb_table_get(table,name);
 }
@@ -59,7 +59,7 @@ rb_status rb_ivars_copy(rb_state *s, rb_header *destination, rb_table *source) {
     if (status!=RB_OK) return status;
     for (i=0;i<used;++i) {
         rb_value key=shaped ? rb_shape_key(source->shape,i) : source->pairs[i].key;
-        rb_value value=shaped ? source->shaped_values[i] : source->pairs[i].value;
+        rb_value value=shaped ? *rb_shape_slot(source,i) : source->pairs[i].value;
         rb_gc_store(s,&table->h,&table->pairs[i].key,key);
         rb_gc_store(s,&table->h,&table->pairs[i].value,value);
         if (key!=RB_UNDEF) ++table->live;
@@ -112,19 +112,20 @@ static void shape_append(rb_state *s, rb_table *table, rb_shape *shape, rb_value
     else s->root_shape_hint=idx;
     ++shape->references;
     rb_shape_release(s,parent);
-    rb_gc_store_fast(s,&table->h,&table->shaped_values[slot],value);
+    rb_gc_store_fast(s,&table->h,rb_shape_slot(table,slot),value);
     if (rb_gc_marking(s) && table->h.epoch==s->gc.epoch) rb_gc_shade_value(s,name);
     table->shape=shape;
 }
 
 static rb_status shape_to_pairs(rb_state *s, rb_table *table) {
-    uint32_t i, used=rb_shape_count(table), capacity=used<RB_SHAPE_FIELDS ? RB_SHAPE_FIELDS : 2*RB_SHAPE_FIELDS;
+    uint32_t i, used=rb_shape_count(table), capacity=RB_SHAPE_FIELDS;
+    while (capacity<=used) capacity*=2;
     rb_name_pair *pairs=rb_mem(s,NULL,0,(size_t)capacity*sizeof(*pairs));
     if (!pairs) return RB_OOM;
     /* Keep key/value cursor positions stable if this table is being traced. */
     for (i=0;i<used;++i) {
         pairs[i].key=rb_shape_key(table->shape,i);
-        pairs[i].value=table->shaped_values[i];
+        pairs[i].value=*rb_shape_slot(table,i);
     }
     rb_shape_release(s,table->shape);
     table->buckets=NULL;
@@ -152,10 +153,10 @@ rb_status rb_ivar_set(rb_state *s, rb_value receiver, rb_value name, rb_value va
         const rb_shape *existing=shape_find(table->shape,name);
         rb_shape *shape;
         if (existing) {
-            rb_gc_store_fast(s,&table->h,&table->shaped_values[existing->slot],value);
+            rb_gc_store_fast(s,&table->h,rb_shape_slot(table,existing->slot),value);
             return RB_OK;
         }
-        shape=rb_shape_count(table)<RB_SHAPE_FIELDS ? shape_transition(s,table->shape,name) : NULL;
+        shape=rb_shape_fits(table,rb_shape_count(table)) ? shape_transition(s,table->shape,name) : NULL;
         if (shape) { shape_append(s,table,shape,name,value); return RB_OK; }
         status=shape_to_pairs(s,table);
         if (status!=RB_OK) return status;

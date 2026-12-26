@@ -594,3 +594,52 @@ FAST_CASE("def div8(x); x/8; end; def rem8(x); x%8; end; def pair8(x); [div8(x),
           "eval('class Integer; def /(x); 41; end; def %(x); 42; end; end'); "
           "f=pair8(-7); a==[-2,7] && b==[-2,0] && c==[0.5625,4.5] && "
           "d==[-576460752303423488,0] && e==[0,0] && f==[41,42]")
+FAST_CASE("class Parent; private; def score(x); x+1; end; end; "
+          "class Child<Parent; def score(x); super(x)+2; end; alias_method(:points,:score); end; "
+          "o=Child.new; a=[o.score(1),o.points(2)]; class Parent; def score(x); x+10; end; end; "
+          "b=o.points(1); module Prefix; def score(x); super(x)+20; end; end; Parent.prepend(Prefix); "
+          "gc; a==[4,5] && b==13 && o.score(1)==33 && o.points(2)==34")
+FAST_CASE("class Parent; def score(x); x; end; end; "
+          "class Child<Parent; def score(x); super(x)+1; end; def method_missing(n,x); x+10; end; end; "
+          "o=Child.new; a=o.score(2); class Parent; undef_method(:score); end; b=o.score(2); "
+          "class Parent; def score(x,y); x+y; end; end; "
+          "err=begin; o.score(2); false; rescue ArgumentError; true; end; a==3 && b==13 && err")
+FAST_CASE("class Parent; def run(x); yield(x); end; def sum(x,k:); x+k; end; end; "
+          "class Child<Parent; def run(x); super(x)+1; end; def sum(x,k:); super(x,k:k); end; end; "
+          "o=Child.new; a=o.run(3){|x| x+4}; b=o.run(4){|x| break x}; "
+          "a==8 && b==4 && o.sum(40,k:2)==42")
+FAST_CASE("class Parent; def read(x); Fiber.yield(x); x+1; end; end; "
+          "class Child<Parent; def read(x); a=super(x); [a,binding]; end; end; "
+          "f=Fiber.new {Child.new.read(6)}; a=f.resume; gc; b=f.resume; gc; "
+          "a==6 && b[0]==7 && b[1].eval('x+a')==13")
+FAST_CASE("class Parent; def boom(x); raise('boom'); end; end; "
+          "class Child<Parent; def boom(x); super(x); end; end; "
+          "def trace(o); begin; o.boom(2); rescue RuntimeError => e; e.backtrace; end; end; "
+          "o=Child.new; a=trace(o); b=trace(o); gc; a==b && b==trace(o) && a.length>=3")
+FAST_CASE("class A; def v; 1; end; end; class B; def v; 2; end; end; "
+          "class C; def v; 3; end; end; class D; def v; 4; end; end; "
+          "class E; def v; 5; end; end; class F; def v; 6; end; end; "
+          "class G; def v; 7; end; end; class H; def v; 8; end; end; "
+          "def read(o); o.v; end; a=[A.new,B.new,C.new,D.new,E.new,F.new,G.new,H.new]; "
+          "s=0; 4.times {a.each {|o| s=s+read(o)}}; class E; def v; 50; end; end; "
+          "class G; private(:v); end; err=begin; read(a[6]); false; rescue NoMethodError; true; end; "
+          "b=read(a[4]); gc; s==144 && err && b==50 && read(a[4])==50 && read(a[7])==8")
+FAST_CASE("class Small; def initialize; @a=1; @b=2; @c=3; @d=4; end; "
+          "def put(x); @e=x; end; def values; [@a,@b,@c,@d,@e]; end; end; "
+          "class Wide<Small; def initialize(flag); @a=1; @b=2; @c=3; @d=4; if flag; @e=5; end; end; end; "
+          "def pair; [Wide.new(false),Small.new]; end; pair; pair; a=pair; "
+          "a[0].put('wide'); a[1].put('small'); gc; "
+          "a[0].values==[1,2,3,4,'wide'] && a[1].values==[1,2,3,4,'small']")
+FAST_CASE("class Wide; def initialize(x); @a=1; @b=2; @c=3; @d=4; @e=[x]; @f=6; @g=7; @h=[x+1]; end; "
+          "def put(x); @h=x; end; def grow; @i=[9]; end; def values; [@a,@d,@e,@f,@g,@h,@i]; end; end; "
+          "def make(x); Wide.new(x); end; make(1); make(2); w=make(3); gc; a=w.values; "
+          "w.put(begin_mark(['hi'])); gc; w.grow; gc; "
+          "a==[1,4,[3],6,7,[4],nil] && w.values==[1,4,[3],6,7,['hi'],[9]]")
+FAST_CASE("class RecBase; def count(n,&b); return 1 if n==0; count(n-1)+1; end; end; "
+          "class RecChild<RecBase; def count(n); super(n); end; end; "
+          "o=RecChild.new; a=o.count(32); gc; a==33 && o.count(32)==33")
+FAST_CASE("class A; def v(x); x; end; end; class B; def v(x); x+1; end; end; "
+          "class C; def v(x); x+2; end; end; def read(o,x); o.v(x); end; "
+          "a=A.new; b=B.new; c=C.new; 3.times {read(a,1); read(b,1); read(c,1)}; "
+          "class B; private(:v); end; err=begin; read(b,1); false; rescue NoMethodError; true; end; "
+          "class C; def v(x,y=40); x+y; end; end; gc; err && read(c,2)==42 && read(a,3)==3")

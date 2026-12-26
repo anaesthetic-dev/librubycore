@@ -176,6 +176,32 @@ static void guard_cache_pair(void) {
     index=rb_site_index(code[0],offset);
     pair=&s->call_cache[index&~1u];
     for (i=0;i<3;++i) CHECK(rb_code_word(code[i],pc+3)==offset && rb_site_index(code[i],offset)==index);
+#if RB_CALL_CACHE_SIZE>=4
+    {
+        rb_frame caller={0}; rb_site site; rb_request q={0};
+        rb_method *entry; rb_ancestor *origin;
+        rb_class *first=lookup_class(s,"Array"), *other=lookup_class(s,"String");
+        uint32_t saved=other->cache_id;
+        caller.code=code[0]; caller.pc=pc+4;
+        memcpy(&site,code[0]->metadata+offset,sizeof(site));
+        q.selector=code[0]->constants[site.selector]; q.call_flags=site.flags;
+        /* Force a distinct pair regardless of bootstrap class numbering.
+         * The first receiver after clearing must regain the original slot. */
+        other->cache_id=2;
+        rb_call_cache_clear(s);
+        rb_call_lookup_site(s,first,&q,&entry,&origin,&caller);
+        CHECK(s->call_cache[index].klass==first);
+        rb_call_lookup_site(s,other,&q,&entry,&origin,&caller);
+        CHECK(rb_call_site_slot(s,&caller,offset,first,site.flags,q.selector)==&s->call_cache[index]);
+        CHECK(rb_call_site_slot(s,&caller,offset,other,site.flags,q.selector)==
+              &s->call_cache[(index+34u)&(RB_CALL_CACHE_SIZE-1)]);
+        rb_call_cache_clear(s);
+        rb_call_lookup_site(s,other,&q,&entry,&origin,&caller);
+        CHECK(s->call_cache[index].klass==other);
+        other->cache_id=saved;
+        rb_call_cache_clear(s);
+    }
+#endif
     CHECK(lookup_execute(s,code[0],&result)==RB_OK && result==rb_fixnum(5));
     CHECK(lookup_execute(s,code[1],&result)==RB_OK && result==rb_fixnum(6));
 #if RB_CALL_CACHE_SIZE>1

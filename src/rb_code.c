@@ -156,6 +156,8 @@ rb_status rb_code_seal(rb_state *s, rb_code *c, enum rb_code_origin origin) {
     uint32_t pc,i,line=0,redo=RB_NO_INDEX,n=c->word_count; const uint32_t *w=c->words;
     rb_parameters params; rb_status status;
     int simple_parameters=0, initial_ivar=0, block_borrow=0, has_autosplit=0;
+    rb_value fields[RB_INLINE_FIELDS];
+    uint32_t field_count=0;
     if (!w || !n || (n&3u) || (c->flags&C_WORD_MASK) || !c->register_count || c->local_count>c->register_count ||
         (c->constant_count && !c->constants) || (c->local_count && !c->local_names) ||
         c->unwind_reserve!=c->handler_count || (c->handler_count && !c->handlers) ||
@@ -288,6 +290,10 @@ rb_status rb_code_seal(rb_state *s, rb_code *c, enum rb_code_origin origin) {
             case OP_IVAR_GET: case OP_IVAR_SET:
                 if (a>=c->register_count || b>=c->constant_count || !rb_ivar_name(s,c->constants[b]) ||
                     d>(uint32_t)(op==OP_IVAR_GET)) goto invalid;
+                if (initial_ivar && op==OP_IVAR_SET && field_count<RB_INLINE_FIELDS) {
+                    for (i=0;i<field_count && fields[i]!=c->constants[b];++i) {}
+                    if (i==field_count) fields[field_count++]=c->constants[b];
+                }
                 break;
             case OP_CAUGHT:
                 if (b>=c->handler_count || !(c->handlers[b].kind&RB_H_RESCUE) || a>=c->register_count || d) goto invalid;
@@ -337,7 +343,15 @@ rb_status rb_code_seal(rb_state *s, rb_code *c, enum rb_code_origin origin) {
             c->leaf_insns=0;
             c->h.flags |= RB_CODE_SIMPLE_PARAMETERS;
         }
-        if (initial_ivar) c->h.flags |= RB_CODE_INITIAL_IVAR;
+        if (initial_ivar) {
+            /* Only reserve storage. Branches, dynamic writes and re-entry
+             * still determine the actual shape and initialization order. */
+            c->instance_bytes=sizeof(rb_table);
+            if (field_count>RB_SHAPE_FIELDS)
+                c->instance_bytes=(uint16_t)(sizeof(rb_inline_object)+
+                    (field_count-RB_SHAPE_FIELDS)*sizeof(rb_value));
+            c->h.flags |= RB_CODE_INITIAL_IVAR;
+        }
         if (block_borrow) c->h.flags |= RB_CODE_BLOCK_BORROW;
         if (origin==RB_SEAL_SOURCE && !(s->flags & RB_BOOT) && !c->orig_words && (c->flags & C_WORD_MASK)) {
             uint32_t n=c->word_count>>2;

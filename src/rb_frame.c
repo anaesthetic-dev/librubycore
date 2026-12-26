@@ -1050,7 +1050,7 @@ RB_NOINLINE int rb_quick_push_new(rb_state *s, rb_fiber *f, const rb_site_ic *ic
     frame=simple_frame(s,f,ic->target,args,argc,destination);
     if (RB_UNLIKELY(!frame)) return 0;
     if ((ic->target->h.flags & RB_CODE_INITIAL_IVAR) && s->shapes) {
-        rb_table *table=(rb_table *)rb_object_alloc(s,RB_T_OBJECT,sizeof(*table),sizeof(rb_header),RB_CORE_COUNT);
+        rb_table *table=(rb_table *)rb_object_alloc(s,RB_T_OBJECT,ic->target->instance_bytes,sizeof(rb_header),RB_CORE_COUNT);
         if (RB_UNLIKELY(!table)) return -1;
         table->shape=NULL;
         object=&table->h;
@@ -1112,7 +1112,7 @@ static RB_NOINLINE int fast_construct(rb_state *s, rb_fiber *f, rb_value receive
     if (frame && (frame->code->h.flags & RB_CODE_INITIAL_IVAR) && s->shapes) {
         /* One header owns the object and the table payload. The first
          * assignment still runs the ordinary shaped/dictionary store. */
-        rb_table *table=(rb_table *)rb_object_alloc(s,RB_T_OBJECT,sizeof(*table),sizeof(rb_header),RB_CORE_COUNT);
+        rb_table *table=(rb_table *)rb_object_alloc(s,RB_T_OBJECT,frame->code->instance_bytes,sizeof(rb_header),RB_CORE_COUNT);
         if (!table) return -1;
         table->shape=NULL;
         object=&table->h;
@@ -1407,7 +1407,7 @@ static RB_NOINLINE void quicken_site(rb_state *s, const rb_frame *caller, uint32
             code->ics=rb_mem(s,NULL,0,(size_t)count*sizeof(*code->ics));
             if (!code->ics) { s->pending_error=saved; return; }
             memset(code->ics,0,(size_t)count*sizeof(*code->ics));
-            code->ic_count=count;
+            code->ic_count=(uint16_t)count;
             code->ic_epoch=s->quick_epoch;
         } else if (code->ic_epoch!=s->quick_epoch) {
             memset(code->ics,0,(size_t)code->ic_count*sizeof(*code->ics));
@@ -1502,7 +1502,7 @@ static RB_NOINLINE void quicken_class_new(rb_state *s, const rb_frame *caller, u
         code->ics=rb_mem(s,NULL,0,(size_t)count*sizeof(*code->ics));
         if (!code->ics) { s->pending_error=saved; return; }
         memset(code->ics,0,(size_t)count*sizeof(*code->ics));
-        code->ic_count=count;
+        code->ic_count=(uint16_t)count;
         code->ic_epoch=s->quick_epoch;
     } else if (code->ic_epoch!=s->quick_epoch) {
         memset(code->ics,0,(size_t)code->ic_count*sizeof(*code->ics));
@@ -1553,7 +1553,7 @@ int rb_fast_send_site(rb_state *s, const rb_frame *caller, uint32_t ordinal,
     klass=rb_fast_lookup_class(s,receiver);
     lookup_flags=(flags & ~(RB_ARGS_TEXT|RB_TEXT_CHAIN)) | RB_CACHE_SITE;
     pc=caller->pc-4;
-    index=(ccode->site_base+ordinal) & (RB_CALL_CACHE_SIZE-1);
+    index=rb_receiver_index(s,ccode,pc,ordinal,klass);
     cache=&s->call_cache[index];
     /* A sealed (code, pc) with RB_CACHE_SITE uniquely fixes its selector. */
     if (cache->epoch!=s->lookup_epoch || cache->klass!=klass ||
