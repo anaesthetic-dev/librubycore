@@ -535,7 +535,12 @@ static void finish(compiler *c,uint32_t body_pc) {
         }
     }
     b->register_count = b->local_count + c->temps;
-    if (b->word_count>=16 && b->words[0]==OP_CONST && !c->has_query) {
+    /* Plain |k,v| blocks have one fixed scratch slot before the body.
+     * Keep mapped parameters and suspendable argument programs untouched. */
+    if (b->word_count>=16 && !c->has_query && (b->words[0]==OP_CONST ||
+        (b->words[0]==OP_DECOMPOSE && !(b->flags&C_ARGMAP) && (b->flags&0xffffu)>1 &&
+         !b->handler_count && !(b->h.flags&RB_CODE_REDO_CATCH) &&
+         b->words[4]==OP_CONST && !(c->p->s->flags&RB_COMPILE_PRELUDE)))) {
         c->p->status=fold_operands(c);
         if (c->p->status!=RB_OK) return;
     }

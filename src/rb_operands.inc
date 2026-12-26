@@ -34,6 +34,8 @@ static rb_status fold_operands(compiler *c) {
     rb_state *s=c->p->s; rb_code *b=c->code;
     uint32_t i,j,n=b->word_count,slots=b->register_count,*w=b->words,*map,*refs;
     uint32_t used=0;
+    /* Preserve both the decomposition scratch and the body entry nil. */
+    uint32_t prefix=w[0]==OP_DECOMPOSE ? 8u : 4u;
     int scratch;
     int fresh=(b->flags&(C_METHOD|C_PROC)) && !b->handler_count && !(b->h.flags&RB_CODE_REDO_CATCH);
     int compact_ok=fresh && slots<=256;
@@ -56,7 +58,7 @@ static rb_status fold_operands(compiler *c) {
         }
         if (op==OP_LOOP_CONTROL || op==OP_OUTER_REDO) { fresh=0; compact_ok=0; }
         if (op==OP_CASE_NEXT || op==OP_KEY_INIT || op==OP_FORWARD || op==OP_KEY_FORWARD ||
-            op==OP_AUTOSPLIT || op==OP_PROBE || op==OP_RANGE || op==OP_RANGE_COMPARE || op==OP_DECOMPOSE)
+            op==OP_AUTOSPLIT || op==OP_PROBE || op==OP_RANGE || op==OP_RANGE_COMPARE || (op==OP_DECOMPOSE && i))
             compact_ok=0;
         for (j=0;j<3;++j) if (mask&(1u<<j)) {
             if (w[i+1+j]>slots) goto invalid;
@@ -82,7 +84,7 @@ static rb_status fold_operands(compiler *c) {
     }
     /* The leading nil has no reader in a nonempty sequence. Retain it
      * at the redo entry and borrow its register only when proven unused. */
-    scratch=!(s->flags&RB_COMPILE_PRELUDE) && w[1]==b->local_count &&
+    scratch=w[0]==OP_CONST && !(s->flags&RB_COMPILE_PRELUDE) && w[1]==b->local_count &&
         b->constants[w[2]]==RB_NIL && refs[b->local_count]==1;
     /* A short-circuit value used only by a final test needs no copies.
      * Redirect the taken edge to its known outcome and test the RHS on
@@ -104,7 +106,7 @@ static rb_status fold_operands(compiler *c) {
     /* A statement list or conditional can discard its result. Its nil
      * initialization and MOVE destinations then have no reader. Keep every
      * RHS, including calls, assignments and nonlocal transfers. */
-    for (i=4;i<n;i+=4) if (w[i]==OP_CONST && (refs[w[i+1]]&~TEMP)==1 &&
+    for (i=prefix;i<n;i+=4) if (w[i]==OP_CONST && (refs[w[i+1]]&~TEMP)==1 &&
         b->constants[w[i+2]]==RB_NIL) {
         refs[w[i+1]]=RB_NO_INDEX; w[i]=OP_COUNT;
     }
@@ -234,7 +236,7 @@ static rb_status fold_operands(compiler *c) {
             if (op==OP_COUNT) continue;
             /* A conditional's MOVE destination starts at nil in a fresh,
              * forward-only method or redo-free block. Keep explicit literals. */
-            if (fresh && op==OP_CONST && a>=b->local_count && (refs[a]&TEMP) && b->constants[r]==RB_NIL) {
+            if (i>=prefix && fresh && op==OP_CONST && a>=b->local_count && (refs[a]&TEMP) && b->constants[r]==RB_NIL) {
                 if (compact_ok) fresh_nil[a]=1;
                 w[i]=OP_COUNT; continue;
             }
@@ -393,13 +395,13 @@ static rb_status fold_operands(compiler *c) {
     }
     used=0;
     for (i=0;i<n;i+=4) {
-        map[i/4]=used+(i ? p.count*4 : 0);
+        map[i/4]=used+(i>=prefix ? p.count*4 : 0);
         if (w[i]!=OP_COUNT) {
             memmove(w+used,w+i,4*sizeof(*w)); used+=4;
         }
     }
-    memmove(w+4+p.count*4,w+4,(used-4)*sizeof(*w));
-    memcpy(w+4,p.loads,p.count*sizeof(*p.loads)); used+=p.count*4;
+    memmove(w+prefix+p.count*4,w+prefix,(used-prefix)*sizeof(*w));
+    memcpy(w+prefix,p.loads,p.count*sizeof(*p.loads)); used+=p.count*4;
     for (i=0;i<used;i+=4) {
         unsigned mask=register_mask(w[i],w[i+3]);
         if (pc_operand(w+i)) w[i+2]=map[w[i+2]/4];

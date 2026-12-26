@@ -2014,6 +2014,7 @@ static RB_NOINLINE rb_value vm_exec_fix_leaf(const rb_code * restrict code,
             if (RB_UNLIKELY(!((l & rt) & UINT64_C(1)) ||
                 __builtin_add_overflow((int64_t)l, (int64_t)(rt ^ UINT64_C(1)), &z)))
                 return RB_UNDEF;
+            if (*ip == (OP_FINISH | (a << 8))) return (rb_value)z;
             lr[a] = (rb_value)z;
         } else if (wop == RB_Q_FIX_MUL) {
             rb_value l = lr[(w >> 16) & 255u], rt = lr[w >> 24];
@@ -2030,6 +2031,7 @@ static RB_NOINLINE rb_value vm_exec_fix_leaf(const rb_code * restrict code,
             if (RB_UNLIKELY(!((l & rt) & UINT64_C(1)) ||
                 __builtin_sub_overflow((int64_t)l, (int64_t)(rt ^ UINT64_C(1)), &z)))
                 return RB_UNDEF;
+            if (*ip == (OP_FINISH | (a << 8))) return (rb_value)z;
             lr[a] = (rb_value)z;
         } else {
             return vm_exec_fix_leaf_other(ip, lr, w);
@@ -2119,6 +2121,96 @@ static RB_NOINLINE void vm_set_outer_slow(rb_state *s, rb_frame *r, uint32_t b, 
         return;
     }
     env_set(s, r, b, c, value);
+}
+
+/* Keep the borrowed block's homes and physical slots across normal returns.
+ * Decline before committing a cursor or map result. vm_iter_next handles
+ * exhaustion, tombstones and stores that need a marking barrier. */
+static RB_NOINLINE int vm_iter_advance(rb_state *s, rb_fiber *f, rb_frame *r,
+                                         rb_value *regs, rb_value value) {
+    rb_frame *caller = r - 1;
+    uint32_t argc = r->argc;
+    uint32_t base = caller->base, id;
+    rb_cont *cont;
+    rb_value item;
+    uint64_t next;
+    if (RB_UNLIKELY(!caller->method)) return 0;
+    id = caller->method->builtin_id;
+    cont = &f->continuations[caller->continuation];
+    next = cont->cursor + 1u;
+    if (id == B_EACH || id == B_ARRAY_MAP) {
+        const rb_array *arr = (const rb_array *)rb_header_of(caller->self);
+        if (RB_UNLIKELY(next >= arr->length)) return 0;
+        item = arr->items[next];
+        if (RB_UNLIKELY(rb_gc_marking(s) && (rb_is_heap(item) || rb_is_symbol(item)))) return 0;
+        if (id == B_ARRAY_MAP) {
+            rb_array *res = (rb_array *)rb_header_of(f->values[base + 2]);
+            if (RB_UNLIKELY(res->length >= res->capacity || res->mutation == UINT64_MAX ||
+                (rb_gc_marking(s) && (rb_is_heap(value) || rb_is_symbol(value))))) return 0;
+            res->items[res->length++] = value;
+            ++res->mutation;
+        }
+    } else if (id == B_TIMES) {
+        if (RB_UNLIKELY(cont->flags != 1 || next >= cont->limit || !s->fast_epoch ||
+            s->fast_epoch != s->lookup_epoch || !(s->fast_flags & RB_FAST_INT_LT))) return 0;
+        item = rb_fixnum((int64_t)next);
+    } else if (id == B_RANGE_EACH) {
+        int64_t end = (int64_t)cont->limit;
+        if (RB_UNLIKELY((cont->flags & 6u) ||
+            ((cont->flags & 1u) ? (int64_t)next >= end : (int64_t)next > end))) return 0;
+        item = rb_fixnum((int64_t)next);
+    } else if (id >= B_HASH_EACH && id <= B_HASH_EACH_VALUE &&
+               caller->flags == (RB_F_BUILTIN | RB_F_HASH_ITERATION)) {
+        const rb_hash *hash = (const rb_hash *)rb_header_of(caller->self);
+        rb_table *t = hash->table;
+        const rb_entry *e;
+        /* Hash cursors already point to the next candidate. */
+        if (RB_UNLIKELY(!t || f->values[base + 3] != rb_heap_value(t) || cont->cursor >= t->used)) return 0;
+        e = &t->entries[cont->cursor];
+        if (RB_UNLIKELY(!e->state)) return 0;
+        ++base;
+        if (id == B_HASH_EACH) {
+            if (!argc) goto restart;
+            if (RB_UNLIKELY(argc != 2 || (rb_gc_marking(s) &&
+                (rb_is_heap(e->value) || rb_is_symbol(e->value) ||
+                 rb_is_heap(e->key) || rb_is_symbol(e->key))))) return 0;
+            f->values[base + 1] = regs[1] = e->value;
+            item = e->key;
+        } else {
+            item = id == B_HASH_EACH_KEY ? e->key : e->value;
+            if (RB_UNLIKELY(rb_gc_marking(s) && (rb_is_heap(item) || rb_is_symbol(item)))) return 0;
+        }
+    } else return 0;
+    f->values[base] = item;
+    if (RB_LIKELY(argc)) regs[0] = item;
+restart:
+    cont->cursor = next;
+    return 1;
+}
+
+static RB_ALWAYS_INLINE int vm_iter_step(rb_state *s, rb_fiber *f, rb_frame *r,
+                                         rb_value *regs, rb_value value) {
+    const rb_code *code = r->code;
+    uint32_t argc = r->argc, nslot = r->nslot;
+    if (RB_UNLIKELY(!(r->flags & RB_F_LIVE_OUTER) || rb_gc_observed ||
+        !code->init_regs || nslot + 3u > f->value_capacity - r->base ||
+        s->next_identity == UINT64_MAX)) return 0;
+    if (RB_UNLIKELY(!vm_iter_advance(s, f, r, regs, value))) return 0;
+    r->invocation = ++s->next_identity;
+    /* Both buffers include three spare slots for the final four-value copy. */
+    if (RB_LIKELY(argc < nslot)) {
+        const rb_value *tpl = code->init_regs;
+        memcpy(regs + argc, tpl + argc, 32);
+        if (argc + 4u < nslot) {
+            memcpy(regs + argc + 4u, tpl + argc + 4u, 32);
+            if (argc + 8u < nslot)
+                memcpy(regs + argc + 8u, tpl + argc + 8u, (nslot - argc - 8u) * sizeof(*regs));
+        }
+    }
+    if (code->seed_self) regs[code->seed_self - 1] = r->self;
+    RB_PROFILE(RB_PROF_FRAME, C_PROC);
+    RB_PROFILE(RB_PROF_FAST_FRAME, 1);
+    return 1;
 }
 
 static RB_NOINLINE rb_frame *vm_iter_next(rb_state *s, rb_fiber *f, rb_frame *caller, uint32_t limit) {
@@ -2951,13 +3043,16 @@ L_q_send_ruby:
                 rb_code *target = ic->target;
                 uint32_t li = target->leaf_insns;
                 if (li && target->quick_epoch == s->active_quick_epoch &&
-                    !rb_gc_observed && cd >= (int32_t)((li + 2u) << 2)) {
+                    s->next_identity != UINT64_MAX && !rb_gc_observed && cd >= (int32_t)((li + 2u) << 2)) {
                     rb_value lres = vm_exec_fix_leaf(target, regs + sp->args, sp->argc);
                     if (RB_LIKELY(lres != RB_UNDEF)) {
                         ++s->next_identity;
                         cd -= (int32_t)(li << 2);
                         VM_STORE_NEXT(qa, lres);
                     }
+                    /* The leaf probe is side-effect free. Recover the original
+                     * send without carrying its receiver and site over the call. */
+                    goto L_q_fallback;
                 }
 #endif
                 r->pc = VM_PC_LOGICAL();
@@ -3015,15 +3110,21 @@ L_q_arr_at:
     if (RB_LIKELY(VM_QUICK_OK())) {
         uint32_t qa = (h >> 8) & 255u, qb = (h >> 16) & 255u, qc = h >> 24;
         rb_value recv = regs[qb];
-        if (RB_LIKELY(rb_is_heap(recv) && rb_header_of(recv)->klass == (rb_class *)rb_header_of(s->core[RB_CORE_ARRAY]))) {
-            rb_value idx = regs[qc];
-            if (RB_LIKELY(rb_is_fixnum(idx))) {
-                int64_t n = rb_fixnum_get(idx);
-                rb_array *arr = (rb_array *)rb_header_of(recv);
-                if (RB_LIKELY(n >= -INT64_C(0x3fffffff) && n <= INT64_C(0x3fffffff))) {
-                    if (n < 0) n += arr->length;
-                    RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
-                    VM_STORE_NEXT(qa, (uint64_t)n < arr->length ? arr->items[n] : RB_NIL);
+        if (RB_LIKELY(!(recv & 7u) && recv)) {
+            rb_array *arr = (rb_array *)rb_header_of(recv);
+            if (RB_LIKELY(arr->h.klass == (rb_class *)rb_header_of(s->core[RB_CORE_ARRAY]))) {
+                rb_value idx = regs[qc];
+                if (RB_LIKELY(rb_is_fixnum(idx))) {
+                    int64_t n = rb_fixnum_get(idx);
+                    if (RB_LIKELY((uint64_t)n < arr->length)) {
+                        RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
+                        VM_STORE_NEXT(qa, arr->items[n]);
+                    }
+                    if (RB_LIKELY(n >= -INT64_C(0x3fffffff) && n <= INT64_C(0x3fffffff))) {
+                        if (n < 0) n += arr->length;
+                        RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
+                        VM_STORE_NEXT(qa, (uint64_t)n < arr->length ? arr->items[n] : RB_NIL);
+                    }
                 }
             }
         }
@@ -3034,18 +3135,31 @@ L_q_arr_set:
     if (RB_LIKELY(VM_QUICK_OK())) {
         uint32_t qa = (h >> 8) & 255u, qb = (h >> 16) & 255u, qc = h >> 24;
         rb_value recv = regs[qb];
-        if (RB_LIKELY(rb_is_heap(recv) && rb_header_of(recv)->klass == (rb_class *)rb_header_of(s->core[RB_CORE_ARRAY]))) {
+        if (RB_LIKELY(!(recv & 7u) && recv)) {
             rb_array *arr = (rb_array *)rb_header_of(recv);
-            rb_value idx = regs[qc];
-            if (RB_LIKELY(rb_is_fixnum(idx) && !(arr->h.flags & RB_OBJ_FROZEN) && arr->mutation != UINT64_MAX)) {
-                int64_t n = rb_fixnum_get(idx);
-                if (n < 0 && n >= -INT64_C(0x3fffffff)) n += arr->length;
-                if (RB_LIKELY((uint64_t)n < arr->length)) {
-                    rb_value val = regs[qc + 1];
-                    rb_gc_store_fast(s, &arr->h, &arr->items[n], val);
-                    ++arr->mutation;
-                    RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
-                    VM_STORE_NEXT(qa, val);
+            if (RB_LIKELY(arr->h.klass == (rb_class *)rb_header_of(s->core[RB_CORE_ARRAY]))) {
+                rb_value idx = regs[qc];
+                if (RB_LIKELY(rb_is_fixnum(idx) && !(arr->h.flags & RB_OBJ_FROZEN) && arr->mutation != UINT64_MAX)) {
+                    int64_t n = rb_fixnum_get(idx);
+                    if (RB_UNLIKELY((uint64_t)n >= arr->length)) {
+                        if (n >= 0 || n < -INT64_C(0x3fffffff)) goto L_q_fallback;
+                        n += arr->length;
+                        if ((uint64_t)n >= arr->length) goto L_q_fallback;
+                    }
+                    {
+                        rb_value val = regs[qc + 1];
+                        if (RB_LIKELY(!rb_gc_marking(s))) {
+                            arr->items[n] = val;
+                            ++arr->mutation;
+                            regs[qa] = val;
+                            RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
+                            VM_NEXT();
+                        }
+                        rb_gc_store_fast(s, &arr->h, &arr->items[n], val);
+                        ++arr->mutation;
+                        RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
+                        VM_STORE_NEXT(qa, val);
+                    }
                 }
             }
         }
@@ -3056,10 +3170,13 @@ L_q_arr_len:
     if (RB_LIKELY(VM_QUICK_OK())) {
         uint32_t qa = (h >> 8) & 255u, qb = (h >> 16) & 255u;
         rb_value recv = regs[qb];
-        if (RB_LIKELY(rb_is_heap(recv) && rb_header_of(recv)->klass == (rb_class *)rb_header_of(s->core[RB_CORE_ARRAY]))) {
-            RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
-            regs[qa] = rb_fixnum(((rb_array *)rb_header_of(recv))->length);
-            VM_NEXT();
+        if (RB_LIKELY(!(recv & 7u) && recv)) {
+            rb_array *arr = (rb_array *)rb_header_of(recv);
+            if (RB_LIKELY(arr->h.klass == (rb_class *)rb_header_of(s->core[RB_CORE_ARRAY]))) {
+                RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
+                regs[qa] = rb_fixnum(arr->length);
+                VM_NEXT();
+            }
         }
     }
     goto L_q_fallback;
@@ -3068,10 +3185,13 @@ L_q_arr_empty:
     if (RB_LIKELY(VM_QUICK_OK())) {
         uint32_t qa = (h >> 8) & 255u, qb = (h >> 16) & 255u;
         rb_value recv = regs[qb];
-        if (RB_LIKELY(rb_is_heap(recv) && rb_header_of(recv)->klass == (rb_class *)rb_header_of(s->core[RB_CORE_ARRAY]))) {
-            RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
-            regs[qa] = ((rb_array *)rb_header_of(recv))->length ? RB_FALSE : RB_TRUE;
-            VM_NEXT();
+        if (RB_LIKELY(!(recv & 7u) && recv)) {
+            rb_array *arr = (rb_array *)rb_header_of(recv);
+            if (RB_LIKELY(arr->h.klass == (rb_class *)rb_header_of(s->core[RB_CORE_ARRAY]))) {
+                RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
+                regs[qa] = arr->length ? RB_FALSE : RB_TRUE;
+                VM_NEXT();
+            }
         }
     }
     goto L_q_fallback;
@@ -3080,9 +3200,10 @@ L_q_arr_pop:
     if (RB_LIKELY(VM_QUICK_OK())) {
         uint32_t qa = (h >> 8) & 255u, qb = (h >> 16) & 255u;
         rb_value recv = regs[qb];
-        if (RB_LIKELY(rb_is_heap(recv) && rb_header_of(recv)->klass == (rb_class *)rb_header_of(s->core[RB_CORE_ARRAY]))) {
+        if (RB_LIKELY(!(recv & 7u) && recv)) {
             rb_array *arr = (rb_array *)rb_header_of(recv);
-            if (RB_LIKELY(!(arr->h.flags & RB_OBJ_FROZEN) && arr->mutation != UINT64_MAX)) {
+            if (RB_LIKELY(arr->h.klass == (rb_class *)rb_header_of(s->core[RB_CORE_ARRAY]) &&
+                !(arr->h.flags & RB_OBJ_FROZEN) && arr->mutation != UINT64_MAX)) {
                 rb_value val = RB_NIL;
                 if (RB_LIKELY(arr->length != 0)) {
                     val = arr->items[--arr->length];
@@ -3100,20 +3221,29 @@ L_q_arr_push:
     if (RB_LIKELY(VM_QUICK_OK())) {
         uint32_t qa = (h >> 8) & 255u, qb = (h >> 16) & 255u, qc = h >> 24;
         rb_value recv = regs[qb];
-        if (RB_LIKELY(rb_is_heap(recv) && rb_header_of(recv)->klass == (rb_class *)rb_header_of(s->core[RB_CORE_ARRAY]))) {
+        if (RB_LIKELY(!(recv & 7u) && recv)) {
             rb_array *arr = (rb_array *)rb_header_of(recv);
-            const rb_site *sp = &((const rb_site *)code->metadata)[qc];
-            uint32_t argc = sp->argc;
-            if (RB_LIKELY(!(arr->h.flags & RB_OBJ_FROZEN) && arr->mutation != UINT64_MAX &&
-                argc <= arr->capacity - arr->length)) {
-                uint32_t i;
-                const rb_value *av = regs + sp->args;
-                for (i = 0; i < argc; ++i)
-                    rb_gc_store_fast(s, &arr->h, &arr->items[arr->length + i], av[i]);
-                arr->length += argc;
-                ++arr->mutation;
-                RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
-                VM_STORE_NEXT(qa, recv);
+            if (RB_LIKELY(arr->h.klass == (rb_class *)rb_header_of(s->core[RB_CORE_ARRAY]) &&
+                !(arr->h.flags & RB_OBJ_FROZEN) && arr->mutation != UINT64_MAX)) {
+                const rb_site *sp = &((const rb_site *)code->metadata)[qc];
+                uint32_t argc = sp->argc;
+                if (RB_LIKELY(argc == 1 && arr->length < arr->capacity && !rb_gc_marking(s))) {
+                    arr->items[arr->length++] = regs[sp->args];
+                    ++arr->mutation;
+                    regs[qa] = recv;
+                    RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
+                    VM_NEXT();
+                }
+                if (RB_LIKELY(argc <= arr->capacity - arr->length)) {
+                    uint32_t i;
+                    const rb_value *av = regs + sp->args;
+                    for (i = 0; i < argc; ++i)
+                        rb_gc_store_fast(s, &arr->h, &arr->items[arr->length + i], av[i]);
+                    arr->length += argc;
+                    ++arr->mutation;
+                    RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
+                    VM_STORE_NEXT(qa, recv);
+                }
             }
         }
     }
@@ -3381,6 +3511,8 @@ L_q_obj_neq:
 
 #if RB_QUICKEN_FIXNUM
 L_q_fallback:
+    r = &s->current->frames[s->current->frame_count - 1];
+    regs = s->current->values + r->base;
     h = code->orig_words ? code->orig_words[(pc - 1) - code->words] : pc[-1];
 #endif
 L_abc_send:
@@ -3522,6 +3654,8 @@ L_op_send: {
         }
 #endif
         VM_FLUSH_STEPS();
+        /* A declined fast call may have grown the frame stack. */
+        r = &s->current->frames[s->current->frame_count - 1];
         return vm_send_slow(s, s->current, r, code, a, site, receiver, base + arg_off, resolved, 0);
     }
 }
@@ -3633,6 +3767,12 @@ L_abc_set: {
             if (RB_UNLIKELY(rb_gc_marking(s) && (rb_is_heap(value) || rb_is_symbol(value))))
                 vm_reg_barrier(s, slot, value);
         } else rb_local_set(s, idx, qc, value);
+        /* Consume a terminal assignment only when the next dispatch cannot poll. */
+        if (cd >= 8 && *pc == (OP_FINISH | (qa << 8))) {
+            cd -= 4;
+            h = *pc++;
+            goto L_abc_finish;
+        }
         VM_NEXT();
     }
     vm_set_outer_slow(s, r, qb, qc, value);
@@ -3737,10 +3877,10 @@ L_abc_finish: {
         rb_frame *caller = r - 1;
         uint32_t base = r->base;
         if (RB_UNLIKELY(rflags & RB_F_CONSTRUCT)) value = r->self;
-        --f->frame_count;
         if (RB_LIKELY(caller->flags & RB_F_FAST_RETURN)) {
             uint32_t dst = r->destination;
             rb_value *vals = f->values;
+            --f->frame_count;
             assert(f->cont_count == r->unwind_base);
             if (RB_UNLIKELY(rb_gc_observed)) {
                 vals[dst] = value;
@@ -3769,9 +3909,17 @@ L_abc_finish: {
             code = caller->code;
             regs = vals + caller->base;
             pc = code->words + (caller->pc >> 2);
-            cd = (cd & ~3) | ((code->quick_epoch == s->active_quick_epoch) ? 3 : 1);
+            cd = (cd & ~3) | (RB_LIKELY(code->quick_epoch == s->active_quick_epoch) ? 3 : 1);
             VM_NEXT();
         }
+        if (RB_UNLIKELY((caller->flags & RB_F_BUILTIN) && rb_is_sblock(caller->block) &&
+            !(s->flags & RB_STRESS))) {
+            if (RB_LIKELY(vm_iter_step(s, f, r, regs, value))) {
+                pc = code->words + (code->seed_pc >> 2);
+                VM_NEXT();
+            }
+        }
+        --f->frame_count;
         if (RB_LIKELY(rb_direct_local(caller))) {
             f->values[r->destination] = value;
             if (RB_UNLIKELY(rb_gc_marking(s) && (rb_is_heap(value) || rb_is_symbol(value))))
@@ -4528,6 +4676,7 @@ dispatch:
                 }
             }
 #endif
+            r = &f->frames[f->frame_count - 1];
             return vm_send_slow(s, f, r, code, a, site, receiver, args, resolved, 0);
         }
         case OP_GET:

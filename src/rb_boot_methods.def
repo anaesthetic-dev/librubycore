@@ -40,6 +40,7 @@ GROUP(CORE,
     L(INTEGER,GREATER,">",1,compare) L(INTEGER,GREATER_EQUAL,">=",1,compare) L(STRING,STRING_ADD,"+",BORROW_TEXT(1),string)
     M(STRING,STRING_EQUAL,"==") L(STRING,BYTESIZE,"bytesize",0,string) L(STRING,STRING_EMPTY,"empty?",0,string)
     L(ARRAY,ARRAY_PUSH,"push",SMALL,array) L(ARRAY,ARRAY_APPEND,"<<",1,array) L(ARRAY,ARRAY_POP,"pop",0,array)
+    M(ARRAY,ARRAY_CLEAR,"clear")
     L(ARRAY,ARRAY_AT,"[]",1,array) L(ARRAY,ARRAY_SIZE,"length",0,array) M(ARRAY,ARRAY_SIZE,"size")
     L(ARRAY,ARRAY_EMPTY,"empty?",0,array) M(ARRAY,ARRAY_EQUAL,"==") L(ARRAY,ARRAY_STORE,"[]=",2,array)
     M(ARRAY,ARRAY_MAP,"map") M(ARRAY,ARRAY_MAP,"collect")

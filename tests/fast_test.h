@@ -5,6 +5,30 @@ static rb_status fast_replace(rb_handle_scope *scope, rb_handle self, uint32_t a
     CHECK(rb_stack_reserve(s,s->current->value_capacity+1,s->current->frame_capacity+1,s->current->cont_capacity+1)==RB_OK);
     rb_collect(s); return rb_eval(scope,source,strlen(source),NULL,out);
 }
+static rb_status fast_freeze_array(rb_handle_scope *scope, rb_handle self, uint32_t argc,
+                                   const rb_handle *args, rb_handle *out, void *context) {
+    rb_value v;
+    (void)self; (void)context;
+    CHECK(argc==1);
+    v=lookup_value(scope,args[0]);
+    CHECK(rb_type(v,RB_T_ARRAY));
+    rb_header_of(v)->flags|=RB_OBJ_FROZEN;
+    *out=args[0];
+    return RB_OK;
+}
+/* Return a rooted value while a fresh incremental cycle is tracing roots. */
+static rb_status fast_begin_mark(rb_handle_scope *scope, rb_handle self, uint32_t argc,
+                                 const rb_handle *args, rb_handle *out, void *context) {
+    rb_state *s=scope->state;
+    (void)self; (void)context;
+    CHECK(argc==1);
+    rb_collect(s);
+    s->gc.debt=4096;
+    rb_gc_step(s,1);
+    CHECK(rb_gc_marking(s));
+    *out=args[0];
+    return RB_OK;
+}
 static void fast_semantics(void) {
     static const struct { const char *source; unsigned reentries; } cases[]={
 #define FAST_CASE(source) {source,0},
@@ -20,7 +44,12 @@ static void fast_semantics(void) {
         CHECK(rb_define(s,(rb_class *)rb_header_of(s->core[RB_CORE_OBJECT]),rb_intern(s,"gc",2),NULL,B_GC)==RB_OK);
         CHECK(rb_define_native(s,"guard_counter",guard_counter,&count)==RB_OK);
         CHECK(rb_define_native(s,"fast_replace",fast_replace,&reentries)==RB_OK);
-        CHECK(lookup_value(&scope,lookup_eval(&scope,cases[i].source,NULL))==RB_TRUE);
+        CHECK(rb_define_native(s,"freeze_array",fast_freeze_array,NULL)==RB_OK);
+        CHECK(rb_define_native(s,"begin_mark",fast_begin_mark,NULL)==RB_OK);
+        if (lookup_value(&scope,lookup_eval(&scope,cases[i].source,NULL))!=RB_TRUE) {
+            fprintf(stderr,"fast dispatch case %zu (stress=%u): %s\n",i,stress,cases[i].source);
+            CHECK(0);
+        }
         CHECK(reentries==cases[i].reentries);
         lookup_collect(s,&t); lookup_close(&t,&scope);
     }

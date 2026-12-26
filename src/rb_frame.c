@@ -1174,12 +1174,21 @@ static RB_NOINLINE int fast_core_iter(rb_state *s, rb_fiber *f, const rb_frame *
             RB_PROFILE(RB_PROF_BUILTIN,id);
             return id==B_ARRAY_MAP ? 3 : 2;
         }
+        /* One yielded value may require Ruby destructuring. Decline before
+         * growing the vectors or allocating the map result in that case. */
+        if (rb_sblock_arity(f,blk)>1) return 0;
         nslot = id==B_ARRAY_MAP ? 3u : 2u;
+        if (s->fast_alloc && (f->frame_count+1>=f->frame_capacity ||
+            f->value_count+nslot>f->value_capacity || f->cont_count>=f->cont_capacity)) {
+            uint32_t caller_idx = (uint32_t)(caller - f->frames);
+            rb_status st=rb_stack_reserve(s,f->value_count+nslot,f->frame_count+2,f->cont_count+1);
+            if (st!=RB_OK) return st==RB_OOM ? -1 : 0;
+            caller=&f->frames[caller_idx];
+        }
         if (f->frame_count+1>=f->frame_capacity || f->value_count+nslot>f->value_capacity ||
             f->cont_count>=f->cont_capacity || s->next_identity>=UINT64_MAX-1) return 0;
         if (id==B_ARRAY_MAP) {
             rb_status st;
-            if (rb_sblock_arity(f,blk)>1) return 0;
             res=(rb_array *)rb_object_new(s,RB_T_ARRAY,sizeof(*res),RB_CORE_ARRAY);
             if (!res) return -1;
             st=rb_array_reserve(s,res,arr->length);
@@ -1652,6 +1661,9 @@ static rb_status push_proc(rb_state *s, rb_proc *proc, uint32_t argc, uint32_t a
     if (status != RB_OK) return status;
     r = &f->frames[f->frame_count-1];
     rb_gc_link(s, &f->h, (rb_header *)proc->cref); r->cref = proc->cref;
+    if (proc->cref == proc->code->cref && (r->flags & RB_F_LAZY_ENV) &&
+        (proc->code->h.flags & RB_CODE_SEALED) && (proc->code->flags & C_WORD_MASK))
+        r->flags |= RB_F_FAST_RETURN;
     rb_gc_store(s, &f->h, &r->block, proc->block);
     r->return_home = proc->return_home; r->break_home = proc->break_home;
     if ((proc->flags & RB_PROC_LAMBDA) && !blockarg) {

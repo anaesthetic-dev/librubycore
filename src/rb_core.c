@@ -834,10 +834,18 @@ rb_step rb_core_step(rb_state *s, rb_index frame, unsigned id) {
     if (id >= B_INTEGER_EQUAL && id <= B_GREATER_EQUAL) return number_compare(s, frame, id);
     if (id >= B_STRING_ADD && id <= B_STRING_EMPTY) return string_operation(s, frame, id);
     if (id == B_ARRAY_EQUAL) return array_equal(s, frame);
-    if (id >= B_ARRAY_PUSH && id <= B_ARRAY_EMPTY) {
+    if ((id >= B_ARRAY_PUSH && id <= B_ARRAY_EMPTY) || id == B_ARRAY_CLEAR) {
         rb_array *a = (rb_array *)rb_header_of(self);
         if (id == B_ARRAY_SIZE) return rb_builtin_return(s, rb_fixnum(a->length));
         if (id == B_ARRAY_EMPTY) return rb_builtin_return(s, boolean(!a->length));
+        if (a->h.flags & RB_OBJ_FROZEN)
+            return rb_builtin_error(s,RB_CORE_FROZEN_ERROR,"can't modify frozen Array");
+        if (a->mutation==UINT64_MAX) return core_fail(s,RB_LIMIT);
+        if (id == B_ARRAY_CLEAR) {
+            /* The collector scans only the live prefix. Sparse stores fill gaps with nil. */
+            if (a->length) { a->length=0; ++a->mutation; }
+            return rb_builtin_return(s,self);
+        }
         if (id == B_ARRAY_APPEND) {
             rb_status status=rb_array_append(s,a,other);
             return status==RB_OK ? rb_builtin_return(s,self) : core_fail(s,status);
