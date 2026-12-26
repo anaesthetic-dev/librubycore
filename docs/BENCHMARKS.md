@@ -28,6 +28,103 @@ SIGPROF samples of each workload. It uses GNU `readelf` and `addr2line` to
 resolve sampled instruction pointers to source lines and inline frames.
 Compare candidate timings with the uninstrumented drivers.
 
+### Phase 4.5 specialization and control flow (Linux x86-64)
+
+The [specialization experiment](../benchmarks/README.md#loop-specialization-and-cache-pressure) compares the direct emitter in `d99062f` with both Phase 4.5 emitters and the same new executable running idle. Each process has a 4,096-byte code budget. Four additional Ruby workloads exercise the new behavior separately from the primary LuaJIT comparison.
+
+Each of 12 rounds rotates or reverses the order of fresh processes. The warmed measurement times five calls after two warmups. A separate measurement times the very first call, including any compilation and replacement. Both exclude parsing and Proc setup. Checksums and VM step counts must match. Three further processes per native mode and window collect diagnostics outside the timed comparison.
+
+#### Branches, divisors and competition for one page
+
+Median warmed thread CPU in milliseconds per call. The last two timing columns disable one pass at a time in the direct emitter. The pair count gives rounds where Phase 4.5 direct used less CPU than Phase 4.4 direct.
+
+| Workload | Idle | 4.4 direct | 4.5 direct | 4.5 copy | Separate guards | No forwarding | Faster pairs |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `cold_arm` | 6.066 | 8.078 | 0.837 | 1.043 | 0.848 | 0.826 | 12/12 |
+| `phase_change` | 3.574 | 0.603 | 0.511 | 0.783 | 0.513 | 0.513 | 12/12 |
+| `divisors` | 5.314 | 6.455 | 0.804 | 1.121 | 0.803 | 0.755 | 12/12 |
+| `one_page` | 2.581 | 4.746 | 0.401 | 0.666 | 0.406 | 0.404 | 12/12 |
+| `numeric_while` | 20.564 | 5.813 | 5.610 | 8.523 | 5.677 | 7.719 | 10/12 |
+
+Median first-call CPU in milliseconds. The final columns show median completed native backedges on that call. First-call direct CPU fell in 12/12 pairs for each of the four cases.
+
+| Workload | Idle | 4.4 direct | 4.5 direct | 4.5 copy | 4.4 backedges | 4.5 backedges |
+|---|---:|---:|---:|---:|---:|---:|
+| `cold_arm` | 6.150 | 7.931 | 0.874 | 1.076 | 0 | 249,875 |
+| `phase_change` | 3.608 | 3.428 | 0.585 | 0.847 | 117,099 | 249,857 |
+| `divisors` | 5.159 | 6.354 | 0.865 | 1.162 | 0 | 249,860 |
+| `one_page` | 2.636 | 4.787 | 0.482 | 0.742 | 26 | 248,942 |
+
+- In `cold_arm`, an unreachable raise previously prevented compilation. The direct emitter now publishes 261 bytes and takes one side exit per call for the rare change to the sum. Warm CPU fell 89.64% against 4.4.
+- In `phase_change`, first-call CPU fell 82.95% and compilation attempts fell from twelve to two. Four side exits prompted a single expansion to both arms. Warm CPU fell 15.22%.
+- In `divisors`, the first change of argument triggered a single replacement. The five divisors shared the same site and the final body occupied 277 bytes. Warm CPU fell 87.55%.
+- In `one_page`, the 90-trip loop previously held the only page. The 250,000-trip loop displaced it once. Peak committed code stayed at 4,096 bytes and warm CPU fell 91.56%. The ranking heuristic can still reject useful loops under different contention or compilation costs.
+
+For `numeric_while`, separate entry guards required 12 tests and 707 bytes. The combined version used one test and 547 bytes. The CPU difference was small at 1.18% across the medians, with 8/12 faster pairs. Forwarding 11 intermediate results cut CPU by 27.32% in 12/12 pairs compared with the 599-byte version that disabled forwarding. Its benefit depends on the workload. In `divisors` the version with forwarding used 6.50% more CPU. Compared with 4.4, the direct body shrank from 754 to 547 bytes and warm CPU fell 3.49%. Elapsed time rose from 6.615 to 6.709 ms with six wins in 12 pairs.
+
+#### Primary LuaJIT comparison
+
+This primary comparison records the build before immediate reentry at idle GC polls. The branch, divisor and cache measurements above and the storage and differential checks below use the final implementation in `f680624`.
+
+The [primary comparison](../benchmarks/README.md#native-loop-comparison-on-linux) ran serially on a Celeron G1840 with GCC 14.2 Release LTO and OpenResty LuaJIT 2.1.1737090214. Twelve rounds rotated and reversed six modes. Each process ran two checked warmups followed by four timed calls for `numeric_while` and `calls`, two for `numeric` and `records`. Idle, direct and copy used the same binary. The reference omitted JIT support. Each Core mode returned the expected checksum and matched the VM step count.
+
+Median thread CPU in milliseconds per call from `CLOCK_THREAD_CPUTIME_ID`. Ratios use unrounded medians.
+
+| Workload | Reference | Idle | Direct | Copy and patch | LuaJIT `-joff` | LuaJIT `-jon` | Direct / `-jon` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `numeric_while` | 19.762 | 20.197 | 5.571 | 8.405 | 20.039 | 6.720 | 0.829× |
+| `numeric` | 86.199 | 86.816 | 87.476 | 87.483 | 65.595 | 25.903 | 3.377× |
+| `calls` | 29.287 | 30.580 | 30.443 | 30.404 | 19.569 | 7.529 | 4.043× |
+| `records` | 38.564 | 39.291 | 38.903 | 39.243 | 24.164 | 11.665 | 3.335× |
+
+The direct emitter used 17.1% less CPU than LuaJIT `-jon` in `numeric_while`, winning all 12 CPU pairs and 10 elapsed pairs. The other three workloads iterate through recursive Ruby calls and blocks. Neither emitter compiled any part of those workloads. Across the four workloads, the direct CPU geometric mean was **2.479×** `-jon` and **0.982×** `-joff`. Copy was 2.752× `-jon`. Idle used 1.023× the CPU of the reference. The target of parity with tracing enabled remains open.
+
+Median elapsed milliseconds per call and median sampled peak private resident memory in KiB. The memory runs were separate, three processes per Core mode with samples every 5 ms. Host scheduling affects elapsed time. Sampling can miss brief memory peaks.
+
+| Workload | Direct ms | `-jon` ms | Reference KiB | Idle KiB | Direct KiB | Copy KiB |
+|---|---:|---:|---:|---:|---:|---:|
+| `numeric_while` | 6.643 | 8.304 | 864 | 888 | 900 | 896 |
+| `numeric` | 113.271 | 35.554 | 884 | 916 | 908 | 912 |
+| `calls` | 38.141 | 8.734 | 892 | 916 | 916 | 916 |
+| `records` | 49.476 | 13.770 | 1,056 | 1,080 | 1,080 | 1,084 |
+
+Direct elapsed time was 2.515× `-jon` and 0.989× `-joff` by geometric mean. Across 32 alternating `ruby-core --stats` startup pairs the reference and idle medians were 1.462 and 1.495 ms process CPU, 2.207 and 2.074 ms elapsed.
+
+On the first call to `numeric_while`, the direct emitter crossed below idle between 64 and 80 outer iterations. At those points direct used 72.55 and 80.75 µs of CPU, versus 69.52 and 82.24 µs idle. Copy crossed between 96 and 128 iterations. At 25,000 iterations direct used 5.654 ms, copy 8.582 ms and idle 20.417 ms. The first-call window excludes parsing and Proc setup.
+
+Over six calls, each emitter executed 2,399,936 native backedges and 37,528,372 VM steps with zero guard or overflow exits. Direct and copy published 547 and 721 bytes respectively. Compilation attempts including the rejected outer loop cost 28.58 and 27.80 µs of thread CPU by median across three diagnostic processes. Both reported 132,805 peak requested bytes with one code page.
+
+#### Code and storage
+
+Release LTO, GCC 14.2 on Linux x86-64. Sizes in bytes.
+
+| Build | CLI | Stripped | `.text` | `.rodata` | Requested at boot |
+|---|---:|---:|---:|---:|---:|
+| Interpreter | 433,808 | 412,496 | 333,246 | 26,276 | 112,155 |
+| Direct only | 463,560 | 441,232 | 357,342 | 27,392 | 112,171 |
+| Direct and copy | 467,688 | 445,328 | 358,494 | 28,512 | 112,171 |
+
+The reference passed 16/16 CTests and the build with both emitters passed 19/19. Published CRT heap was 116,688 and 116,704 usable bytes respectively. Each recovered 16/16 times under GC pressure and closed with zero live CRT blocks. All seven warning-clean configurations and the additional 2, 4, 8 and 16 entry call caches passed. UBSan exercised the native paths. ASan exercised the interpreter fallback with the fast allocator disabled.
+
+Each active state allocates 4,104 bytes of counters and 6,352 bytes of additional metadata on demand. With one executable page the total charge is 14,552 bytes, up 2,152 bytes from Phase 4.4. No code page is reserved at startup. A replacement releases the original page before mapping its successor. Twelve bytes at the end of each page retain the observed branches.
+
+The temporary compiler workspace occupies 10,168 bytes. In both JIT builds GCC reserves 10,424 stack bytes plus six saved registers in the prologue of `rb_jit_compile`. The workspace is part of that frame. The optional backend has 14 shared stencils including their patch descriptors and padding, a total of 924 bytes of read-only data.
+
+#### Differential checks
+
+The [seeded corpus](../benchmarks/README.md#reproduce-the-differential-corpus) exercises integer expressions, products after branch joins, changing divisors and nested branches. Each row below represents 10,000 distinct Ruby source lines. Two lines occur in both runs. Each program starts in three fresh states, one for the interpreter and one for each emitter. The comparison checks the returned integer, VM instruction count and invocation serial. A native case completes at least one backedge in generated code.
+
+| Seed | Programs | Native cases per emitter | Native backedges | Published versions | Recompilations | Side exits | Guard exits |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `0x4444` | 10,000 | 8,138 | 2,875,127 | 11,180 | 2,195 | 10,808 | 15,128 |
+| `0x4b15` | 10,000 | 8,185 | 2,878,544 | 11,244 | 2,218 | 11,342 | 15,128 |
+
+The first corpus has SHA-256 `74c759e0d4f4977cc714bfa7deb9dfcda779217075fce08ddfffbbecd385a69d`. The second has SHA-256 `57a35aa3ac75b5d66d240cee69714b9433ef07a1e5fd9c2398e3a40284d4289a`. All three modes agreed on each result, step count and serial. The two emitters also agreed on the aggregate counts in each run.
+
+In a separate local check, translating the loop bodies and branches to Python 3.13 and evaluating them with Python integers produced the same 20,000 results as the C interpreter. The SHA-256 of the results in seed order, one decimal integer per line with LF endings, was `a8ff7f717a26c453c0c31e8921128a875fa0e53c1fcf970ff55c6af11308baaa`. These checks cover a generated integer subset. General language conformance needs separate evidence.
+
+During development the template backend exited early on large nonnegative dividends even for `% 4`. The integer result was correct, but fewer programs reached native code. A power-of-two stencil and a regression case now cover this boundary.
+
 ### Phase 4.4 native integer loops (Linux x86-64)
 
 The [loop comparison](../benchmarks/README.md#native-loop-comparison-on-linux) ran on a Celeron G1840 with GCC 14.2 Release LTO and LuaJIT 2.1.1737090214. The first experiment used the direct-only build. Ten rounds rotated and reversed five modes. Each fresh process ran two checked warmups and then four calls for `numeric_while` and `calls`, two for `numeric` and `records`. Core results and VM step counts matched across all three Core modes. The reference build omitted JIT support. Idle and direct used the same executable. Diagnostic counters and resident sampling ran separately.

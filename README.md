@@ -10,7 +10,8 @@ It runs real Ruby programs today, but implements a subset of Ruby 3.4.
 Fiber switches, external Enumerators, and exception unwinding are part of
 the machine contract. The default executor is written in C. An experimental
 [JIT](docs/ARCHITECTURE.md#native-integer-loops) can compile hot integer loops
-on Linux x86-64. The interpreter handles all other code.
+on Linux x86-64. A loop can stay native when an unvisited branch contains
+unsupported code. The interpreter resumes at that branch if it is taken.
 See the [compatibility matrix](docs/COMPATIBILITY.md) before choosing a workload.
 
 ## Build and run
@@ -142,6 +143,11 @@ independently of compilation. The CLI result stays on stdout.
 `RB_JIT_CODE_LIMIT` sets the executable page budget per state in bytes
 (4,096 through 1,048,576, default 1,048,576). Zero, invalid settings and
 unavailable backends leave execution in the interpreter.
+
+Each compiled loop occupies one 4 KiB page. A site can replace its code
+once before a lookup change or collection clears it. With a small budget,
+a hotter loop can displace a colder one. The [specialization benchmarks](benchmarks/README.md#loop-specialization-and-cache-pressure)
+exercise branch exits, changing divisors and a one-page cache.
 
 Embedders can call `rb_set_jit_limit(state, bytes)` after `rb_open` to enable
 the direct backend. The API ignores environment variables and returns

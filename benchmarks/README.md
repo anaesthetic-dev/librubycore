@@ -94,6 +94,69 @@ published bytes, executable page commitment, stack scratch and shared template
 inventory have separate fields. `compile_ns` is thread CPU for all compilation
 attempts, including rejected loops. Keep the JSON file for raw measurements.
 
+## Loop specialization and cache pressure
+
+Use [jit-specialize.py](jit-specialize.py) with the same Release build. It
+sets a 4,096-byte code limit and runs one engine at a time. The optional
+`--previous` build supplies the Phase 4.4 direct emitter. Use
+`--direct-only` when the candidate omits templates.
+
+```sh
+nice -n 10 python3 -B benchmarks/jit-specialize.py --candidate build/both \
+  --previous build/phase44-tools --out build/both/specialization.json
+```
+
+The four [additional workloads](jit/) have independent checksums and stay
+outside the primary LuaJIT comparison. Each call performs about 250,000 loop
+iterations. The warmed window measures five calls after two checked warmups.
+A second window times the first call in a fresh state, including any JIT
+compilation and page replacement. Source compilation and setup happen before
+both windows. The default 12 rounds rotate and reverse engine order. Three
+separate profile runs per native mode and window check page commitment and
+the expected compilation events.
+
+| Workload | Behavior checked |
+|---|---|
+| `cold_arm` | An unvisited raise and one late change to the sum per call. A side exit resumes the new arm. |
+| `phase_change` | Two long runs through different arms. The second version handles both. |
+| `divisors` | Five divisors at one method site. A single replacement makes the loop reusable. |
+| `one_page` | A 90-trip loop publishes first. A 250,000-trip loop must displace it within the same page budget. |
+
+The driver also runs the existing `numeric_while` workload. To isolate
+the two optimizations, build otherwise identical candidates with
+`-DCMAKE_C_FLAGS=-DRB_JIT_MERGE_GUARDS=0` and
+`-DCMAKE_C_FLAGS=-DRB_JIT_REUSE_REGS=0`. Pass their build directories
+as `--no-merge` and `--no-reuse`. The latter disables adjacent result
+forwarding while retaining loop-carried registers. The profile fields
+`guard_tests`, `combined`, `forwarded` and `skipped` count static decisions
+across published bodies. `side_exits`, `mismatches`, `backoffs`, `ranked`,
+`evicted` and `recompiled` count runtime events. `retired` includes pages
+released for replacement, invalidation and collection. Use `committed`
+for actual page bytes and `code_bytes` for resident instruction bytes.
+
+### Reproduce the differential corpus
+
+The optional [generator](jit-corpus.py) writes 10,000 distinct, single-line
+Ruby programs with a fixed seed. The [C test driver](../tests/jit_native.c)
+runs each program in fresh states under the interpreter and every native
+backend included in the build. The ordinary CTest suite needs only C.
+
+```sh
+nice -n 10 cmake --build build/both --target jit-native-test -j2
+nice -n 10 python3 -B benchmarks/jit-corpus.py --seed 0x4444 --out build/both/corpus.txt
+nice -n 10 build/both/jit-native-test --corpus < build/both/corpus.txt
+```
+
+The first 4,000 cases combine assignments, arithmetic and branches. The
+next three groups of 2,000 cover products after joins, changing divisors and
+nested branches. The generator rejects duplicate source lines and prints
+the SHA-256 digest. A saved line can be replayed by itself through the same
+driver. The driver compares the integer result, exact VM step count and
+invocation serial. It also checks version and page bounds. `native_cases`
+counts programs that completed at least one native backedge. Some programs
+legitimately stay interpreted. This tests agreement with the C executor on
+these operations. It cannot detect a language bug shared by both executors.
+
 ## Compare speed on GitHub Actions
 
 Open **Actions → Compare speed → Run workflow** after

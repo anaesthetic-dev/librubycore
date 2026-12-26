@@ -145,7 +145,7 @@ Phase 3 initially prototyped a partial Windows x64 Assembly slice (`win64_slice.
 
 ## Phase 4 — native foundations and a low-memory JIT
 
-Stages 4.0–4.2 shipped in `800dcae`. Stage 4.3 added optional site profiling in `bbf7397`. Stage 4.4 adds opt-in native integer loops on Linux x86-64. The C interpreter remains the default executor and the reference for differential tests.
+Stages 4.0–4.2 shipped in `800dcae`. Stage 4.3 added optional site profiling in `bbf7397`. Stage 4.4 introduced opt-in native integer loops on Linux x86-64 in `d99062f`. Stage 4.5 specializes those loops using observed branches and a bounded code cache. The C interpreter remains the default executor and the reference for differential tests.
 
 ### 4.0 — native extensions and built-ins
 
@@ -186,7 +186,11 @@ The [comparison](BENCHMARKS.md#phase-44-native-integer-loops-linux-x86-64) measu
 
 ### 4.5 — specialization and control flow
 
-Compile only reached blocks. Bound versions per site and fall back to a generic path at polymorphic sites. Measure guard elimination and register reuse across adjacent operations. Preserve GC polls at backedges. Experiment with ranking candidates by expected CPU time saved after compilation cost per retained byte. Track eviction and recompilation so a small cache cannot silently spend its time rebuilding code.
+The [loop compiler](ARCHITECTURE.md#selection-and-guards) records taken and fallthrough edges, compiles observed blocks and returns a new branch direction to the interpreter at its exact successor. Each site has one resident page and at most two versions per lookup generation. A changed invariant divisor can use a generic second version. Repeated misses back off to interpretation. The 64-backedge poll boundary stays in place.
+
+The [specialization comparison](../benchmarks/README.md#loop-specialization-and-cache-pressure) isolates guard reduction and adjacent register reuse. The one-page experiment ranks candidates by estimated CPU saved after compilation cost per retained page, with separate eviction and recompilation counters. The optional [differential corpus](../benchmarks/README.md#reproduce-the-differential-corpus) checks results, instruction counts and invocation identities across the C executor and native emitters.
+
+The [12-round measurements](BENCHMARKS.md#phase-45-specialization-and-control-flow-linux-x86-64) for `f680624` show a 91.56% reduction in warm CPU in the one-page workload and a 15.22% reduction in the two-arm loop relative to 4.4. Each native slice returns to C after 64 backedges for a GC poll. An idle poll allows immediate reentry for up to 64 slices per batch. The direct `numeric_while` body shrank from 754 to 547 bytes. A state with one executable page uses 14,552 bytes for counters, metadata and code. Compiling across Ruby calls and blocks remains the next priority.
 
 ### 4.6 — objects, calls and blocks
 
