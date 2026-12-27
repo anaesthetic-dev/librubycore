@@ -208,6 +208,41 @@ In the [final Linux x86-64 measurements](BENCHMARKS.md#phase-46-calls-objects-an
 
 Every native exit must restore the correct logical PC, indexed frames, authoritative cells, precise GC roots, exception and nonlocal target. Never replay side effects. Exercise Binding, reentry, Fiber suspension, ensure, OOM, invalidation and exhaustion of the code cache. Keep code alive while active or suspended frames can return to it. Check that long runs with repeated eval and redefinition reach a memory plateau.
 
+#### Adaptive JIT research hypothesis
+
+> A resource-bounded adaptive JIT can discover and exploit locally stable execution patterns within highly dynamic Ruby programs, preserve their performance across behavioral changes, and recover profitable specializations while maintaining exact interpreter semantics and bounded memory consumption.
+
+The unit of study is a region of a running program. For example, an invoice calculation may usually multiply integers, occasionally invoke a user-defined `coerce` that suspends a Fiber, then return to integer arithmetic. While the Fiber is suspended, another reference can change the fee and a class can redefine the method that reads it. The compiler must preserve the write that preceded the multiplication, observe the new fee on resumption and reassess which parts of the calculation still benefit from native execution.
+
+**Design principles**
+
+- **Observe** types, object shapes, branch directions and changes in behavior with bounded, lazily allocated per-site data. Distinguish normal returns, GC polls, guard failures and unsupported operations.
+- **Reason** about facts that hold along each path. A value's type can survive an unrelated write. A known field value can become stale through an alias. Recheck assumptions about captured locals and method lookup after Ruby reentry.
+- **Specialize** stable regions with guards and bounded block versions. Admit inlining and scalar replacement only where identity, allocation failure order and recovery are demonstrably preserved.
+- **Adapt** by weighing CPU saved against compilation, failed guards and retained memory. Back off on unstable sites, keep counting opportunities to retry and reuse a previous version only while its dependencies remain valid.
+- **Recover** at the exact logical instruction. Resume before a declined operation or after a committed effect. Publish precise roots and leave native code before Ruby reentry or executable page reclamation.
+
+Keep the three-module JIT architecture. Assess each additional mechanism independently against the same workload with that mechanism disabled. Require benefits across unrelated programs before accepting the added complexity.
+
+**Correctness prerequisite.** Resolve the experimental 4.7 incremental GC discrepancy before qualifying performance changes. In a loop that executes `a.push([])` 1,000 times, native backedges during marking skipped polls and changed the invocation serial. The allocating `Box` loop also diverged in instruction count at 1,000 iterations. Retain both as differential cases with 4 KiB and 16 KiB code limits. Compare poll positions during marking, return values, VM steps, invocation identities, exceptions, backtraces and visible writes against the interpreter. Reject any semantic mismatch regardless of speed.
+
+**Experiment.** Compare the C interpreter, the current direct JIT and the adaptive candidate on the same runtime with the GC correction shared by all modes. Record the revision, flags, inputs and code limit. Run paired rounds in alternating order. Measure the whole run from first execution, including compilation and recovery, and report warm execution separately. Collect detailed profiles in separate runs.
+
+Exercise a stable integer path (A), a mixed path (B) with floats, nil, custom coercion, alias writes, redefinition, exceptions and Fiber suspension, then A again at the same site. Include an uninterrupted A control, reversed training order and a seeded, unpredictable mixture with the same input counts. Repeat under allocation and code-cache pressure. Check generality on `records`, the six real Ruby workloads and the existing object and iterator suites.
+
+| Measure | Interpretation |
+|---|---|
+| Total thread CPU | Paired time per checked workload, including unsuccessful compilation attempts |
+| Recovery latency | Calls after returning to A until three consecutive 256-call windows are within 5% of or faster than the median warm A control. Report failure to recover within the run explicitly |
+| Cost of failed specialization | Excess CPU over interpretation during B and the unpredictable mixture, including discarded work |
+| Memory efficiency | Interpreter CPU milliseconds saved per KiB of peak additional JIT memory for the same input. Report absolute bytes and time alongside the ratio |
+| Cache stability | Recompilations, invalidations and evictions per 1,000 site visits, plus retained memory across repeated cycles |
+| Native coverage | Fraction of VM steps executed natively in the same measurement window. Use this to explain timing changes |
+
+**Decision rule.** Require a reproducible reduction in total CPU against both controls across the mixed workloads, recovery on return to A and bounded memory through repeated phase changes. Report individual regressions and paired variation. Treat results within measurement noise as inconclusive. Reject the hypothesis for the tested policy if repeated measurements show that compilation and recovery consume the savings, stable performance fails to return, or memory exceeds the budget.
+
+For this experiment, cap stripped Release CLIs at 600,000 B with JIT and 450,000 B without it. Keep CRT boot heap at or below 192,000 usable bytes with zero live blocks at close. Apply the 4.3 accounting rules to the full additional peak per state, aiming for 1 MiB with a 2 MiB ceiling. Include metadata, counters, temporary compiler storage and retired code in that peak.
+
 ### 4.8 — platform qualification
 
 Measure the benefit of further optimization before expanding it. Add AArch64 instruction-cache synchronization, platform unwind metadata and Apple JIT mapping and write rules. Recheck memory, correctness and time to break even on each target. Unsupported targets keep the C executor.
