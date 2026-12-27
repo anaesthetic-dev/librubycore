@@ -2703,6 +2703,22 @@ static rb_step vm_run_loop(rb_state *s, uint32_t limit) {
     } \
 } while (0)
 #if RB_ENABLE_JIT && RB_JIT_X64
+/* An inlined call counts the entering SEND or YIELD in the interpreter.
+ * Its native body crosses only idle polls. Preserve the remaining budget. */
+#define VM_NATIVE_STEPS(n) do { \
+    VM_FLUSH_STEPS(); \
+    if ((n) >= (uint32_t)cd_base) s->gc.metrics.last_step = 0; \
+    s->instructions += (n); \
+    cd_base = 1 + (int32_t)(((uint32_t)cd_base - 1u - (n)) & 63u); \
+    cd = (cd_base << 2) | (cd & 3); \
+} while (0)
+#define VM_NATIVE_CALL() do { \
+    uint32_t _steps = rb_jit_call(s, r, VM_PC_LOGICAL() - 4, h); \
+    if (_steps) { \
+        VM_NATIVE_STEPS(_steps); \
+        VM_NEXT(); \
+    } \
+} while (0)
 /* Sample the comparison even when a poll splits it from its branch. */
 #define VM_JIT_BRANCH(yes) do { \
     if (RB_UNLIKELY(s->jit_trace)) \
@@ -2715,10 +2731,7 @@ static rb_step vm_run_loop(rb_state *s, uint32_t limit) {
     uint64_t _result = rb_jit_run(s, r, (uint32_t)((t) - code->words) << 2, (back)); \
     uint32_t _steps = (uint32_t)(_result >> 32); \
     if (_steps) { \
-        VM_FLUSH_STEPS(); \
-        s->instructions += _steps; \
-        cd_base = 1 + (int32_t)(((uint32_t)cd_base - 1u - _steps) & 63u); \
-        cd = (cd_base << 2) | (cd & 3); \
+        VM_NATIVE_STEPS(_steps); \
         (t) = code->words + (uint32_t)_result; \
     } \
 } while (0)
@@ -3199,6 +3212,10 @@ L_q_send_ruby:
             const rb_site *sp = &((const rb_site *)code->metadata)[qc];
             rb_frame *nr;
             if (sp->flags & 2u) {
+#if RB_ENABLE_JIT && RB_JIT_X64
+                if ((sp->flags & RB_CALL_LITERAL) && s->jit_mode == RB_JIT_DIRECT)
+                    VM_NATIVE_CALL();
+#endif
                 r->pc = VM_PC_LOGICAL();
                 nr = rb_quick_push_ruby_blk(s, r, ic, sp, recv, qa);
                 if (RB_LIKELY(nr != NULL)) {
@@ -3222,6 +3239,10 @@ L_q_send_ruby:
                      * send without carrying its receiver and site over the call. */
                     goto L_q_fallback;
                 }
+#if RB_ENABLE_JIT && RB_JIT_X64
+                if (!li && s->jit_mode == RB_JIT_DIRECT && target->word_count - target->seed_pc >= 20u)
+                    VM_NATIVE_CALL();
+#endif
 #endif
                 r->pc = VM_PC_LOGICAL();
                 nr = rb_quick_push_ruby_plain(s, r, ic, sp, recv, qa);
@@ -4093,6 +4114,15 @@ L_abc_finish: {
         if (RB_UNLIKELY((caller->flags & RB_F_BUILTIN) && rb_is_sblock(caller->block) &&
             !(s->flags & RB_STRESS))) {
             if (RB_LIKELY(vm_iter_step(s, f, r, regs, value))) {
+#if RB_ENABLE_JIT && RB_JIT_X64
+                if (s->jit_mode == RB_JIT_DIRECT && VM_DIRECT()) {
+                    rb_cont *cont = &f->continuations[caller->continuation];
+                    if ((cont->cursor & (RB_JIT_BATCH - 1u)) == 1u) {
+                        uint32_t steps = rb_jit_iter(s, r, cont);
+                        if (steps) VM_NATIVE_STEPS(steps);
+                    }
+                }
+#endif
                 pc = code->words + (code->seed_pc >> 2);
                 VM_NEXT();
             }
@@ -4196,6 +4226,16 @@ L_abc_yield: {
         }
         r->pc = VM_PC_LOGICAL();
         if (RB_LIKELY(site.flags == RB_META_YIELD)) {
+#if RB_ENABLE_JIT && RB_JIT_X64
+            if (s->jit_mode == RB_JIT_DIRECT && s->jit && ((rb_jit_cache *)s->jit)->block_hints &&
+                site.argc == 1 && VM_DIRECT()) {
+                uint32_t steps = rb_jit_yield(s, r, args, base + qa);
+                if (steps) {
+                    VM_NATIVE_STEPS(steps);
+                    VM_NEXT();
+                }
+            }
+#endif
             rb_frame *nr = rb_fast_push_sblock(s, f, r, args, site.argc, base + qa);
             if (RB_LIKELY(nr != NULL)) VM_ENTER_FRAME_FAST(f, nr);
         }
@@ -4655,6 +4695,8 @@ cold_logical:
 #undef VM_PC_LOGICAL
 #undef VM_JIT_BRANCH
 #undef VM_NATIVE_LOOP
+#undef VM_NATIVE_CALL
+#undef VM_NATIVE_STEPS
 #undef VM_TAKEN_BRANCH
 #undef VM_BACKEDGE
 #undef VM_POLL_ALLOC

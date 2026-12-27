@@ -1123,7 +1123,7 @@ static int primitive_name(parser *p) {
         "__core_comparison_active__","__core_argument_count__","__core_range_part__",
         "__core_hash_pairs__","__core_range_count__","__core_hash_size__",
         "__core_register_compare__","__core_register_range_size__",
-        "__core_register_range_each__","__core_comparison_order__"};
+        "__core_register_range_each__","__core_comparison_order__","__core_builtin_array_each__"};
     _Static_assert(sizeof(names)/sizeof(*names)==P_COUNT,"prelude primitive names");
     unsigned i;
     if (p->s->flags & RB_COMPILE_PRELUDE)

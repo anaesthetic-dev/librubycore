@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate distinct single-line Ruby loop cases for jit-native-test --corpus."""
+"""Generate distinct single-line Ruby programs for jit-native-test --corpus."""
 import argparse
 from hashlib import sha256
 from pathlib import Path
@@ -65,10 +65,277 @@ def nested(rng):
             "else; s=s-i; end; else; s=s+i*5; end; end; s")
 
 
-def generate(seed):
+def checked(source, expected):
+    # A separately calculated value catches mistakes common to all VM modes.
+    return f"{source}; raise('checksum') if s!={expected}; s"
+
+
+def recursive_blocks(rng):
+    trips, width = rng.randint(175, 290), rng.randint(2, 11)
+    mod, factor, bias = rng.randint(19, 199), rng.randint(2, 13), rng.randint(0, 17)
+    varying = rng.choice([True, False])
+    arg = f"i%{width}+1" if varying else str(width)
+    s = 0
+    for i in range(trips):
+        n = i % width + 1 if varying else width
+        for v in range(n, 0, -1):
+            s = (s * factor + v + bias) % mod if v > width // 2 else (s + v * factor) % mod
+    return checked(
+        "def walk(n,&b); if n>1; yield(n); walk(n-1,&b); else; yield(n); end; end; "
+        f"def run; i=0; t=0; while i<{trips}; walk({arg}) {{ |x| "
+        f"if x>{width // 2}; t=(t*{factor}+x+{bias})%{mod}; else; t=(t+x*{factor})%{mod}; end }}; "
+        "i=i+1; end; t; end; s=run", s)
+
+
+def callbacks(rng):
+    trips, change = rng.randint(245, 370), rng.randint(157, 244)
+    a, b, c = rng.randint(1, 9), rng.randint(2, 27), rng.randint(0, 31)
+    s = sum((v * a + c) * b if i < change else v * a + c + b
+            for i in range(trips) for v in (i, i + 1))
+    return checked(
+        f"def apply(v,p); p.call(v*{a}+{c}); end; def each_pair(x); yield(x); yield(x+1); end; "
+        f"def run(p,q); i=0; t=0; while i<{trips}; each_pair(i) {{ |x| t=t+apply(x,p) }}; "
+        f"i=i+1; p=q if i=={change}; end; t; end; s=run(->(x){{x*{b}}},->(x){{x+{b}}})", s)
+
+
+def enclosing_blocks(rng):
+    trips = rng.randint(231, 470)
+    base, step, bias = rng.randint(1, 30), rng.randint(1, 17), rng.randint(1, 10)
+    mod, mul = rng.randint(53, 253), rng.randint(1, 11)
+    s, extra = 0, bias
+    for x in range(trips):
+        t = x + bias
+        for v in (base, base + step):
+            t = (t * mul + v + extra) % mod
+        extra += step
+        s += t + extra
+    return checked(
+        f"def twice(n); yield(n); yield(n+{step}); end; def once(x); yield(x); end; "
+        f"def run; i=0; sum=0; extra={bias}; while i<{trips}; once(i) {{ |x| t=x+{bias}; "
+        f"twice({base}) {{ |v| t=(t*{mul}+v+extra)%{mod} }}; extra=extra+{step}; "
+        "sum=sum+t+extra }; i=i+1; end; sum; end; s=run", s)
+
+
+def dispatch(rng):
+    trips = rng.randint(170, 410)
+    a, b, c = rng.randint(1, 19), rng.randint(21, 49), rng.randint(1, 15)
+    same_shape = rng.choice([False, True])
+    init = "@x=x; @y=3" if same_shape else "@y=3; @x=x"
+    body = rng.choice(["super(i)", "i+@x"])
+    s = sum(i + (b + c if i % 2 else a) for i in range(trips))
+    return checked(
+        "class A; def initialize(x); @x=x; @y=3; end; def value(i); i+@x; end; end; "
+        f"class B<A; def initialize(x); {init}; end; def value(i); {body}+{c}; end; end; "
+        f"items=[A.new({a}),B.new({b})]; i=0; s=0; while i<{trips}; "
+        "s=s+items[i%2].value(i); i=i+1; end", s)
+
+
+def rollback(rng):
+    trips, change = rng.randint(240, 480), rng.randint(160, 233)
+    a, b = rng.randint(1, 21), rng.randint(2, 110)
+    # The second yield raises after the first has already updated s.
+    s = 2 * trips * a + b + sum(v % b for i in range(trips) if i != change for v in (i, i + 1))
+    return checked(
+        f"def twice(x); yield(x); yield(x+1); end; i=0; s=0; while i<{trips}; d={b}; "
+        f"d=1 if i=={change}; begin; twice(i) {{ |v| s=s+{a}; s=s+v%d; d=0 if i=={change} }}; "
+        f"rescue ZeroDivisionError; s=s+{b}; end; i=i+1; end", s)
+
+
+def readers(rng):
+    trips, change = rng.randint(225, 450), rng.randint(120, 220)
+    a, b, c = rng.randint(1, 17), rng.randint(19, 49), rng.randint(1, 29)
+    other = rng.choice(["V", "W"])
+    s = sum(i * (a if i < change else b) + c + int(i >= change and other == "W")
+            for i in range(trips))
+    return checked(
+        f"class V; def initialize(x); @m=x; @c={c}; end; def score(x); x*@m+@c; end; end; "
+        f"class W<V; def score(x); x*@m+@c+1; end; end; v=V.new({a}); w={other}.new({b}); "
+        f"i=0; s=0; while i<{trips}; s=s+v.score(i); i=i+1; v=w if i=={change}; end", s)
+
+
+def fields(rng):
+    trips, mul, mod = rng.randint(120, 550), rng.randint(2, 19), rng.randint(59, 509)
+    x, y = rng.randint(0, 38), rng.randint(1, 31)
+    a, b = x, y
+    for i in range(trips):
+        a = (a * mul + b + i) % mod
+        b = (b + a) % mod
+    return checked(
+        f"class V; def initialize; @a={x}; @b={y}; end; def run; i=0; while i<{trips}; "
+        f"@a=(@a*{mul}+@b+i)%{mod}; @b=(@b+@a)%{mod}; i=i+1; end; @a+@b; end; end; "
+        "s=V.new.run", a + b)
+
+
+def iter_times_range(rng):
+    n = rng.randint(200, 520)
+    kind = rng.choice(["times", "excl", "incl"])
+    base = 0 if kind == "times" else rng.randint(-120, 80)
+    mul, bias = rng.randint(2, 9), rng.randint(1, 29)
+    cut = base + rng.randint(16, 96)
+    stop = rng.choice([None, base + rng.randint(175, n - 5)])
+    values = range(0, n) if kind == "times" else range(base, base + n + (kind == "incl"))
+    recv = f"{n}.times" if kind == "times" else f"({base}{'..' if kind == 'incl' else '...'}{base + n}).each"
+    brk = f"; break if x=={stop}" if stop is not None else ""
+    if base >= 0 and rng.choice([True, False]):
+        mod = rng.choice([97, 199, 509, 1009])
+        s = 0
+        for x in values:
+            s = (s + x * mul) % mod if x < cut else (s + x + bias) % mod
+            if stop is not None and x == stop:
+                break
+        return checked(
+            f"s=0; {recv} {{ |x| if x<{cut}; s=(s+x*{mul})%{mod}; else; s=(s+x+{bias})%{mod}; end{brk} }}",
+            s)
+    s = 0
+    for x in values:
+        s = s + x * mul + bias if x < cut else s - x
+        if stop is not None and x == stop:
+            break
+    return checked(
+        f"s=0; {recv} {{ |x| if x<{cut}; s=s+x*{mul}+{bias}; else; s=s-x; end{brk} }}",
+        s)
+
+
+def iter_array_each_map(rng):
+    n = rng.randint(180, 480)
+    mul, bias, mod = rng.randint(2, 9), rng.randint(1, 29), rng.choice([97, 251, 1009])
+    mode = rng.choice(["each", "map", "float_bail", "div_rollback"])
+    setup = f"a=[]; i=0; while i<{n}; a.push(i); i=i+1; end; "
+    if mode == "each":
+        cut = rng.randint(16, 96)
+        s = 0
+        for x in range(n):
+            s = (s + x * mul + bias) % mod if x < cut else (s + x) % mod
+        return checked(
+            setup + f"s=0; a.each {{ |x| if x<{cut}; s=(s+x*{mul}+{bias})%{mod}; else; s=(s+x)%{mod}; end }}",
+            s)
+    if mode == "map":
+        vals = [(x * mul + bias) % mod for x in range(n)]
+        s = sum(vals) + n + vals[0] + vals[n // 2] + vals[-1]
+        return checked(
+            setup + f"s=0; b=a.map {{ |x| y=(x*{mul}+{bias})%{mod}; s=s+y; y }}; "
+            f"s=s+b.length+b[0]+b[{n // 2}]+b[-1]", s)
+    if mode == "float_bail":
+        bad = rng.randint(135, n - 10)
+        vals = [x * 2 for x in range(n)]
+        vals[bad] = 7
+        s = n + vals[bad] + vals[bad + 1] + vals[-1] + n
+        return checked(
+            setup + f"a[{bad}]=3.5; s=0; b=a.map {{ |x| s=s+1; x*2 }}; "
+            f"s=s+b[{bad}].to_i+b[{bad + 1}]+b[-1]+b.length", s)
+    boom = rng.randint(135, n - 10)
+    return checked(
+        setup + f"s=0; begin; a.map {{ |x| s=s+1; 37%(x-{boom}) }}; rescue ZeroDivisionError; s; end",
+        boom + 1)
+
+
+def iter_find_predicates(rng):
+    n = rng.randint(200, 520)
+    setup = f"a=[]; i=0; while i<{n}; a.push(i); i=i+1; end; "
+    mode = rng.choice(["ge", "expr", "miss", "side_effect", "lambda"])
+    limit = rng.randint(135, n - 5)
+    if mode == "ge":
+        return checked(setup + f"s=a.find {{ |x| x>={limit} }}", limit)
+    if mode == "expr":
+        mul, bias = rng.randint(2, 7), rng.randint(1, 23)
+        cut = limit * mul + bias
+        return checked(setup + f"s=a.detect {{ |x| x*{mul}+{bias}>={cut} }}", limit)
+    if mode == "miss":
+        fb = rng.randint(11, 99)
+        return checked(setup + f"s=a.find(->(){{{fb}}}) {{ |x| x>{n + 5} }}", fb)
+    if mode == "side_effect":
+        return checked(setup + f"c=0; r=a.find {{ |x| c=c+1; x>={limit} }}; s=c+r", 2 * limit + 1)
+    return checked(setup + f"def mk(m); ->(v){{v>=m}}; end; p=mk({limit}); s=a.find(&p)", limit)
+
+
+def iter_array_extensions(rng):
+    n = rng.randint(180, 460)
+    mul, bias = rng.randint(2, 7), rng.randint(1, 19)
+    setup = f"a=[]; i=0; while i<{n}; a.push(i); i=i+1; end; "
+    mode = rng.choice(["helper", "map_yield", "early_return", "forwarded_proc"])
+    if mode == "helper":
+        s = sum(x * mul + bias for x in range(n))
+        return checked(
+            setup + f"class Array; def helper(x); x*{mul}+{bias}; end; "
+            "def ext_sum; t=0; each {|x| t=t+helper(x)}; t; end; end; s=a.ext_sum", s)
+    if mode == "map_yield":
+        k = rng.randint(1, 11)
+        mid = rng.randint(100, n - 20)
+        vals = [((x + k) + bias) * mul for x in range(n)]
+        s = n + vals[mid] + vals[-1] + n
+        return checked(
+            setup + f"class Array; def ext_map(k); map {{|x| yield(x+k)*{mul}}}; end; end; "
+            f"s=0; b=a.ext_map({k}) {{|x| s=s+1; x+{bias}}}; s=s+b[{mid}]+b[-1]+b.length", s)
+    if mode == "early_return":
+        limit = rng.randint(135, n - 10)
+        return checked(
+            setup + "class Array; def ext_first; each {|x| return x if yield(x)}; -1; end; end; "
+            f"s=0; r=a.ext_first {{|x| s=s+1; x>={limit}}}; s=s+r", 2 * limit + 1)
+    init = rng.randint(1, 31)
+    total = init + sum(range(n))
+    return checked(
+        setup + "class Array; def ext_list; map {|x| yield(x)}; end; end; "
+        f"def acc(v); ->(x){{v=v+x}}; end; f=acc({init}); b=a.ext_list(&f); s=b[-1]+f.call(0)",
+        2 * total)
+
+
+def iter_alias_redef_gc(rng):
+    n = rng.randint(200, 420)
+    pivot = rng.randint(135, n - 20)
+    mul, bias = rng.randint(2, 7), rng.randint(1, 19)
+    setup = f"a=[]; i=0; while i<{n}; a.push(i); i=i+1; end; "
+    mode = rng.choice(["redef_helper", "gc_forwarded", "gc_proc_bail", "redef_each", "alias_each"])
+    if mode == "redef_helper":
+        r1 = sum(x * mul + x * mul for x in range(n))
+        r2 = sum((x + 1) + x * mul for x in range(n))
+        return checked(
+            setup + f"class Array; def step_v(x); x*{mul}; end; alias orig_step step_v; "
+            "def run_all; t=0; each {|x| t=t+step_v(x)+orig_step(x)}; t; end; end; "
+            "r1=a.run_all; class Array; def step_v(x); x+1; end; end; r2=a.run_all; s=r1+r2",
+            r1 + r2)
+    if mode == "gc_forwarded":
+        rounds = rng.randint(8, 14)
+        per = sum(x * mul + bias for x in range(n))
+        return checked(
+            setup + "class Array; def run_fwd; map {|x| yield(x)}; end; end; "
+            f"s=0; j=0; b=nil; while j<{rounds}; b=a.run_fwd {{|x| y=x*{mul}+{bias}; s=s+y; y}}; "
+            "j=j+1; end; s=s+b[0]+b[-1]+b.length",
+            rounds * per + bias + ((n - 1) * mul + bias) + n)
+    if mode == "gc_proc_bail":
+        bad = rng.randint(135, n - 10)
+        rounds = rng.randint(6, 10)
+        even_mul = rng.choice([2, 4, 6, 8])
+        bad_val = 7 * (even_mul // 2) + bias
+        return checked(
+            setup + f"a[{bad}]=3.5; class Array; def run_fwd; map {{|x| yield(x)}}; end; end; "
+            f"def mk(m,b); ->(x){{x*m+b}}; end; p=mk({even_mul},{bias}); s=0; j=0; "
+            f"while j<{rounds}; b=a.run_fwd(&p); s=s+b[{bad}].to_i+b[-1]+b.length; j=j+1; end",
+            rounds * (bad_val + ((n - 1) * even_mul + bias) + n))
+    if mode == "redef_each":
+        extra = rng.randint(10, 99)
+        return checked(
+            setup + f"r1=a.find {{|x| x>={pivot}}}; def a.each; yield({extra}); end; "
+            "r2=a.find {true}; s=r1+r2", pivot + extra)
+    extra = rng.randint(10, 99)
+    r1 = sum(x * mul for x in range(n))
+    return checked(
+        setup + f"class Array; alias my_each each; def via_alias; t=0; my_each {{|x| t=t+x*{mul}}}; "
+        f"t; end; end; r1=a.via_alias; class Array; def each; yield({extra}); end; end; "
+        "r2=a.via_alias; r3=a.find {true}; s=r1+r2+r3", r1 + r1 + extra)
+
+
+def generate(seed, suite="loops"):
     rng = Random(seed)
     seen = set()
-    for family, count in ((arithmetic, 4000), (products, 2000), (divisors, 2000), (nested, 2000)):
+    families = ((arithmetic, 4000), (products, 2000), (divisors, 2000), (nested, 2000))
+    if suite == "calls":
+        families = ((recursive_blocks, 2000), (callbacks, 1000), (enclosing_blocks, 2000),
+                    (rollback, 1000), (readers, 1000), (dispatch, 2000), (fields, 1000))
+    elif suite == "iterators":
+        families = ((iter_times_range, 1000), (iter_array_each_map, 1000),
+                    (iter_find_predicates, 1000), (iter_array_extensions, 1000),
+                    (iter_alias_redef_gc, 1000))
+    for family, count in families:
         while count:
             program = family(rng)
             if program not in seen:
@@ -80,9 +347,10 @@ def generate(seed):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--seed", type=lambda value: int(value, 0), default=0x4444)
+    parser.add_argument("--suite", choices=["loops", "calls", "iterators"], default="loops")
     parser.add_argument("--out", type=Path, help="write a new corpus file instead of standard output")
     args = parser.parse_args()
-    payload = "".join(line + "\n" for line in generate(args.seed)).encode("ascii")
+    payload = "".join(line + "\n" for line in generate(args.seed, args.suite)).encode("ascii")
     if args.out:
         with args.out.open("xb") as output:
             output.write(payload)

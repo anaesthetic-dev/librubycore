@@ -40,17 +40,20 @@ static void jit_profile_report(const rb_state *s) {
         if (site->hits < RB_JIT_HOT) continue;
         ++hot;
         int method = site->pc == RB_JIT_ENTRY;
-        uint32_t pc = method ? 0 : site->pc;
+        int iterator = site->pc == RB_JIT_ITER || site->pc == RB_JIT_YIELDED;
+        uint32_t pc = method || iterator ? 0 : site->pc & ~3u;
         uint32_t location = pc;
         /* Argument setup and hoisted loads can precede the first source line. */
-        if (method && site->code->linemap_offset) {
+        if ((method || iterator) && site->code->linemap_offset) {
             rb_site first;
             memcpy(&first, site->code->metadata + (site->code->linemap_offset - 1), sizeof(first));
             location = first.selector;
         }
         int64_t line = rb_code_location(site->code, location, &path, &length);
         fprintf(stderr, "jit_site kind=%s pc=%" PRIu32 " hits=%" PRIu32 " source=%.*s:%" PRId64 "\n",
-                method ? "method" : "loop", pc, site->hits, (int)length, path, line);
+                method ? "method" : iterator ? "iterator" :
+                site->pc & RB_JIT_CALL ? "call" : "loop",
+                pc, site->hits, (int)length, path, line);
     }
 #if RB_JIT_X64
     if (profile && s->jit_mode) {
@@ -62,12 +65,19 @@ static void jit_profile_report(const rb_state *s) {
                 " side_exits=%" PRIu64 " recompiled=%" PRIu64 " evicted=%" PRIu64
                 " backoffs=%" PRIu64 " ranked=%" PRIu64 " mismatches=%" PRIu64 " skipped=%" PRIu64
                 " guard_tests=%" PRIu64 " combined=%" PRIu64 " forwarded=%" PRIu64
+                " call_compiled=%" PRIu64 " call_hits=%" PRIu64 " call_frames=%" PRIu64
+                " call_steps=%" PRIu64 " call_exits=%" PRIu64 " inlined=%" PRIu64
+                " scheduled=%" PRIu64 " wrapped=%" PRIu64
+                " iter_batches=%" PRIu64 " iter_steps=%" PRIu64 " iter_exits=%" PRIu64
                 " code_bytes=%u committed=%u peak=%u limit=%u metadata=%zu scratch=%zu templates=%zu\n",
                 s->jit_mode == RB_JIT_COPY ? "copy" : "direct", cache->attempts, cache->compiled,
                 cache->retired, cache->denied, cache->compile_ns, cache->entries, cache->iterations,
                 cache->steps, cache->guards, cache->overflows, cache->yields, cache->side_exits,
                 cache->recompiled, cache->evicted, cache->backoffs, cache->ranked, cache->mismatches,
-                cache->skipped, cache->guard_tests, cache->combined, cache->forwarded, cache->used,
+                cache->skipped, cache->guard_tests, cache->combined, cache->forwarded,
+                cache->call_compiled, cache->call_hits, cache->call_frames, cache->call_steps,
+                cache->call_exits, cache->inlined, cache->scheduled, cache->wrapped,
+                cache->iter_batches, cache->iter_steps, cache->iter_exits, cache->used,
                 cache->committed, cache->peak, s->jit_limit, sizeof(*cache) - sizeof(*profile),
                 rb_jit_scratch_bytes(), rb_jit_template_bytes());
     }

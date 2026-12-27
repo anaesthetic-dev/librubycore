@@ -8,6 +8,9 @@ static const rb_shape *shape_find(const rb_shape *shape, rb_value name) {
 void rb_shape_release(rb_state *s, rb_shape *shape) {
     while (shape && !--shape->references) {
         shape->child_hint = 0;
+#if RB_ENABLE_JIT && RB_JIT_X64
+        if (s->jit_mode && s->jit) rb_jit_forget_shape(s,shape);
+#endif
         if (s->shape_epoch == UINT64_MAX) {
             memset(s->ivar_cache, 0, sizeof(s->ivar_cache));
             memset(s->ivar_set_cache, 0, sizeof(s->ivar_set_cache));

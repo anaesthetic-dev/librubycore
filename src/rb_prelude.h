@@ -13,7 +13,7 @@ enum { P_BLOCK_GIVEN, P_ENUMERATOR, P_PACK, P_YIELD_PACKET, P_SAME, P_SEND, P_AL
        P_RECEIVER_ENUMERATOR, P_INTEGER_ORDER, P_COMPARISON_ACTIVE,
        P_ARGUMENT_COUNT, P_RANGE_PART, P_HASH_PAIRS,
        P_RANGE_COUNT, P_HASH_SIZE, P_REGISTER_COMPARE, P_REGISTER_RANGE_SIZE,
-       P_REGISTER_RANGE_EACH, P_COMPARISON_ORDER, P_COUNT };
+       P_REGISTER_RANGE_EACH, P_COMPARISON_ORDER, P_BUILTIN_ARRAY_EACH, P_COUNT };
 rb_step rb_primitive_step(rb_state *s, uint32_t frame, uint32_t destination, uint32_t offset);
 rb_status rb_image_load(rb_state *s, const unsigned char *bytes, size_t length, rb_code **out);
 rb_status rb_prelude_init(rb_state *s);

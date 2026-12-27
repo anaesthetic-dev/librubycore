@@ -50,6 +50,18 @@ rb_step rb_primitive_step(rb_state *s, uint32_t frame, uint32_t destination, uin
     case P_BLOCK_GIVEN:
         if (count) goto invalid;
         value=r->block!=RB_NIL ? RB_TRUE : RB_FALSE; break;
+    case P_BUILTIN_ARRAY_EACH:
+        /* Only the built-in iterator guarantees one argument per element.
+         * Check the current occurrence, including singleton overrides. */
+        if (count!=1 || !rb_is_symbol(f->values[base])) goto invalid;
+        value=RB_FALSE;
+        if (rb_type(r->self,RB_T_ARRAY)) {
+            rb_ancestor *origin=rb_fast_lookup_class(s,r->self)->lookup_head;
+            rb_method *entry=rb_lookup_chain(&origin,f->values[base]);
+            rb_method *body=rb_method_body(entry,&origin);
+            if (body && !body->code && body->builtin_id==B_EACH) value=RB_TRUE;
+        }
+        break;
     case P_ENUMERATOR: case P_RECEIVER_ENUMERATOR: {
         rb_array *args; uint32_t i;
         unsigned flags=site.selector==P_RECEIVER_ENUMERATOR ? RB_ENUM_RECEIVER_SIZE : 0u;

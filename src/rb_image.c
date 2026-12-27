@@ -269,7 +269,7 @@ static int image_verify(rb_code *c, rb_code **ancestors, unsigned depth, int ext
                     rb_code_flags((rb_code *)rb_header_of(c->constants[site.args]))!=C_CLASS) return 0;
             } else {
                 if (external) return 0;
-                static const unsigned counts[]={0,0,1,2,2,2,2,2,0,2,1,0,2,1,1,1,1,1,1,3};
+                static const unsigned counts[]={0,0,1,2,2,2,2,2,0,2,1,0,2,1,1,1,1,1,1,3,1};
                 _Static_assert(sizeof(counts)/sizeof(*counts)==P_COUNT,"prelude primitive arities");
                 uint32_t extra=(site.flags & 2u)!=0;
                 if (site.selector>=P_COUNT || (site.flags & ~(2u|RB_CALL_LITERAL))!=UINT32_C(0x04000000) ||
