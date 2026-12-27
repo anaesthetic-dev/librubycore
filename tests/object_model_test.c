@@ -356,7 +356,7 @@ static void om_shape_limits(void) {
     owner=rb_object_new(s,RB_T_OBJECT,sizeof(*owner),RB_CORE_OBJECT); OM(owner);
     object=rb_heap_value(owner); (void)om_root(&live,object);
     t.transient=1; t.deny=t.calls+2; /* New table succeeds, optional registry fails. */
-    OM(rb_ivar_set(s,object,name,RB_TRUE)==RB_OK && !s->shapes && s->pending_error==RB_NIL);
+    OM(rb_ivar_set(s,object,name,RB_TRUE)==RB_OK && !s->shape_chunk_count && s->pending_error==RB_NIL);
     for (i=0;i<RB_SHAPE_LIMIT+2;++i) {
         char key[32]; int length=snprintf(key,sizeof(key),"@shape%u",i);
         rb_value sym=rb_intern(s,key,(size_t)length);
@@ -376,7 +376,10 @@ static void om_shape_limits(void) {
     object=rb_heap_value(owner); (void)om_root(&live,object);
     OM(rb_ivar_set(s,object,name,RB_TRUE)==RB_OK && (owner->ivars->h.flags & RB_TABLE_PAIRS));
     OM(rb_scope_close(&live)==RB_OK); om_collect(s,&t);
-    for (i=0;i<RB_SHAPE_LIMIT;++i) OM(!s->shapes[i].references);
+    for (i=0;i<RB_SHAPE_LIMIT;++i) {
+        rb_shape *sh=rb_shape_by_id(s,(uint16_t)(i+1));
+        OM(sh && !sh->references);
+    }
 
     owner=rb_object_new(s,RB_T_OBJECT,sizeof(*owner),RB_CORE_OBJECT); OM(owner);
     object=rb_heap_value(owner); (void)om_root(&scope,object);
@@ -411,7 +414,7 @@ static void om_shape_active_conversion(unsigned embedded_fields) {
         object=om_value(&scope,om_eval(&scope,fields==RB_SHAPE_FIELDS ?
             "class InlineFields; def initialize(v); @a=v; @a=1; @b=v; @c=v; @d=v; end; end; "
             "def build(v); InlineFields.new(v); end; build(1); build(2); build(3)" :
-            "class InlineFields; def initialize(v); @a=v; @b=v; @c=v; @d=v; @e=v; @f=v; @g=v; @h=v; end; end; "
+            "class InlineFields; def initialize(v); @a=v; @b=v; @c=v; @d=v; @e=v; @f=v; @g=v; @h=v; @i=v; @j=v; end; end; "
             "def build(v); InlineFields.new(v); end; build(1); build(2); build(3)",NULL));
         owner=rb_header_of(object);
         OM(owner->type==RB_T_OBJECT && owner->ivars==(rb_table *)owner && owner->bytes==bytes);

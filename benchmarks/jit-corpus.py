@@ -324,6 +324,93 @@ def iter_alias_redef_gc(rng):
         "r2=a.via_alias; r3=a.find {true}; s=r1+r2+r3", r1 + r1 + extra)
 
 
+def real_hash_string(rng):
+    trips = rng.randint(120, 260)
+    k1 = rng.choice(["name", "id", "tag", "key"])
+    k2 = rng.choice(["score", "val", "cnt", "num"])
+    k3 = rng.choice(["miss", "absent", "none"])
+    base = rng.randint(1, 29)
+    mul = rng.randint(2, 7)
+    s = 0
+    for i in range(trips):
+        tag = f"p{i % 7}:{i % 5}"
+        v = (i * mul + base) % 97
+        s += v * 2 + len(tag) + 1
+    return checked(
+        f"def run_h; t=0; i=0; while i<{trips}; tag='p'+(i%7).to_s+':'+(i%5).to_s; "
+        f"h={{'{k1}'=>tag,'{k2}'=>(i*{mul}+{base})%97}}; h['{k2}']=h['{k2}']*2; "
+        f"h['{k1}']=h['{k1}']+'!'; m=h['{k3}']; t=t+h['{k2}']+h['{k1}'].bytesize; "
+        "if m!=nil; t=t+99; end; i=i+1; end; t; end; s=run_h", s)
+
+
+def real_scalar_array(rng):
+    trips = rng.randint(140, 280)
+    c1, c2, c3 = rng.randint(2, 7), rng.randint(3, 11), rng.randint(1, 19)
+    mode = rng.choice(["basic", "alias", "overflow"])
+    if mode == "basic":
+        s = sum(i + i * c1 + i * c2 + c3 for i in range(trips))
+        return checked(
+            f"def f(x); if x>=0; a=[x,x*{c1},x*{c2},{c3}]; a[0]+a[1]+a[2]+a[3]; else; 0; end; end; "
+            f"i=0; s=0; while i<{trips}; s=s+f(i); i=i+1; end", s)
+    if mode == "alias":
+        s = sum(2 * (i + i * c1 + c3) for i in range(trips))
+        return checked(
+            f"def f(x); a=[x,x*{c1},{c3}]; b=a; a[0]+a[1]+a[2]+b[0]+b[1]+b[2]; end; "
+            f"i=0; s=0; while i<{trips}; s=s+f(i); i=i+1; end", s)
+    big = 1 << 60
+    s = sum(i * 3 for i in range(trips)) + 1
+    return checked(
+        "def f(x); a=[x,x+x]; a[0]+a[1]; end; i=0; s=0; "
+        f"while i<{trips}; s=s+f(i); i=i+1; end; r=f({big}); if r=={big * 3}; s=s+1; else; s=s+99; end", s)
+
+
+def real_dynamic_oo(rng):
+    trips = rng.randint(120, 240)
+    w = rng.randint(2, 9)
+    b1, b2 = rng.randint(5, 31), rng.randint(32, 99)
+    s = 0
+    for i in range(trips):
+        kind = i % 3
+        base = (i * w + b1) if kind == 0 else ((i + b2) if kind == 1 else (i * 2 + 3))
+        if i % 47 == 0:
+            base += b2
+        s += base
+    return checked(
+        f"class RBase; def initialize(k,v); @k=k; @v=v; end; "
+        f"def calc(mul: 1); case @k; when :a; @v*mul+{b1}; when :b; @v+{b2}; else; @v*2+3; end; end; end; "
+        "KS=[:a,:b,:c]; i=0; s=0; while i<" + str(trips) + "; o=RBase.new(KS[i%3],i); "
+        f"if i%47==0; def o.extra; {b1}; end; o.extra; def o.extra; {b2}; end; end; "
+        f"s=s+o.calc(mul: {w}); if o.respond_to?(:extra); s=s+o.extra; end; i=i+1; end", s)
+
+
+def real_control_fiber(rng):
+    trips = rng.randint(100, 200)
+    step = rng.randint(3, 17)
+    pivot = rng.randint(40, trips - 10)
+    s = sum((i + step if i < pivot else i + step * 2) for i in range(trips)) + step
+    return checked(
+        f"def bump(x); x+{step}; end; fib=Fiber.new {{ |n| j=0; while j<n; Fiber.yield(bump(j)); j=j+1; end; {step} }}; "
+        f"i=0; s=0; while i<{trips}; s=s+fib.resume({trips}); "
+        f"if i=={pivot - 1}; def bump(x); x+{step * 2}; end; end; i=i+1; end; s=s+fib.resume({trips})", s)
+
+
+def real_generational(rng):
+    trips = rng.randint(160, 300)
+    mod = rng.choice([17, 31, 47, 73])
+    keep = rng.randint(8, 24)
+    ring = [0] * keep
+    s = 0
+    for i in range(trips):
+        lbl = f"g{i % mod}:{i % 7}"
+        ring[i % keep] = len(lbl) + (i % mod)
+        s += ring[i % keep]
+    return checked(
+        f"ring=[]; k=0; while k<{keep}; ring.push({{'v'=>0,'s'=>'x'}}); k=k+1; end; "
+        f"i=0; s=0; while i<{trips}; lbl='g'+(i%{mod}).to_s+':'+(i%7).to_s; "
+        f"h=ring[i%{keep}]; h['s']=lbl; h['v']=lbl.bytesize+(i%{mod}); "
+        "t='pad:'+lbl+':0123456789'; s=s+h['v']; if t.bytesize==0; s=s+99; end; i=i+1; end", s)
+
+
 def generate(seed, suite="loops"):
     rng = Random(seed)
     seen = set()
@@ -335,6 +422,10 @@ def generate(seed, suite="loops"):
         families = ((iter_times_range, 1000), (iter_array_each_map, 1000),
                     (iter_find_predicates, 1000), (iter_array_extensions, 1000),
                     (iter_alias_redef_gc, 1000))
+    elif suite == "real":
+        families = ((real_hash_string, 1000), (real_scalar_array, 1000),
+                    (real_dynamic_oo, 1000), (real_control_fiber, 1000),
+                    (real_generational, 1000))
     for family, count in families:
         while count:
             program = family(rng)
@@ -347,7 +438,7 @@ def generate(seed, suite="loops"):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--seed", type=lambda value: int(value, 0), default=0x4444)
-    parser.add_argument("--suite", choices=["loops", "calls", "iterators"], default="loops")
+    parser.add_argument("--suite", choices=["loops", "calls", "iterators", "real"], default="loops")
     parser.add_argument("--out", type=Path, help="write a new corpus file instead of standard output")
     args = parser.parse_args()
     payload = "".join(line + "\n" for line in generate(args.seed, args.suite)).encode("ascii")

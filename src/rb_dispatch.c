@@ -47,6 +47,15 @@ uint32_t rb_fast_flags_refresh(rb_state *s) {
         flags|=RB_FAST_BOOL_EQ;
     if (builtin_public(s,RB_CORE_INTEGER,RB_CORE_LT_SELECTOR,B_LESS))
         flags|=RB_FAST_INT_LT;
+    if (builtin_public(s,RB_CORE_SYMBOL,RB_CORE_EQ_SELECTOR,B_IDENTITY))
+        flags|=RB_FAST_SYM_EQ;
+    if ((flags & RB_FAST_NIL_EQ) && rb_type(s->core[RB_CORE_NIL_CLASS],RB_T_CLASS)) {
+        rb_class *nil_cls=(rb_class *)rb_header_of(s->core[RB_CORE_NIL_CLASS]);
+        if (!rb_lookup(nil_cls,s->core[RB_CORE_TO_STR_SELECTOR]) &&
+            !rb_lookup(nil_cls,s->core[RB_CORE_TO_HASH_SELECTOR]) &&
+            !rb_lookup(nil_cls,s->core[RB_CORE_TO_ARY_SELECTOR]))
+            flags|=RB_FAST_NIL_PURE;
+    }
     s->fast_flags=flags;
     s->fast_epoch=s->lookup_epoch;
     return flags;
@@ -107,6 +116,7 @@ static rb_method *call_lookup(rb_state *s, rb_class *klass, const rb_request *q,
     body=rb_method_body(*entry,origin);
 #if RB_CALL_CACHE_SIZE
     if (cache) {
+        klass->flags |= RB_CLASS_CACHED;
         cache->klass=klass; cache->selector=q->selector; cache->call_flags=flags;
         cache->cref=cref;
         cache->entry=*entry; cache->body=body; cache->origin=*origin;
@@ -250,7 +260,8 @@ rb_step rb_dispatch_step(rb_state *s, rb_index frame, unsigned id) {
         if (rb_method_body(entry,&origin) && (!entry->visibility || (argc==2 && rb_truthy(f->values[base+1])))) return rb_builtin_return(s,RB_TRUE);
         rb_root_store(s,&f->values[slot+1],name);
         rb_root_store(s,&f->values[slot+2],argc==2 && rb_truthy(f->values[base+1]) ? RB_TRUE : RB_FALSE);
-        return send_to(s,frame,r->self,"respond_to_missing?",slot+1,2,2);
+        f->continuations[r->continuation].stage=2;
+        return rb_private_request(s,r->self,s->core[RB_CORE_RESPOND_MISSING_SELECTOR],slot+1,2,slot);
     }
     if (c->cursor>=argc) return rb_builtin_return(s,r->self);
     {

@@ -115,6 +115,8 @@ static void ht_growth(void) {
     calls=t.calls; bytes=t.bytes;
     for (i=0;i<2;++i)
         HT(rb_hash_symbol_set(s,h,ht_value(&scope,keys[i]),rb_fixnum(i))==RB_OK);
+    HT(t.calls==calls && t.bytes==bytes && !h->table && h->small_len==2);
+    HT(rb_hash_promote(s,h)==RB_OK);
     table=h->table;
     HT(t.calls==calls+1 && t.bytes==bytes+sizeof(*table)+rb_hash_buffer_bytes(2));
     HT(table->capacity==2 && table->entries==(rb_entry *)(table+1));

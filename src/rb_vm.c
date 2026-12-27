@@ -41,13 +41,15 @@ static rb_status install_method(rb_state *s, rb_class *owner, rb_value name,
         rb_table *t = rb_table_new(s,RB_TABLE_PAIRS);
         if (!t) status = RB_OOM;
         else {
-            rb_lookup_changed(s);
+            if ((owner->flags & (RB_CLASS_SINGLETON_LEAF | RB_CLASS_CACHED)) != RB_CLASS_SINGLETON_LEAF)
+                rb_lookup_changed(s);
             rb_gc_link(s, &owner->h, &t->h); owner->methods = t;
         }
     }
     if (status == RB_OK) {
         /* No hook or safepoint can observe a new entry under an old epoch. */
-        rb_lookup_changed(s);
+        if ((owner->flags & (RB_CLASS_SINGLETON_LEAF | RB_CLASS_CACHED)) != RB_CLASS_SINGLETON_LEAF)
+            rb_lookup_changed(s);
         status = rb_table_set(s, owner->methods, name, rb_heap_value(m));
     }
     rb_scope_close(&roots);
@@ -1433,12 +1435,10 @@ resolve_constant:
         if (b != r->handler || !exception_region(f, r, b) || !(code->handlers[b].kind & RB_H_RESCUE) || a >= r->nslot || c) goto bad_region;
         value = f->continuations[r->unwind_base + b].pending.value; break;
     case OP_RESCUE_MATCH: {
-        rb_value klass = f->values[base + b], selector;
+        rb_value klass = f->values[base + b];
         if (!rb_type(klass, RB_T_CLASS) && !rb_type(klass, RB_T_MODULE))
             return vm_error(s, RB_CORE_TYPE_ERROR, "class or module required for rescue clause");
-        selector = rb_intern(s, "===", 3);
-        if (selector == RB_UNDEF) return failed(s, RB_OOM);
-        return rb_private_request(s, klass, selector, base + c, 1, base + a);
+        return rb_private_request(s, klass, s->core[RB_CORE_CASE_EQ_SELECTOR], base + c, 1, base + a);
     }
     case OP_RETRY: {
         rb_target home = {f->identity, r->invocation};
@@ -2223,9 +2223,7 @@ static RB_NOINLINE void vm_set_outer_slow(rb_state *s, rb_frame *r, uint32_t b, 
         rb_upvalue *u = r->env->cells[c];
         assert(u);
         if (u->state == RB_UV_CLOSED) {
-            if (RB_UNLIKELY(rb_gc_marking(s) && u->h.epoch == s->gc.epoch && (rb_is_heap(value) || rb_is_symbol(value))))
-                rb_gc_shade_value(s, value);
-            u->closed = value;
+            rb_gc_store_fast(s, &u->h, &u->closed, value);
         } else {
             if (RB_UNLIKELY(rb_gc_marking(s) && (rb_is_heap(value) || rb_is_symbol(value))))
                 rb_gc_shade_value(s, value);
@@ -2259,7 +2257,8 @@ static RB_NOINLINE int vm_iter_advance(rb_state *s, rb_fiber *f, rb_frame *r,
         if (id == B_ARRAY_MAP) {
             rb_array *res = (rb_array *)rb_header_of(f->values[base + 2]);
             if (RB_UNLIKELY(res->length >= res->capacity || res->mutation == UINT64_MAX ||
-                (rb_gc_marking(s) && (rb_is_heap(value) || rb_is_symbol(value))))) return 0;
+                ((rb_gc_marking(s) || ((res->h.color & (RB_GEN_OLD | RB_GEN_REMEMBERED)) == RB_GEN_OLD)) &&
+                 (rb_is_heap(value) || rb_is_symbol(value))))) return 0;
             res->items[res->length++] = value;
             ++res->mutation;
         }
@@ -2724,19 +2723,48 @@ static rb_step vm_run_loop(rb_state *s, uint32_t limit) {
     if (RB_UNLIKELY(s->jit_trace)) \
         rb_jit_branch(s, code, (uint32_t)(pc - code->words - 1), (yes)); \
 } while (0)
-/* A native slice never allocates or calls out. It can only skip idle polls,
- * and returns after at most 64 backedges. Keep the remaining VM poll budget
- * and include the entering bytecode exactly once. */
+/* Native slices may cross only idle polls. A helper that reaches the debt
+ * threshold returns to the VM after the allocating instruction. Preserve
+ * the remaining poll budget and count the entering bytecode exactly once. */
 #define VM_NATIVE_LOOP(t,back) do { \
     uint64_t _result = rb_jit_run(s, r, (uint32_t)((t) - code->words) << 2, (back)); \
     uint32_t _steps = (uint32_t)(_result >> 32); \
     if (_steps) { \
         VM_NATIVE_STEPS(_steps); \
-        (t) = code->words + (uint32_t)_result; \
+        (t) = code->words + ((uint32_t)_result & RB_JIT_RET_MASK); \
+        if (RB_UNLIKELY((uint32_t)_result & RB_JIT_RET_OOM)) { \
+            VM_FLUSH_STEPS(); \
+            r->pc = (uint32_t)((t) - code->words) << 2; \
+            return failed(s, RB_OOM); \
+        } \
+        if (RB_UNLIKELY((uint32_t)_result & RB_JIT_RET_POLL)) VM_POLL_SOON(); \
+    } \
+} while (0)
+#define VM_NATIVE_BODY() do { \
+    if (RB_UNLIKELY(s->jit_mode == RB_JIT_DIRECT) && VM_DIRECT() && \
+        pc == code->words + (code->seed_pc >> 2) && \
+        (code->word_count - code->seed_pc) >= 16u && \
+        (code->jit_hits >= RB_JIT_HOT ? rb_jit_body_ready(s, code) : ++code->jit_hits >= RB_JIT_HOT)) { \
+        uint64_t _bres = rb_jit_body(s, r); \
+        uint32_t _bsteps = (uint32_t)(_bres >> 32); \
+        if (_bsteps) { \
+            int _crossed = _bsteps >= (uint32_t)((cd & ~3) / 4); \
+            VM_NATIVE_STEPS(_bsteps); \
+            pc = code->words + ((uint32_t)_bres & RB_JIT_RET_MASK); \
+            if (RB_UNLIKELY((uint32_t)_bres & RB_JIT_RET_OOM)) { \
+                VM_FLUSH_STEPS(); \
+                r->pc = VM_PC_LOGICAL(); \
+                return failed(s, RB_OOM); \
+            } \
+            if (RB_UNLIKELY(((uint32_t)_bres & RB_JIT_RET_POLL) || \
+                (_crossed && (s->gc.phase != RB_GC_IDLE || s->gc.debt >= s->gc.threshold)))) \
+                VM_POLL_SOON(); \
+        } \
     } \
 } while (0)
 #else
 #define VM_NATIVE_LOOP(t,back) ((void)0)
+#define VM_NATIVE_BODY() ((void)0)
 #define VM_JIT_BRANCH(yes) ((void)0)
 #endif
 #if RB_ENABLE_JIT
@@ -2744,7 +2772,8 @@ static rb_step vm_run_loop(rb_state *s, uint32_t limit) {
     if ((t) < pc) { \
         if (RB_JIT_X64 && s->jit_mode) VM_NATIVE_LOOP(t,1); \
         else RB_JIT_LOOP(s, code, (uint32_t)((t) - code->words) << 2); \
-        if (RB_UNLIKELY(s->gc.phase != RB_GC_IDLE || rb_gc_observed)) VM_POLL_SOON(); \
+        if (RB_UNLIKELY(s->gc.phase != RB_GC_IDLE || rb_gc_observed || s->gc.debt >= s->gc.threshold)) \
+            VM_POLL_SOON(); \
     } \
 } while (0)
 #else
@@ -2808,6 +2837,7 @@ reload_frame: {
         return vm_error(s, RB_CORE_RUNTIME_ERROR, "invalid instruction position");
     }
     pc = code->words + ip;
+    if (ip == (code->seed_pc >> 2)) VM_NATIVE_BODY();
     VM_NEXT();
 }
 
@@ -2831,6 +2861,7 @@ enter_simple: {
         ++s->instructions;
         return vm_error(s, RB_CORE_RUNTIME_ERROR, "invalid instruction position");
     }
+    if ((r->pc >> 2) == (code->seed_pc >> 2)) VM_NATIVE_BODY();
     VM_NEXT();
 }
 
@@ -2851,6 +2882,7 @@ enter_simple: {
     regs = (fib)->values + r->base; \
     pc = code->words + (r->pc >> 2); \
     cd = (cd & ~3) | ((code->quick_epoch == s->active_quick_epoch) ? 3 : 1); \
+    VM_NATIVE_BODY(); \
     VM_NEXT(); \
 } while (0)
 #define VM_ENTER_FRAME_FAST(fib, nf) do { \
@@ -2860,6 +2892,7 @@ enter_simple: {
     regs = (fib)->values + r->base; \
     pc = code->words + (r->pc >> 2); \
     cd = (cd & ~3) | ((code->quick_epoch == s->active_quick_epoch && (r->flags & RB_F_FAST_RETURN)) ? 3 : 1); \
+    VM_NATIVE_BODY(); \
     VM_NEXT(); \
 } while (0)
 #else
@@ -3347,7 +3380,8 @@ L_q_arr_set:
                     }
                     {
                         rb_value val = regs[qc + 1];
-                        if (RB_LIKELY(!rb_gc_marking(s))) {
+                        if (RB_LIKELY(!rb_gc_marking(s) &&
+                            ((arr->h.color & (RB_GEN_OLD | RB_GEN_REMEMBERED)) != RB_GEN_OLD))) {
                             arr->items[n] = val;
                             ++arr->mutation;
                             regs[qa] = val;
@@ -3426,7 +3460,8 @@ L_q_arr_push:
                 !(arr->h.flags & RB_OBJ_FROZEN) && arr->mutation != UINT64_MAX)) {
                 const rb_site *sp = &((const rb_site *)code->metadata)[qc];
                 uint32_t argc = sp->argc;
-                if (RB_LIKELY(argc == 1 && arr->length < arr->capacity && !rb_gc_marking(s))) {
+                if (RB_LIKELY(argc == 1 && arr->length < arr->capacity && !rb_gc_marking(s) &&
+                    ((arr->h.color & (RB_GEN_OLD | RB_GEN_REMEMBERED)) != RB_GEN_OLD))) {
                     arr->items[arr->length++] = regs[sp->args];
                     ++arr->mutation;
                     regs[qa] = recv;
@@ -3687,6 +3722,7 @@ L_q_obj_eq:
         uint32_t qa = (h >> 8) & 255u, qb = (h >> 16) & 255u, qc = h >> 24;
         rb_value recv = regs[qb], other = regs[qc];
         if (RB_LIKELY(recv == RB_NIL || recv == RB_TRUE || recv == RB_FALSE ||
+            rb_is_symbol(recv) ||
             (rb_is_fixnum(recv) && (rb_is_fixnum(other) || other == RB_NIL)))) {
             RB_PROFILE(RB_PROF_OPCODE, OP_SEND);
             regs[qa] = (recv == other) ? RB_TRUE : RB_FALSE;
@@ -4124,6 +4160,7 @@ L_abc_finish: {
                 }
 #endif
                 pc = code->words + (code->seed_pc >> 2);
+                VM_NATIVE_BODY();
                 VM_NEXT();
             }
         }
@@ -4349,8 +4386,7 @@ L_op_ivar_set: {
                         ++ns->references;
                         if (cur) --cur->references;
                         table->shape = ns;
-                        if (RB_UNLIKELY(rb_gc_marking(s) && table->h.epoch == s->gc.epoch))
-                            rb_gc_shade_value(s, name);
+                        rb_gc_barrier_value_fast(s, &table->h, name);
                     }
                     rb_gc_store_fast(s, &table->h, rb_shape_slot(table, ic->slot), val);
                     VM_NEXT();
@@ -4694,6 +4730,7 @@ cold_logical:
 #undef VM_NEXT
 #undef VM_PC_LOGICAL
 #undef VM_JIT_BRANCH
+#undef VM_NATIVE_BODY
 #undef VM_NATIVE_LOOP
 #undef VM_NATIVE_CALL
 #undef VM_NATIVE_STEPS
@@ -4945,9 +4982,7 @@ dispatch:
                 rb_upvalue *u = r->env->cells[c];
                 assert(u);
                 if (u->state == RB_UV_CLOSED) {
-                    if (rb_gc_marking(s) && u->h.epoch == s->gc.epoch && (rb_is_heap(value) || rb_is_symbol(value)))
-                        rb_gc_shade_value(s, value);
-                    u->closed = value;
+                    rb_gc_store_fast(s, &u->h, &u->closed, value);
                 } else {
                     if (rb_gc_marking(s) && (rb_is_heap(value) || rb_is_symbol(value)))
                         rb_gc_shade_value(s, value);

@@ -1053,7 +1053,7 @@ RB_NOINLINE int rb_quick_push_new(rb_state *s, rb_fiber *f, const rb_site_ic *ic
     if (RB_UNLIKELY(s->next_identity>UINT64_MAX-2)) return 0;
     frame=simple_frame(s,f,ic->target,args,argc,destination);
     if (RB_UNLIKELY(!frame)) return 0;
-    if ((ic->target->h.flags & RB_CODE_INITIAL_IVAR) && s->shapes) {
+    if ((ic->target->h.flags & RB_CODE_INITIAL_IVAR) && s->shape_chunk_count) {
         rb_table *table=(rb_table *)rb_object_alloc(s,RB_T_OBJECT,ic->target->instance_bytes,sizeof(rb_header),RB_CORE_COUNT);
         if (RB_UNLIKELY(!table)) return -1;
         table->shape=NULL;
@@ -1098,6 +1098,7 @@ static RB_NOINLINE int fast_construct(rb_state *s, rb_fiber *f, rb_value receive
         origin=klass->lookup_head;
         method=rb_lookup_chain(&origin,selector);
         method=rb_method_body(method,&origin);
+        klass->flags |= RB_CLASS_CACHED;
         ic->klass=klass; ic->method=method; ic->origin=origin;
         ic->epoch=s->lookup_epoch;
     }
@@ -1113,7 +1114,7 @@ static RB_NOINLINE int fast_construct(rb_state *s, rb_fiber *f, rb_value receive
     }
     /* All guards have passed. Only new has consumed a serial so far.
      * Allocation cannot poll or relocate the unpublished frame. */
-    if (frame && (frame->code->h.flags & RB_CODE_INITIAL_IVAR) && s->shapes) {
+    if (frame && (frame->code->h.flags & RB_CODE_INITIAL_IVAR) && s->shape_chunk_count) {
         /* One header owns the object and the table payload. The first
          * assignment still runs the ordinary shaped/dictionary store. */
         rb_table *table=(rb_table *)rb_object_alloc(s,RB_T_OBJECT,frame->code->instance_bytes,sizeof(rb_header),RB_CORE_COUNT);
@@ -1419,6 +1420,7 @@ static RB_NOINLINE void quicken_site(rb_state *s, const rb_frame *caller, uint32
         }
         if (ordinal>=code->ic_count) return;
         if (code->words[ip] == ((code->orig_words[ip]&~255u)|RB_Q_SEND_RUBY) && code->ics[ordinal].klass) return;
+        klass->flags |= RB_CLASS_CACHED;
         code->ics[ordinal]=(rb_site_ic){{{klass,body,origin,body->code}}};
         code->words[ip]=(code->orig_words[ip]&~255u)|RB_Q_SEND_RUBY;
         return;
@@ -1450,7 +1452,8 @@ static RB_NOINLINE void quicken_site(rb_state *s, const rb_frame *caller, uint32
     } else if (klass==(rb_class *)rb_header_of(s->core[RB_CORE_INTEGER]) && !(flags & ~1u)) {
         if (body->builtin_id==B_TO_FLOAT && !argc) tag=RB_Q_INT_TOF;
         else if (body->builtin_id==B_INTEGER_EQUAL && argc==1 &&
-                 (rb_fast_flags(s) & (RB_FAST_BOOL_EQ|RB_FAST_INT_EQ))==(RB_FAST_BOOL_EQ|RB_FAST_INT_EQ))
+                 (rb_fast_flags(s) & (RB_FAST_BOOL_EQ|RB_FAST_INT_EQ|RB_FAST_SYM_EQ))==
+                     (RB_FAST_BOOL_EQ|RB_FAST_INT_EQ|RB_FAST_SYM_EQ))
             tag=RB_Q_OBJ_EQ;
         else if (body->builtin_id==B_NOT_EQUAL && argc==1 &&
                  (rb_fast_flags(s) & (RB_FAST_NIL_EQ|RB_FAST_INT_EQ))==(RB_FAST_NIL_EQ|RB_FAST_INT_EQ))
@@ -1462,11 +1465,15 @@ static RB_NOINLINE void quicken_site(rb_state *s, const rb_frame *caller, uint32
         else if (body->builtin_id==B_FLOAT_ABS && !argc) tag=RB_Q_FLT_ABS;
         else if (body->builtin_id==B_TO_INTEGER && !argc) tag=RB_Q_FLT_TOI;
     } else if (argc==1 && !(flags & ~1u)) {
-        if (body->builtin_id==B_IDENTITY &&
-            (klass==(rb_class *)rb_header_of(s->core[RB_CORE_NIL_CLASS]) ||
-             klass==(rb_class *)rb_header_of(s->core[RB_CORE_TRUE_CLASS]) ||
-             klass==(rb_class *)rb_header_of(s->core[RB_CORE_FALSE_CLASS])) &&
-            (rb_fast_flags(s) & (RB_FAST_BOOL_EQ|RB_FAST_INT_EQ))==(RB_FAST_BOOL_EQ|RB_FAST_INT_EQ))
+        if (((body->builtin_id==B_IDENTITY &&
+             (klass==(rb_class *)rb_header_of(s->core[RB_CORE_NIL_CLASS]) ||
+              klass==(rb_class *)rb_header_of(s->core[RB_CORE_TRUE_CLASS]) ||
+              klass==(rb_class *)rb_header_of(s->core[RB_CORE_FALSE_CLASS]) ||
+              klass==(rb_class *)rb_header_of(s->core[RB_CORE_SYMBOL]))) ||
+            (body->builtin_id==B_CASE_EQUAL &&
+             klass==(rb_class *)rb_header_of(s->core[RB_CORE_SYMBOL]))) &&
+            (rb_fast_flags(s) & (RB_FAST_BOOL_EQ|RB_FAST_INT_EQ|RB_FAST_SYM_EQ))==
+                (RB_FAST_BOOL_EQ|RB_FAST_INT_EQ|RB_FAST_SYM_EQ))
             tag=RB_Q_OBJ_EQ;
         else if (body->builtin_id==B_NOT_EQUAL &&
                  klass==(rb_class *)rb_header_of(s->core[RB_CORE_NIL_CLASS]) &&
@@ -1514,6 +1521,7 @@ static RB_NOINLINE void quicken_class_new(rb_state *s, const rb_frame *caller, u
     }
     if (ordinal>=code->ic_count) return;
     if (cur==RB_Q_CLASS_NEW && code->ics[ordinal].klass) return;
+    klass->flags |= RB_CLASS_CACHED;
     code->ics[ordinal]=(rb_site_ic){{{klass,init->method,init->origin,init->method->code}}};
     code->words[ip]=(code->orig_words[ip]&~255u)|RB_Q_CLASS_NEW;
 }

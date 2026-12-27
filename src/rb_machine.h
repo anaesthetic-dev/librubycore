@@ -48,7 +48,11 @@ enum rb_object_type {
     RB_T_CODE, RB_T_CREF, RB_T_METHOD, RB_T_ENV, RB_T_UPVALUE,
     RB_T_PROC, RB_T_BINDING, RB_T_FIBER, RB_T_ENUMERATOR, RB_T_EXCEPTION, RB_T_ANCESTOR, RB_T_RANGE, RB_T_DATA, RB_T_AUTOLOAD
 };
-enum { RB_GRAY = 1, RB_BLACK = 2, RB_GC_QUEUED = 1u, RB_OBJ_FROZEN = 2u, RB_GC_FAST_FREE = 128u };
+enum {
+    RB_GRAY = 1, RB_BLACK = 2, RB_GC_COLOR_MASK = 3u,
+    RB_GEN_OLD = 4u, RB_GEN_AGE1 = 8u, RB_GEN_REMEMBERED = 16u,
+    RB_GC_QUEUED = 1u, RB_OBJ_FROZEN = 2u, RB_GC_FAST_FREE = 128u
+};
 struct rb_header {
     rb_header *alloc_next; /* Allocation/sweep chain; not a language edge. */
     rb_header *gc_next;    /* Intrusive gray queue; not a language edge. */
@@ -80,12 +84,16 @@ typedef struct rb_bigint {
 typedef struct rb_string {
     rb_header h;
     unsigned char *bytes;
-    uint32_t length, capacity, encoding, flags;
+    uint32_t length, capacity;
+    uint16_t encoding, flags;
+    uint32_t cached_hash;
 } rb_string;
+_Static_assert(sizeof(rb_string) == 64, "string object layout");
 enum rb_encoding_id { RB_ENC_BINARY, RB_ENC_US_ASCII, RB_ENC_UTF8 };
 enum rb_string_flags {
     RB_STR_VALID_UNKNOWN = 0u, RB_STR_VALID = 1u, RB_STR_INVALID = 2u,
-    RB_STR_STATIC_BYTES = 4u, RB_STR_EMBEDDED = 8u, RB_STR_INTERNED = 16u, RB_STR_TEMPORARY = 32u
+    RB_STR_STATIC_BYTES = 4u, RB_STR_EMBEDDED = 8u, RB_STR_INTERNED = 16u,
+    RB_STR_TEMPORARY = 32u, RB_STR_HASHED = 64u
 };
 typedef struct rb_fstring {
     rb_string text;
@@ -108,15 +116,24 @@ typedef struct rb_name_pair { rb_value key, value; } rb_name_pair;
  * distinct storage and destruction rules. */
 enum { RB_TABLE_HASH=0, RB_TABLE_PAIRS=4u, RB_TABLE_SHAPED=8u }; /* private table header flags */
 enum { RB_HASH_INLINE=2 }; /* First ordered entries and bucket tails live after rb_table. */
-enum { RB_SHAPE_FIELDS=4, RB_INLINE_FIELDS=8, RB_SHAPE_LIMIT=64 };
+enum {
+    RB_SHAPE_FIELDS = 4, RB_INLINE_FIELDS = 10,
+    RB_SHAPE_CHUNK = 64, RB_SHAPE_CHUNKS = 64,
+    RB_SHAPE_LIMIT = RB_SHAPE_CHUNK * RB_SHAPE_CHUNKS
+};
+enum { RB_SHAPE_JIT_USED = 1u };
 struct rb_shape {
     rb_shape *parent;
     rb_value name;
     uint64_t references; /* Owners and child shapes; zero means reusable. */
-    uint32_t slot;
+    uint16_t id;         /* 1-based stable index across s->shape_chunks[]. */
+    uint16_t child_hint; /* 1-based id for last child transition. */
+    uint8_t slot;
     uint8_t mark_epoch;  /* Reset on cycle start; skips redundant Symbol shading. */
-    uint8_t child_hint;  /* 1-based index into s->shapes[] for last child transition. */
+    uint8_t flags;       /* RB_SHAPE_JIT_USED etc. */
+    uint8_t reserved;
 };
+_Static_assert(sizeof(rb_shape) == 32, "shape descriptor layout");
 struct rb_table {
     rb_header h;
     union {
@@ -156,7 +173,7 @@ typedef struct rb_exception {
     rb_value message, backtrace, cause, result; /* StopIteration result or private KeyError [receiver,key]. */
 } rb_exception;
 /* Learned by the ordinary allocator. The superclass chain is immutable. */
-enum { RB_PLAIN_INSTANCES = 1u };
+enum { RB_PLAIN_INSTANCES = 1u, RB_CLASS_SINGLETON_LEAF = 2u, RB_CLASS_CACHED = 4u };
 struct rb_class {
     rb_header h;
     rb_class *superclass;
@@ -230,18 +247,21 @@ struct rb_code {
     uint32_t handler_count, metadata_bytes, argmap_offset, linemap_offset;
     uint32_t unwind_reserve, flags;
     uint32_t site_base; /* Placement only. Never serialized or used as identity. */
-    uint8_t seed_start, seed_count; /* Compact loads in [start,count) at simple entry. */
-    uint16_t seed_self; /* One plus the trailing SELF destination, or zero. */
+    /* Derived from compact bytecode, never serialized. Up to 32 loads,
+     * an optional SELF in slot 0..255 and a leaf of at most six words. */
+    uint32_t seed_count:6, seed_start:2, seed_self:9, leaf_insns:3, instance_bytes:12;
     uint64_t quick_epoch; /* Lookup epoch authorizing zero-weak-pointer quickened tags. */
     uint64_t ic_epoch; /* Sweep+lookup epoch authorizing weak ics[] entries. */
     rb_site_ic *ics; /* Lazy weak per-site IC table, valid only under ic_epoch. */
     uint16_t ic_count; /* At most 256 compact sites. */
-    uint16_t instance_bytes; /* Allocation hint for RB_CODE_INITIAL_IVAR. */
     uint16_t simple_arity;
-    uint8_t seed_pc, leaf_insns; /* Pre-computed simple entry and pure Fixnum leaf length. */
+    uint16_t jit_slot; /* One-based, validated against the weak site key. */
+    uint8_t seed_pc, jit_hits; /* Simple entry PC and saturating body warmup. */
     uint32_t *orig_words; /* Snapshot of compact directory words prior to quickening. */
     rb_value *init_regs; /* Pre-seeded register template for simple entry. */
 };
+_Static_assert(sizeof(rb_inline_object) + (RB_INLINE_FIELDS - RB_SHAPE_FIELDS) * sizeof(rb_value)
+               < (1u << 12), "inline instance size fits code hint");
 struct rb_method {
     rb_header h;
     rb_code *code;         /* NULL for builtin; old descriptors stay immutable. */
@@ -369,7 +389,7 @@ typedef struct rb_call_cache {
     rb_value selector;
 } rb_call_cache;
 
-enum { RB_CONST_CACHE_SIZE = 16, RB_INIT_CACHE_SIZE = 8, RB_IVAR_CACHE_SIZE = 32 };
+enum { RB_CONST_CACHE_SIZE = 64, RB_INIT_CACHE_SIZE = 16, RB_IVAR_CACHE_SIZE = 128 };
 typedef struct rb_const_cache {
     uint64_t epoch;
     rb_cref *cref;
@@ -430,11 +450,14 @@ typedef struct rb_gc_metrics {
     uint32_t last_step, max_step;
 } rb_gc_metrics;
 typedef struct rb_gc {
-    rb_header *objects, *unswept, *gray, *active, *recovery_cursor;
+    rb_header *objects, *old, *unswept, *unswept_old, *gray, *active, *recovery_cursor;
     rb_fiber *remembered;
+    rb_header **rem_old;
+    uint32_t rem_count, rem_cap;
     uint64_t scan_cursor, root_cursor, debt, allocated_bytes, threshold;
-    uint32_t phase;
-    uint8_t epoch, overflow, recovery, reserved;
+    uint64_t old_bytes, major_threshold, minor_collections, major_collections;
+    uint32_t phase, young_meta;
+    uint8_t epoch, overflow, recovery, force_major, rem_overflow;
     rb_gc_metrics metrics;
 } rb_gc;
 typedef void *(*rb_alloc_fn)(void *context, void *old, size_t old_bytes, size_t new_bytes);
@@ -453,7 +476,9 @@ enum rb_core_id {
      RB_CORE_ENUM_DRIVER, RB_CORE_ENUM_SINK, RB_CORE_ENUM_RESUME, RB_CORE_HASH_PROBE, RB_CORE_HASH_MERGE, RB_CORE_HASH_PAIRS, RB_CORE_MISSING_DRIVER,
      RB_CORE_COMPARE_CODE, RB_CORE_RANGE_SIZE_CODE, RB_CORE_RANGE_EACH_CODE,
       RB_CORE_CHECK_SPLAT, RB_CORE_HASH_SELECTOR, RB_CORE_EQL_SELECTOR,
-      RB_CORE_DEFAULT_SELECTOR, RB_CORE_EQ_SELECTOR, RB_CORE_LT_SELECTOR, RB_CORE_INITIALIZE_SELECTOR,
+      RB_CORE_DEFAULT_SELECTOR, RB_CORE_EQ_SELECTOR, RB_CORE_CASE_EQ_SELECTOR,
+      RB_CORE_LT_SELECTOR, RB_CORE_INITIALIZE_SELECTOR, RB_CORE_RESPOND_MISSING_SELECTOR,
+      RB_CORE_TO_STR_SELECTOR, RB_CORE_TO_HASH_SELECTOR, RB_CORE_TO_ARY_SELECTOR,
       RB_CORE_LOAD_PATH, RB_CORE_FEATURES, RB_CORE_GLOBALS, RB_CORE_AUTOLOAD_DRIVER, RB_CORE_COUNT
 };
 struct rb_state {
@@ -472,7 +497,7 @@ struct rb_state {
     size_t heap_limit, peak_bytes;
     uint64_t collections, instructions, stack_growths;
     struct rb_native_entry *natives;
-    rb_shape *shapes;
+    rb_shape *shape_chunks[RB_SHAPE_CHUNKS]; /* Lazy fixed chunks; pointers stay stable. */
     uint32_t native_count, native_capacity;
 #if RB_CALL_CACHE_SIZE
     rb_call_cache call_cache[RB_CALL_CACHE_SIZE];
@@ -492,7 +517,8 @@ struct rb_state {
     rb_ivar_set_cache ivar_set_cache[RB_IVAR_CACHE_SIZE];
     void *pools[8];
     struct rb_slab *slabs;
-    uint8_t root_shape_hint, fast_alloc;
+    uint16_t shape_chunk_count, root_shape_hint;
+    uint8_t fast_alloc;
 #if RB_ENABLE_JIT
     uint8_t jit_enabled, jit_mode;
     uint32_t jit_limit;

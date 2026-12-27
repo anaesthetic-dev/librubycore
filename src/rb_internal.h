@@ -269,7 +269,14 @@ bool rb_ivar_name(const rb_state *s, rb_value value);
 rb_status rb_ivar_set(rb_state *s, rb_value receiver, rb_value name, rb_value value);
 rb_status rb_ivars_copy(rb_state *s, rb_header *destination, rb_table *source);
 void rb_shape_release(rb_state *s, rb_shape *shape);
-static inline uint32_t rb_shape_count(const rb_table *t) { return t->shape ? t->shape->slot+1 : 0; }
+static inline rb_shape *rb_shape_by_id(const rb_state *s, uint16_t id) {
+    if (!id) return NULL;
+    uint32_t idx = (uint32_t)id - 1u;
+    uint32_t chunk = idx / RB_SHAPE_CHUNK;
+    if (chunk >= s->shape_chunk_count) return NULL;
+    return &s->shape_chunks[chunk][idx % RB_SHAPE_CHUNK];
+}
+static inline uint32_t rb_shape_count(const rb_table *t) { return t->shape ? (uint32_t)t->shape->slot+1 : 0; }
 static inline int rb_shape_fits(const rb_table *t, uint32_t slot) {
     assert(slot<=RB_INLINE_FIELDS);
     return t->h.bytes>=offsetof(rb_table,shaped_values)+(slot+1)*sizeof(rb_value);
@@ -298,14 +305,29 @@ static RB_ALWAYS_INLINE rb_class *rb_fast_lookup_class(const rb_state *s, rb_val
     return (rb_class *)rb_heap_get(s->core[v == RB_NIL ? RB_CORE_NIL_CLASS :
         (v == RB_TRUE ? RB_CORE_TRUE_CLASS : RB_CORE_FALSE_CLASS)]);
 }
+void rb_gc_remember_old(rb_state *s, rb_header *owner);
+static RB_ALWAYS_INLINE void rb_gc_barrier_value_fast(rb_state *s, rb_header *owner, rb_value v) {
+    if (RB_UNLIKELY(rb_is_heap(v) || rb_is_symbol(v))) {
+        if (RB_UNLIKELY(rb_gc_marking(s) && owner->epoch == s->gc.epoch))
+            rb_gc_shade_value(s, v);
+        if (RB_UNLIKELY((owner->color & (RB_GEN_OLD | RB_GEN_REMEMBERED)) == RB_GEN_OLD)) {
+            if (!rb_is_heap(v) || !(((rb_header *)rb_heap_get(v))->color & RB_GEN_OLD))
+                rb_gc_remember_old(s, owner);
+        }
+    }
+}
 static RB_ALWAYS_INLINE void rb_gc_store_fast(rb_state *s, rb_header *owner, rb_value *slot, rb_value v) {
     *slot = v;
-    if (RB_UNLIKELY(rb_gc_marking(s) && owner->epoch == s->gc.epoch && (rb_is_heap(v) || rb_is_symbol(v))))
-        rb_gc_shade_value(s, v);
+    rb_gc_barrier_value_fast(s, owner, v);
 }
 static RB_ALWAYS_INLINE void rb_gc_link_fast(rb_state *s, rb_header *owner, rb_header *child) {
-    if (RB_UNLIKELY(child && rb_gc_marking(s) && owner->epoch == s->gc.epoch && child->epoch != s->gc.epoch))
-        rb_gc_shade(s, child);
+    if (RB_UNLIKELY(child != NULL)) {
+        if (RB_UNLIKELY(rb_gc_marking(s) && owner->epoch == s->gc.epoch && child->epoch != s->gc.epoch))
+            rb_gc_shade(s, child);
+        if (RB_UNLIKELY((owner->color & (RB_GEN_OLD | RB_GEN_REMEMBERED)) == RB_GEN_OLD &&
+                        !(child->color & RB_GEN_OLD)))
+            rb_gc_remember_old(s, owner);
+    }
 }
 rb_method *rb_lookup(rb_class *klass, rb_value selector);
 rb_ancestor *rb_ancestor_next(rb_ancestor *origin);
@@ -349,7 +371,8 @@ static inline const rb_call_cache *rb_call_site_slot(const rb_state *s, const rb
 void rb_call_cache_clear(rb_state *s);
 void rb_quick_epoch_bump(rb_state *s);
 enum { RB_FAST_STR_KEY = 1u, RB_FAST_INT_KEY = 2u, RB_FAST_HASH_DEFAULT = 4u,
-       RB_FAST_NIL_EQ = 8u, RB_FAST_INT_EQ = 16u, RB_FAST_BOOL_EQ = 32u, RB_FAST_INT_LT = 64u };
+       RB_FAST_NIL_EQ = 8u, RB_FAST_INT_EQ = 16u, RB_FAST_BOOL_EQ = 32u, RB_FAST_INT_LT = 64u,
+       RB_FAST_SYM_EQ = 128u, RB_FAST_NIL_PURE = 256u };
 uint32_t rb_fast_flags_refresh(rb_state *s);
 static RB_ALWAYS_INLINE uint32_t rb_fast_flags(rb_state *s) {
 #if RB_FAST_FIXNUM

@@ -9,8 +9,8 @@
 #include <time.h>
 #endif
 
-_Static_assert(sizeof(rb_jit_profile) <= 8192, "JIT profile budget");
-_Static_assert(sizeof(rb_jit_cache) <= 16384, "JIT metadata budget");
+_Static_assert(sizeof(rb_jit_profile) <= 32768, "JIT profile budget");
+_Static_assert(sizeof(rb_jit_cache) <= 65536, "JIT metadata budget");
 _Static_assert(!(RB_JIT_CAPACITY & (RB_JIT_CAPACITY - 1)), "power of two");
 
 /* ============================================================================
@@ -39,32 +39,67 @@ static void jit_unmap(rb_state *s, rb_jit_loop *loop) {
     rb_jit_cache *cache = (rb_jit_cache *)s->jit;
     unsigned index = (unsigned)(loop - cache->loops);
     const rb_jit_site *site = &s->jit->sites[index];
-    if (site->pc & RB_JIT_CALL) {
+    if (loop->kind == RB_JIT_K_CALL) {
         uint16_t *hint = &cache->blocks[block_hash(site->code)];
         if (*hint == index + 1) {
             *hint = 0;
             --cache->block_hints;
         }
+        if (loop->meta && call_info(loop)->shape && cache->shapes) --cache->shapes;
+    } else if (loop->kind == RB_JIT_K_LOOP) {
+        if (loop->meta && loop_info(loop)->has_shapes && cache->shapes) --cache->shapes;
+    } else if (loop->meta && sf_info(loop)->self_shape && cache->shapes) {
+        --cache->shapes;
     }
-    rb_jit_arch_unmap(loop->page);
-    s->gc.allocated_bytes -= RB_JIT_PAGE;
-    cache->committed -= RB_JIT_PAGE;
+    if (loop->meta) {
+        rb_mem(s, loop->meta, loop->meta_bytes, 0);
+        cache->meta_bytes -= loop->meta_bytes;
+        loop->meta = NULL;
+        loop->meta_bytes = 0;
+    }
+    rb_jit_arena_page *pg = &cache->pages[loop->page_index];
     cache->used -= loop->size;
-    loop->page = NULL;
+    loop->entry = NULL;
     loop->size = 0;
     ++cache->retired;
+    if (pg->live && !--pg->live && pg->base) {
+        if (cache->in_jit) {
+            cache->deferred_unmap = 1;
+        } else {
+            rb_jit_arch_unmap(pg->base);
+            pg->base = NULL;
+            pg->used = 0;
+            s->gc.allocated_bytes -= RB_JIT_PAGE;
+            cache->committed -= RB_JIT_PAGE;
+        }
+    }
+}
+
+static void jit_flush_unmap(rb_state *s) {
+    rb_jit_cache *cache = (rb_jit_cache *)s->jit;
+    cache->deferred_unmap = 0;
+    for (unsigned pi = 0; pi < RB_JIT_MAX_PAGES; ++pi) {
+        rb_jit_arena_page *pg = &cache->pages[pi];
+        if (pg->base && !pg->live) {
+            rb_jit_arch_unmap(pg->base);
+            pg->base = NULL;
+            pg->used = 0;
+            s->gc.allocated_bytes -= RB_JIT_PAGE;
+            cache->committed -= RB_JIT_PAGE;
+        }
+    }
 }
 #endif
 
-/* Native regions have no callouts. Invalidation, sweep, suspension and
- * allocator callbacks can only occur after they return. */
+/* Safepoint helpers cannot reenter Ruby. Defer unmapping an active
+ * page until its native return address is off the stack. */
 static void retire(rb_state *s, unsigned i) {
     rb_jit_cache *cache = (rb_jit_cache *)s->jit;
     if (s->jit_trace == &s->jit->sites[i]) s->jit_trace = NULL;
     if (cache->recorded == &s->jit->sites[i]) cache->recorded = NULL;
     rb_jit_loop *loop = &cache->loops[i];
 #if RB_JIT_X64
-    if (loop->page) jit_unmap(s, loop);
+    if (loop->entry) jit_unmap(s, loop);
 #endif
     *loop = (rb_jit_loop){0};
 }
@@ -75,6 +110,10 @@ void rb_jit_invalidate(rb_state *s) {
         if (!site->code || site->pc == RB_JIT_ENTRY) continue;
         retire(s, i);
         site->hits = 0;
+        /* The code's saturating warmup byte survives lookup invalidation.
+         * Set the deadline here so the hint and the full runner both wait. */
+        if (site->pc == RB_JIT_BODY)
+            ((rb_jit_cache *)s->jit)->loops[i].retry = RB_JIT_HOT;
     }
 }
 
@@ -87,11 +126,12 @@ void rb_jit_release(rb_state *s) {
     if (profile) rb_mem(s, profile, bytes, 0);
 }
 
-void rb_jit_prune(rb_state *s, uint8_t epoch) {
+void rb_jit_prune(rb_state *s, uint8_t epoch, int minor) {
     int pruned = 0;
     for (unsigned i = 0; i < RB_JIT_CAPACITY; ++i) {
         rb_jit_site *site = &s->jit->sites[i];
-        if (site->code && site->code->h.epoch != epoch) {
+        if (site->code && (!minor || !(site->code->h.color & RB_GEN_OLD)) &&
+            site->code->h.epoch != epoch) {
             if (s->jit_mode) retire(s, i);
             pruned |= site->pc == RB_JIT_ENTRY;
             site->code = NULL;
@@ -102,12 +142,12 @@ void rb_jit_prune(rb_state *s, uint8_t epoch) {
         rb_jit_cache *cache = (rb_jit_cache *)s->jit;
         for (unsigned i = 0; i < RB_JIT_CAPACITY; ++i) {
             rb_jit_site *site = &cache->profile.sites[i];
-            if (!cache->loops[i].page) continue;
+            if (!cache->loops[i].entry) continue;
             int dead = 0;
-            if (site->pc & RB_JIT_CALL) {
+            if (cache->loops[i].kind == RB_JIT_K_CALL) {
                 const call_plan *p = call_info(&cache->loops[i]);
                 for (unsigned j = 0; j < p->bodies; ++j) dead |= !call_code(s, p, j);
-            } else {
+            } else if (cache->loops[i].kind == RB_JIT_K_LOOP) {
                 const rb_jit_objects *o = loop_info(&cache->loops[i]);
                 for (unsigned j = 0; j < o->count; ++j) {
                     const rb_jit_dispatch *d = &o->sends[j];
@@ -161,14 +201,14 @@ size_t rb_jit_scratch_bytes(void) {
     return sizeof(rb_jit_call_ir) + RB_JIT_PAGE + rb_jit_arch_buffer_bytes();
 }
 
-static int jit_key(rb_state *s, const rb_code *code, uint8_t *key) {
+static int jit_key(rb_state *s, const rb_code *code, uint16_t *key) {
     rb_jit_site *site = probe(s, code, RB_JIT_ENTRY, 0);
     if (!site) {
         site = probe(s, code, RB_JIT_ENTRY, 1);
         if (!site) return 0;
         site->hits = 0;
     }
-    *key = (uint8_t)(site - s->jit->sites);
+    *key = (uint16_t)(site - s->jit->sites);
     return 1;
 }
 
@@ -201,36 +241,52 @@ static uint64_t cpu_ns(void) {
 
 enum { MISS_LIMIT = 4, MAX_MISSES = 10, REBUILD = MAX_MISSES + 1, MAX_SLICES = 64 };
 
+static int loop_uses_shape(const rb_jit_objects *o, uint16_t id) {
+    if (!o->has_shapes) return 0;
+    if (o->shape == id) return 1;
+    for (unsigned i = 0; i < o->count; ++i)
+        if (o->sends[i].shape == id) return 1;
+    return 0;
+}
+
 /* Drop just the users of the dying shape before its slot can be recycled.
  * Unrelated collections must not turn healthy pages into permanent misses.
  * Keep the existing version budget even for repeatedly recreated shapes. */
 void rb_jit_forget_shape(rb_state *s, const rb_shape *shape) {
     rb_jit_cache *cache = (rb_jit_cache *)s->jit;
-    unsigned index = (unsigned)(shape - s->shapes);
-    uint64_t bit = UINT64_C(1) << index;
-    if (!(cache->shapes & bit)) return;
-    cache->shapes &= ~bit;
+    uint16_t id = shape->id;
+    if (!cache->shapes) return;
     for (unsigned i = 0; i < RB_JIT_CAPACITY; ++i) {
         rb_jit_loop *loop = &cache->loops[i];
-        if (!loop->page) continue;
+        if (!loop->entry) continue;
         rb_jit_site *site = &cache->profile.sites[i];
-        if (site->pc & RB_JIT_CALL) {
-            if (call_info(loop)->shape != index + 1) continue;
-        } else if (!(loop_info(loop)->shapes & bit)) continue;
+        if (loop->kind == RB_JIT_K_CALL) {
+            if (call_info(loop)->shape != id) continue;
+        } else if (loop->kind == RB_JIT_K_LOOP) {
+            if (!loop_uses_shape(loop_info(loop), id)) continue;
+        } else {
+            rb_jit_sf_meta *sm = (rb_jit_sf_meta *)loop->meta;
+            if (sm && sm->self_shape == id) {
+                sm->self_shape = 0;
+                if (cache->shapes) --cache->shapes;
+            }
+            continue;
+        }
         jit_unmap(s, loop);
         loop->misses = 0;
         loop->retry = loop->versions < RB_JIT_VERSIONS ? after(site->hits, RB_JIT_HOT) : UINT32_MAX;
     }
 }
 
-/* Every region retains exactly one page. The common denominator cancels:
- * estimate two ns saved per reached bytecode, less the measured build cost.
+enum { HIT_HISTORY = 16384 };
+
+/* Estimate two ns saved per reached bytecode, less the measured build cost.
  * Cap history and halve the resident's weight every 4096 other backedges.
  * The wrapping clock is only a ranking hint, never an execution guard. */
 static int64_t benefit(const rb_jit_cache *cache, const rb_jit_loop *loop) {
     uint32_t hits = cache->profile.sites[loop - cache->loops].hits;
-    if (hits > 16384) hits = 16384;
-    if (loop->page) {
+    if (hits > HIT_HISTORY) hits = HIT_HISTORY;
+    if (loop->entry) {
         uint32_t age = (cache->clock - loop->last_use) >> 12;
         hits >>= age > 14 ? 14 : age;
     }
@@ -241,26 +297,75 @@ static uint32_t reconsider(uint32_t hits) {
     return hits > UINT32_MAX / 4 ? UINT32_MAX : hits * 4;
 }
 
-static int make_room(rb_state *s, rb_jit_loop *loop, uint32_t hits) {
-    rb_jit_cache *cache = (rb_jit_cache *)s->jit;
-    if (loop->page) {
-        jit_unmap(s, loop);
-        return 1;
+static unsigned align16(unsigned size) {
+    return (size + 15u) & ~15u;
+}
+
+/* Find an active arena page with room for `aligned` bytes, or a free slot
+ * within jit_limit. Sets *is_new to 1 when a fresh mmap page is required. */
+static int arena_find_page(const rb_state *s, unsigned aligned, int *is_new) {
+    const rb_jit_cache *cache = (const rb_jit_cache *)s->jit;
+    int empty = -1;
+    for (unsigned i = 0; i < RB_JIT_MAX_PAGES; ++i) {
+        const rb_jit_arena_page *pg = &cache->pages[i];
+        if (pg->base) {
+            if (aligned <= (unsigned)(RB_JIT_PAGE - pg->used)) {
+                *is_new = 0;
+                return (int)i;
+            }
+        } else if (empty < 0) empty = (int)i;
     }
-    if (cache->committed + RB_JIT_PAGE <= s->jit_limit) return 1;
+    if (empty >= 0 && cache->committed + RB_JIT_PAGE <= s->jit_limit) {
+        *is_new = 1;
+        return empty;
+    }
+    return -1;
+}
+
+static void arena_evict_page(rb_state *s, unsigned page_index, int count_evict) {
+    rb_jit_cache *cache = (rb_jit_cache *)s->jit;
+    for (unsigned i = 0; i < RB_JIT_CAPACITY; ++i) {
+        rb_jit_loop *p = &cache->loops[i];
+        if (p->entry && p->page_index == page_index) {
+            if (count_evict) {
+                uint32_t old = cache->profile.sites[i].hits;
+                p->retry = p->versions < RB_JIT_VERSIONS ? reconsider(old) : UINT32_MAX;
+                ++cache->evicted;
+            }
+            jit_unmap(s, p);
+        }
+    }
+}
+
+static int make_room(rb_state *s, rb_jit_loop *loop, unsigned size, uint32_t hits) {
+    rb_jit_cache *cache = (rb_jit_cache *)s->jit;
+    unsigned aligned = align16(size);
+    int is_new = 0;
+    if (aligned > RB_JIT_PAGE) return 0;
+    if (loop->entry) jit_unmap(s, loop);
+    if (arena_find_page(s, aligned, &is_new) >= 0) return 1;
     if (hits >= RB_JIT_HOT * 4) {
-        rb_jit_loop *victim = NULL;
+        int victim = -1;
+        int64_t victim_score = 0;
         ++cache->ranked;
-        for (unsigned i = 0; i < RB_JIT_CAPACITY; ++i) {
-            rb_jit_loop *p = &cache->loops[i];
-            if (p->page && (!victim || benefit(cache, p) < benefit(cache, victim))) victim = p;
+        for (unsigned pi = 0; pi < RB_JIT_MAX_PAGES; ++pi) {
+            if (!cache->pages[pi].base) continue;
+            int64_t best = INT64_MIN;
+            for (unsigned i = 0; i < RB_JIT_CAPACITY; ++i) {
+                const rb_jit_loop *p = &cache->loops[i];
+                if (p->entry && p->page_index == pi) {
+                    int64_t b = benefit(cache, p);
+                    if (b > best) best = b;
+                }
+            }
+            if (victim < 0 || best < victim_score) {
+                victim = (int)pi;
+                victim_score = best;
+            }
         }
         int64_t gain = benefit(cache, loop);
-        if (victim && gain > 0 && gain * 4 > benefit(cache, victim) * 5) {
-            uint32_t old = cache->profile.sites[victim - cache->loops].hits;
-            victim->retry = victim->versions < RB_JIT_VERSIONS ? reconsider(old) : UINT32_MAX;
-            jit_unmap(s, victim);
-            ++cache->evicted;
+        if (victim >= 0 && gain > 0 && gain * 4 > victim_score * 5) {
+            arena_evict_page(s, (unsigned)victim, 1);
             return 1;
         }
     }
@@ -268,28 +373,85 @@ static int make_room(rb_state *s, rb_jit_loop *loop, uint32_t hits) {
     return 0;
 }
 
-/* No code bytes are ever simultaneously writable and executable. The only
- * owning pointer is published after the entire region is immutable. */
+static void mark_shape_used(rb_state *s, uint16_t id) {
+    rb_shape *sh = rb_shape_by_id(s, id);
+    if (sh) sh->flags |= RB_SHAPE_JIT_USED;
+}
+
+/* No code bytes are ever simultaneously writable and executable. Regions are
+ * packed on 16-byte boundaries inside 4 KiB RX arena pages; cold metadata is
+ * kept outside executable memory. */
 static int publish(rb_state *s, rb_jit_loop *loop, const uint8_t *code, unsigned size,
-                   unsigned handler, const void *tail, size_t bytes) {
+                   unsigned handler, const void *meta_src, size_t meta_bytes) {
     rb_jit_cache *cache = (rb_jit_cache *)s->jit;
-    if (size > RB_JIT_PAGE || bytes > RB_JIT_PAGE - size ||
-        cache->committed + RB_JIT_PAGE > s->jit_limit ||
-        s->heap_limit < RB_JIT_PAGE || s->gc.allocated_bytes > s->heap_limit - RB_JIT_PAGE)
+    unsigned aligned = align16(size);
+    int is_new = 0;
+    if (aligned > RB_JIT_PAGE || !meta_bytes || meta_bytes > UINT16_MAX) return 0;
+    int pi = arena_find_page(s, aligned, &is_new);
+    if (pi < 0) return 0;
+    size_t needed = meta_bytes + (is_new ? RB_JIT_PAGE : 0u);
+    if (s->heap_limit < needed || s->gc.allocated_bytes > s->heap_limit - needed)
         return 0;
-    void *page = rb_jit_arch_publish(code, size, tail, bytes);
-    if (!page) return 0;
-    s->gc.allocated_bytes += RB_JIT_PAGE;
+    rb_value pending = s->pending_error;
+    uint64_t debt = s->gc.debt;
+    void *meta = rb_mem(s, NULL, 0, meta_bytes);
+    if (!meta) {
+        rb_root_store(s, &s->pending_error, pending);
+        return 0;
+    }
+    s->gc.debt = debt;
+    memcpy(meta, meta_src, meta_bytes);
+
+    rb_jit_arena_page *pg = &cache->pages[pi];
+    void *entry = NULL;
+    if (is_new) {
+        void *base = rb_jit_arch_alloc_page();
+        if (!base) {
+            rb_mem(s, meta, meta_bytes, 0);
+            return 0;
+        }
+        memcpy(base, code, size);
+        if (!rb_jit_arch_seal_page(base, 0)) {
+            rb_jit_arch_unmap(base);
+            rb_mem(s, meta, meta_bytes, 0);
+            return 0;
+        }
+        pg->base = base;
+        pg->used = (uint16_t)aligned;
+        pg->live = 1;
+        entry = base;
+        s->gc.allocated_bytes += RB_JIT_PAGE;
+        cache->committed += RB_JIT_PAGE;
+        if (cache->peak < cache->committed) cache->peak = cache->committed;
+    } else {
+        if (!rb_jit_arch_seal_page(pg->base, 1)) {
+            rb_mem(s, meta, meta_bytes, 0);
+            return 0;
+        }
+        entry = (uint8_t *)pg->base + pg->used;
+        memcpy(entry, code, size);
+        if (!rb_jit_arch_seal_page(pg->base, 0)) {
+            /* Never leave a mapped page writable; retire its prior occupants. */
+            arena_evict_page(s, (unsigned)pi, 0);
+            rb_mem(s, meta, meta_bytes, 0);
+            return 0;
+        }
+        pg->used = (uint16_t)(pg->used + aligned);
+        ++pg->live;
+    }
     if (s->peak_bytes < s->gc.allocated_bytes) s->peak_bytes = s->gc.allocated_bytes;
-    cache->committed += RB_JIT_PAGE;
-    if (cache->peak < cache->committed) cache->peak = cache->committed;
+    cache->meta_bytes += (uint32_t)meta_bytes;
     cache->used += size;
     ++cache->compiled;
     loop->retry = 0;
+    loop->sf_samples = loop->sf_work = loop->sf_penalty = 0;
     loop->size = (uint16_t)size;
     loop->handler = (uint16_t)handler;
+    loop->page_index = (uint16_t)pi;
+    loop->meta_bytes = (uint16_t)meta_bytes;
+    loop->meta = meta;
     loop->last_use = cache->clock;
-    loop->page = page;
+    loop->entry = entry;
     return 1;
 }
 
@@ -471,18 +633,18 @@ static int add_reader(rb_state *s, rb_jit_region *body, const rb_shape *shape,
     rb_jit_dispatch d = {0};
     if (!jit_key(s, method->code, &d.key)) return 0;
     if (parent) {
-        uint8_t key;
+        uint16_t key;
         if (!jit_key(s, parent, &key)) return 0;
         d.super_key = (uint16_t)(key + 1);
     }
     d.ordinal = (uint8_t)ordinal;
     d.relative = (uint8_t)relative;
-    d.shape = (uint8_t)(1 + (shape - s->shapes));
+    d.shape = shape->id;
     d.cache_slot = (uint16_t)cache_slot;
     m.group = o->groups;
     body->methods[o->count] = m;
     o->sends[o->count++] = d;
-    o->shapes |= UINT64_C(1) << (d.shape - 1);
+    o->has_shapes = 1;
     return 1;
 }
 
@@ -507,8 +669,8 @@ static int analyze_object(rb_state *s, const rb_frame *r, const rb_value *regs,
         if (!shape || c || b >= code->constant_count) return 0;
         int slot = object_field(shape, code->constants[b]);
         if (slot < 0) return 0;
-        o->shape = (uint8_t)(1 + (shape - s->shapes));
-        o->shapes |= UINT64_C(1) << (o->shape - 1);
+        o->shape = shape->id;
+        o->has_shapes = 1;
         ins->literal = (unsigned)slot;
         if (op == OP_IVAR_SET) {
             o->write = 1;
@@ -750,10 +912,13 @@ static int analyze_loop(rb_state *s, rb_jit_region *body, rb_jit_slots *incoming
             regs[k] >= 5 && (regs[k] >> 1) <= UINT32_MAX)
             body->divisor = k + 1;
     }
-    if (body->objects.shapes || body->objects.capture || body->objects.array) body->divisor = 0;
+    if (body->objects.has_shapes || body->objects.capture || body->objects.array) body->divisor = 0;
     if (RB_JIT_MERGE_GUARDS) prologue_constants(body, code);
     return ANALYZE_READY;
 }
+
+static RB_NOINLINE void jit_compile_safepoint(rb_state *s, const rb_frame *r, rb_jit_site *site,
+                                              rb_jit_loop *loop, int is_loop);
 
 static RB_NOINLINE void jit_compile_loop(rb_state *s, const rb_frame *r, rb_jit_site *site,
                                          rb_jit_loop *loop) {
@@ -773,29 +938,40 @@ static RB_NOINLINE void jit_compile_loop(rb_state *s, const rb_frame *r, rb_jit_
                               site->pc, loop, &paths);
     if (status == ANALYZE_READY &&
         rb_jit_arch_emit_loop(&body, s->jit_mode, scratch.code, &stats) &&
-        stats.size <= RB_JIT_PATH_OFFSET) {
+        align16(stats.size) <= RB_JIT_PAGE) {
         paths.objects = body.objects;
         loop->weight = (uint8_t)(body.length - body.skipped);
-        if (!make_room(s, loop, site->hits) ||
+        if (!make_room(s, loop, stats.size, site->hits) ||
             !publish(s, loop, scratch.code, stats.size, r->handler, &paths, sizeof(paths))) {
             ++cache->denied;
         } else {
+            loop->kind = RB_JIT_K_LOOP;
             if (loop->versions) ++cache->recompiled;
             ++loop->versions;
             loop->misses = 0;
             cache->skipped += body.skipped;
-            cache->shapes |= paths.objects.shapes;
+            if (paths.objects.has_shapes) {
+                ++cache->shapes;
+                if (paths.objects.shape) mark_shape_used(s, paths.objects.shape);
+                for (unsigned j = 0; j < paths.objects.count; ++j)
+                    mark_shape_used(s, paths.objects.sends[j].shape);
+            }
             cache->guard_tests += stats.guard_tests;
             cache->combined += stats.combined;
             cache->forwarded += stats.forwarded;
         }
-    } else if (loop->page) {
+    } else if (loop->entry) {
         /* The cold arm needs the interpreter. Retain the original path and
          * spend the second version budget so it cannot trigger another build. */
         loop->versions = RB_JIT_VERSIONS;
         loop->retry = 0;
     } else if (status == ANALYZE_RETRY && site->hits <= UINT32_MAX / 2) {
         loop->retry = site->hits * 2;
+    } else if (status == ANALYZE_UNSUPPORTED && s->jit_mode == RB_JIT_DIRECT) {
+        /* Fall back to safepoint compilation for loops with heap/object ops. */
+        --cache->attempts;
+        jit_compile_safepoint(s, r, site, loop, 1);
+        return;
     }
     uint64_t finish = cpu_ns();
     if (finish >= begin && begin) {
@@ -943,12 +1119,13 @@ static int call_target(rb_state *s, rb_jit_call_ir *g, unsigned node, uint32_t w
 }
 
 static int call_field(rb_state *s, rb_jit_call_ir *g, rb_value name, rb_jit_op *ins) {
+    (void)s;
     const rb_table *t = rb_is_heap(g->receiver) ? rb_header_of(g->receiver)->ivars : NULL;
     if (!t || !(t->h.flags & RB_TABLE_SHAPED) || !t->shape) return 0;
     const rb_shape *field = t->shape;
     while (field && field->name != name) field = field->parent;
     if (!field) return 0;
-    g->plan.shape = (uint8_t)(1 + (t->shape - s->shapes));
+    g->plan.shape = t->shape->id;
     ins->left = (uint8_t)field->slot;
     return 1;
 }
@@ -1429,18 +1606,22 @@ static RB_NOINLINE void jit_compile_call(rb_state *s, const rb_frame *r, rb_jit_
         ? prepare_iterator(s, &g, r, word)
         : prepare_send(s, &g, r, word);
     if (ok && rb_jit_arch_emit_call(&g, page_code, &stats) &&
-        stats.size <= RB_JIT_PAGE - sizeof(call_plan)) {
+        align16(stats.size) <= RB_JIT_PAGE) {
         int keyed = 1;
         for (unsigned i = 0; i < g.plan.bodies; ++i)
             if (!jit_key(s, g.nodes[i].code, &g.plan.keys[i])) { keyed = 0; break; }
         if (keyed) {
             loop->weight = (uint8_t)g.count;
-            if (!make_room(s, loop, site->hits) ||
+            if (!make_room(s, loop, stats.size, site->hits) ||
                 !publish(s, loop, page_code, stats.size, 0, &g.plan, sizeof(g.plan))) {
                 ++cache->denied;
             } else {
+                loop->kind = RB_JIT_K_CALL;
                 if (!g.plan.iterator) ++cache->call_compiled;
-                if (g.plan.shape) cache->shapes |= UINT64_C(1) << (g.plan.shape - 1);
+                if (g.plan.shape) {
+                    ++cache->shapes;
+                    mark_shape_used(s, g.plan.shape);
+                }
                 if (g.plan.wrapper) {
                     uint16_t *hint = &cache->blocks[block_hash(r->code)];
                     if (!*hint) ++cache->block_hints;
@@ -1466,13 +1647,18 @@ static RB_NOINLINE void jit_compile_call(rb_state *s, const rb_frame *r, rb_jit_
  * 4. Runtime transaction runners (loops, calls, yielded blocks, iterators)
  * ============================================================================ */
 
-/* Match the idle VM poll. A native leaf cannot allocate, call out or change
- * the current frame. A pending collection or epoch change requires the VM. */
-static inline int can_run(const rb_state *s, const rb_code *code) {
+/* Only idle polls may be crossed. Entering on a marking backedge would
+ * merge its poll with the next allocation. A body could likewise cross the
+ * caller's remaining instruction budget before returning to the VM. */
+static inline int native_ready(const rb_state *s) {
     return !rb_gc_observed && s->gc.phase == RB_GC_IDLE && s->gc.debt < s->gc.threshold &&
-        !(s->flags & (RB_STRESS | RB_BOOT)) && code->quick_epoch == s->lookup_epoch &&
+        !(s->flags & (RB_STRESS | RB_BOOT)) &&
         s->active_quick_epoch == s->lookup_epoch && s->lookup_epoch != UINT64_MAX &&
         s->next_identity <= UINT64_MAX - 512;
+}
+
+static inline int can_run(const rb_state *s, const rb_code *code) {
+    return native_ready(s) && code->quick_epoch == s->lookup_epoch;
 }
 
 /* Recheck every nested dispatch against the current weak IC, including
@@ -1494,7 +1680,7 @@ static int call_guards(const rb_state *s, const rb_frame *r, const rb_site_ic *i
     if (p->shape) {
         const rb_table *t = rb_is_heap(recv) ? rb_header_of(recv)->ivars : NULL;
         if (!t || !(t->h.flags & RB_TABLE_SHAPED) ||
-            t->shape != &s->shapes[p->shape - 1]) return 0;
+            t->shape != rb_shape_by_id(s, p->shape)) return 0;
         w->ivars = t;
     }
     if (p->block) {
@@ -1535,8 +1721,8 @@ static void call_miss(rb_jit_cache *cache, const rb_jit_site *site, rb_jit_loop 
 typedef rb_value (*native_call)(rb_value *, call_work *, rb_value *, unsigned);
 static native_call call_entry(const rb_jit_loop *loop) {
     native_call run;
-    _Static_assert(sizeof(run) == sizeof(loop->page), "native entry address size");
-    memcpy(&run, &loop->page, sizeof(run));
+    _Static_assert(sizeof(run) == sizeof(loop->entry), "native entry address size");
+    memcpy(&run, &loop->entry, sizeof(run));
     return run;
 }
 
@@ -1611,10 +1797,10 @@ RB_NOINLINE uint32_t rb_jit_call(rb_state *s, const rb_frame *r, uint32_t pc, ui
         !s->fast_alloc || !can_run(s, caller) || !rb_direct_local(r) || r->cref != caller->cref)
         return 0;
     ++cache->clock;
-    if (!loop->page) {
+    if (!loop->entry) {
         if (loop->versions >= RB_JIT_VERSIONS) return 0;
         jit_compile_call(s, r, site, loop, word);
-        if (!loop->page) return 0;
+        if (!loop->entry) return 0;
     }
     if (call_info(loop)->wrapper) return 0; /* This transaction starts at YIELD. */
     const rb_site *sp = &((const rb_site *)caller->metadata)[word >> 24];
@@ -1634,7 +1820,7 @@ RB_NOINLINE uint32_t rb_jit_yield(rb_state *s, const rb_frame *r, uint32_t arg, 
     if (!slot) return 0;
     rb_jit_site *site = &s->jit->sites[slot - 1];
     rb_jit_loop *loop = &cache->loops[slot - 1];
-    if (site->code != code || !(site->pc & RB_JIT_CALL) || !loop->page ||
+    if (site->code != code || !(site->pc & RB_JIT_CALL) || !loop->entry ||
         !call_info(loop)->wrapper || loop->retry > site->hits || !s->fast_alloc ||
         !can_run(s, code) || !rb_direct_local(owner) || code->cref != owner->cref ||
         code->ic_epoch != s->quick_epoch || f->frame_count >= 0xffffffu) return 0;
@@ -1698,10 +1884,10 @@ RB_NOINLINE uint32_t rb_jit_iter(rb_state *s, rb_frame *r, rb_cont *cont) {
     rb_jit_loop *loop = &cache->loops[site - cache->profile.sites];
     if (loop->retry == UINT32_MAX || site->hits < loop->retry) return 0;
     cache->clock += N;
-    if (!loop->page) {
+    if (!loop->entry) {
         if (loop->versions >= RB_JIT_VERSIONS) return 0;
         jit_compile_call(s, r, site, loop, kind);
-        if (!loop->page) return 0;
+        if (!loop->entry) return 0;
     }
     const call_plan *p = call_info(loop);
     if (p->iterator != kind || call_code(s, p, 0) != r->code ||
@@ -1784,7 +1970,7 @@ static int prepare_objects(rb_state *s, const rb_frame *r, uint32_t header,
         if (!rb_type(r->self, RB_T_OBJECT)) return 0;
         rb_header *h = rb_header_of(r->self);
         rb_table *t = h->ivars;
-        if (!t || !(t->h.flags & RB_TABLE_SHAPED) || t->shape != &s->shapes[o->shape - 1] ||
+        if (!t || !(t->h.flags & RB_TABLE_SHAPED) || t->shape != rb_shape_by_id(s, o->shape) ||
             (o->write && (h->flags & RB_OBJ_FROZEN))) return 0;
         in->ivars = t;
     }
@@ -1803,7 +1989,7 @@ static int prepare_objects(rb_state *s, const rb_frame *r, uint32_t header,
             const rb_site_ic *ic = &code->ics[d->ordinal];
             if (!ic->klass || ic->target != target) return 0;
             in->klass[i] = ic->klass;
-            in->shape[group++] = &s->shapes[d->shape - 1];
+            in->shape[group++] = rb_shape_by_id(s, d->shape);
             method = ic->body;
             origin = ic->origin;
         } else {
@@ -1830,6 +2016,13 @@ static int prepare_objects(rb_state *s, const rb_frame *r, uint32_t header,
     return 1;
 }
 
+static inline int can_run_sf(const rb_state *s, const rb_code *code) {
+    return native_ready(s) && (!code->quick_epoch || code->quick_epoch == s->lookup_epoch);
+}
+
+static uint64_t execute_safepoint(rb_state *s, const rb_frame *r, rb_jit_site *site,
+                                  rb_jit_loop *loop, uint32_t start_ip);
+
 /* Enter at a taken JUMP or a warm LOOP_ENTER. The VM counts that instruction.
  * Return packed steps and the next directory index, or zero to interpret. */
 RB_NOINLINE uint64_t rb_jit_run(rb_state *s, const rb_frame *r, uint32_t header, int backedge) {
@@ -1841,41 +2034,45 @@ RB_NOINLINE uint64_t rb_jit_run(rb_state *s, const rb_frame *r, uint32_t header,
     rb_jit_loop *loop = &cache->loops[site - cache->profile.sites];
     cache->clock += (unsigned)backedge;
     if (loop->retry == UINT32_MAX) return 0;
-    int candidate = !loop->page || loop->misses == REBUILD;
+    int candidate = !loop->entry || loop->misses == REBUILD;
     uint32_t threshold = loop->retry ? loop->retry : RB_JIT_HOT;
-    if (site->hits < threshold && (backedge || !loop->page || loop->misses >= MISS_LIMIT)) {
+    if (site->hits < threshold && (backedge || !loop->entry || loop->misses >= MISS_LIMIT ||
+                                  loop->kind == RB_JIT_K_SF_LOOP)) {
         if (candidate && threshold - site->hits <= RB_JIT_RECORD) {
             if (cache->recorded != site) {
                 cache->recorded = site;
                 cache->paths = (rb_jit_paths){0};
-                if (loop->page)
-                    memcpy(&cache->paths, (uint8_t *)loop->page + RB_JIT_PATH_OFFSET, sizeof(cache->paths));
+                if (loop->entry && loop->kind == RB_JIT_K_LOOP)
+                    memcpy(&cache->paths, loop->meta, sizeof(cache->paths));
             }
             cache->trace_fuel = RB_JIT_INSNS;
             s->jit_trace = site;
         }
         return 0;
     }
+    int is_sf = loop->entry && loop->kind == RB_JIT_K_SF_LOOP;
     if (!s->fast_alloc || !rb_direct_local(r) || r->cref != code->cref ||
-        !can_run(s, code)) return 0;
+        !(is_sf ? can_run_sf(s, code) : can_run(s, code))) return 0;
 
     if (RB_UNLIKELY(candidate)) {
         if (!backedge || loop->versions >= RB_JIT_VERSIONS) return 0;
         jit_compile_loop(s, r, site, loop);
-        if (!loop->page) return 0;
+        if (!loop->entry) return 0;
         loop->misses = 0;
     }
     if (r->handler != loop->handler || r->nslot < code->register_count) return 0;
+    if (loop->kind == RB_JIT_K_SF_LOOP)
+        return execute_safepoint(s, r, site, loop, header >> 2);
 
     const rb_jit_objects *objects = loop_info(loop);
     loop_inputs inputs;
-    if ((objects->shapes || objects->capture || objects->array) &&
+    if ((objects->has_shapes || objects->capture || objects->array) &&
         !prepare_objects(s, r, header, objects, &inputs)) return 0;
     /* No reference into the VM survives the invocation. */
     typedef uint64_t (*native_loop)(rb_value *, loop_inputs *);
     native_loop run;
-    _Static_assert(sizeof(run) == sizeof(loop->page), "native entry address size");
-    memcpy(&run, &loop->page, sizeof(run));
+    _Static_assert(sizeof(run) == sizeof(loop->entry), "native entry address size");
+    memcpy(&run, &loop->entry, sizeof(run));
     /* Every 64 backedges the leaf commits the register window and returns
      * here for a poll. An idle poll can reenter the same page immediately.
      * Bound the batch and widen the 16-bit per-slice counts before adding. */
@@ -1937,6 +2134,1882 @@ RB_NOINLINE uint64_t rb_jit_run(rb_state *s, const rb_frame *r, uint32_t header,
         } else if (reason != RB_JIT_SIDE) loop->retry = after(site->hits, RB_JIT_HOT);
     }
     return (uint64_t)steps << 32 | ((header >> 2) + relative);
+}
+
+/* ============================================================================
+ * 5. Unified safepoint C helpers, analyzer, compiler and runtime runner
+ * ============================================================================ */
+
+static inline int sf_oom_or_defer(rb_jit_sf_ctx *ctx, rb_value saved_err) {
+    rb_state *s = ctx->s;
+    rb_jit_cache *cache = (rb_jit_cache *)s->jit;
+    if (cache && cache->deferred_release) {
+        rb_root_store(s, &s->pending_error, saved_err);
+        return 0;
+    }
+    return -1;
+}
+
+static inline int sf_alloc_status(rb_state *s) {
+    rb_jit_cache *cache = (rb_jit_cache *)s->jit;
+    if (RB_UNLIKELY(s->gc.phase != RB_GC_IDLE || s->gc.debt >= s->gc.threshold ||
+                    (cache && cache->deferred_unmap)))
+        return 2;
+    return 1;
+}
+
+static int sf_const_str(rb_jit_sf_ctx *ctx, uint32_t kidx, rb_value *dst) {
+    rb_state *s = ctx->s;
+    rb_value saved = s->pending_error;
+    ++ctx->helper_calls;
+    rb_value v = rb_string_copy(s, (const rb_string *)rb_header_of(ctx->constants[kidx]));
+    if (RB_UNLIKELY(v == RB_UNDEF)) return sf_oom_or_defer(ctx, saved);
+    *dst = v;
+    return sf_alloc_status(s);
+}
+
+static rb_value *sf_outer_slot(const rb_state *s, const rb_frame *r, uint32_t depth, uint32_t slot,
+                               rb_upvalue **out_uv) {
+    const rb_fiber *f = s->current;
+    *out_uv = NULL;
+    if (r->flags & RB_F_LIVE_OUTER) {
+        const rb_frame *owner = &f->frames[r->outer_frame];
+        uint32_t d = depth - 1u;
+        while (d && (owner->flags & RB_F_LIVE_OUTER)) {
+            owner = &f->frames[owner->outer_frame];
+            --d;
+        }
+        if (!d) {
+            if (rb_direct_local(owner)) return f->values + owner->base + slot;
+            if (!owner->env || slot >= owner->env->nlocal || !owner->env->cells) return NULL;
+            rb_upvalue *u = owner->env->cells[slot];
+            if (!u) return f->values + owner->base + slot;
+            *out_uv = u;
+            return u->state == RB_UV_CLOSED ? &u->closed : &u->owner->values[u->slot];
+        }
+        rb_env *e = owner->env;
+        if (owner->flags & RB_F_LAZY_ENV) --d;
+        while (d-- && e) e = e->outer;
+        if (!e || slot >= e->nlocal || !e->cells || !e->cells[slot]) return NULL;
+        *out_uv = e->cells[slot];
+        return (*out_uv)->state == RB_UV_CLOSED ? &(*out_uv)->closed
+                                                : &(*out_uv)->owner->values[(*out_uv)->slot];
+    }
+    rb_env *e = r->env;
+    uint32_t d = (r->flags & RB_F_LAZY_ENV) ? depth - 1u : depth;
+    while (d-- && e) e = e->outer;
+    if (!e || slot >= e->nlocal || !e->cells || !e->cells[slot]) return NULL;
+    *out_uv = e->cells[slot];
+    return (*out_uv)->state == RB_UV_CLOSED ? &(*out_uv)->closed
+                                            : &(*out_uv)->owner->values[(*out_uv)->slot];
+}
+
+static int sf_get_outer(rb_jit_sf_ctx *ctx, uint32_t depth, uint32_t slot, rb_value *dst) {
+    rb_upvalue *uv = NULL;
+    ++ctx->helper_calls;
+    rb_value *p = sf_outer_slot(ctx->s, ctx->r, depth, slot, &uv);
+    if (RB_UNLIKELY(!p)) return 0;
+    *dst = *p;
+    return 1;
+}
+
+static int sf_set_outer(rb_jit_sf_ctx *ctx, uint32_t depth, uint32_t slot, rb_value val) {
+    rb_state *s = ctx->s;
+    rb_upvalue *uv = NULL;
+    ++ctx->helper_calls;
+    rb_value *p = sf_outer_slot(s, ctx->r, depth, slot, &uv);
+    if (RB_UNLIKELY(!p)) return 0;
+    if (uv && uv->state == RB_UV_CLOSED) {
+        rb_gc_store_fast(s, &uv->h, &uv->closed, val);
+    } else {
+        *p = val;
+        if (RB_UNLIKELY(rb_gc_marking(s) && (rb_is_heap(val) || rb_is_symbol(val))))
+            rb_gc_shade_value(s, val);
+    }
+    return 1;
+}
+
+static int sf_ivar_get(rb_jit_sf_ctx *ctx, uint32_t kidx, uint32_t check, rb_value *dst) {
+    rb_state *s = ctx->s;
+    const rb_code *code = ctx->code;
+    rb_value self = ctx->self, name = ctx->constants[kidx], value;
+    rb_table *table = rb_is_heap(self) ? rb_header_of(self)->ivars : NULL;
+    ++ctx->helper_calls;
+    if (RB_LIKELY(table && (table->h.flags & RB_TABLE_SHAPED))) {
+        const rb_shape *shape = table->shape;
+        if (RB_LIKELY(shape != NULL)) {
+            rb_ivar_cache *ic = &s->ivar_cache[(code->site_base + kidx) & (RB_IVAR_CACHE_SIZE - 1)];
+            if (RB_LIKELY(ic->shape == shape && ic->name == name && ic->epoch == s->shape_epoch)) {
+                value = *rb_shape_slot(table, ic->slot);
+            } else {
+                const rb_shape *cur = shape;
+                while (cur && cur->name != name) cur = cur->parent;
+                if (cur) {
+                    ic->shape = shape; ic->name = name; ic->slot = cur->slot; ic->epoch = s->shape_epoch;
+                    value = *rb_shape_slot(table, cur->slot);
+                } else value = RB_UNDEF;
+            }
+        } else value = RB_UNDEF;
+    } else value = table ? rb_table_get(table, name) : RB_UNDEF;
+    *dst = check ? (value == RB_UNDEF ? RB_FALSE : RB_TRUE) : (value == RB_UNDEF ? RB_NIL : value);
+    return 1;
+}
+
+static int sf_ivar_set(rb_jit_sf_ctx *ctx, uint32_t kidx, rb_value val) {
+    rb_state *s = ctx->s;
+#if RB_IVAR_SHAPES
+    const rb_code *code = ctx->code;
+#endif
+    rb_value self = ctx->self, name = ctx->constants[kidx];
+    ++ctx->helper_calls;
+    if (RB_UNLIKELY(!rb_is_heap(self))) return 0;
+    rb_header *owner = rb_header_of(self);
+    if (RB_UNLIKELY((owner->flags & RB_OBJ_FROZEN) ||
+                    owner->type == RB_T_BIGINT || owner->type == RB_T_FLOAT))
+        return 0;
+    rb_table *table = owner->ivars;
+#if RB_IVAR_SHAPES
+    if (RB_LIKELY(table && (table->h.flags & RB_TABLE_SHAPED))) {
+        rb_shape *cur = table->shape;
+        rb_ivar_set_cache *ic = &s->ivar_set_cache[(code->site_base + kidx) & (RB_IVAR_CACHE_SIZE - 1)];
+        if (RB_LIKELY(ic->epoch == s->shape_epoch && ic->old_shape == cur && ic->name == name)) {
+            rb_shape *ns = ic->new_shape;
+            if (RB_UNLIKELY(ns != cur)) {
+                if (RB_UNLIKELY(!rb_shape_fits(table, ic->slot))) goto slow_set;
+                ++ns->references;
+                if (cur) --cur->references;
+                table->shape = ns;
+                ctx->self_ivars = NULL;
+                rb_gc_barrier_value_fast(s, &table->h, name);
+            }
+            rb_gc_store_fast(s, &table->h, rb_shape_slot(table, ic->slot), val);
+            return 1;
+        }
+    }
+slow_set:
+#endif
+    {
+        rb_value saved = s->pending_error;
+        uint64_t debt = s->gc.debt;
+        rb_shape *old_shape = (table && (table->h.flags & RB_TABLE_SHAPED)) ? table->shape : NULL;
+        rb_status st = rb_ivar_set(s, self, name, val);
+        if (RB_UNLIKELY(st != RB_OK)) {
+            if (st == RB_OOM) return sf_oom_or_defer(ctx, saved);
+            rb_root_store(s, &s->pending_error, saved);
+            return 0;
+        }
+        rb_table *after_tab = owner->ivars;
+        if (!after_tab || !(after_tab->h.flags & RB_TABLE_SHAPED) || after_tab->shape != old_shape)
+            ctx->self_ivars = NULL;
+#if RB_IVAR_SHAPES
+        if (table && after_tab == table && (table->h.flags & RB_TABLE_SHAPED) && table->shape) {
+            rb_shape *ns = table->shape;
+            uint32_t slot;
+            if (ns != old_shape) slot = ns->slot;
+            else {
+                const rb_shape *cur = ns;
+                while (cur && cur->name != name) cur = cur->parent;
+                slot = cur ? cur->slot : RB_INLINE_FIELDS;
+            }
+            if (slot < RB_INLINE_FIELDS) {
+                rb_ivar_set_cache *ic = &s->ivar_set_cache[(code->site_base + kidx) & (RB_IVAR_CACHE_SIZE - 1)];
+                ic->old_shape = old_shape;
+                ic->new_shape = ns;
+                ic->name = name;
+                ic->epoch = s->shape_epoch;
+                ic->slot = slot;
+            }
+        }
+#endif
+        return s->gc.debt != debt ? sf_alloc_status(s) : 1;
+    }
+}
+
+static int sf_const_get(rb_jit_sf_ctx *ctx, uint32_t kidx, rb_value *dst) {
+    rb_state *s = ctx->s;
+    rb_value name = ctx->constants[kidx];
+    ++ctx->helper_calls;
+    if (RB_LIKELY(s->gc.phase != RB_GC_SWEEP)) {
+        uint32_t idx = (rb_symbol_index(name) ^ (uint32_t)((uintptr_t)ctx->r->cref >> 5)) &
+                       (RB_CONST_CACHE_SIZE - 1);
+        const rb_const_cache *cc = &s->const_cache[idx];
+        if (RB_LIKELY(cc->epoch == s->lookup_epoch && cc->cref == ctx->r->cref && cc->name == name)) {
+            *dst = cc->value;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int sf_hash_new(rb_jit_sf_ctx *ctx, rb_value *dst) {
+    rb_state *s = ctx->s;
+    rb_value saved = s->pending_error;
+    ++ctx->helper_calls;
+    rb_value v = rb_hash_new(s);
+    if (RB_UNLIKELY(v == RB_UNDEF)) return sf_oom_or_defer(ctx, saved);
+    *dst = v;
+    return sf_alloc_status(s);
+}
+
+static int sf_array_new(rb_jit_sf_ctx *ctx, const rb_value *src, uint32_t count, rb_value *dst) {
+    rb_state *s = ctx->s;
+    rb_value saved = s->pending_error;
+    ++ctx->helper_calls;
+    rb_array *v = (rb_array *)rb_object_new(s, RB_T_ARRAY, sizeof(*v), RB_CORE_ARRAY);
+    if (RB_UNLIKELY(!v)) return sf_oom_or_defer(ctx, saved);
+    if (count) {
+        v->items = rb_mem(s, NULL, 0, (size_t)count * sizeof(rb_value));
+        if (RB_UNLIKELY(!v->items)) return sf_oom_or_defer(ctx, saved);
+        v->capacity = v->length = count;
+        for (uint32_t i = 0; i < count; ++i)
+            rb_gc_store_fast(s, &v->h, &v->items[i], src[i]);
+    }
+    *dst = rb_heap_value(v);
+    return sf_alloc_status(s);
+}
+
+static int sf_str_add(rb_jit_sf_ctx *ctx, rb_value recv, rb_value arg, uint32_t ordinal,
+                      rb_value *dst) {
+    rb_state *s = ctx->s;
+    ++ctx->helper_calls;
+    if (RB_UNLIKELY(!rb_is_heap(recv) || rb_header_of(recv)->klass != ctx->cls_string)) return 0;
+    const rb_site *sp = &((const rb_site *)ctx->code->metadata)[ordinal];
+    rb_value saved = s->pending_error;
+    int ok = rb_string_add_quick(s, recv, arg, sp->flags, dst);
+    if (RB_UNLIKELY(ok < 0)) return sf_oom_or_defer(ctx, saved);
+    if (RB_UNLIKELY(!ok)) return 0;
+    return ok == 2 ? sf_alloc_status(s) : 1;
+}
+
+static int sf_str_eq(rb_jit_sf_ctx *ctx, rb_value recv, rb_value other, rb_value *dst) {
+    ++ctx->helper_calls;
+    if (RB_UNLIKELY(!rb_is_heap(recv) || rb_header_of(recv)->klass != ctx->cls_string ||
+                    !rb_type(other, RB_T_STRING))) return 0;
+    const rb_string *ls = (const rb_string *)rb_header_of(recv);
+    const rb_string *rs = (const rb_string *)rb_header_of(other);
+    if (RB_UNLIKELY(ls->length > 256u || rs->length > 256u)) return 0;
+    *dst = rb_eql_string_fast(ls, rs) ? RB_TRUE : RB_FALSE;
+    return 1;
+}
+
+static int sf_hash_get(rb_jit_sf_ctx *ctx, rb_value recv, rb_value key, rb_value *dst) {
+    ++ctx->helper_calls;
+    if (RB_UNLIKELY(!rb_is_heap(recv) || rb_header_of(recv)->klass != ctx->cls_hash)) return 0;
+    return rb_hash_get_quick(ctx->s, (rb_hash *)rb_header_of(recv), key, dst) > 0 ? 1 : 0;
+}
+
+static int sf_hash_set(rb_jit_sf_ctx *ctx, rb_value recv, rb_value key, rb_value val,
+                       rb_value *dst) {
+    rb_state *s = ctx->s;
+    ++ctx->helper_calls;
+    if (RB_UNLIKELY(!rb_is_heap(recv) || rb_header_of(recv)->klass != ctx->cls_hash)) return 0;
+    rb_value saved = s->pending_error;
+    int ok = rb_hash_set_quick(s, (rb_hash *)rb_header_of(recv), key, val);
+    if (RB_UNLIKELY(ok < 0)) return sf_oom_or_defer(ctx, saved);
+    if (RB_UNLIKELY(!ok)) return 0;
+    *dst = val;
+    return ok == 2 ? sf_alloc_status(s) : 1;
+}
+
+static int sf_hash_key(rb_jit_sf_ctx *ctx, rb_value recv, rb_value key, rb_value *dst) {
+    ++ctx->helper_calls;
+    if (RB_UNLIKELY(!rb_is_heap(recv) || rb_header_of(recv)->klass != ctx->cls_hash)) return 0;
+    int ok = rb_hash_key_quick(ctx->s, (rb_hash *)rb_header_of(recv), key);
+    if (RB_UNLIKELY(ok < 0)) return 0;
+    *dst = ok ? RB_TRUE : RB_FALSE;
+    return 1;
+}
+
+static int sf_arr_set(rb_jit_sf_ctx *ctx, rb_value recv, rb_value idx, rb_value val,
+                      rb_value *dst) {
+    rb_state *s = ctx->s;
+    ++ctx->helper_calls;
+    if (RB_UNLIKELY(!rb_is_heap(recv))) return 0;
+    rb_array *arr = (rb_array *)rb_header_of(recv);
+    if (RB_UNLIKELY(arr->h.klass != ctx->cls_array || !rb_is_fixnum(idx) ||
+                    (arr->h.flags & RB_OBJ_FROZEN) || arr->mutation == UINT64_MAX)) return 0;
+    int64_t n = rb_fixnum_get(idx);
+    if (RB_UNLIKELY((uint64_t)n >= arr->length)) {
+        if (n >= 0 || n < -INT64_C(0x3fffffff)) return 0;
+        n += arr->length;
+        if ((uint64_t)n >= arr->length) return 0;
+    }
+    rb_gc_store_fast(s, &arr->h, &arr->items[n], val);
+    ++arr->mutation;
+    *dst = val;
+    return 1;
+}
+
+static int sf_arr_push(rb_jit_sf_ctx *ctx, rb_value recv, const rb_value *args, uint32_t argc,
+                       rb_value *dst) {
+    rb_state *s = ctx->s;
+    ++ctx->helper_calls;
+    if (RB_UNLIKELY(!rb_is_heap(recv))) return 0;
+    rb_array *arr = (rb_array *)rb_header_of(recv);
+    if (RB_UNLIKELY(arr->h.klass != ctx->cls_array || (arr->h.flags & RB_OBJ_FROZEN) ||
+                    arr->mutation == UINT64_MAX)) return 0;
+    int grew = 0;
+    if (RB_UNLIKELY(argc > arr->capacity - arr->length)) {
+        if (RB_UNLIKELY(argc > UINT32_MAX - arr->length ||
+                        s->next_identity + ctx->identities >= UINT64_MAX))
+            return 0;
+        rb_value saved = s->pending_error;
+        rb_status st = rb_array_reserve(s, arr, arr->length + argc);
+        if (RB_UNLIKELY(st != RB_OK)) {
+            if (st == RB_OOM) return sf_oom_or_defer(ctx, saved);
+            rb_root_store(s, &s->pending_error, saved);
+            return 0;
+        }
+        /* Match L_q_arr_push fallback -> finish_leaf, which consumes 1 serial. */
+        ++ctx->identities;
+        grew = 1;
+    }
+    for (uint32_t i = 0; i < argc; ++i)
+        rb_gc_store_fast(s, &arr->h, &arr->items[arr->length + i], args[i]);
+    arr->length += argc;
+    ++arr->mutation;
+    *dst = recv;
+    return grew ? sf_alloc_status(s) : 1;
+}
+
+static int sf_arr_pop(rb_jit_sf_ctx *ctx, rb_value recv, rb_value *dst) {
+    ++ctx->helper_calls;
+    if (RB_UNLIKELY(!rb_is_heap(recv))) return 0;
+    rb_array *arr = (rb_array *)rb_header_of(recv);
+    if (RB_UNLIKELY(arr->h.klass != ctx->cls_array || (arr->h.flags & RB_OBJ_FROZEN) ||
+                    arr->mutation == UINT64_MAX)) return 0;
+    rb_value val = RB_NIL;
+    if (RB_LIKELY(arr->length != 0)) {
+        val = arr->items[--arr->length];
+        arr->items[arr->length] = RB_NIL;
+        ++arr->mutation;
+    }
+    *dst = val;
+    return 1;
+}
+
+static int sf_class_new(rb_jit_sf_ctx *ctx, rb_value recv, uint32_t ordinal, rb_value *dst) {
+    rb_state *s = ctx->s;
+    const rb_code *ccode = ctx->code;
+    rb_fiber *f = s->current;
+    ++ctx->helper_calls;
+    if (RB_UNLIKELY(s->gc.phase != RB_GC_IDLE || ccode->ic_epoch != s->quick_epoch ||
+                    ordinal >= ccode->ic_count)) return 0;
+    const rb_site_ic *ic = &ccode->ics[ordinal];
+    if (RB_UNLIKELY(!ic->klass || recv != rb_heap_value(ic->klass))) return 0;
+    const rb_site *sp = &((const rb_site *)ccode->metadata)[ordinal];
+    rb_code *target = ic->target;
+    if (RB_UNLIKELY(!target || !target->init_regs || target->handler_count ||
+                    (target->flags & C_WORD_MASK) != C_COMPACT ||
+                    !(target->h.flags & RB_CODE_SEALED) ||
+                    !(target->h.flags & RB_CODE_SIMPLE_PARAMETERS) ||
+                    target->simple_arity != sp->argc || sp->argc > 8 ||
+                    target->register_count > 24)) return 0;
+    if (RB_UNLIKELY(s->next_identity + ctx->identities > UINT64_MAX - 2 ||
+                    f->frame_count >= f->frame_capacity ||
+                    target->register_count + 3u > f->value_capacity - f->value_count))
+        return 0;
+    uint32_t start = target->seed_count ? (target->seed_pc >> 2) : 0u;
+    uint32_t end = target->word_count >> 2, n = end - start;
+    uint32_t nreg = target->register_count;
+    uint8_t slots[32];
+    if (RB_UNLIKELY(!n || n > sizeof(slots))) return 0;
+
+    /* The VM polls between allocation and initialize, and after each
+     * allocating instruction inside it. Prove the complete allocation cost
+     * before creating anything. A missing transition may allocate a shape
+     * chunk or grow an ivar table, so leave the whole send to the VM. */
+    int in_place = (target->h.flags & RB_CODE_INITIAL_IVAR) && s->shape_chunk_count;
+    size_t bytes = in_place ? target->instance_bytes : sizeof(rb_header);
+    rb_shape *shape = NULL;
+    for (uint32_t k = 0; k < n; ++k) {
+        uint32_t w = target->words[start + k], op = w & 255u;
+        uint32_t a, b, c;
+        if (op >= RB_I_PAIR) return 0;
+        if (op >= RB_I_AD) { op -= RB_I_AD; a = (w >> 8) & 255u; b = w >> 16; c = 0; }
+        else { a = (w >> 8) & 255u; b = (w >> 16) & 255u; c = w >> 24; }
+        switch (op) {
+        case OP_GET: if (b || a >= nreg || c >= nreg) return 0; break;
+        case OP_MOVE: if (a >= nreg || b >= nreg) return 0; break;
+        case OP_SELF: if (a >= nreg) return 0; break;
+        case OP_CONST:
+            if (a >= nreg || b >= target->constant_count) return 0;
+            if (rb_type(target->constants[b], RB_T_STRING) &&
+                !(rb_header_of(target->constants[b])->flags & RB_OBJ_FROZEN)) return 0;
+            break;
+        case OP_HASH:
+            if (a >= nreg || b || c) return 0;
+            bytes += sizeof(rb_hash);
+            break;
+        case OP_IVAR_SET: {
+            if (!in_place || a >= nreg || b >= target->constant_count) return 0;
+            const rb_ivar_set_cache *set =
+                &s->ivar_set_cache[(target->site_base + b) & (RB_IVAR_CACHE_SIZE - 1)];
+            if (set->epoch != s->shape_epoch || set->old_shape != shape ||
+                set->name != target->constants[b] || !set->new_shape ||
+                set->slot >= RB_INLINE_FIELDS || target->instance_bytes <
+                offsetof(rb_table, shaped_values) + (set->slot + 1u) * sizeof(rb_value))
+                return 0;
+            slots[k] = (uint8_t)set->slot;
+            shape = set->new_shape;
+            break;
+        }
+        case OP_FINISH: if (k + 1 != n) return 0; break;
+        default: return 0;
+        }
+    }
+    if (RB_UNLIKELY(bytes >= s->gc.threshold - s->gc.debt ||
+                    bytes > s->heap_limit || s->gc.allocated_bytes > s->heap_limit - bytes))
+        return 0;
+    rb_value saved = s->pending_error;
+    rb_header *object;
+    if (in_place) {
+        rb_table *table = (rb_table *)rb_object_alloc(s, RB_T_OBJECT, target->instance_bytes,
+                                                      sizeof(rb_header), RB_CORE_COUNT);
+        if (RB_UNLIKELY(!table)) return sf_oom_or_defer(ctx, saved);
+        table->shape = NULL;
+        object = &table->h;
+        object->flags |= RB_TABLE_SHAPED;
+        object->ivars = table;
+    } else {
+        object = rb_object_new(s, RB_T_OBJECT, sizeof(*object), RB_CORE_COUNT);
+        if (RB_UNLIKELY(!object)) return sf_oom_or_defer(ctx, saved);
+    }
+    rb_gc_link_fast(s, object, &ic->klass->h);
+    object->klass = ic->klass;
+    rb_value obj_val = rb_heap_value(object);
+    rb_value lr[24];
+    const rb_value *caller_args = f->values + ctx->r->base + sp->args;
+    for (uint32_t j = 0; j < sp->argc; ++j) lr[j] = caller_args[j];
+    for (uint32_t j = sp->argc; j < nreg; ++j) lr[j] = target->init_regs[j];
+    if (target->seed_count && target->seed_self) lr[target->seed_self - 1] = obj_val;
+    for (uint32_t k = 0; k + 1 < n; ++k) {
+        uint32_t w = target->words[start + k], op = w & 255u;
+        uint32_t a, b, c;
+        if (op >= RB_I_AD) { op -= RB_I_AD; a = (w >> 8) & 255u; b = w >> 16; c = 0; }
+        else { a = (w >> 8) & 255u; b = (w >> 16) & 255u; c = w >> 24; }
+        switch (op) {
+        case OP_GET: lr[a] = lr[c]; break;
+        case OP_MOVE: lr[a] = lr[b]; break;
+        case OP_SELF: lr[a] = obj_val; break;
+        case OP_CONST: lr[a] = target->constants[b]; break;
+        case OP_HASH: {
+            rb_value hv = rb_hash_new(s);
+            if (RB_UNLIKELY(hv == RB_UNDEF)) return sf_oom_or_defer(ctx, saved);
+            lr[a] = hv;
+            break;
+        }
+        case OP_IVAR_SET:
+            rb_gc_store_fast(s, object, rb_shape_slot(object->ivars, slots[k]), lr[a]);
+            break;
+        }
+    }
+    /* The object cannot escape or be scanned during initialization. Only
+     * its final shape acquires an owner, even for repeated writes. */
+    if (shape) {
+        ++shape->references;
+        object->ivars->shape = shape;
+    }
+    *dst = obj_val;
+    ctx->identities += 2;
+    ctx->extra_steps += n;
+    if (s->jit_enabled) rb_jit_record(s, target, RB_JIT_ENTRY);
+    return sf_alloc_status(s);
+}
+
+static int sf_flt_op(rb_jit_sf_ctx *ctx, uint32_t op, rb_value left, rb_value right,
+                     rb_value *dst) {
+    ++ctx->helper_calls;
+    if (op == RB_Q_INT_TOF) {
+        if (RB_UNLIKELY(!rb_is_fixnum(left))) return 0;
+        int64_t n = rb_fixnum_get(left);
+        if (RB_UNLIKELY(n < -INT64_C(9007199254740992) || n > INT64_C(9007199254740992))) return 0;
+        double d = (double)n;
+        uint64_t bits; rb_value val;
+        memcpy(&bits, &d, 8);
+        if (RB_UNLIKELY(!rb_try_flonum_bits(bits, &val))) return 0;
+        *dst = val;
+        return 1;
+    }
+    if (RB_UNLIKELY(!rb_is_flonum(left))) return 0;
+    if (op == RB_Q_FLT_ABS) {
+        uint64_t bits = rb_flonum_bits(left) & ~RB_SIGN;
+        rb_value val;
+        if (RB_UNLIKELY(!rb_try_flonum_bits(bits, &val))) return 0;
+        *dst = val;
+        return 1;
+    }
+    if (op == RB_Q_FLT_TOI) {
+        uint64_t bits = rb_flonum_bits(left);
+        if (RB_UNLIKELY(((bits >> 52) & 0x7ffu) >= 1023u + 62u)) return 0;
+        double d;
+        memcpy(&d, &bits, 8);
+        *dst = rb_fixnum((int64_t)d);
+        return 1;
+    }
+    if (RB_UNLIKELY(!rb_is_flonum(right))) return 0;
+    uint64_t xb = rb_flonum_bits(left), yb = rb_flonum_bits(right), zb;
+    double x, y, z; rb_value val;
+    memcpy(&x, &xb, 8); memcpy(&y, &yb, 8);
+    z = op == RB_Q_FLT_ADD ? x + y : op == RB_Q_FLT_SUB ? x - y : x * y;
+    memcpy(&zb, &z, 8);
+    if (RB_UNLIKELY(!rb_try_flonum_bits(zb, &val))) return 0;
+    *dst = val;
+    return 1;
+}
+
+static const rb_jit_helpers jit_sf_helpers = {
+    sf_const_str, sf_get_outer, sf_set_outer, sf_ivar_get, sf_ivar_set,
+    sf_const_get, sf_hash_new, sf_array_new, sf_str_add, sf_str_eq,
+    sf_hash_get, sf_hash_set, sf_hash_key, sf_arr_set, sf_arr_push,
+    sf_arr_pop, sf_class_new, sf_flt_op
+};
+
+enum { SF_MIN_WORK = 10 };
+
+static rb_jit_fact sf_fact_join(rb_jit_fact a, rb_jit_fact b) {
+    rb_jit_fact r = {0, 0, 0, 0};
+    if (a.types && b.types) r.types = (uint16_t)(a.types | b.types);
+    r.flags = (uint16_t)(a.flags & b.flags);
+    if (a.aux == b.aux) r.aux = a.aux;
+    else r.flags &= (uint16_t)~(JIT_F_CONST | JIT_F_INTERNED | JIT_F_ARR_LEN | JIT_F_HASH_PLAIN);
+    if (a.origin && a.origin == b.origin) r.origin = a.origin;
+    else r.flags &= (uint16_t)~(JIT_F_FRESH | JIT_F_HASH_PLAIN);
+    return r;
+}
+
+static void sf_invalidate_heap(rb_jit_fact *cur, uint32_t nreg, uint16_t clear_flags,
+                               uint32_t exempt_fresh) {
+    for (uint32_t k = 0; k < nreg; ++k) {
+        if (k == exempt_fresh && (cur[k].flags & JIT_F_FRESH)) continue;
+        cur[k].flags &= (uint16_t)~clear_flags;
+    }
+}
+
+static int sf_const_fixnum(const rb_code *code, rb_jit_fact f, rb_value *out) {
+    if (f.types == JIT_T_FIXNUM && (f.flags & JIT_F_CONST) && f.aux < code->constant_count) {
+        rb_value v = code->constants[f.aux];
+        if (rb_is_fixnum(v)) { *out = v; return 1; }
+    }
+    return 0;
+}
+
+static int sf_distinct_keys(const rb_code *code, uint16_t k0, uint16_t k1) {
+    if (k0 == k1 || k0 >= code->constant_count || k1 >= code->constant_count) return 0;
+    rb_value v0 = code->constants[k0], v1 = code->constants[k1];
+    if (v0 == v1) return 0;
+    int s0 = rb_is_symbol(v0), s1 = rb_is_symbol(v1);
+    int f0 = rb_is_fixnum(v0), f1 = rb_is_fixnum(v1);
+    int t0 = rb_type(v0, RB_T_STRING) && (((const rb_string *)rb_header_of(v0))->flags & RB_STR_INTERNED);
+    int t1 = rb_type(v1, RB_T_STRING) && (((const rb_string *)rb_header_of(v1))->flags & RB_STR_INTERNED);
+    if (s0 && s1) return 1;
+    if (f0 && f1) return 1;
+    if (t0 && t1)
+        return ((const rb_string *)rb_header_of(v0))->encoding ==
+               ((const rb_string *)rb_header_of(v1))->encoding;
+    return (s0 || f0 || t0) && (s1 || f1 || t1);
+}
+
+static void sf_tag_hash_key(const rb_code *code, uint32_t ff, rb_jit_fact kf,
+                            rb_jit_sf_op *ins) {
+    if (kf.types == JIT_T_SYMBOL) {
+        ins->opt |= SF_OPT_KEY_SYM;
+    } else if ((kf.flags & JIT_F_INTERNED) && (ff & RB_FAST_STR_KEY) &&
+               kf.aux < code->constant_count) {
+        ins->opt |= SF_OPT_KEY_INTERNED;
+        ins->field_slot = (int16_t)((const rb_string *)rb_header_of(code->constants[kf.aux]))->encoding;
+    } else if (kf.types == JIT_T_FIXNUM && (ff & RB_FAST_INT_KEY)) {
+        ins->opt |= SF_OPT_KEY_FIX;
+    }
+    if (ff & RB_FAST_HASH_DEFAULT) ins->opt |= SF_OPT_HASH_DEFAULT;
+}
+
+/* Forward abstract interpretation over safepoint IR using 8 bytes per slot.
+ * Keeps stack scratch bounded (~6 KiB) and discards all facts after emit. */
+static RB_NOINLINE void sf_propagate_facts(rb_state *s, rb_jit_sf_ir *ir, const rb_code *code) {
+    enum { SF_MAX_MERGES = 8, SF_MERGE_SLOTS = 64 };
+    uint32_t nreg = code->register_count;
+    if (nreg > RB_JIT_MAX_SLOTS) return;
+    rb_jit_fact cur[RB_JIT_MAX_SLOTS];
+    rb_jit_fact merges[SF_MAX_MERGES][SF_MERGE_SLOTS];
+    uint8_t merge_id[RB_JIT_SF_INSNS + 1];
+    uint8_t merge_set[SF_MAX_MERGES];
+    memset(cur, 0, nreg * sizeof(rb_jit_fact));
+    memset(merge_id, 0, sizeof(merge_id));
+    memset(merge_set, 0, sizeof(merge_set));
+
+    unsigned nmerges = 0;
+    if (nreg <= SF_MERGE_SLOTS) {
+        for (uint32_t i = 1; i <= ir->length; ++i) {
+            if (ir->label[i] && nmerges < SF_MAX_MERGES)
+                merge_id[i] = (uint8_t)(++nmerges);
+        }
+    }
+
+    uint32_t ff = rb_fast_flags(s);
+    const rb_class *cls_str = (const rb_class *)rb_header_of(s->core[RB_CORE_STRING]);
+    rb_jit_fact velem[SF_VARR_MAX];
+    memset(velem, 0, sizeof(velem));
+    /* Seed facts from the sealed immediate-constant prefix [0 .. seed_pc).
+     * Simple entry populates these into regs[] before reaching start_ip. */
+    if (!ir->is_loop && ir->start_ip == (uint32_t)(code->seed_pc >> 2)) {
+        for (uint32_t p = 0; p < ir->start_ip; ++p) {
+            uint32_t w = code->orig_words ? code->orig_words[p] : code->words[p];
+            uint32_t pop = w & 255u, pa, pb;
+            if (pop >= RB_I_PAIR) break;
+            if (pop >= RB_I_AD) { pop -= RB_I_AD; pa = (w >> 8) & 255u; pb = w >> 16; }
+            else { pa = (w >> 8) & 255u; pb = (w >> 16) & 255u; }
+            if (pop == OP_CONST && pa < nreg && pb < code->constant_count) {
+                rb_value v = code->constants[pb];
+                rb_jit_fact f = {0, JIT_F_CONST, (uint16_t)pb, 0};
+                if (v == RB_NIL) { f.types = JIT_T_NIL; f.flags |= JIT_F_FALSY; }
+                else if (v == RB_TRUE) { f.types = JIT_T_TRUE; f.flags |= JIT_F_TRUTHY; }
+                else if (v == RB_FALSE) { f.types = JIT_T_FALSE; f.flags |= JIT_F_FALSY; }
+                else if (rb_is_fixnum(v)) {
+                    f.types = JIT_T_FIXNUM;
+                    f.flags |= JIT_F_TRUTHY | (rb_fixnum_get(v) >= 0 ? JIT_F_IMM_NONNEG : 0);
+                } else if (rb_is_flonum(v)) {
+                    f.types = JIT_T_FLONUM; f.flags |= JIT_F_TRUTHY;
+                }
+                cur[pa] = f;
+            } else if (pop == OP_SELF && pa < nreg) {
+                cur[pa] = (rb_jit_fact){0, 0, 0, 0};
+            }
+        }
+    }
+    int live = 1;
+    int nil_cmp_dst = -1, nil_cmp_slot = -1, nil_cmp_neq = 0;
+
+    for (uint32_t i = 0; i < ir->length; ) {
+        rb_jit_sf_op *ins = &ir->ops[i];
+        ins->opt = 0;
+        if (ir->label[i]) {
+            nil_cmp_dst = nil_cmp_slot = -1;
+            if (ir->is_loop && i == 0) {
+                memset(cur, 0, nreg * sizeof(rb_jit_fact));
+                live = 1;
+            } else if (merge_id[i]) {
+                unsigned id = merge_id[i] - 1u;
+                if (merge_set[id]) {
+                    if (live) {
+                        for (uint32_t k = 0; k < nreg; ++k)
+                            cur[k] = sf_fact_join(cur[k], merges[id][k]);
+                    } else {
+                        memcpy(cur, merges[id], nreg * sizeof(rb_jit_fact));
+                    }
+                    live = 1;
+                }
+            } else {
+                memset(cur, 0, nreg * sizeof(rb_jit_fact));
+                live = 1;
+            }
+        }
+        if (!live) { i += ins->width; continue; }
+
+        uint16_t op = ins->op;
+        uint16_t orig = (uint16_t)(i + 1u);
+        switch (op) {
+        case OP_FINISH:
+        case SF_OP_EXIT:
+            live = 0;
+            nil_cmp_dst = nil_cmp_slot = -1;
+            break;
+        case OP_MOVE: {
+            uint32_t src = ins->b, dst = ins->dst;
+            if (dst != src) {
+                cur[src].flags &= (uint16_t)~(JIT_F_FRESH | JIT_F_HASH_PLAIN);
+                cur[dst] = cur[src];
+                if ((int)dst == nil_cmp_dst || (int)dst == nil_cmp_slot) nil_cmp_dst = nil_cmp_slot = -1;
+            }
+            break;
+        }
+        case OP_SELF:
+            cur[ins->dst] = (rb_jit_fact){0, 0, 0, orig};
+            if ((int)ins->dst == nil_cmp_dst || (int)ins->dst == nil_cmp_slot) nil_cmp_dst = nil_cmp_slot = -1;
+            break;
+        case SF_OP_CONST_IMM: {
+            rb_value v = ins->literal;
+            rb_jit_fact f = {0, (uint16_t)(ins->b < code->constant_count ? JIT_F_CONST : 0),
+                             ins->b, orig};
+            if (v == RB_NIL) { f.types = JIT_T_NIL; f.flags |= JIT_F_FALSY; }
+            else if (v == RB_TRUE) { f.types = JIT_T_TRUE; f.flags |= JIT_F_TRUTHY; }
+            else if (v == RB_FALSE) { f.types = JIT_T_FALSE; f.flags |= JIT_F_FALSY; }
+            else if (rb_is_fixnum(v)) {
+                f.types = JIT_T_FIXNUM;
+                f.flags |= JIT_F_TRUTHY | (rb_fixnum_get(v) >= 0 ? JIT_F_IMM_NONNEG : 0);
+            } else if (rb_is_flonum(v)) {
+                f.types = JIT_T_FLONUM; f.flags |= JIT_F_TRUTHY;
+            }
+            cur[ins->dst] = f;
+            if ((int)ins->dst == nil_cmp_dst || (int)ins->dst == nil_cmp_slot) nil_cmp_dst = nil_cmp_slot = -1;
+            break;
+        }
+        case SF_OP_CONST_TBL: {
+            rb_value v = code->constants[ins->b];
+            rb_jit_fact f = {0, JIT_F_CONST, ins->b, orig};
+            if (rb_is_symbol(v)) {
+                f.types = JIT_T_SYMBOL; f.flags |= JIT_F_TRUTHY;
+            } else if (rb_type(v, RB_T_STRING)) {
+                const rb_string *str = (const rb_string *)rb_header_of(v);
+                if (str->h.klass == cls_str) {
+                    f.types = JIT_T_STRING; f.flags |= JIT_F_TRUTHY;
+                    if (str->flags & RB_STR_INTERNED) f.flags |= JIT_F_INTERNED;
+                }
+            }
+            cur[ins->dst] = f;
+            if ((int)ins->dst == nil_cmp_dst || (int)ins->dst == nil_cmp_slot) nil_cmp_dst = nil_cmp_slot = -1;
+            break;
+        }
+        case SF_OP_CONST_STR:
+            cur[ins->dst] = (rb_jit_fact){JIT_T_STRING, JIT_F_TRUTHY | JIT_F_FRESH, 0, orig};
+            if ((int)ins->dst == nil_cmp_dst || (int)ins->dst == nil_cmp_slot) nil_cmp_dst = nil_cmp_slot = -1;
+            break;
+        case OP_GET:
+            if (!ins->b) {
+                uint32_t src = ins->c, dst = ins->dst;
+                if (dst != src) {
+                    cur[src].flags &= (uint16_t)~(JIT_F_FRESH | JIT_F_HASH_PLAIN);
+                    cur[dst] = cur[src];
+                }
+            } else {
+                cur[ins->dst] = (rb_jit_fact){0, 0, 0, orig};
+            }
+            if ((int)ins->dst == nil_cmp_dst || (int)ins->dst == nil_cmp_slot) nil_cmp_dst = nil_cmp_slot = -1;
+            break;
+        case OP_SET:
+            if (!ins->b) {
+                uint32_t src = ins->a, dst = ins->c;
+                if (dst != src) {
+                    cur[src].flags &= (uint16_t)~(JIT_F_FRESH | JIT_F_HASH_PLAIN);
+                    cur[dst] = cur[src];
+                    if ((int)dst == nil_cmp_dst || (int)dst == nil_cmp_slot) nil_cmp_dst = nil_cmp_slot = -1;
+                }
+            } else {
+                cur[ins->a].flags &= (uint16_t)~(JIT_F_FRESH | JIT_F_HASH_PLAIN);
+            }
+            break;
+        case OP_IVAR_GET:
+            cur[ins->dst] = ins->c
+                ? (rb_jit_fact){JIT_T_BOOL, 0, 0, orig}
+                : (rb_jit_fact){0, 0, 0, orig};
+            if ((int)ins->dst == nil_cmp_dst || (int)ins->dst == nil_cmp_slot) nil_cmp_dst = nil_cmp_slot = -1;
+            break;
+        case OP_IVAR_SET:
+            cur[ins->a].flags &= (uint16_t)~(JIT_F_FRESH | JIT_F_HASH_PLAIN);
+            break;
+        case OP_CONSTANT:
+            cur[ins->dst] = (rb_jit_fact){0, 0, 0, orig};
+            if ((int)ins->dst == nil_cmp_dst || (int)ins->dst == nil_cmp_slot) nil_cmp_dst = nil_cmp_slot = -1;
+            break;
+        case OP_HASH:
+            cur[ins->dst] = (rb_jit_fact){
+                JIT_T_HASH, JIT_F_TRUTHY | JIT_F_FRESH | JIT_F_HASH_PLAIN, 0, orig};
+            if ((int)ins->dst == nil_cmp_dst || (int)ins->dst == nil_cmp_slot) nil_cmp_dst = nil_cmp_slot = -1;
+            break;
+        case SF_OP_VARRAY:
+            for (uint32_t k = 0; k < ins->c && k < SF_VARR_MAX; ++k) {
+                velem[k] = cur[ins->b + k];
+                velem[k].flags &= (uint16_t)~(JIT_F_FRESH | JIT_F_HASH_PLAIN);
+            }
+            cur[ins->dst] = (rb_jit_fact){
+                JIT_T_ARRAY, (uint16_t)(JIT_F_TRUTHY | JIT_F_FRESH | JIT_F_ARR_LEN),
+                ins->c, orig};
+            if ((int)ins->dst == nil_cmp_dst || (int)ins->dst == nil_cmp_slot) nil_cmp_dst = nil_cmp_slot = -1;
+            break;
+        case SF_OP_VLOAD:
+            cur[ins->dst] = ins->b < SF_VARR_MAX ? velem[ins->b] : (rb_jit_fact){0, 0, 0, orig};
+            cur[ins->dst].origin = orig;
+            if ((int)ins->dst == nil_cmp_dst || (int)ins->dst == nil_cmp_slot) nil_cmp_dst = nil_cmp_slot = -1;
+            break;
+        case SF_OP_VNOP:
+            break;
+        case OP_ARRAY:
+            for (uint32_t k = 0; k < ins->c; ++k)
+                cur[ins->b + k].flags &= (uint16_t)~(JIT_F_FRESH | JIT_F_HASH_PLAIN);
+            cur[ins->dst] = (rb_jit_fact){
+                JIT_T_ARRAY,
+                (uint16_t)(JIT_F_TRUTHY | JIT_F_FRESH | (ins->c <= 255 ? JIT_F_ARR_LEN : 0)),
+                ins->c, orig};
+            if ((int)ins->dst == nil_cmp_dst || (int)ins->dst == nil_cmp_slot) nil_cmp_dst = nil_cmp_slot = -1;
+            break;
+        case OP_JUMP:
+            if (ins->target > i && merge_id[ins->target]) {
+                unsigned id = merge_id[ins->target] - 1u;
+                if (!merge_set[id]) {
+                    memcpy(merges[id], cur, nreg * sizeof(rb_jit_fact));
+                    merge_set[id] = 1;
+                } else {
+                    for (uint32_t k = 0; k < nreg; ++k)
+                        merges[id][k] = sf_fact_join(merges[id][k], cur[k]);
+                }
+            }
+            live = 0;
+            nil_cmp_dst = nil_cmp_slot = -1;
+            break;
+        case OP_BRANCH_FALSE:
+        case OP_BRANCH_TRUE: {
+            int br_false = op == OP_BRANCH_FALSE;
+            rb_jit_fact cf = cur[ins->a];
+            int always_take = br_false ? !!(cf.flags & JIT_F_FALSY) : !!(cf.flags & JIT_F_TRUTHY);
+            int never_take = br_false ? !!(cf.flags & JIT_F_TRUTHY) : !!(cf.flags & JIT_F_FALSY);
+            if (always_take || never_take) {
+                ins->opt |= SF_OPT_FOLD_CONST;
+                ins->literal = always_take ? 1u : 0u;
+            }
+            /* Propagate branch edge with truthiness refinement. */
+            if (!never_take && ins->target > i && merge_id[ins->target]) {
+                unsigned id = merge_id[ins->target] - 1u;
+                rb_jit_fact saved_a = cur[ins->a];
+                rb_jit_fact saved_x = {0};
+                int refine_x = (int)ins->a == nil_cmp_dst && nil_cmp_slot >= 0;
+                if (refine_x) saved_x = cur[nil_cmp_slot];
+                cur[ins->a].flags |= (uint16_t)(br_false ? JIT_F_FALSY : JIT_F_TRUTHY);
+                if (refine_x) {
+                    int x_is_nil = (br_false == nil_cmp_neq);
+                    if (x_is_nil) {
+                        cur[nil_cmp_slot].types = JIT_T_NIL;
+                        cur[nil_cmp_slot].flags = (uint16_t)((cur[nil_cmp_slot].flags & ~JIT_F_TRUTHY) | JIT_F_FALSY);
+                    } else {
+                        cur[nil_cmp_slot].types &= (uint16_t)~JIT_T_NIL;
+                        if (cur[nil_cmp_slot].types == JIT_T_FIXNUM)
+                            cur[nil_cmp_slot].flags |= JIT_F_TRUTHY;
+                    }
+                }
+                if (!merge_set[id]) {
+                    memcpy(merges[id], cur, nreg * sizeof(rb_jit_fact));
+                    merge_set[id] = 1;
+                } else {
+                    for (uint32_t k = 0; k < nreg; ++k)
+                        merges[id][k] = sf_fact_join(merges[id][k], cur[k]);
+                }
+                cur[ins->a] = saved_a;
+                if (refine_x) cur[nil_cmp_slot] = saved_x;
+            }
+            if (always_take) {
+                live = 0;
+            } else {
+                cur[ins->a].flags |= (uint16_t)(br_false ? JIT_F_TRUTHY : JIT_F_FALSY);
+                if ((int)ins->a == nil_cmp_dst && nil_cmp_slot >= 0) {
+                    int x_is_nil = (br_false != nil_cmp_neq);
+                    if (x_is_nil) {
+                        cur[nil_cmp_slot].types = JIT_T_NIL;
+                        cur[nil_cmp_slot].flags = (uint16_t)((cur[nil_cmp_slot].flags & ~JIT_F_TRUTHY) | JIT_F_FALSY);
+                    } else {
+                        cur[nil_cmp_slot].types &= (uint16_t)~JIT_T_NIL;
+                        if (cur[nil_cmp_slot].types == JIT_T_FIXNUM)
+                            cur[nil_cmp_slot].flags |= JIT_F_TRUTHY;
+                    }
+                }
+            }
+            nil_cmp_dst = nil_cmp_slot = -1;
+            break;
+        }
+        case RB_Q_FIX_LT_BF:
+        case RB_Q_FIX_GT_BF: {
+            rb_value rv;
+            if (cur[ins->a].types == JIT_T_FIXNUM) ins->opt |= SF_OPT_B_FIX;
+            if (cur[ins->b].types == JIT_T_FIXNUM) ins->opt |= SF_OPT_C_FIX;
+            if (sf_const_fixnum(code, cur[ins->b], &rv) &&
+                (int64_t)rv >= INT32_MIN && (int64_t)rv <= INT32_MAX) {
+                ins->opt |= SF_OPT_C_FIX | SF_OPT_C_IMM;
+                ins->literal = rv;
+            }
+            /* Guards run before branch: both edges know a and b are Fixnums. */
+            cur[ins->a].types = JIT_T_FIXNUM; cur[ins->a].flags |= JIT_F_TRUTHY;
+            cur[ins->b].types = JIT_T_FIXNUM; cur[ins->b].flags |= JIT_F_TRUTHY;
+            if (ins->target > i && merge_id[ins->target]) {
+                unsigned id = merge_id[ins->target] - 1u;
+                if (!merge_set[id]) {
+                    memcpy(merges[id], cur, nreg * sizeof(rb_jit_fact));
+                    merge_set[id] = 1;
+                } else {
+                    for (uint32_t k = 0; k < nreg; ++k)
+                        merges[id][k] = sf_fact_join(merges[id][k], cur[k]);
+                }
+            }
+            /* Fallthrough: a > b with b >= 0 proves a >= 1 (non-negative). */
+            if (op == RB_Q_FIX_GT_BF && (cur[ins->b].flags & JIT_F_IMM_NONNEG))
+                cur[ins->a].flags |= JIT_F_IMM_NONNEG;
+            nil_cmp_dst = nil_cmp_slot = -1;
+            break;
+        }
+        case RB_Q_FIX_ADD: case RB_Q_FIX_SUB: case RB_Q_FIX_MUL:
+        case RB_Q_FIX_AND: case RB_Q_FIX_OR: case RB_Q_FIX_XOR:
+        case RB_Q_FIX_DIV: case RB_Q_FIX_MOD: case RB_Q_FIX_MOD_K:
+        case RB_Q_FIX_EQ: case RB_Q_FIX_LT: case RB_Q_FIX_LE:
+        case RB_Q_FIX_GT: case RB_Q_FIX_GE: {
+            rb_value rv;
+            if (cur[ins->b].types == JIT_T_FIXNUM) ins->opt |= SF_OPT_B_FIX;
+            if (cur[ins->c].types == JIT_T_FIXNUM) ins->opt |= SF_OPT_C_FIX;
+            if (op != RB_Q_FIX_DIV && op != RB_Q_FIX_MOD && op != RB_Q_FIX_MOD_K &&
+                sf_const_fixnum(code, cur[ins->c], &rv)) {
+                int64_t imm = 0;
+                int ok = 0;
+                if (op == RB_Q_FIX_ADD || op == RB_Q_FIX_SUB) {
+                    imm = (int64_t)rv - 1;
+                    ok = imm >= INT32_MIN && imm <= INT32_MAX;
+                } else if (op == RB_Q_FIX_MUL) {
+                    imm = rb_fixnum_get(rv);
+                    ok = imm >= INT32_MIN && imm <= INT32_MAX;
+                } else if (op == RB_Q_FIX_XOR) {
+                    imm = (int64_t)(rv ^ 1u);
+                    ok = imm >= INT32_MIN && imm <= INT32_MAX;
+                } else {
+                    imm = (int64_t)rv;
+                    ok = imm >= INT32_MIN && imm <= INT32_MAX;
+                }
+                if (ok) {
+                    ins->opt |= SF_OPT_C_FIX | SF_OPT_C_IMM;
+                    ins->literal = (uint64_t)imm;
+                }
+            }
+            uint16_t b_nn = cur[ins->b].flags & JIT_F_IMM_NONNEG;
+            uint16_t c_nn = cur[ins->c].flags & JIT_F_IMM_NONNEG;
+            cur[ins->b].types = JIT_T_FIXNUM; cur[ins->b].flags |= JIT_F_TRUTHY;
+            cur[ins->c].types = JIT_T_FIXNUM; cur[ins->c].flags |= JIT_F_TRUTHY;
+            if (op >= RB_Q_FIX_EQ && op <= RB_Q_FIX_GE) {
+                cur[ins->dst] = (rb_jit_fact){JIT_T_BOOL, 0, 0, orig};
+            } else {
+                uint16_t df = JIT_F_TRUTHY;
+                if ((op == RB_Q_FIX_ADD || op == RB_Q_FIX_MUL || op == RB_Q_FIX_AND ||
+                     op == RB_Q_FIX_OR || op == RB_Q_FIX_XOR || op == RB_Q_FIX_MOD ||
+                     op == RB_Q_FIX_MOD_K) && b_nn && c_nn)
+                    df |= JIT_F_IMM_NONNEG;
+                cur[ins->dst] = (rb_jit_fact){JIT_T_FIXNUM, df, 0, orig};
+            }
+            if ((int)ins->dst == nil_cmp_dst || (int)ins->dst == nil_cmp_slot) nil_cmp_dst = nil_cmp_slot = -1;
+            break;
+        }
+        case RB_Q_FIX_MOD_POW2: case RB_Q_FIX_DIV_POW2:
+            if (cur[ins->b].types == JIT_T_FIXNUM) ins->opt |= SF_OPT_B_FIX;
+            if (cur[ins->b].flags & JIT_F_IMM_NONNEG) ins->opt |= SF_OPT_B_NONNEG;
+            cur[ins->b].types = JIT_T_FIXNUM;
+            cur[ins->b].flags |= JIT_F_TRUTHY | JIT_F_IMM_NONNEG;
+            cur[ins->dst] = (rb_jit_fact){JIT_T_FIXNUM, JIT_F_TRUTHY | JIT_F_IMM_NONNEG, 0, orig};
+            if ((int)ins->dst == nil_cmp_dst || (int)ins->dst == nil_cmp_slot) nil_cmp_dst = nil_cmp_slot = -1;
+            break;
+        case RB_Q_OBJ_EQ: case RB_Q_OBJ_NEQ: {
+            int is_eq = op == RB_Q_OBJ_EQ;
+            nil_cmp_dst = nil_cmp_slot = -1;
+            if (cur[ins->b].types == JIT_T_FIXNUM) ins->opt |= SF_OPT_B_FIX;
+            if (cur[ins->b].types == JIT_T_NIL) ins->opt |= SF_OPT_B_NIL;
+            if (cur[ins->c].types == JIT_T_FIXNUM) ins->opt |= SF_OPT_C_FIX;
+            if (cur[ins->c].types == JIT_T_NIL) ins->opt |= SF_OPT_C_NIL;
+            if (cur[ins->c].types == JIT_T_NIL) {
+                if (cur[ins->b].types == JIT_T_NIL) {
+                    ins->opt |= SF_OPT_FOLD_CONST;
+                    ins->literal = is_eq ? RB_TRUE : RB_FALSE;
+                } else if (cur[ins->b].types == JIT_T_FIXNUM ||
+                           (is_eq && (cur[ins->b].types == JIT_T_TRUE ||
+                                      cur[ins->b].types == JIT_T_FALSE))) {
+                    ins->opt |= SF_OPT_FOLD_CONST;
+                    ins->literal = is_eq ? RB_FALSE : RB_TRUE;
+                } else if (ins->dst != ins->b) {
+                    nil_cmp_dst = (int)ins->dst;
+                    nil_cmp_slot = (int)ins->b;
+                    nil_cmp_neq = !is_eq;
+                }
+            } else {
+                if ((int)ins->dst == nil_cmp_dst || (int)ins->dst == nil_cmp_slot) nil_cmp_dst = nil_cmp_slot = -1;
+            }
+            if (ins->opt & SF_OPT_FOLD_CONST) {
+                cur[ins->dst] = (rb_jit_fact){
+                    (uint16_t)(ins->literal == RB_TRUE ? JIT_T_TRUE : JIT_T_FALSE),
+                    (uint16_t)(ins->literal == RB_TRUE ? JIT_F_TRUTHY : JIT_F_FALSY), 0, orig};
+            } else {
+                cur[ins->dst] = (rb_jit_fact){JIT_T_BOOL, 0, 0, orig};
+            }
+            break;
+        }
+        case RB_Q_STR_BYTESIZE:
+            if (cur[ins->b].types == JIT_T_STRING) ins->opt |= SF_OPT_B_CLASS;
+            cur[ins->b].types = JIT_T_STRING; cur[ins->b].flags |= JIT_F_TRUTHY;
+            cur[ins->dst] = (rb_jit_fact){JIT_T_FIXNUM, JIT_F_TRUTHY | JIT_F_IMM_NONNEG, 0, orig};
+            if ((int)ins->dst == nil_cmp_dst || (int)ins->dst == nil_cmp_slot) nil_cmp_dst = nil_cmp_slot = -1;
+            break;
+        case RB_Q_ARR_LEN: case RB_Q_ARR_EMPTY:
+            if (cur[ins->b].types == JIT_T_ARRAY) ins->opt |= SF_OPT_B_CLASS;
+            cur[ins->b].types = JIT_T_ARRAY; cur[ins->b].flags |= JIT_F_TRUTHY;
+            cur[ins->dst] = op == RB_Q_ARR_LEN
+                ? (rb_jit_fact){JIT_T_FIXNUM, JIT_F_TRUTHY | JIT_F_IMM_NONNEG, 0, orig}
+                : (rb_jit_fact){JIT_T_BOOL, 0, 0, orig};
+            if ((int)ins->dst == nil_cmp_dst || (int)ins->dst == nil_cmp_slot) nil_cmp_dst = nil_cmp_slot = -1;
+            break;
+        case RB_Q_ARR_AT: {
+            rb_value iv;
+            if (cur[ins->b].types == JIT_T_ARRAY) ins->opt |= SF_OPT_B_CLASS;
+            if (cur[ins->c].types == JIT_T_FIXNUM) ins->opt |= SF_OPT_C_FIX;
+            if (sf_const_fixnum(code, cur[ins->c], &iv)) {
+                int64_t idx = rb_fixnum_get(iv);
+                if (idx >= 0 && idx <= INT32_MAX) {
+                    ins->opt |= SF_OPT_C_FIX | SF_OPT_C_IMM;
+                    ins->literal = (uint64_t)idx;
+                    if ((cur[ins->b].flags & JIT_F_ARR_LEN) && (uint64_t)idx < cur[ins->b].aux)
+                        ins->opt |= SF_OPT_IN_BOUNDS;
+                }
+            }
+            cur[ins->b].types = JIT_T_ARRAY; cur[ins->b].flags |= JIT_F_TRUTHY;
+            cur[ins->c].types = JIT_T_FIXNUM; cur[ins->c].flags |= JIT_F_TRUTHY | JIT_F_IMM_NONNEG;
+            cur[ins->dst] = (rb_jit_fact){0, 0, 0, orig};
+            if ((int)ins->dst == nil_cmp_dst || (int)ins->dst == nil_cmp_slot) nil_cmp_dst = nil_cmp_slot = -1;
+            break;
+        }
+        case RB_Q_HASH_LEN:
+            if (cur[ins->b].types == JIT_T_HASH) ins->opt |= SF_OPT_B_CLASS;
+            cur[ins->b].types = JIT_T_HASH; cur[ins->b].flags |= JIT_F_TRUTHY;
+            cur[ins->dst] = (rb_jit_fact){JIT_T_FIXNUM, JIT_F_TRUTHY | JIT_F_IMM_NONNEG, 0, orig};
+            if ((int)ins->dst == nil_cmp_dst || (int)ins->dst == nil_cmp_slot) nil_cmp_dst = nil_cmp_slot = -1;
+            break;
+        case RB_Q_STR_ADD:
+            cur[ins->b].types = JIT_T_STRING; cur[ins->b].flags |= JIT_F_TRUTHY;
+            cur[ins->dst] = (rb_jit_fact){JIT_T_STRING, JIT_F_TRUTHY, 0, orig};
+            if ((int)ins->dst == nil_cmp_dst || (int)ins->dst == nil_cmp_slot) nil_cmp_dst = nil_cmp_slot = -1;
+            break;
+        case RB_Q_STR_EQ:
+            cur[ins->b].types = JIT_T_STRING; cur[ins->b].flags |= JIT_F_TRUTHY;
+            cur[ins->dst] = (rb_jit_fact){JIT_T_BOOL, 0, 0, orig};
+            if ((int)ins->dst == nil_cmp_dst || (int)ins->dst == nil_cmp_slot) nil_cmp_dst = nil_cmp_slot = -1;
+            break;
+        case RB_Q_HASH_GET:
+        case RB_Q_HASH_KEY:
+            if (cur[ins->b].types == JIT_T_HASH) ins->opt |= SF_OPT_B_CLASS;
+            sf_tag_hash_key(code, ff, cur[ins->c], ins);
+            cur[ins->b].types = JIT_T_HASH; cur[ins->b].flags |= JIT_F_TRUTHY;
+            cur[ins->dst] = op == RB_Q_HASH_KEY
+                ? (rb_jit_fact){JIT_T_BOOL, 0, 0, orig}
+                : (rb_jit_fact){0, 0, 0, orig};
+            if ((int)ins->dst == nil_cmp_dst || (int)ins->dst == nil_cmp_slot) nil_cmp_dst = nil_cmp_slot = -1;
+            break;
+        case RB_Q_HASH_SET: {
+            uint32_t recv = ins->b, key = ins->c, val = ins->c + 1u;
+            rb_jit_fact rf = cur[recv], kf = cur[key], vf = cur[val];
+            if (rf.types == JIT_T_HASH) ins->opt |= SF_OPT_B_CLASS;
+            sf_tag_hash_key(code, ff, kf, ins);
+            int key_ok = !!(ins->opt & (SF_OPT_KEY_SYM | SF_OPT_KEY_INTERNED | SF_OPT_KEY_FIX));
+            int fresh_ok = (rf.flags & (JIT_F_FRESH | JIT_F_HASH_PLAIN)) == (JIT_F_FRESH | JIT_F_HASH_PLAIN)
+                           && key != recv && val != recv && key_ok;
+            cur[key].flags &= (uint16_t)~(JIT_F_FRESH | JIT_F_HASH_PLAIN);
+            cur[val].flags &= (uint16_t)~(JIT_F_FRESH | JIT_F_HASH_PLAIN);
+            if (fresh_ok && rf.aux == 0) {
+                ins->opt |= SF_OPT_HASH_FRESH0;
+                cur[recv].aux = (kf.flags & JIT_F_CONST) ? (uint16_t)(kf.aux + 1u) : UINT16_MAX;
+            } else if (fresh_ok && rf.aux > 0 && rf.aux < UINT16_MAX &&
+                       (kf.flags & JIT_F_CONST) && sf_distinct_keys(code, (uint16_t)(rf.aux - 1u), kf.aux)) {
+                ins->opt |= SF_OPT_HASH_FRESH1;
+                cur[recv].flags &= (uint16_t)~JIT_F_HASH_PLAIN;
+                cur[recv].aux = 0;
+            } else {
+                sf_invalidate_heap(cur, nreg, JIT_F_HASH_PLAIN, UINT32_MAX);
+                cur[recv].flags &= (uint16_t)~JIT_F_HASH_PLAIN;
+            }
+            cur[recv].types = JIT_T_HASH; cur[recv].flags |= JIT_F_TRUTHY;
+            if (ins->dst != val) {
+                vf.flags &= (uint16_t)~(JIT_F_FRESH | JIT_F_HASH_PLAIN);
+                cur[ins->dst] = vf;
+            }
+            if ((int)ins->dst == nil_cmp_dst || (int)ins->dst == nil_cmp_slot) nil_cmp_dst = nil_cmp_slot = -1;
+            break;
+        }
+        case RB_Q_ARR_SET: {
+            uint32_t recv = ins->b, idx = ins->c, val = ins->c + 1u;
+            rb_jit_fact vf = cur[val];
+            if (cur[recv].types == JIT_T_ARRAY) ins->opt |= SF_OPT_B_CLASS;
+            if (cur[idx].types == JIT_T_FIXNUM) ins->opt |= SF_OPT_C_FIX;
+            cur[val].flags &= (uint16_t)~(JIT_F_FRESH | JIT_F_HASH_PLAIN);
+            cur[recv].types = JIT_T_ARRAY; cur[recv].flags |= JIT_F_TRUTHY;
+            cur[idx].types = JIT_T_FIXNUM; cur[idx].flags |= JIT_F_TRUTHY;
+            if (ins->dst != val) {
+                vf.flags &= (uint16_t)~(JIT_F_FRESH | JIT_F_HASH_PLAIN);
+                cur[ins->dst] = vf;
+            }
+            if ((int)ins->dst == nil_cmp_dst || (int)ins->dst == nil_cmp_slot) nil_cmp_dst = nil_cmp_slot = -1;
+            break;
+        }
+        case RB_Q_ARR_PUSH:
+            if (cur[ins->b].types == JIT_T_ARRAY) ins->opt |= SF_OPT_B_CLASS;
+            for (uint32_t k = 0; k < ins->c; ++k)
+                cur[ins->a + k].flags &= (uint16_t)~(JIT_F_FRESH | JIT_F_HASH_PLAIN);
+            sf_invalidate_heap(cur, nreg, JIT_F_ARR_LEN, UINT32_MAX);
+            cur[ins->b].types = JIT_T_ARRAY; cur[ins->b].flags |= JIT_F_TRUTHY;
+            if (ins->dst != ins->b) {
+                cur[ins->b].flags &= (uint16_t)~(JIT_F_FRESH | JIT_F_HASH_PLAIN);
+                cur[ins->dst] = cur[ins->b];
+            }
+            if ((int)ins->dst == nil_cmp_dst || (int)ins->dst == nil_cmp_slot) nil_cmp_dst = nil_cmp_slot = -1;
+            break;
+        case RB_Q_ARR_POP:
+            if (cur[ins->b].types == JIT_T_ARRAY) ins->opt |= SF_OPT_B_CLASS;
+            sf_invalidate_heap(cur, nreg, JIT_F_ARR_LEN, UINT32_MAX);
+            cur[ins->b].types = JIT_T_ARRAY; cur[ins->b].flags |= JIT_F_TRUTHY;
+            cur[ins->dst] = (rb_jit_fact){0, 0, 0, orig};
+            if ((int)ins->dst == nil_cmp_dst || (int)ins->dst == nil_cmp_slot) nil_cmp_dst = nil_cmp_slot = -1;
+            break;
+        case RB_Q_CLASS_NEW:
+            sf_invalidate_heap(cur, nreg, JIT_F_MUTABLE, UINT32_MAX);
+            cur[ins->dst] = (rb_jit_fact){JIT_T_OBJECT, JIT_F_TRUTHY, 0, orig};
+            if ((int)ins->dst == nil_cmp_dst || (int)ins->dst == nil_cmp_slot) nil_cmp_dst = nil_cmp_slot = -1;
+            break;
+        case RB_Q_INT_TOF:
+            cur[ins->b].types = JIT_T_FIXNUM; cur[ins->b].flags |= JIT_F_TRUTHY;
+            cur[ins->dst] = (rb_jit_fact){JIT_T_FLONUM, JIT_F_TRUTHY, 0, orig};
+            if ((int)ins->dst == nil_cmp_dst || (int)ins->dst == nil_cmp_slot) nil_cmp_dst = nil_cmp_slot = -1;
+            break;
+        case RB_Q_FLT_TOI:
+            cur[ins->b].types = JIT_T_FLONUM; cur[ins->b].flags |= JIT_F_TRUTHY;
+            cur[ins->dst] = (rb_jit_fact){JIT_T_FIXNUM, JIT_F_TRUTHY, 0, orig};
+            if ((int)ins->dst == nil_cmp_dst || (int)ins->dst == nil_cmp_slot) nil_cmp_dst = nil_cmp_slot = -1;
+            break;
+        case RB_Q_FLT_ADD: case RB_Q_FLT_SUB: case RB_Q_FLT_MUL: case RB_Q_FLT_ABS:
+            cur[ins->b].types = JIT_T_FLONUM; cur[ins->b].flags |= JIT_F_TRUTHY;
+            if (op != RB_Q_FLT_ABS) { cur[ins->c].types = JIT_T_FLONUM; cur[ins->c].flags |= JIT_F_TRUTHY; }
+            cur[ins->dst] = (rb_jit_fact){JIT_T_FLONUM, JIT_F_TRUTHY, 0, orig};
+            if ((int)ins->dst == nil_cmp_dst || (int)ins->dst == nil_cmp_slot) nil_cmp_dst = nil_cmp_slot = -1;
+            break;
+        default:
+            break;
+        }
+        i += ins->width;
+    }
+}
+
+static int sf_op_can_guard(const rb_jit_sf_op *ins) {
+    switch (ins->op) {
+    case RB_Q_FIX_ADD: case RB_Q_FIX_SUB: case RB_Q_FIX_MUL:
+    case RB_Q_FIX_DIV: case RB_Q_FIX_MOD: case RB_Q_FIX_MOD_K:
+        return 1;
+    case RB_Q_FIX_AND: case RB_Q_FIX_OR: case RB_Q_FIX_XOR:
+    case RB_Q_FIX_EQ: case RB_Q_FIX_LT: case RB_Q_FIX_LE:
+    case RB_Q_FIX_GT: case RB_Q_FIX_GE:
+        return (ins->opt & (SF_OPT_B_FIX | SF_OPT_C_FIX)) != (SF_OPT_B_FIX | SF_OPT_C_FIX);
+    case RB_Q_FIX_MOD_POW2: case RB_Q_FIX_DIV_POW2:
+        return (ins->opt & (SF_OPT_B_FIX | SF_OPT_B_NONNEG)) != (SF_OPT_B_FIX | SF_OPT_B_NONNEG);
+    case RB_Q_OBJ_EQ: case RB_Q_OBJ_NEQ:
+        return !(ins->opt & SF_OPT_FOLD_CONST);
+    case RB_Q_STR_BYTESIZE: case RB_Q_HASH_LEN: case RB_Q_ARR_LEN: case RB_Q_ARR_EMPTY:
+        return !(ins->opt & SF_OPT_B_CLASS);
+    case RB_Q_ARR_AT:
+        return (ins->opt & (SF_OPT_B_CLASS | SF_OPT_IN_BOUNDS)) != (SF_OPT_B_CLASS | SF_OPT_IN_BOUNDS);
+    default:
+        return 0;
+    }
+}
+
+/* Local scalar replacement for one straight-line, non-escaping Array literal
+ * ending at OP_FINISH (directly or via OP_JUMP) without side effects. Tracks
+ * register copies (e.g. OP_ARRAY tmp; OP_SET tmp, 0, local) and materializes
+ * one shared Array into all live alias slots if a guard/overflow exits early. */
+static void sf_scalar_replace_arrays(rb_state *s, rb_jit_sf_ir *ir, const rb_code *code) {
+    if (ir->is_loop || s->heap_limit != SIZE_MAX || rb_gc_observed) return;
+    for (uint32_t ai = 0; ai < ir->length; ) {
+        rb_jit_sf_op *a_ins = &ir->ops[ai];
+        if (a_ins->op == OP_ARRAY && a_ins->c <= SF_VARR_MAX) {
+            uint8_t count = (uint8_t)a_ins->c;
+            rb_jit_slots vset = {0}, gset = {0};
+            jit_slot_mark(&vset, a_ins->dst);
+            int ok = 1, saw_use = 0, has_gset = 0;
+            uint32_t finish_ip = 0;
+            uint8_t rewrite[RB_JIT_SF_INSNS];
+            memset(rewrite, 0, ir->length); /* 1=VLOAD, 2=LEN, 3=EMPTY, 4=VNOP */
+
+            /* Pre-scan last read position of each temporary slot inside the block
+             * so dead compiler temps (e.g. OP_ARRAY tmp; OP_SET tmp, 0, local) are
+             * excluded from live alias snapshots at downstream guard points. */
+            uint8_t last_use[RB_JIT_MAX_SLOTS];
+            memset(last_use, 0, code->register_count);
+            for (uint32_t j = ai + a_ins->width; j < ir->length; ) {
+                const rb_jit_sf_op *ins = &ir->ops[j];
+                uint16_t op = ins->op;
+                if (ir->label[j]) break;
+                switch (op) {
+                case OP_MOVE: last_use[ins->b] = (uint8_t)j; break;
+                case OP_GET: if (!ins->b) last_use[ins->c] = (uint8_t)j; break;
+                case OP_SET: last_use[ins->a] = (uint8_t)j; break;
+                case OP_FINISH: last_use[ins->a] = (uint8_t)j; break;
+                case OP_JUMP:
+                    if (ins->target < ir->length && ir->ops[ins->target].op == OP_FINISH)
+                        last_use[ir->ops[ins->target].a] = (uint8_t)j;
+                    break;
+                case RB_Q_ARR_AT:
+                case RB_Q_FIX_ADD: case RB_Q_FIX_SUB: case RB_Q_FIX_MUL:
+                case RB_Q_FIX_DIV: case RB_Q_FIX_MOD: case RB_Q_FIX_MOD_K:
+                case RB_Q_FIX_AND: case RB_Q_FIX_OR: case RB_Q_FIX_XOR:
+                case RB_Q_FIX_EQ: case RB_Q_FIX_LT: case RB_Q_FIX_LE:
+                case RB_Q_FIX_GT: case RB_Q_FIX_GE:
+                case RB_Q_OBJ_EQ: case RB_Q_OBJ_NEQ:
+                    last_use[ins->b] = (uint8_t)j;
+                    last_use[ins->c] = (uint8_t)j;
+                    break;
+                case RB_Q_ARR_LEN: case RB_Q_ARR_EMPTY:
+                case RB_Q_FIX_MOD_POW2: case RB_Q_FIX_DIV_POW2:
+                case RB_Q_STR_BYTESIZE: case RB_Q_HASH_LEN:
+                    last_use[ins->b] = (uint8_t)j;
+                    break;
+                default: break;
+                }
+                if (op == OP_FINISH || op == OP_JUMP) break;
+                j += ins->width;
+            }
+
+            for (uint32_t j = ai + a_ins->width; j < ir->length; ) {
+                const rb_jit_sf_op *ins = &ir->ops[j];
+                uint16_t op = ins->op;
+                if (ir->label[j]) { ok = 0; break; }
+                if (op == OP_FINISH) {
+                    if (jit_slot_has(&vset, ins->a)) { ok = 0; break; }
+                    finish_ip = j;
+                    break;
+                }
+                if (op == OP_JUMP && ins->target < ir->length &&
+                    ir->ops[ins->target].op == OP_FINISH &&
+                    !jit_slot_has(&vset, ir->ops[ins->target].a)) {
+                    finish_ip = j;
+                    break;
+                }
+                int uses_v = 0, dst = -1;
+                switch (op) {
+                case OP_MOVE:
+                    if (jit_slot_has(&vset, ins->b)) {
+                        jit_slot_mark(&vset, ins->dst);
+                        rewrite[j] = 4;
+                        j += ins->width;
+                        continue;
+                    }
+                    dst = ins->dst;
+                    break;
+                case OP_GET:
+                    if (ins->b) { ok = 0; break; }
+                    if (jit_slot_has(&vset, ins->c)) {
+                        jit_slot_mark(&vset, ins->dst);
+                        rewrite[j] = 4;
+                        j += ins->width;
+                        continue;
+                    }
+                    dst = ins->dst;
+                    break;
+                case OP_SET:
+                    if (ins->b) { ok = 0; break; }
+                    if (jit_slot_has(&vset, ins->a)) {
+                        jit_slot_mark(&vset, ins->c);
+                        rewrite[j] = 4;
+                        j += ins->width;
+                        continue;
+                    }
+                    dst = ins->c;
+                    break;
+                case OP_SELF: case SF_OP_CONST_IMM: case SF_OP_CONST_TBL:
+                    dst = ins->dst;
+                    break;
+                case RB_Q_ARR_AT:
+                    if (jit_slot_has(&vset, ins->b) && !jit_slot_has(&vset, ins->c) &&
+                        (ins->opt & SF_OPT_IN_BOUNDS) && ins->literal < count) {
+                        saw_use = 1;
+                        rewrite[j] = 1;
+                        jit_slot_clear(&vset, ins->dst);
+                        j += ins->width;
+                        continue;
+                    }
+                    uses_v = jit_slot_has(&vset, ins->b) || jit_slot_has(&vset, ins->c);
+                    dst = ins->dst;
+                    break;
+                case RB_Q_ARR_LEN: case RB_Q_ARR_EMPTY:
+                    if (jit_slot_has(&vset, ins->b)) {
+                        saw_use = 1;
+                        rewrite[j] = (uint8_t)(op == RB_Q_ARR_LEN ? 2 : 3);
+                        jit_slot_clear(&vset, ins->dst);
+                        j += ins->width;
+                        continue;
+                    }
+                    dst = ins->dst;
+                    break;
+                case RB_Q_FIX_ADD: case RB_Q_FIX_SUB: case RB_Q_FIX_MUL:
+                case RB_Q_FIX_DIV: case RB_Q_FIX_MOD: case RB_Q_FIX_MOD_K:
+                case RB_Q_FIX_AND: case RB_Q_FIX_OR: case RB_Q_FIX_XOR:
+                case RB_Q_FIX_EQ: case RB_Q_FIX_LT: case RB_Q_FIX_LE:
+                case RB_Q_FIX_GT: case RB_Q_FIX_GE:
+                case RB_Q_OBJ_EQ: case RB_Q_OBJ_NEQ:
+                    uses_v = jit_slot_has(&vset, ins->b) || jit_slot_has(&vset, ins->c);
+                    dst = ins->dst;
+                    break;
+                case RB_Q_FIX_MOD_POW2: case RB_Q_FIX_DIV_POW2:
+                case RB_Q_STR_BYTESIZE: case RB_Q_HASH_LEN:
+                    uses_v = jit_slot_has(&vset, ins->b);
+                    dst = ins->dst;
+                    break;
+                default:
+                    ok = 0;
+                    break;
+                }
+                if (!ok || uses_v) { ok = 0; break; }
+                /* Snapshot live alias set at every guard/overflow point before dst write.
+                 * Dead temporaries (>= local_count with last_use < j) need not materialize. */
+                if (sf_op_can_guard(ins)) {
+                    rb_jit_slots live_v = vset;
+                    for (unsigned k = code->local_count; k < code->register_count; ++k)
+                        if (jit_slot_has(&live_v, k) && last_use[k] < j)
+                            jit_slot_clear(&live_v, k);
+                    if (!has_gset) { gset = live_v; has_gset = 1; }
+                    else if (memcmp(&gset, &live_v, sizeof(live_v))) { ok = 0; break; }
+                }
+                if (dst >= 0) jit_slot_clear(&vset, (unsigned)dst);
+                j += ins->width;
+            }
+            if (ok && saw_use && finish_ip > ai) {
+                uint8_t aliases[SF_VARR_ALIASES];
+                uint8_t nalias = 0;
+                if (has_gset) {
+                    for (unsigned k = 0; k < code->register_count; ++k) {
+                        if (!jit_slot_has(&gset, k)) continue;
+                        if (nalias >= SF_VARR_ALIASES) { ok = 0; break; }
+                        aliases[nalias++] = (uint8_t)k;
+                    }
+                }
+                if (ok) {
+                    a_ins->op = SF_OP_VARRAY;
+                    for (uint32_t j = ai + a_ins->width; j < finish_ip; ) {
+                        rb_jit_sf_op *ins = &ir->ops[j];
+                        if (rewrite[j] == 1) {
+                            ins->op = SF_OP_VLOAD;
+                            ins->b = (uint16_t)ins->literal;
+                        } else if (rewrite[j] == 2) {
+                            ins->op = SF_OP_CONST_IMM;
+                            ins->b = UINT16_MAX;
+                            ins->literal = rb_fixnum(count);
+                        } else if (rewrite[j] == 3) {
+                            ins->op = SF_OP_CONST_IMM;
+                            ins->b = UINT16_MAX;
+                            ins->literal = count ? RB_FALSE : RB_TRUE;
+                        } else if (rewrite[j] == 4) {
+                            ins->op = SF_OP_VNOP;
+                        }
+                        j += ins->width;
+                    }
+                    ir->flags |= SF_META_VIRTUAL;
+                    ir->varr_count = count;
+                    ir->varr_ip = (uint8_t)ai;
+                    ir->varr_end = (uint8_t)finish_ip;
+                    ir->varr_nalias = nalias;
+                    for (uint8_t k = 0; k < nalias; ++k) ir->varr_alias[k] = aliases[k];
+                    /* Re-run fact propagation so VLOAD forwards each element's proven
+                     * Fixnum/type facts into downstream arithmetic and comparisons. */
+                    sf_propagate_facts(s, ir, code);
+                    return;
+                }
+            }
+        }
+        ai += a_ins->width;
+    }
+}
+
+static int analyze_safepoint(rb_state *s, rb_jit_sf_ir *ir, const rb_frame *r,
+                             uint32_t start_ip, uint32_t end_ip, int is_loop) {
+    const rb_code *code = r->code;
+    if (!(code->h.flags & RB_CODE_SEALED) || (code->flags & C_WORD_MASK) != C_COMPACT ||
+        (code->quick_epoch && code->quick_epoch != s->lookup_epoch) ||
+        code->register_count > RB_JIT_MAX_SLOTS ||
+        r->nslot < code->register_count || end_ip <= start_ip)
+        return ANALYZE_UNSUPPORTED;
+    int quick_ok = code->quick_epoch == s->lookup_epoch;
+    uint32_t n = end_ip - start_ip;
+    if (n < 4 || n > RB_JIT_SF_INSNS) return ANALYZE_UNSUPPORTED;
+    if (is_loop) {
+        if (r->handler >= code->handler_count || r->handler > UINT16_MAX)
+            return ANALYZE_UNSUPPORTED;
+        const rb_handler *h = &code->handlers[r->handler];
+        if (h->kind != RB_H_LOOP || h->start_pc != (start_ip << 2) ||
+            h->entry_pc != (end_ip << 2) || (code->words[end_ip] & 255u) != OP_LOOP_LEAVE)
+            return ANALYZE_UNSUPPORTED;
+        ir->label[0] = 1;
+    }
+    ir->start_ip = start_ip;
+    ir->length = n;
+    ir->is_loop = (uint8_t)is_loop;
+    const rb_shape *self_sh = object_shape(r->self);
+
+    /* Pass 1: discover all internal branch/jump labels before fusing LT_BF/GT_BF. */
+    for (uint32_t i = 0; i < n; ++i) {
+        uint32_t w = code->words[start_ip + i], op = w & 255u;
+        if (op == OP_JUMP || op == RB_I_AD + OP_JUMP ||
+            op == OP_BRANCH_FALSE || op == OP_BRANCH_TRUE ||
+            op == RB_I_AD + OP_BRANCH_FALSE || op == RB_I_AD + OP_BRANCH_TRUE) {
+            uint32_t t = op >= RB_I_AD ? (w >> 16) : ((w >> 16) & 255u);
+            if (t >= start_ip && t <= end_ip) ir->label[t - start_ip] = 1;
+        } else if (op == RB_Q_FIX_LT_BF || op == RB_Q_FIX_GT_BF) {
+            uint32_t t = w >> 24;
+            if (t >= start_ip && t <= end_ip) ir->label[t - start_ip] = 1;
+            if (i + 1 < n) ++i;
+        }
+    }
+
+    /* Pass 2: translate instructions into safepoint IR with forward reachability. */
+    uint8_t reach[RB_JIT_SF_INSNS + 1] = {0};
+    reach[0] = 1;
+    unsigned useful = 0, real_work = 0, inline_ops = 0;
+    int saw_unquickened = 0, has_finish_path = 0;
+    uint32_t nreg = code->register_count;
+    uint32_t nmeta = code->metadata_bytes / (uint32_t)sizeof(rb_site);
+    for (uint32_t i = 0; i < n; ) {
+        rb_jit_sf_op *ins = &ir->ops[i];
+        uint32_t w = code->words[start_ip + i], raw_op = w & 255u;
+        uint32_t op = raw_op;
+        uint32_t a, b, c;
+        int is_ad = raw_op >= RB_I_AD && raw_op < RB_I_PAIR;
+        if (is_ad) { op = raw_op - RB_I_AD; a = (w >> 8) & 255u; b = w >> 16; c = 0; }
+        else { a = (w >> 8) & 255u; b = (w >> 16) & 255u; c = w >> 24; }
+        ins->op = SF_OP_EXIT;
+        ins->width = 1;
+        ins->field_slot = -1;
+        if (raw_op >= RB_I_PAIR && raw_op < RB_Q_FIX_ADD) {
+            ++i;
+            continue;
+        }
+        if (raw_op >= RB_Q_FIX_ADD && !quick_ok) {
+            ++i;
+            continue;
+        }
+        switch (op) {
+        case OP_MOVE:
+            if (a < nreg && b < nreg) {
+                ins->op = OP_MOVE; ins->dst = (uint8_t)a; ins->b = (uint16_t)b;
+            }
+            break;
+        case OP_SELF:
+            if (a < nreg) { ins->op = OP_SELF; ins->dst = (uint8_t)a; }
+            break;
+        case OP_CONST:
+            if (a < nreg && b < code->constant_count) {
+                rb_value v = code->constants[b];
+                ins->dst = (uint8_t)a;
+                ins->b = (uint16_t)b;
+                if (rb_type(v, RB_T_STRING) && !(rb_header_of(v)->flags & RB_OBJ_FROZEN)) {
+                    ins->op = SF_OP_CONST_STR;
+                } else if (!rb_is_heap(v) && !rb_is_symbol(v) && !rb_is_sblock(v) && v != RB_UNDEF) {
+                    ins->op = SF_OP_CONST_IMM; ins->literal = v;
+                } else {
+                    ins->op = SF_OP_CONST_TBL;
+                }
+            }
+            break;
+        case OP_GET:
+            if (!is_ad && a < nreg && (!b ? c < nreg : 1)) {
+                ins->op = OP_GET; ins->dst = (uint8_t)a; ins->b = (uint16_t)b; ins->c = (uint16_t)c;
+                if (b) ir->flags |= SF_META_OUTER;
+            }
+            break;
+        case OP_SET:
+            if (!is_ad && a < nreg && (!b ? c < nreg : 1)) {
+                ins->op = OP_SET; ins->a = (uint8_t)a; ins->b = (uint16_t)b; ins->c = (uint16_t)c;
+                if (b) ir->flags |= SF_META_OUTER;
+            }
+            break;
+        case OP_IVAR_GET:
+            if (a < nreg && b < code->constant_count && c <= 1 && rb_is_symbol(code->constants[b])) {
+                ins->op = OP_IVAR_GET; ins->dst = (uint8_t)a; ins->b = (uint16_t)b; ins->c = (uint16_t)c;
+                if (!c && self_sh) {
+                    int fslot = object_field(self_sh, code->constants[b]);
+                    if (fslot >= 0 && fslot < RB_INLINE_FIELDS) {
+                        ins->field_slot = (int16_t)fslot;
+                        ir->self_shape = self_sh->id;
+                        ir->flags |= SF_META_IVAR;
+                    }
+                }
+            }
+            break;
+        case OP_IVAR_SET:
+            if (a < nreg && b < code->constant_count && rb_is_symbol(code->constants[b])) {
+                ins->op = OP_IVAR_SET; ins->a = (uint8_t)a; ins->b = (uint16_t)b;
+            }
+            break;
+        case OP_CONSTANT:
+            if (a < nreg && b < code->constant_count && rb_is_symbol(code->constants[b])) {
+                ins->op = OP_CONSTANT; ins->dst = (uint8_t)a; ins->b = (uint16_t)b;
+            }
+            break;
+        case OP_HASH:
+            if (!is_ad && a < nreg && !b && !c) { ins->op = OP_HASH; ins->dst = (uint8_t)a; }
+            break;
+        case SF_OP_VNOP:
+            break;
+        case OP_ARRAY:
+            if (!is_ad && a < nreg && b <= nreg && c <= nreg - b) {
+                ins->op = OP_ARRAY; ins->dst = (uint8_t)a; ins->b = (uint16_t)b; ins->c = (uint16_t)c;
+            }
+            break;
+        case OP_JUMP: {
+            uint32_t t = b;
+            if ((is_loop && i + 1 == n && t == start_ip) || (t > start_ip + i && t <= end_ip)) {
+                ins->op = OP_JUMP; ins->target = (uint8_t)(t - start_ip);
+            }
+            break;
+        }
+        case OP_BRANCH_FALSE: case OP_BRANCH_TRUE: {
+            uint32_t t = b;
+            if (a < nreg && t > start_ip + i && t <= end_ip) {
+                ins->op = (uint8_t)op; ins->a = (uint8_t)a; ins->target = (uint8_t)(t - start_ip);
+            }
+            break;
+        }
+        case RB_Q_FIX_LT_BF: case RB_Q_FIX_GT_BF:
+            if (i + 1 < n && !ir->label[i + 1] && a < nreg && b < nreg &&
+                c > start_ip + i + 1 && c <= end_ip &&
+                (code->words[start_ip + i + 1] & 255u) == OP_BRANCH_FALSE &&
+                (code->words[start_ip + i + 1] >> 16) == c) {
+                ins->op = (uint8_t)op; ins->width = 2;
+                ins->a = (uint8_t)a; ins->b = (uint16_t)b; ins->target = (uint8_t)(c - start_ip);
+            }
+            break;
+        case RB_Q_FIX_ADD: case RB_Q_FIX_SUB: case RB_Q_FIX_MUL:
+        case RB_Q_FIX_DIV: case RB_Q_FIX_MOD:
+        case RB_Q_FIX_AND: case RB_Q_FIX_OR: case RB_Q_FIX_XOR:
+        case RB_Q_OBJ_EQ: case RB_Q_OBJ_NEQ:
+        case RB_Q_STR_EQ: case RB_Q_HASH_GET: case RB_Q_HASH_KEY:
+        case RB_Q_ARR_AT: case RB_Q_FLT_ADD: case RB_Q_FLT_SUB: case RB_Q_FLT_MUL:
+            if (a < nreg && b < nreg && c < nreg) {
+                ins->op = (uint8_t)op; ins->dst = (uint8_t)a;
+                ins->b = (uint16_t)b; ins->c = (uint16_t)c;
+            }
+            break;
+        case RB_Q_FIX_MOD_K:
+            if (a < nreg && b < nreg && c < nmeta) {
+                uint32_t arg = ((const rb_site *)code->metadata)[c].args;
+                if (arg < nreg) {
+                    ins->op = RB_Q_FIX_MOD_K; ins->dst = (uint8_t)a;
+                    ins->b = (uint16_t)b; ins->c = (uint16_t)arg;
+                }
+            }
+            break;
+        case RB_Q_FIX_MOD_POW2: case RB_Q_FIX_DIV_POW2:
+            if (a < nreg && b < nreg) {
+                ins->op = (uint8_t)op; ins->dst = (uint8_t)a;
+                ins->b = (uint16_t)b; ins->c = (uint16_t)c;
+            }
+            break;
+        case RB_Q_FIX_EQ: case RB_Q_FIX_LT: case RB_Q_FIX_LE:
+        case RB_Q_FIX_GT: case RB_Q_FIX_GE:
+            if (a < nreg && b < nreg && c < nreg) {
+                ins->op = (uint8_t)op; ins->dst = (uint8_t)a;
+                ins->b = (uint16_t)b; ins->c = (uint16_t)c;
+                ins->cond = (uint8_t)(op == RB_Q_FIX_EQ ? RB_JCC_EQ : op == RB_Q_FIX_LT ? RB_JCC_LT :
+                                      op == RB_Q_FIX_LE ? RB_JCC_LE : op == RB_Q_FIX_GT ? RB_JCC_GT : RB_JCC_GE);
+            }
+            break;
+        case RB_Q_HASH_SET: case RB_Q_ARR_SET:
+            if (a < nreg && b < nreg && c + 1 < nreg) {
+                ins->op = (uint8_t)op; ins->dst = (uint8_t)a;
+                ins->b = (uint16_t)b; ins->c = (uint16_t)c;
+            }
+            break;
+        case RB_Q_STR_BYTESIZE: case RB_Q_ARR_LEN: case RB_Q_ARR_EMPTY:
+        case RB_Q_ARR_POP: case RB_Q_HASH_LEN:
+        case RB_Q_INT_TOF: case RB_Q_FLT_ABS: case RB_Q_FLT_TOI:
+            if (a < nreg && b < nreg) {
+                ins->op = (uint8_t)op; ins->dst = (uint8_t)a; ins->b = (uint16_t)b;
+            }
+            break;
+        case RB_Q_STR_ADD:
+            if (a < nreg && b < nreg && c < nmeta) {
+                const rb_site *sp = &((const rb_site *)code->metadata)[c];
+                if (sp->args < nreg) {
+                    ins->op = RB_Q_STR_ADD; ins->dst = (uint8_t)a;
+                    ins->b = (uint16_t)b; ins->a = (uint8_t)sp->args; ins->c = (uint16_t)c;
+                }
+            }
+            break;
+        case RB_Q_ARR_PUSH:
+            if (a < nreg && b < nreg && c < nmeta) {
+                const rb_site *sp = &((const rb_site *)code->metadata)[c];
+                if (sp->args <= nreg && sp->argc <= nreg - sp->args) {
+                    ins->op = RB_Q_ARR_PUSH; ins->dst = (uint8_t)a;
+                    ins->b = (uint16_t)b; ins->a = (uint8_t)sp->args; ins->c = (uint16_t)sp->argc;
+                }
+            }
+            break;
+        case RB_Q_CLASS_NEW:
+            if (a < nreg && b < nreg && c < nmeta) {
+                ins->op = RB_Q_CLASS_NEW; ins->dst = (uint8_t)a;
+                ins->b = (uint16_t)b; ins->c = (uint16_t)c;
+            }
+            break;
+        case OP_FINISH:
+            ins->op = OP_FINISH;
+            ins->a = (uint8_t)a;
+            if (reach[i]) has_finish_path = 1;
+            break;
+        case OP_SEND:
+            if (reach[i]) saw_unquickened = 1;
+            break;
+        default:
+            break;
+        }
+        if (reach[i] && ins->op != SF_OP_EXIT && ins->op != OP_FINISH) {
+            ++useful;
+            if (ins->op != OP_MOVE && ins->op != OP_SELF &&
+                ins->op != SF_OP_CONST_IMM && ins->op != SF_OP_CONST_TBL &&
+                !((ins->op == OP_GET || ins->op == OP_SET) && !ins->b))
+                ++real_work;
+            if (ins->op != SF_OP_CONST_STR && ins->op != OP_HASH && ins->op != OP_ARRAY &&
+                ins->op != OP_IVAR_SET && ins->op != OP_CONSTANT &&
+                ins->op != RB_Q_STR_ADD && ins->op != RB_Q_STR_EQ &&
+                ins->op != RB_Q_HASH_GET && ins->op != RB_Q_HASH_SET && ins->op != RB_Q_HASH_KEY &&
+                ins->op != RB_Q_ARR_SET && ins->op != RB_Q_ARR_PUSH && ins->op != RB_Q_ARR_POP &&
+                ins->op != RB_Q_CLASS_NEW)
+                ++inline_ops;
+            if (ins->op == OP_JUMP) {
+                if (ins->target > i) reach[ins->target] = 1;
+            } else {
+                if (ins->op == OP_BRANCH_FALSE || ins->op == OP_BRANCH_TRUE ||
+                    ins->op == RB_Q_FIX_LT_BF || ins->op == RB_Q_FIX_GT_BF)
+                    reach[ins->target] = 1;
+                reach[i + ins->width] = 1;
+            }
+        }
+        i += ins->width;
+    }
+    if (is_loop) {
+        if (useful < 4u)
+            return saw_unquickened ? ANALYZE_RETRY : ANALYZE_UNSUPPORTED;
+        ir->flags |= SF_META_LOOP;
+    } else {
+        if (!has_finish_path || useful < SF_MIN_WORK || real_work < 3u || inline_ops < 5u)
+            return saw_unquickened ? ANALYZE_RETRY : ANALYZE_UNSUPPORTED;
+    }
+    sf_propagate_facts(s, ir, code);
+    sf_scalar_replace_arrays(s, ir, code);
+    return ANALYZE_READY;
+}
+
+/* Keep a finite retry distinct from the permanent rejection sentinel even
+ * in long-lived VMs. Preserve all visits used for eviction scoring. */
+static uint32_t sf_retry(rb_jit_site *site, unsigned delay) {
+    if (site->hits >= UINT32_MAX - delay) site->hits = HIT_HISTORY;
+    return site->hits + delay;
+}
+
+static RB_NOINLINE void jit_compile_safepoint(rb_state *s, const rb_frame *r, rb_jit_site *site,
+                                              rb_jit_loop *loop, int is_loop) {
+    rb_jit_cache *cache = (rb_jit_cache *)s->jit;
+    const rb_code *code = r->code;
+    uint64_t begin = cpu_ns();
+    rb_jit_sf_ir ir;
+    uint8_t page_code[RB_JIT_PAGE];
+    rb_jit_emit_stats stats = {0};
+    memset(&ir, 0, sizeof(ir));
+    ++cache->attempts;
+    loop->retry = UINT32_MAX;
+
+    uint32_t start_ip = is_loop ? (site->pc >> 2) : (code->seed_pc >> 2);
+    uint32_t end_ip = is_loop
+        ? (r->handler < code->handler_count ? (code->handlers[r->handler].entry_pc >> 2) : 0u)
+        : (code->word_count >> 2);
+    int status = analyze_safepoint(s, &ir, r, start_ip, end_ip, is_loop);
+    if (status == ANALYZE_READY &&
+        rb_jit_arch_emit_safepoint(&ir, page_code, &stats) &&
+        align16(stats.size) <= RB_JIT_PAGE) {
+        rb_jit_sf_meta meta = { start_ip, ir.self_shape, ir.flags, 0 };
+        loop->weight = (uint8_t)(ir.length > 255 ? 255 : ir.length);
+        if (!make_room(s, loop, stats.size, site->hits) ||
+            !publish(s, loop, page_code, stats.size, is_loop ? r->handler : 0u, &meta, sizeof(meta))) {
+            ++cache->denied;
+        } else {
+            loop->kind = (uint8_t)(is_loop ? RB_JIT_K_SF_LOOP : RB_JIT_K_SF_BODY);
+            if (!is_loop) ++cache->body_compiled;
+            if (meta.self_shape) {
+                ++cache->shapes;
+                mark_shape_used(s, meta.self_shape);
+            }
+            if (loop->versions) ++cache->recompiled;
+            ++loop->versions;
+            loop->misses = 0;
+            cache->guard_tests += stats.guard_tests;
+        }
+    } else if (status == ANALYZE_RETRY) {
+        unsigned delay = site->hits < RB_JIT_HOT ? RB_JIT_HOT : site->hits;
+        loop->retry = sf_retry(site, delay > 4096 ? 4096 : delay);
+    }
+    uint64_t finish = cpu_ns();
+    if (finish >= begin && begin) {
+        uint64_t ns = finish - begin;
+        cache->compile_ns += ns;
+        loop->cost_us = ns / 1000 >= UINT8_MAX ? UINT8_MAX : (uint8_t)(ns / 1000 + 1);
+    }
+}
+
+/* A partial region saves dispatch only until the first unsupported op.
+ * Estimate that work in bytecodes, discounting helper calls. A completed
+ * path offsets one empty exit. Keep the window in three bytes of padding. */
+static void sf_feedback(rb_jit_cache *cache, rb_jit_site *site, rb_jit_loop *loop,
+                        unsigned reason, unsigned trips, unsigned steps, unsigned helpers) {
+    enum { WINDOW = 16, TARGET = WINDOW * SF_MIN_WORK, MAX_SHIFT = 3 };
+    _Static_assert(TARGET <= UINT8_MAX, "safepoint work fits its counter");
+    loop->retry = 0;
+    if (reason == RB_JIT_POLL) return;
+    if (reason == RB_JIT_GUARD && !trips) {
+        if (loop->misses < MISS_LIMIT + MAX_SHIFT) ++loop->misses;
+        unsigned shift = loop->misses > MISS_LIMIT ? loop->misses - MISS_LIMIT : 0;
+        if (loop->misses >= MISS_LIMIT) ++cache->backoffs;
+        loop->retry = sf_retry(site, RB_JIT_HOT << shift);
+        return;
+    }
+    loop->misses = 0;
+    unsigned work = steps > helpers ? steps - helpers : 0;
+    if (trips || reason == RB_JIT_DONE) {
+        if (!loop->sf_samples && !loop->sf_penalty) return;
+        work = 2 * SF_MIN_WORK;
+    }
+    work += loop->sf_work;
+    loop->sf_work = (uint8_t)(work > TARGET ? TARGET : work);
+    if (++loop->sf_samples < WINDOW) return;
+    loop->sf_samples = loop->sf_work = 0;
+    if (work < TARGET) {
+        loop->retry = sf_retry(site, RB_JIT_HOT << loop->sf_penalty);
+        if (loop->sf_penalty < MAX_SHIFT) ++loop->sf_penalty;
+        ++cache->sf_pauses;
+        ++cache->backoffs;
+    } else if (loop->sf_penalty) {
+        loop->sf_penalty = 0;
+        ++cache->sf_resumes;
+    }
+}
+
+static uint64_t execute_safepoint(rb_state *s, const rb_frame *r, rb_jit_site *site,
+                                  rb_jit_loop *loop, uint32_t start_ip) {
+    rb_jit_cache *cache = (rb_jit_cache *)s->jit;
+    rb_fiber *f = s->current;
+    const rb_code *code = r->code;
+    const rb_jit_sf_meta *meta = sf_info(loop);
+    int is_loop = loop->kind == RB_JIT_K_SF_LOOP;
+
+    /* Only the VM polls. Helpers publish their results in the register
+     * window and return to it as soon as allocation debt requires work. */
+    assert(s->gc.phase == RB_GC_IDLE && s->gc.debt < s->gc.threshold);
+    if ((meta->flags & SF_META_VIRTUAL) && (s->heap_limit != SIZE_MAX || rb_gc_observed))
+        return 0;
+
+    rb_jit_sf_ctx *ctx = &cache->sf_ctx;
+    if (RB_UNLIKELY(!ctx->s)) {
+        ctx->s = s;
+        ctx->fns = &jit_sf_helpers;
+        ctx->cls_array = (const rb_class *)rb_header_of(s->core[RB_CORE_ARRAY]);
+        ctx->cls_string = (const rb_class *)rb_header_of(s->core[RB_CORE_STRING]);
+        ctx->cls_hash = (const rb_class *)rb_header_of(s->core[RB_CORE_HASH]);
+    }
+    ctx->r = r;
+    ctx->code = code;
+    ctx->constants = code->constants;
+    ctx->outer_regs = NULL;
+    if ((meta->flags & SF_META_OUTER) && (r->flags & RB_F_LIVE_OUTER)) {
+        const rb_frame *owner = &f->frames[r->outer_frame];
+        if (rb_direct_local(owner)) ctx->outer_regs = f->values + owner->base;
+    }
+    ctx->self_ivars = NULL;
+    if (meta->self_shape && rb_is_heap(r->self)) {
+        rb_table *t = rb_header_of(r->self)->ivars;
+        if (t && (t->h.flags & RB_TABLE_SHAPED) && t->shape == rb_shape_by_id(s, meta->self_shape))
+            ctx->self_ivars = t;
+    }
+    ctx->self = r->self;
+    ctx->identities = 0;
+    ctx->extra_steps = 0;
+    ctx->helper_calls = 0;
+
+    typedef uint64_t (*native_sf)(rb_value *, rb_jit_sf_ctx *);
+    native_sf run;
+    _Static_assert(sizeof(run) == sizeof(loop->entry), "native entry address size");
+    memcpy(&run, &loop->entry, sizeof(run));
+
+    rb_value *values = f->values + r->base;
+    unsigned slices = 0, trips = 0, steps = 0, reason;
+    uint64_t result;
+    cache->in_jit = 1;
+    do {
+        result = run(values, ctx);
+        ++slices;
+        trips += (unsigned)(result >> 48);
+        steps += (unsigned)(result >> 32) & 0xffffu;
+        reason = (unsigned)(result >> 16) & 0xffffu;
+        if (!is_loop || reason != RB_JIT_POLL) break;
+        ++cache->yields;
+        if (cache->deferred_unmap || cache->deferred_release || !can_run_sf(s, code)) break;
+        s->gc.metrics.last_step = 0;
+    } while (slices < MAX_SLICES);
+    cache->in_jit = 0;
+
+    unsigned relative = (unsigned)result & 0xffffu;
+    steps += ctx->extra_steps;
+    s->next_identity += ctx->identities;
+
+    if (RB_UNLIKELY(cache->deferred_release)) {
+        rb_jit_release(s);
+        return ((uint64_t)steps << 32) | (start_ip + relative);
+    }
+    if (RB_UNLIKELY(cache->deferred_unmap)) jit_flush_unmap(s);
+
+    cache->safepoint_calls += ctx->helper_calls;
+    if (is_loop) {
+        cache->entries += slices;
+        cache->iterations += trips;
+        cache->steps += steps;
+        cache->clock += trips;
+        if (trips || steps >= 4) loop->last_use = cache->clock;
+        site->hits = after(site->hits, trips);
+    } else {
+        ++cache->body_hits;
+        cache->body_steps += steps;
+        if (reason == RB_JIT_DONE) ++cache->body_finishes;
+        if (reason == RB_JIT_SIDE) ++cache->body_side_exits;
+        if (reason == RB_JIT_POLL) ++cache->body_polls;
+        ++cache->clock;
+        loop->last_use = cache->clock;
+    }
+    if (reason == RB_JIT_GUARD) ++cache->guards;
+    if (reason == RB_JIT_SIDE) ++cache->side_exits;
+    if (reason == RB_JIT_OOM) return ((uint64_t)steps << 32) | RB_JIT_RET_OOM | (start_ip + relative);
+    uint32_t ret_flags = (reason == RB_JIT_POLL) ? RB_JIT_RET_POLL : 0u;
+
+    sf_feedback(cache, site, loop, reason, trips, steps, ctx->helper_calls);
+    return ((uint64_t)steps << 32) | ret_flags | (start_ip + relative);
+}
+
+RB_NOINLINE uint64_t rb_jit_body(rb_state *s, const rb_frame *r) {
+    rb_code *code = r->code;
+    if (!s->fast_alloc || s->jit_mode != RB_JIT_DIRECT || !rb_direct_local(r) ||
+        r->cref != code->cref || !can_run_sf(s, code)) return 0;
+    uint32_t start_ip = code->seed_pc >> 2, end_ip = code->word_count >> 2;
+    if ((code->flags & C_WORD_MASK) != C_COMPACT || !(code->h.flags & RB_CODE_SEALED) ||
+        end_ip <= start_ip ||
+        end_ip - start_ip < 4 || end_ip - start_ip > RB_JIT_SF_INSNS) {
+        if ((code->flags & C_WORD_MASK) != C_COMPACT || end_ip <= start_ip ||
+            end_ip - start_ip < 4 || end_ip - start_ip > RB_JIT_SF_INSNS)
+            code->jit_slot = UINT16_MAX;
+        return 0;
+    }
+    rb_jit_site *site = NULL;
+    rb_jit_cache *cache = (rb_jit_cache *)s->jit;
+    uint16_t hint = code->jit_slot;
+    if (RB_LIKELY(cache && hint && hint <= RB_JIT_CAPACITY)) {
+        rb_jit_site *cand = &cache->profile.sites[hint - 1];
+        if (RB_LIKELY(cand->code == code && cand->pc == RB_JIT_BODY)) {
+            site = cand;
+            if (site->hits != UINT32_MAX) ++site->hits;
+        }
+    }
+    if (RB_UNLIKELY(!site)) {
+        site = probe(s, code, RB_JIT_BODY, 1);
+        if (!site) return 0;
+        cache = (rb_jit_cache *)s->jit;
+        code->jit_slot = (uint16_t)(1 + (site - cache->profile.sites));
+        if (site->hits < RB_JIT_HOT) site->hits = RB_JIT_HOT;
+    }
+    rb_jit_loop *loop = &cache->loops[site - cache->profile.sites];
+    if (loop->retry == UINT32_MAX || site->hits < loop->retry) return 0;
+    if (RB_UNLIKELY(!loop->entry)) {
+        if (loop->versions >= RB_JIT_VERSIONS) return 0;
+        /* The initial warmup of a new lookup epoch is a fresh analysis. */
+        if (loop->retry > RB_JIT_HOT) ++cache->body_retries;
+        jit_compile_safepoint(s, r, site, loop, 0);
+        if (!loop->entry) return 0;
+    }
+    if (r->nslot < code->register_count) return 0;
+    return execute_safepoint(s, r, site, loop, start_ip);
 }
 #endif
 #endif

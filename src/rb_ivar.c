@@ -9,7 +9,10 @@ void rb_shape_release(rb_state *s, rb_shape *shape) {
     while (shape && !--shape->references) {
         shape->child_hint = 0;
 #if RB_ENABLE_JIT && RB_JIT_X64
-        if (s->jit_mode && s->jit) rb_jit_forget_shape(s,shape);
+        if (shape->flags & RB_SHAPE_JIT_USED) {
+            shape->flags &= (uint8_t)~RB_SHAPE_JIT_USED;
+            if (s->jit_mode && s->jit) rb_jit_forget_shape(s, shape);
+        }
 #endif
         if (s->shape_epoch == UINT64_MAX) {
             memset(s->ivar_cache, 0, sizeof(s->ivar_cache));
@@ -74,41 +77,60 @@ rb_status rb_ivars_copy(rb_state *s, rb_header *destination, rb_table *source) {
 }
 
 #if RB_IVAR_SHAPES
+static rb_shape *shape_alloc_chunk(rb_state *s) {
+    if (s->shape_chunk_count >= RB_SHAPE_CHUNKS) return NULL;
+    rb_value pending = s->pending_error;
+    size_t bytes = RB_SHAPE_CHUNK * sizeof(rb_shape);
+    rb_shape *chunk = rb_mem(s, NULL, 0, bytes);
+    if (!chunk) {
+        s->pending_error = pending;
+        return NULL;
+    }
+    memset(chunk, 0, bytes);
+    uint32_t base = (uint32_t)s->shape_chunk_count * RB_SHAPE_CHUNK;
+    for (uint32_t j = 0; j < RB_SHAPE_CHUNK; ++j)
+        chunk[j].id = (uint16_t)(base + j + 1u);
+    s->shape_chunks[s->shape_chunk_count++] = chunk;
+    return chunk;
+}
+
 /* A vacant descriptor has no table or child referring to it. Its stale
  * contents are ignored, so the registry never roots a Symbol or a table. */
 static rb_shape *shape_transition(rb_state *s, rb_shape *parent, rb_value name) {
     rb_shape *vacant=NULL;
-    uint32_t i;
-    uint8_t hint;
-    if (!s->shapes) return NULL;
-    hint=parent ? parent->child_hint : s->root_shape_hint;
-    if (hint && hint<=RB_SHAPE_LIMIT) {
-        rb_shape *h=&s->shapes[hint-1];
-        if (h->references && h->parent==parent && h->name==name) return h;
+    uint16_t hint=parent ? parent->child_hint : s->root_shape_hint;
+    if (hint) {
+        rb_shape *h=rb_shape_by_id(s,hint);
+        if (h && h->references && h->parent==parent && h->name==name) return h;
     }
-    for (i=0;i<RB_SHAPE_LIMIT;++i) {
-        rb_shape *shape=&s->shapes[i];
-        if (shape->references) {
-            if (shape->parent==parent && shape->name==name) {
-                if (parent) parent->child_hint=(uint8_t)(i+1);
-                else s->root_shape_hint=(uint8_t)(i+1);
-                return shape;
-            }
-        } else if (!vacant) vacant=shape;
+    for (uint32_t c=0; c<s->shape_chunk_count; ++c) {
+        rb_shape *chunk=s->shape_chunks[c];
+        for (uint32_t i=0; i<RB_SHAPE_CHUNK; ++i) {
+            rb_shape *shape=&chunk[i];
+            if (shape->references) {
+                if (shape->parent==parent && shape->name==name) {
+                    if (parent) parent->child_hint=shape->id;
+                    else s->root_shape_hint=shape->id;
+                    return shape;
+                }
+            } else if (!vacant) vacant=shape;
+        }
     }
+    if (!vacant) vacant=shape_alloc_chunk(s);
     return vacant;
 }
 
 static void shape_append(rb_state *s, rb_table *table, rb_shape *shape, rb_value name, rb_value value) {
     rb_shape *parent=table->shape;
     uint32_t slot=rb_shape_count(table);
-    uint8_t idx=(uint8_t)((shape-s->shapes)+1);
+    uint16_t idx=shape->id;
     if (!shape->references) {
         shape->parent=parent;
         shape->name=name;
-        shape->slot=slot;
+        shape->slot=(uint8_t)slot;
         shape->mark_epoch=0;
         shape->child_hint=0;
+        shape->flags=0;
         if (parent) ++parent->references;
     }
     if (parent) parent->child_hint=idx;
@@ -116,7 +138,7 @@ static void shape_append(rb_state *s, rb_table *table, rb_shape *shape, rb_value
     ++shape->references;
     rb_shape_release(s,parent);
     rb_gc_store_fast(s,&table->h,rb_shape_slot(table,slot),value);
-    if (rb_gc_marking(s) && table->h.epoch==s->gc.epoch) rb_gc_shade_value(s,name);
+    rb_gc_barrier_value_fast(s,&table->h,name);
     table->shape=shape;
 }
 
@@ -169,15 +191,8 @@ rb_status rb_ivar_set(rb_state *s, rb_value receiver, rb_value name, rb_value va
     table=rb_table_new(s,RB_TABLE_PAIRS);
     if (!table) return RB_OOM;
 #if RB_IVAR_SHAPES
-    if (!s->shapes) {
-        /* Both representations use the same table allocation. */
-        rb_value pending=s->pending_error;
-        size_t bytes=RB_SHAPE_LIMIT*sizeof(*s->shapes);
-        s->shapes=rb_mem(s,NULL,0,bytes);
-        if (s->shapes) memset(s->shapes,0,bytes);
-        else s->pending_error=pending;
-    }
-    if (s->shapes) {
+    if (!s->shape_chunk_count) (void)shape_alloc_chunk(s);
+    if (s->shape_chunk_count) {
         rb_shape *shape=shape_transition(s,NULL,name);
         if (shape) {
             table->h.flags=(uint8_t)((table->h.flags & ~RB_TABLE_PAIRS)|RB_TABLE_SHAPED);

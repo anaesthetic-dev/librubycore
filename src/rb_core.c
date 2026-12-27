@@ -9,18 +9,22 @@ static rb_step core_fail(rb_state *s, rb_status status) {
     return rb_builtin_fail(s,status);
 }
 static rb_value boolean(int yes) { return yes ? RB_TRUE : RB_FALSE; }
-static rb_step core_send(rb_state *s, rb_index frame, rb_value receiver, const char *method,
-                         rb_value argument, unsigned argc, unsigned stage, unsigned missing) {
+static rb_step core_send_sel(rb_state *s, rb_index frame, rb_value receiver, rb_value selector,
+                             rb_value argument, unsigned argc, unsigned stage) {
     rb_fiber *f = s->current;
     rb_frame *r = &f->frames[frame];
     uint32_t slot = r->base + r->argc;
+    rb_root_store(s, &f->values[slot+1], argument);
+    f->continuations[r->continuation].stage = (uint16_t)stage;
+    return rb_private_request(s, receiver, selector, slot+1, argc, slot);
+}
+static rb_step core_send(rb_state *s, rb_index frame, rb_value receiver, const char *method,
+                         rb_value argument, unsigned argc, unsigned stage, unsigned missing) {
     rb_value selector = rb_intern(s, method, strlen(method));
     if (selector == RB_UNDEF) return rb_builtin_fail(s,RB_OOM);
     if (missing && !rb_lookup(rb_lookup_class(s,receiver),selector))
         return rb_builtin_error(s, missing, "required conversion method is missing");
-    rb_root_store(s, &f->values[slot+1], argument);
-    f->continuations[r->continuation].stage = (uint16_t)stage;
-    return rb_private_request(s,receiver,selector,slot+1,argc,slot);
+    return core_send_sel(s, frame, receiver, selector, argument, argc, stage);
 }
 
 typedef struct core_magnitude {
@@ -105,7 +109,7 @@ static rb_step number_compare(rb_state *s, rb_index frame, unsigned id) {
         return rb_builtin_error(s,RB_CORE_TYPE_ERROR,"numeric receiver required");
     if (!number_magnitude(other, &b)) {
         if (id==B_CMP) return rb_builtin_return(s,RB_NIL);
-        if (id == B_INTEGER_EQUAL) return core_send(s, frame, other, "==", r->self, 1, 1, 0);
+        if (id == B_INTEGER_EQUAL) return core_send_sel(s, frame, other, s->core[RB_CORE_EQ_SELECTOR], r->self, 1, 1);
         return core_send(s, frame, other, "coerce", r->self, 1, 2, RB_CORE_ARGUMENT_ERROR);
     }
     if (b.special == 2) return rb_builtin_return(s,id==B_CMP ? RB_NIL : RB_FALSE);
@@ -504,6 +508,17 @@ rb_value rb_object_text(rb_state *s,rb_value object) {
     if (name) memcpy(str->bytes+2,name->bytes,name->length); else memcpy(str->bytes+2,"Object",6);
     memcpy(str->bytes+len-(size_t)n,tail,(size_t)n); return rb_heap_value(str);
 }
+static rb_value fixnum_to_text(rb_state *s, int64_t val) {
+    char buf[24];
+    char *p = buf + sizeof(buf);
+    uint64_t u = val < 0 ? (uint64_t)(-(val + 1)) + 1u : (uint64_t)val;
+    do {
+        *--p = (char)('0' + (u % 10u));
+        u /= 10u;
+    } while (u);
+    if (val < 0) *--p = '-';
+    return rb_string_new(s, p, (size_t)((buf + sizeof(buf)) - p));
+}
 static rb_value basic_text(rb_state *s,rb_value v) {
     char buf[64]; int n; uint64_t bits;
     if (rb_type(v,RB_T_STRING)) return v;
@@ -511,7 +526,7 @@ static rb_value basic_text(rb_state *s,rb_value v) {
     if (v==RB_TRUE) return rb_string_new(s,"true",4);
     if (v==RB_FALSE) return rb_string_new(s,"false",5);
     if (rb_is_symbol(v)) { rb_name *sym=(rb_name *)s->symbols[rb_symbol_index(v)].name; return rb_string_new(s,(const char *)sym->bytes,sym->length); }
-    if (rb_is_fixnum(v)) n=snprintf(buf,sizeof(buf),"%" PRId64,rb_fixnum_get(v));
+    if (rb_is_fixnum(v)) return fixnum_to_text(s,rb_fixnum_get(v));
     else if (rb_type(v,RB_T_BIGINT)) {
         rb_bigint *b=(rb_bigint *)rb_header_of(v); uint32_t k=b->length,i,*limbs; size_t size=(size_t)k*14+2;
         unsigned char *scratch=rb_mem(s,NULL,0,size); size_t at=size; rb_value text;
@@ -824,12 +839,12 @@ rb_step rb_core_step(rb_state *s, rb_index frame, unsigned id) {
     if (id == B_FROZEN) return rb_builtin_return(s,frozen(self));
     if (id == B_NOT_EQUAL) {
         if (c->stage) return rb_builtin_return(s, boolean(!rb_truthy(f->values[base+argc])));
-        return core_send(s, frame, self, "==", other, 1, 1, 0);
+        return core_send_sel(s, frame, self, s->core[RB_CORE_EQ_SELECTOR], other, 1, 1);
     }
     if (id == B_CASE_EQUAL) {
         if (self == other) return rb_builtin_return(s, RB_TRUE);
         if (c->stage) return rb_builtin_return(s, boolean(rb_truthy(f->values[base+argc])));
-        return core_send(s, frame, self, "==", other, 1, 1, 0);
+        return core_send_sel(s, frame, self, s->core[RB_CORE_EQ_SELECTOR], other, 1, 1);
     }
     if (id >= B_INTEGER_EQUAL && id <= B_GREATER_EQUAL) return number_compare(s, frame, id);
     if (id >= B_STRING_ADD && id <= B_STRING_EMPTY) return string_operation(s, frame, id);

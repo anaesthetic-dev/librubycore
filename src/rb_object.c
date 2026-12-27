@@ -4,11 +4,11 @@
  * current superclass head, so later superclass prepends remain observable. */
 void rb_quick_epoch_bump(rb_state *s) {
     if (s->quick_epoch==UINT64_MAX) {
-        rb_header *h;
-        for (h=s->gc.objects; h; h=h->alloc_next)
-            if (h->type==RB_T_CODE) ((rb_code *)h)->ic_epoch=0;
-        for (h=s->gc.unswept; h; h=h->alloc_next)
-            if (h->type==RB_T_CODE) ((rb_code *)h)->ic_epoch=0;
+        rb_header *h, *lists[4] = { s->gc.objects, s->gc.old, s->gc.unswept, s->gc.unswept_old };
+        unsigned list;
+        for (list=0; list<4; ++list)
+            for (h=lists[list]; h; h=h->alloc_next)
+                if (h->type==RB_T_CODE) ((rb_code *)h)->ic_epoch=0;
         s->quick_epoch=1;
     } else ++s->quick_epoch;
 }
@@ -18,12 +18,12 @@ void rb_lookup_changed(rb_state *s) {
 #endif
     RB_CACHE_EVENT(s,RB_CACHE_INVALIDATE);
     if (s->lookup_epoch==UINT64_MAX) {
-        rb_header *h;
+        rb_header *h, *lists[4] = { s->gc.objects, s->gc.old, s->gc.unswept, s->gc.unswept_old };
+        unsigned list;
         rb_call_cache_clear(s); /* Flush before an old epoch can be reused. */
-        for (h=s->gc.objects; h; h=h->alloc_next)
-            if (h->type==RB_T_CODE) ((rb_code *)h)->quick_epoch=0;
-        for (h=s->gc.unswept; h; h=h->alloc_next)
-            if (h->type==RB_T_CODE) ((rb_code *)h)->quick_epoch=0;
+        for (list=0; list<4; ++list)
+            for (h=lists[list]; h; h=h->alloc_next)
+                if (h->type==RB_T_CODE) ((rb_code *)h)->quick_epoch=0;
         RB_CACHE_EVENT(s,RB_CACHE_WRAP); s->lookup_epoch=1;
     } else ++s->lookup_epoch;
     rb_quick_epoch_bump(s);
@@ -44,7 +44,8 @@ rb_status rb_class_prepare(rb_state *s, rb_class *klass) {
         rb_ancestor *a=occurrence(s,klass,klass,NULL);
         if (!a) return RB_OOM;
         a->flags=RB_ANCESTOR_OWN;
-        rb_lookup_changed(s);
+        if ((klass->flags & (RB_CLASS_SINGLETON_LEAF | RB_CLASS_CACHED)) != RB_CLASS_SINGLETON_LEAF)
+            rb_lookup_changed(s);
         rb_gc_link(s,&klass->h,&a->h); klass->lookup_head=a;
     }
     return RB_OK;
@@ -96,11 +97,13 @@ rb_status rb_singleton_class(rb_state *s, rb_value value, rb_class **out) {
         meta=(rb_class *)rb_object_new(s,RB_T_CLASS,sizeof(*meta),RB_CORE_CLASS);
         if (!meta) return RB_OOM;
         meta->attached=meta->name=RB_NIL;
+        if (rb_is_heap(next) && !rb_type(next,RB_T_CLASS) && !rb_type(next,RB_T_MODULE))
+            meta->flags |= RB_CLASS_SINGLETON_LEAF;
         rb_gc_store(s,&meta->h,&meta->attached,next);
         rb_gc_link(s,&meta->h,&parent->h); meta->superclass=parent;
         status=rb_class_prepare(s,meta); if (status!=RB_OK) return status;
         rb_gc_link(s,rb_header_of(next),&meta->h); rb_header_of(next)->klass=meta;
-        rb_lookup_changed(s);
+        if (!(meta->flags & RB_CLASS_SINGLETON_LEAF)) rb_lookup_changed(s);
         if (next==value) { *out=meta; return RB_OK; }
     }
 }
@@ -185,7 +188,7 @@ static rb_status import_chain(rb_state *s, chain_plan *p, rb_ancestor *anchor,
 }
 static rb_status mixin(rb_state *s, rb_class *host, rb_class *module, int prepend) {
     chain_plan *plans=NULL,*base=NULL,*p; rb_ancestor *a,**source=NULL,**mapping=NULL;
-    rb_header *h,*lists[2]; rb_status status; size_t count=0,i,old_count; unsigned list;
+    rb_header *h,*lists[4]; rb_status status; size_t count=0,i,old_count; unsigned list;
     if (rb_class_has(module,host)) return rb_fail(s,RB_CORE_ARGUMENT_ERROR,"cyclic include or prepend detected");
     status=rb_class_prepare(s,host); if (status!=RB_OK) return status;
     status=rb_class_prepare(s,module); if (status!=RB_OK) return status;
@@ -199,8 +202,8 @@ static rb_status mixin(rb_state *s, rb_class *host, rb_class *module, int prepen
     status=import_chain(s,base,rb_own_origin(host),host,source,mapping,count,prepend,0);
     if (status!=RB_OK || old_count==base->count) goto done;
     if (host->h.type==RB_T_MODULE) {
-        lists[0]=s->gc.objects; lists[1]=s->gc.unswept;
-        for (list=0;list<2;++list) for (h=lists[list];h;h=h->alloc_next) {
+        lists[0]=s->gc.objects; lists[1]=s->gc.old; lists[2]=s->gc.unswept; lists[3]=s->gc.unswept_old;
+        for (list=0;list<4;++list) for (h=lists[list];h;h=h->alloc_next) {
             rb_class *other=(rb_class *)h;
             if ((h->type!=RB_T_CLASS && h->type!=RB_T_MODULE) || other==host) continue;
             /* An unmarked unswept host may already have swept children. */

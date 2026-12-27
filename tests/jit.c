@@ -92,7 +92,7 @@ static void capacity(void) {
         rb_jit_site *site = &s->jit->sites[i];
         if (site->code && !site->pc) site->code = &dead;
     }
-    rb_jit_prune(s, 1);
+    rb_jit_prune(s, 1, 0);
     RB_JIT_LOOP(s, &code, 4 * RB_JIT_CAPACITY);
     CHECK(sites(s, 0, 0) == 1 && sites(s, 0, 2) == 1);
     rb_close(s);

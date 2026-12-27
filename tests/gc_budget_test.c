@@ -44,7 +44,184 @@ static rb_header *gb_object(rb_state *s) {
 static int gb_alive(rb_state *s, uintptr_t address) {
     rb_header *h;
     for (h=s->gc.objects; h; h=h->alloc_next) if ((uintptr_t)h == address) return 1;
+    for (h=s->gc.old; h; h=h->alloc_next) if ((uintptr_t)h == address) return 1;
     return 0;
+}
+
+static void gb_check_edge_old(const rb_state *s, rb_value v) {
+    if (rb_is_heap(v)) {
+        const rb_header *c = rb_header_of(v);
+        GB((c->color & RB_GEN_OLD) != 0);
+    } else if (rb_is_symbol(v)) {
+        uint32_t i = rb_symbol_index(v);
+        if (i < s->symbol_count && s->symbols[i].name &&
+            s->symbols[i].generation == rb_symbol_generation(v))
+            GB((s->symbols[i].name->color & RB_GEN_OLD) != 0);
+    }
+}
+
+static void gb_check_ptr_old(const rb_header *c) {
+    if (c) GB((c->color & RB_GEN_OLD) != 0);
+}
+
+/* Verify that NO unremembered OLD object points to ANY young object or young Symbol NAME. */
+static void gb_verify_gen_invariants(const rb_state *s) {
+    const rb_header *h;
+    GB(s->gc.phase == RB_GC_IDLE && !s->gc.unswept && !s->gc.unswept_old);
+    for (h = s->gc.objects; h; h = h->alloc_next) {
+        GB(!(h->color & RB_GEN_OLD) && !(h->color & RB_GEN_REMEMBERED));
+        GB(h->epoch == s->gc.epoch);
+    }
+    for (uint32_t i = 0; i < s->gc.rem_count; ++i) {
+        const rb_header *o = s->gc.rem_old[i];
+        GB((o->color & (RB_GEN_OLD | RB_GEN_REMEMBERED)) == (RB_GEN_OLD | RB_GEN_REMEMBERED));
+    }
+    for (h = s->gc.old; h; h = h->alloc_next) {
+        GB((h->color & RB_GEN_OLD) != 0 && h->type != RB_T_FIBER);
+        GB(h->epoch == s->gc.epoch);
+        if (h->color & RB_GEN_REMEMBERED) continue;
+        gb_check_ptr_old((const rb_header *)h->klass);
+        gb_check_ptr_old((const rb_header *)h->ivars);
+        unsigned kind = (h->type == RB_T_OBJECT && (h->flags & (RB_TABLE_SHAPED | RB_TABLE_PAIRS)))
+                            ? RB_T_TABLE : h->type;
+        switch (kind) {
+        case RB_T_ARRAY: {
+            const rb_array *a = (const rb_array *)h;
+            for (uint32_t k = 0; k < a->length; ++k) gb_check_edge_old(s, a->items[k]);
+            break;
+        }
+        case RB_T_HASH: {
+            const rb_hash *v = (const rb_hash *)h;
+            gb_check_ptr_old((const rb_header *)v->table);
+            gb_check_edge_old(s, v->default_value);
+            gb_check_edge_old(s, v->default_proc);
+            for (uint32_t k = 0; k < v->small_len; ++k) {
+                gb_check_edge_old(s, v->small[k].key);
+                gb_check_edge_old(s, v->small[k].value);
+            }
+            break;
+        }
+        case RB_T_TABLE: {
+            const rb_table *t = (const rb_table *)h;
+            if (t->h.flags & RB_TABLE_SHAPED) {
+                for (const rb_shape *sh = t->shape; sh; sh = sh->parent)
+                    gb_check_edge_old(s, sh->name);
+                for (uint32_t k = 0; k < rb_shape_count(t); ++k)
+                    gb_check_edge_old(s, *rb_shape_slot((rb_table *)t, k));
+            } else if (t->h.flags & RB_TABLE_PAIRS) {
+                for (uint32_t k = 0; k < t->used; ++k) {
+                    gb_check_edge_old(s, t->pairs[k].key);
+                    gb_check_edge_old(s, t->pairs[k].value);
+                }
+            } else {
+                for (uint32_t k = 0; k < t->used; ++k) if (t->entries[k].state) {
+                    gb_check_edge_old(s, t->entries[k].key);
+                    gb_check_edge_old(s, t->entries[k].value);
+                }
+            }
+            break;
+        }
+        case RB_T_UPVALUE: {
+            const rb_upvalue *u = (const rb_upvalue *)h;
+            gb_check_ptr_old((const rb_header *)u->owner);
+            gb_check_ptr_old((const rb_header *)u->open_next);
+            gb_check_edge_old(s, u->closed);
+            break;
+        }
+        case RB_T_PROC: {
+            const rb_proc *v = (const rb_proc *)h;
+            gb_check_ptr_old((const rb_header *)v->code);
+            gb_check_ptr_old((const rb_header *)v->env);
+            gb_check_ptr_old((const rb_header *)v->cref);
+            gb_check_edge_old(s, v->self);
+            gb_check_edge_old(s, v->block);
+            break;
+        }
+        default: break;
+        }
+    }
+}
+
+static void gb_generational(void) {
+    rb_state *s;
+    rb_handle_scope scope;
+    rb_handle res;
+    int64_t val = 0;
+    GB(rb_open(NULL, &s) == RB_OK && rb_scope_open(s, &scope) == RB_OK);
+    /* ASan disables slab fast_alloc to catch per-object UAF; still run all scripts. */
+    /* 1. Build persistent old graph and churn enough ephemeral objects to trigger
+     * multiple Minor GCs, promoting the persistent graph into s->gc.old. */
+    const char *prog =
+        "class Holder\n"
+        "  def initialize(v); @v = v; @extra = nil; end\n"
+        "  def set_v(v); @v = v; end\n"
+        "  def set_extra(v); @extra = v; end\n"
+        "  def set_late(v); @brand_new_late_ivar = v; end\n"
+        "  def check\n"
+        "    t = @v.bytesize\n"
+        "    if @extra; t = t + @extra.bytesize; end\n"
+        "    if @brand_new_late_ivar; t = t + @brand_new_late_ivar.bytesize; end\n"
+        "    t\n"
+        "  end\n"
+        "end\n"
+        "OLD_ARR = ['base', 'seed']\n"
+        "OLD_SMALL = {'a' => 'alpha', 'b' => 'beta'}\n"
+        "OLD_BIG = {'k0' => 'v0', 'k1' => 'v1', 'k2' => 'v2', 'k3' => 'v3'}\n"
+        "OLD_OBJ = Holder.new('init')\n"
+        "def make_box; x = 'start'; [->(v) { x = v }, ->() { x.bytesize }]; end\n"
+        "PAIR = make_box\n"
+        "OLD_FIBER = Fiber.new { y = 'fib' + '1'; Fiber.yield(y); y + '!' }\n"
+        "FIRST_Y = OLD_FIBER.resume\n"
+        "i = 0; while i < 5000; s = 'tmp:' + i.to_s + ':pad0123456789'; h = {'k' => s, 'v' => i}; i = i + 1; end\n"
+        "OLD_ARR.length + OLD_SMALL.length + OLD_BIG.length + FIRST_Y.bytesize";
+    GB(rb_eval(&scope, prog, strlen(prog), NULL, &res) == RB_OK);
+    GB(rb_get_integer(&scope, res, &val) == RB_OK && val == 12);
+    if (s->fast_alloc) GB(s->gc.minor_collections >= 2 && s->gc.old != NULL);
+    gb_verify_gen_invariants(s);
+    /* 2. Mutate every OLD container with freshly allocated YOUNG objects & Symbols,
+     * including inline Array set/push, Hash small/table, shaped Object ivar + new shape,
+     * closed Upvalue, suspended Fiber, and singleton-leaf method definition + redefinition. */
+    uint64_t minors_before = s->gc.minor_collections;
+    uint64_t majors_before = s->gc.major_collections;
+    const char *mut =
+        "OLD_ARR[0] = 'young_arr_0_' + 'a'\n"
+        "OLD_ARR.push('young_arr_push_' + 'b')\n"
+        "OLD_SMALL['a'] = 'young_small_' + 'c'\n"
+        "OLD_BIG['k1'] = 'young_big_' + 'd'\n"
+        "OLD_BIG['brand_new_key'] = 'young_big_new_' + 'e'\n"
+        "OLD_OBJ.set_v('young_ivar_' + 'f')\n"
+        "OLD_OBJ.set_late('young_new_shape_' + 'g')\n"
+        "PAIR[0].call('young_closed_uv_' + 'h')\n"
+        "def OLD_OBJ.bonus; 13; end\n"
+        "b1 = OLD_OBJ.bonus\n"
+        "def OLD_OBJ.bonus; 99; end\n"
+        "b2 = OLD_OBJ.bonus\n"
+        "i = 0; while i < 8000; t = 'churn:' + i.to_s + ':0123456789abcdef'; a = [t, t.bytesize]; i = i + 1; end\n"
+        "fin = OLD_FIBER.resume\n"
+        "OLD_ARR[0].bytesize + OLD_ARR[2].bytesize + OLD_SMALL['a'].bytesize + "
+        "OLD_BIG['k1'].bytesize + OLD_BIG['brand_new_key'].bytesize + "
+        "OLD_OBJ.check + PAIR[1].call + fin.bytesize + b1 + b2";
+    GB(rb_eval(&scope, mut, strlen(mut), NULL, &res) == RB_OK);
+    GB(rb_get_integer(&scope, res, &val) == RB_OK &&
+       val == 13 + 16 + 13 + 11 + 15 + (12 + 0 + 17) + 17 + 5 + 13 + 99);
+    if (s->fast_alloc) {
+        GB(s->gc.minor_collections >= minors_before + 4);
+        GB(s->gc.major_collections <= majors_before + 2);
+    }
+    gb_verify_gen_invariants(s);
+    /* 3. Dynamic heap_limit forces Major GC cleanly with existing OLD objects,
+     * then explicit rb_collect() sweeps everything cleanly. */
+    s->heap_limit = s->gc.allocated_bytes + 512u * 1024u;
+    const char *lim = "i = 0; while i < 2000; s = 'lim:' + i.to_s; i = i + 1; end; OLD_OBJ.check";
+    GB(rb_eval(&scope, lim, strlen(lim), NULL, &res) == RB_OK);
+    GB(rb_get_integer(&scope, res, &val) == RB_OK && val == 29);
+    s->heap_limit = SIZE_MAX;
+    rb_collect(s);
+    gb_verify_gen_invariants(s);
+    printf("Generational GC: minors=%" PRIu64 " majors=%" PRIu64 " rem=%u invariants+barriers+singleton: passed\n",
+           s->gc.minor_collections, s->gc.major_collections, s->gc.rem_count);
+    GB(rb_scope_close(&scope) == RB_OK);
+    rb_close(s);
 }
 /* Only automatic polls on the slab allocator get the higher floor.
  * Explicit steps and the charge against debt retain their exact budgets. */
@@ -305,4 +482,5 @@ void rb_test_gc_budget(void) {
     gb_production();
     gb_register_progress();
     gb_vm_safepoints();
+    gb_generational();
 }

@@ -1,5 +1,5 @@
-/* Linux SysV AMD64 backend. Native regions have no external calls. No helper,
- * root, return address or code pointer escapes. */
+/* Linux SysV AMD64 backend. Only safepoint regions call leaf helpers.
+ * No helper, root, return address or code pointer escapes. */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -34,24 +34,18 @@ typedef struct {
     relocation relocs[MAX_RELOCS];
 } x64_buffer;
 
-size_t rb_jit_arch_buffer_bytes(void) { return sizeof(x64_buffer); }
-
 /* ============================================================================
  * 1. Linux W^X page mapping
  * ============================================================================ */
 
-void *rb_jit_arch_publish(const void *code, size_t size, const void *tail, size_t tail_bytes) {
-    if (size > RB_JIT_PAGE || tail_bytes > RB_JIT_PAGE - size ||
-        sysconf(_SC_PAGESIZE) != RB_JIT_PAGE) return NULL;
+void *rb_jit_arch_alloc_page(void) {
+    if (sysconf(_SC_PAGESIZE) != RB_JIT_PAGE) return NULL;
     void *page = mmap(NULL, RB_JIT_PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (page == MAP_FAILED) return NULL;
-    memcpy(page, code, size);
-    memcpy((uint8_t *)page + RB_JIT_PAGE - tail_bytes, tail, tail_bytes);
-    if (mprotect(page, RB_JIT_PAGE, PROT_READ | PROT_EXEC)) {
-        munmap(page, RB_JIT_PAGE);
-        return NULL;
-    }
-    return page;
+    return page == MAP_FAILED ? NULL : page;
+}
+
+int rb_jit_arch_seal_page(void *page, int writable) {
+    return mprotect(page, RB_JIT_PAGE, writable ? (PROT_READ | PROT_WRITE) : (PROT_READ | PROT_EXEC)) == 0;
 }
 
 void rb_jit_arch_unmap(void *page) {
@@ -185,7 +179,7 @@ static void guards(x64_buffer *b, const rb_jit_region *body) {
 static void pin(x64_buffer *b, rb_jit_region *body) {
     unsigned reg = 8;
     unsigned limit = body->divisor ? 10 :
-        body->objects.shapes || body->objects.capture || body->objects.array ? 11 : 12;
+        body->objects.has_shapes || body->objects.capture || body->objects.array ? 11 : 12;
     for (unsigned i = 0; i < RB_JIT_MAX_SLOTS && reg < limit; ++i) {
         if (!jit_slot_has(&body->inputs, i) || !jit_slot_has(&body->written, i)) continue;
         body->pinned[i] = (uint8_t)reg;
@@ -576,7 +570,7 @@ int rb_jit_arch_emit_loop(rb_jit_region *body, unsigned mode, uint8_t *out_code,
     b->data = out_code;
     unsigned pending = 0;
     PUT(b, 0xf3,0x0f,0x1e,0xfa);
-    if (body->objects.shapes || body->objects.array || body->objects.capture)
+    if (body->objects.has_shapes || body->objects.array || body->objects.capture)
         PUT(b, 0x49,0x89,0xf3); /* r11 = transient input vector */
     PUT(b, 0x31,0xf6);
     if (mode == RB_JIT_DIRECT) pin(b, body);
@@ -986,5 +980,1136 @@ int rb_jit_arch_emit_call(rb_jit_call_ir *ir, uint8_t *out_code, rb_jit_emit_sta
     if (!resolve(b)) return 0;
     *stats = (rb_jit_emit_stats){b->size, b->guard_tests, b->combined, b->forwarded};
     return 1;
+}
+
+/* ============================================================================
+ * 5. Safepoint loop and method/block body codegen (C-helper callouts)
+ * ============================================================================ */
+
+enum {
+    SF_L_RETURN = RB_JIT_SF_INSNS + 1,
+    SF_L_HEXIT, SF_L_HGUARD, SF_L_HOOM, SF_L_VMAT,
+    SF_L_FAIL = SF_L_VMAT + 1,
+    SF_LABELS = SF_L_FAIL + RB_JIT_SF_INSNS + 1,
+    SF_MAX_RELOCS = 8 * RB_JIT_SF_INSNS + 32
+};
+
+typedef struct {
+    uint16_t labels[SF_LABELS];
+    uint8_t pending[RB_JIT_SF_INSNS], fail_kind[RB_JIT_SF_INSNS];
+    unsigned size, count, failed, guard_tests;
+    uint8_t *data;
+    relocation relocs[SF_MAX_RELOCS];
+} sf_buffer;
+
+enum { SF_FAIL_NONE = 0, SF_FAIL_GUARD, SF_FAIL_HELPER, SF_FAIL_SIDE };
+
+static void sf_emit(sf_buffer *b, const void *bytes, unsigned n) {
+    if (b->failed || n > RB_JIT_PAGE - b->size) { b->failed = 1; return; }
+    memcpy(b->data + b->size, bytes, n);
+    b->size += n;
+}
+#define SF_PUT(b,...) do { const uint8_t bytes[] = {__VA_ARGS__}; sf_emit((b), bytes, sizeof(bytes)); } while (0)
+static void sf_u32(sf_buffer *b, uint32_t x) { sf_emit(b, &x, 4); }
+static void sf_u64(sf_buffer *b, uint64_t x) { sf_emit(b, &x, 8); }
+static void sf_bind(sf_buffer *b, unsigned id) { b->labels[id] = (uint16_t)b->size; }
+static void sf_reloc(sf_buffer *b, unsigned at, unsigned label) {
+    if (b->count >= SF_MAX_RELOCS || label >= SF_LABELS || at + 4 > b->size) {
+        b->failed = 1;
+        return;
+    }
+    b->relocs[b->count++] = (relocation){(uint16_t)at, (uint16_t)label};
+}
+static void sf_jump(sf_buffer *b, unsigned cond, unsigned label) {
+    if (cond == JMP) SF_PUT(b, 0xe9);
+    else SF_PUT(b, 0x0f, (uint8_t)cond);
+    unsigned at = b->size;
+    sf_u32(b, 0);
+    sf_reloc(b, at, label);
+}
+static int sf_resolve(sf_buffer *b) {
+    if (b->failed) return 0;
+    for (unsigned i = 0; i < b->count; ++i) {
+        const relocation *fix = &b->relocs[i];
+        uint32_t to = b->labels[fix->label];
+        if (!to || to >= b->size) return 0;
+        uint32_t disp = to - (fix->at + 4u);
+        memcpy(b->data + fix->at, &disp, sizeof(disp));
+    }
+    return 1;
+}
+
+/* [r12 + slot*8]: r12 = regs (f->values + r->base). */
+static void sf_reg_mem(sf_buffer *b, unsigned op, unsigned reg, unsigned slot) {
+    unsigned d = slot * 8u;
+    uint8_t rex = (uint8_t)(0x49u | ((reg >> 3) << 2));
+    if (d < 128) SF_PUT(b, rex, op, (uint8_t)(0x44u | ((reg & 7u) << 3)), 0x24, (uint8_t)d);
+    else { SF_PUT(b, rex, op, (uint8_t)(0x84u | ((reg & 7u) << 3)), 0x24); sf_u32(b, d); }
+}
+/* [rbx + slot*8]: rbx = outer_regs (NULL if non-direct outer). */
+static void sf_outer_mem(sf_buffer *b, unsigned op, unsigned reg, unsigned slot) {
+    unsigned d = slot * 8u;
+    uint8_t rex = (uint8_t)(0x48u | ((reg >> 3) << 2));
+    if (d < 128) SF_PUT(b, rex, op, (uint8_t)(0x43u | ((reg & 7u) << 3)), (uint8_t)d);
+    else { SF_PUT(b, rex, op, (uint8_t)(0x83u | ((reg & 7u) << 3))); sf_u32(b, d); }
+}
+/* [r13 + disp]: r13 = rb_jit_sf_ctx *. */
+static void sf_ctx_mem(sf_buffer *b, unsigned op, unsigned reg, unsigned disp) {
+    uint8_t rex = (uint8_t)(0x49u | ((reg >> 3) << 2));
+    if (disp < 128) SF_PUT(b, rex, op, (uint8_t)(0x45u | ((reg & 7u) << 3)), (uint8_t)disp);
+    else { SF_PUT(b, rex, op, (uint8_t)(0x85u | ((reg & 7u) << 3))); sf_u32(b, disp); }
+}
+static void sf_add_steps(sf_buffer *b, unsigned steps) {
+    if (!steps) return;
+    if (steps <= INT8_MAX) SF_PUT(b, 0x41, 0x83, 0xc6, (uint8_t)steps);
+    else { SF_PUT(b, 0x41, 0x81, 0xc6); sf_u32(b, steps); }
+}
+static void sf_mov_imm32(sf_buffer *b, unsigned reg, uint32_t imm) {
+    if (reg >= 8) SF_PUT(b, 0x41, (uint8_t)(0xb8u + (reg & 7u)));
+    else SF_PUT(b, (uint8_t)(0xb8u + reg));
+    sf_u32(b, imm);
+}
+static void sf_leave(sf_buffer *b, unsigned rel_ip, unsigned reason) {
+    SF_PUT(b, 0xb8); sf_u32(b, rel_ip | (reason << 16));
+    sf_jump(b, JMP, SF_L_RETURN);
+}
+
+/* Indirect call to ctx->fns->helper with rdi = ctx already set by caller args. */
+static void sf_call_helper(sf_buffer *b, unsigned helper_off, unsigned i,
+                           unsigned pending, int can_fail) {
+    SF_PUT(b, 0x4c, 0x89, 0xef); /* mov rdi, r13 */
+    sf_ctx_mem(b, 0x8b, 0, (unsigned)offsetof(rb_jit_sf_ctx, fns));
+    if (helper_off < 128) SF_PUT(b, 0xff, 0x50, (uint8_t)helper_off);
+    else { SF_PUT(b, 0xff, 0x90); sf_u32(b, helper_off); }
+    if (can_fail) {
+        b->pending[i] = (uint8_t)pending;
+        b->fail_kind[i] = SF_FAIL_HELPER;
+        SF_PUT(b, 0x83, 0xf8, 0x01); /* cmp eax, 1 */
+        sf_jump(b, JNE, SF_L_FAIL + i);
+    }
+}
+
+/* Guard heap receiver in rdx against expected class at [r13 + cls_off]. */
+static void sf_guard_class(sf_buffer *b, unsigned cls_off, unsigned fail_label) {
+    SF_PUT(b, 0x48, 0x85, 0xd2); /* test rdx, rdx */
+    sf_jump(b, JE, fail_label);
+    SF_PUT(b, 0xf6, 0xc2, 0x07); /* test dl, 7 */
+    sf_jump(b, JNE, fail_label);
+    SF_PUT(b, 0x48, 0x8b, 0x42, (uint8_t)offsetof(rb_header, klass));
+    sf_ctx_mem(b, 0x3b, 0, cls_off); /* cmp rax, [r13 + cls_off] */
+    sf_jump(b, JNE, fail_label);
+    b->guard_tests += 3;
+}
+
+static void sf_guard_fixpair(sf_buffer *b, unsigned left, unsigned right,
+                             unsigned opt, unsigned fail_label) {
+    sf_reg_mem(b, 0x8b, 0, left);  /* mov rax, [r12 + left*8] */
+    sf_reg_mem(b, 0x8b, 1, right); /* mov rcx, [r12 + right*8] */
+    if ((opt & (SF_OPT_B_FIX | SF_OPT_C_FIX)) == (SF_OPT_B_FIX | SF_OPT_C_FIX)) return;
+    if (opt & SF_OPT_B_FIX) {
+        SF_PUT(b, 0xf6, 0xc1, 0x01); /* test cl, 1 */
+    } else if (opt & SF_OPT_C_FIX) {
+        SF_PUT(b, 0xa8, 0x01);       /* test al, 1 */
+    } else {
+        SF_PUT(b, 0x48, 0x89, 0xc2, 0x48, 0x21, 0xca, 0xf6, 0xc2, 0x01);
+    }
+    sf_jump(b, JE, fail_label);
+    ++b->guard_tests;
+}
+
+static void sf_rax_imm(sf_buffer *b, uint8_t modrm8, uint8_t op32, int64_t imm) {
+    if (imm >= INT8_MIN && imm <= INT8_MAX) {
+        SF_PUT(b, 0x48, 0x83, modrm8, (uint8_t)(int8_t)imm);
+    } else {
+        SF_PUT(b, 0x48, op32);
+        sf_u32(b, (uint32_t)(int32_t)imm);
+    }
+}
+
+/* Emit a short relative forward branch within one instruction; patch at end. */
+static unsigned sf_jcc8_begin(sf_buffer *b, uint8_t op) {
+    SF_PUT(b, op, 0);
+    return b->size;
+}
+static void sf_jcc8_end(sf_buffer *b, unsigned from) {
+    if (b->failed) return;
+    unsigned delta = b->size - from;
+    if (delta > 127) { b->failed = 1; return; }
+    b->data[from - 1] = (uint8_t)delta;
+}
+static unsigned sf_jcc32_begin(sf_buffer *b, unsigned cond) {
+    if (cond == JMP) SF_PUT(b, 0xe9);
+    else SF_PUT(b, 0x0f, (uint8_t)cond);
+    sf_u32(b, 0);
+    return b->size;
+}
+
+/* Generational write-barrier guard for inline heap container stores.
+ * Branches to slow helper when container in rdx is OLD and not yet remembered.
+ * Clobbers eax (free at all three call sites). */
+static unsigned sf_emit_wb_guard(sf_buffer *b) {
+    SF_PUT(b, 0x0f, 0xb6, 0x42, (uint8_t)offsetof(rb_header, color)); /* movzx eax, byte [rdx+color] */
+    SF_PUT(b, 0x24, (uint8_t)(RB_GEN_OLD | RB_GEN_REMEMBERED));       /* and al, OLD|REMEMBERED */
+    SF_PUT(b, 0x3c, (uint8_t)RB_GEN_OLD);                             /* cmp al, OLD */
+    return sf_jcc32_begin(b, JE);
+}
+static void sf_jcc32_end(sf_buffer *b, unsigned from) {
+    if (b->failed) return;
+    uint32_t delta = b->size - from;
+    memcpy(b->data + from - 4, &delta, 4);
+}
+
+/* Inline heap-class check jumping to a local slow path instead of a guard stub. */
+static unsigned sf_guard_class_slow(sf_buffer *b, unsigned cls_off, unsigned *slows, unsigned n) {
+    SF_PUT(b, 0x48, 0x85, 0xd2); /* test rdx, rdx */
+    slows[n++] = sf_jcc32_begin(b, JE);
+    SF_PUT(b, 0xf6, 0xc2, 0x07); /* test dl, 7 */
+    slows[n++] = sf_jcc32_begin(b, JNE);
+    SF_PUT(b, 0x48, 0x8b, 0x42, (uint8_t)offsetof(rb_header, klass));
+    sf_ctx_mem(b, 0x3b, 0, cls_off);
+    slows[n++] = sf_jcc32_begin(b, JNE);
+    b->guard_tests += 3;
+    return n;
+}
+
+_Static_assert(RB_HASH_SMALL == 2, "inline small-hash emitter assumes two pairs");
+_Static_assert(offsetof(rb_hash, small) + 2 * sizeof(rb_name_pair) <= 128, "disp8 hash fields");
+_Static_assert(offsetof(rb_array, mutation) < 128, "disp8 array fields");
+_Static_assert(offsetof(rb_string, flags) < 128 && offsetof(rb_string, encoding) < 128, "disp8 string fields");
+
+int rb_jit_arch_emit_safepoint(const rb_jit_sf_ir *ir, uint8_t *out_code, rb_jit_emit_stats *stats) {
+    sf_buffer out;
+    sf_buffer *b = &out;
+    memset(b, 0, offsetof(sf_buffer, relocs));
+    b->data = out_code;
+    unsigned pending = 0;
+
+    /* SysV AMD64 prologue: 5 callee-saved pushes give 16-byte stack alignment. */
+    SF_PUT(b, 0xf3, 0x0f, 0x1e, 0xfa); /* endbr64 */
+    SF_PUT(b, 0x53, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57); /* push rbx,r12..r15 */
+    if (ir->flags & SF_META_VIRTUAL)
+        SF_PUT(b, 0x48, 0x83, 0xec, (uint8_t)(SF_VARR_MAX * 8u)); /* sub rsp, 64 */
+    SF_PUT(b, 0x49, 0x89, 0xfc);       /* mov r12, rdi (regs) */
+    SF_PUT(b, 0x49, 0x89, 0xf5);       /* mov r13, rsi (ctx) */
+    SF_PUT(b, 0x45, 0x31, 0xf6);       /* xor r14d, r14d (steps) */
+    SF_PUT(b, 0x45, 0x31, 0xff);       /* xor r15d, r15d (trips) */
+    if (ir->flags & SF_META_OUTER)
+        sf_ctx_mem(b, 0x8b, 3, (unsigned)offsetof(rb_jit_sf_ctx, outer_regs)); /* mov rbx, ctx->outer_regs */
+
+    for (unsigned i = 0; i < ir->length; ) {
+        const rb_jit_sf_op *ins = &ir->ops[i];
+        unsigned op = ins->op, fail = SF_L_FAIL + i;
+        if (ir->label[i]) {
+            sf_add_steps(b, pending);
+            pending = 0;
+            sf_bind(b, i);
+        }
+        switch (op) {
+        case OP_FINISH:
+        case SF_OP_EXIT:
+            /* The VM still executes and charges the return at this PC. */
+            sf_add_steps(b, pending);
+            pending = 0;
+            sf_leave(b, i, op == OP_FINISH ? RB_JIT_DONE : RB_JIT_SIDE);
+            break;
+        case OP_MOVE:
+            sf_reg_mem(b, 0x8b, 0, ins->b);
+            sf_reg_mem(b, 0x89, 0, ins->dst);
+            ++pending;
+            break;
+        case OP_SELF:
+            sf_ctx_mem(b, 0x8b, 0, (unsigned)offsetof(rb_jit_sf_ctx, self));
+            sf_reg_mem(b, 0x89, 0, ins->dst);
+            ++pending;
+            break;
+        case SF_OP_CONST_IMM:
+            if (ins->literal <= UINT32_MAX) { SF_PUT(b, 0xb8); sf_u32(b, (uint32_t)ins->literal); }
+            else { SF_PUT(b, 0x48, 0xb8); sf_u64(b, ins->literal); }
+            sf_reg_mem(b, 0x89, 0, ins->dst);
+            ++pending;
+            break;
+        case SF_OP_CONST_TBL: {
+            unsigned off = (unsigned)ins->b * 8u;
+            sf_ctx_mem(b, 0x8b, 2, (unsigned)offsetof(rb_jit_sf_ctx, constants));
+            if (off < 128) SF_PUT(b, 0x48, 0x8b, 0x42, (uint8_t)off);
+            else { SF_PUT(b, 0x48, 0x8b, 0x82); sf_u32(b, off); }
+            sf_reg_mem(b, 0x89, 0, ins->dst);
+            ++pending;
+            break;
+        }
+        case SF_OP_CONST_STR:
+            sf_mov_imm32(b, 6, ins->b);        /* esi = kidx */
+            sf_reg_mem(b, 0x8d, 2, ins->dst);  /* rdx = &regs[dst] */
+            sf_call_helper(b, (unsigned)offsetof(rb_jit_helpers, const_str), i, pending, 1);
+            ++pending;
+            break;
+        case OP_GET:
+            if (!ins->b) {
+                sf_reg_mem(b, 0x8b, 0, ins->c);
+                sf_reg_mem(b, 0x89, 0, ins->dst);
+            } else if (ins->b == 1) {
+                SF_PUT(b, 0x48, 0x85, 0xdb); /* test rbx, rbx */
+                unsigned slow = sf_jcc8_begin(b, 0x74); /* jz slow */
+                sf_outer_mem(b, 0x8b, 0, ins->c);
+                sf_reg_mem(b, 0x89, 0, ins->dst);
+                unsigned done = sf_jcc8_begin(b, 0xeb); /* jmp done */
+                sf_jcc8_end(b, slow);
+                sf_mov_imm32(b, 6, ins->b);
+                sf_mov_imm32(b, 2, ins->c);
+                sf_reg_mem(b, 0x8d, 1, ins->dst);
+                sf_call_helper(b, (unsigned)offsetof(rb_jit_helpers, get_outer), i, pending, 1);
+                sf_jcc8_end(b, done);
+            } else {
+                sf_mov_imm32(b, 6, ins->b);
+                sf_mov_imm32(b, 2, ins->c);
+                sf_reg_mem(b, 0x8d, 1, ins->dst);
+                sf_call_helper(b, (unsigned)offsetof(rb_jit_helpers, get_outer), i, pending, 1);
+            }
+            ++pending;
+            break;
+        case OP_SET:
+            if (!ins->b) {
+                sf_reg_mem(b, 0x8b, 0, ins->a);
+                sf_reg_mem(b, 0x89, 0, ins->c);
+            } else if (ins->b == 1) {
+                SF_PUT(b, 0x48, 0x85, 0xdb); /* test rbx, rbx */
+                unsigned slow = sf_jcc8_begin(b, 0x74);
+                sf_reg_mem(b, 0x8b, 0, ins->a);
+                sf_outer_mem(b, 0x89, 0, ins->c);
+                unsigned done = sf_jcc8_begin(b, 0xeb);
+                sf_jcc8_end(b, slow);
+                sf_mov_imm32(b, 6, ins->b);
+                sf_mov_imm32(b, 2, ins->c);
+                sf_reg_mem(b, 0x8b, 1, ins->a);
+                sf_call_helper(b, (unsigned)offsetof(rb_jit_helpers, set_outer), i, pending, 1);
+                sf_jcc8_end(b, done);
+            } else {
+                sf_mov_imm32(b, 6, ins->b);
+                sf_mov_imm32(b, 2, ins->c);
+                sf_reg_mem(b, 0x8b, 1, ins->a);
+                sf_call_helper(b, (unsigned)offsetof(rb_jit_helpers, set_outer), i, pending, 1);
+            }
+            ++pending;
+            break;
+        case OP_IVAR_GET:
+            if (ins->field_slot >= 0 && !ins->c) {
+                unsigned foff = (unsigned)offsetof(rb_table, shaped_values) + 8u * (unsigned)ins->field_slot;
+                sf_ctx_mem(b, 0x8b, 2, (unsigned)offsetof(rb_jit_sf_ctx, self_ivars));
+                SF_PUT(b, 0x48, 0x85, 0xd2); /* test rdx, rdx */
+                unsigned slow = sf_jcc8_begin(b, 0x74);
+                SF_PUT(b, 0x48, 0x8b, 0x42, (uint8_t)foff);
+                sf_reg_mem(b, 0x89, 0, ins->dst);
+                unsigned done = sf_jcc8_begin(b, 0xeb);
+                sf_jcc8_end(b, slow);
+                sf_mov_imm32(b, 6, ins->b);
+                SF_PUT(b, 0x31, 0xd2); /* xor edx, edx */
+                sf_reg_mem(b, 0x8d, 1, ins->dst);
+                sf_call_helper(b, (unsigned)offsetof(rb_jit_helpers, ivar_get), i, pending, 0);
+                sf_jcc8_end(b, done);
+            } else {
+                sf_mov_imm32(b, 6, ins->b);
+                sf_mov_imm32(b, 2, ins->c);
+                sf_reg_mem(b, 0x8d, 1, ins->dst);
+                sf_call_helper(b, (unsigned)offsetof(rb_jit_helpers, ivar_get), i, pending, 0);
+            }
+            ++pending;
+            break;
+        case OP_IVAR_SET:
+            sf_mov_imm32(b, 6, ins->b);
+            sf_reg_mem(b, 0x8b, 2, ins->a);
+            sf_call_helper(b, (unsigned)offsetof(rb_jit_helpers, ivar_set), i, pending, 1);
+            ++pending;
+            break;
+        case OP_CONSTANT:
+            sf_mov_imm32(b, 6, ins->b);
+            sf_reg_mem(b, 0x8d, 2, ins->dst);
+            sf_call_helper(b, (unsigned)offsetof(rb_jit_helpers, const_get), i, pending, 1);
+            ++pending;
+            break;
+        case OP_HASH:
+            sf_reg_mem(b, 0x8d, 6, ins->dst); /* rsi = &regs[dst] */
+            sf_call_helper(b, (unsigned)offsetof(rb_jit_helpers, hash_new), i, pending, 1);
+            ++pending;
+            break;
+        case SF_OP_VARRAY:
+            for (unsigned k = 0; k < ins->c; ++k) {
+                sf_reg_mem(b, 0x8b, 0, ins->b + k);
+                if (!k) SF_PUT(b, 0x48, 0x89, 0x04, 0x24); /* mov [rsp], rax */
+                else SF_PUT(b, 0x48, 0x89, 0x44, 0x24, (uint8_t)(k * 8u)); /* mov [rsp+k*8], rax */
+            }
+            ++pending;
+            break;
+        case SF_OP_VLOAD:
+            if (!ins->b) SF_PUT(b, 0x48, 0x8b, 0x04, 0x24); /* mov rax, [rsp] */
+            else SF_PUT(b, 0x48, 0x8b, 0x44, 0x24, (uint8_t)(ins->b * 8u));
+            sf_reg_mem(b, 0x89, 0, ins->dst);
+            ++pending;
+            break;
+        case SF_OP_VNOP:
+            ++pending;
+            break;
+        case OP_ARRAY:
+            sf_reg_mem(b, 0x8d, 6, ins->b);   /* rsi = &regs[b] */
+            sf_mov_imm32(b, 2, ins->c);        /* edx = count */
+            sf_reg_mem(b, 0x8d, 1, ins->dst);  /* rcx = &regs[dst] */
+            sf_call_helper(b, (unsigned)offsetof(rb_jit_helpers, array_new), i, pending, 1);
+            ++pending;
+            break;
+        case OP_JUMP:
+            if (ir->is_loop && ins->target == 0 && i + 1 == ir->length) {
+                sf_add_steps(b, pending + 1);
+                pending = 0;
+                SF_PUT(b, 0x41, 0xff, 0xc7); /* inc r15d */
+                _Static_assert(RB_JIT_MAX_TRIPS <= INT8_MAX, "signed trip limit immediate");
+                SF_PUT(b, 0x41, 0x83, 0xff, RB_JIT_MAX_TRIPS); /* cmp r15d, limit */
+                sf_jump(b, JB, 0);
+                sf_leave(b, 0, RB_JIT_POLL);
+            } else {
+                sf_add_steps(b, pending + 1);
+                pending = 0;
+                sf_jump(b, JMP, ins->target);
+            }
+            break;
+        case OP_BRANCH_FALSE: case OP_BRANCH_TRUE:
+            if (ins->opt & SF_OPT_FOLD_CONST) {
+                if (ins->literal) {
+                    sf_add_steps(b, pending + 1);
+                    pending = 0;
+                    sf_jump(b, JMP, ins->target);
+                } else {
+                    ++pending;
+                }
+                break;
+            }
+            sf_add_steps(b, pending + 1);
+            pending = 0;
+            sf_reg_mem(b, 0x8b, 0, ins->a);
+            _Static_assert((RB_NIL ^ RB_FALSE) == 8 && (RB_FALSE & 8), "truth test");
+            SF_PUT(b, 0x48, 0x83, 0xc8, 0x08, 0x48, 0x83, 0xf8, RB_FALSE);
+            sf_jump(b, op == OP_BRANCH_FALSE ? JE : JNE, ins->target);
+            break;
+        case RB_Q_FIX_LT_BF: case RB_Q_FIX_GT_BF: {
+            unsigned opt = ins->opt;
+            int need_fail = !((opt & (SF_OPT_B_FIX | SF_OPT_C_FIX)) == (SF_OPT_B_FIX | SF_OPT_C_FIX));
+            if (need_fail) {
+                b->pending[i] = (uint8_t)pending;
+                b->fail_kind[i] = SF_FAIL_GUARD;
+            }
+            if (opt & SF_OPT_C_IMM) {
+                sf_reg_mem(b, 0x8b, 0, ins->a);
+                if (!(opt & SF_OPT_B_FIX)) {
+                    SF_PUT(b, 0xa8, 0x01);
+                    sf_jump(b, JE, fail);
+                    ++b->guard_tests;
+                }
+                sf_add_steps(b, pending + 2);
+                pending = 0;
+                sf_rax_imm(b, 0xf8, 0x3d, (int64_t)ins->literal);
+            } else {
+                sf_guard_fixpair(b, ins->a, ins->b, opt, fail);
+                sf_add_steps(b, pending + 2);
+                pending = 0;
+                SF_PUT(b, 0x48, 0x39, 0xc8); /* cmp rax, rcx */
+            }
+            sf_jump(b, op == RB_Q_FIX_LT_BF ? JGE : JLE, ins->target);
+            break;
+        }
+        case RB_Q_FIX_ADD: case RB_Q_FIX_SUB: case RB_Q_FIX_MUL:
+        case RB_Q_FIX_AND: case RB_Q_FIX_OR: case RB_Q_FIX_XOR:
+        case RB_Q_FIX_DIV: case RB_Q_FIX_MOD: case RB_Q_FIX_MOD_K: {
+            unsigned opt = ins->opt;
+            int can_ovf = (op == RB_Q_FIX_ADD || op == RB_Q_FIX_SUB || op == RB_Q_FIX_MUL ||
+                           op == RB_Q_FIX_DIV || op == RB_Q_FIX_MOD || op == RB_Q_FIX_MOD_K);
+            int need_fail = can_ovf ||
+                ((opt & (SF_OPT_B_FIX | SF_OPT_C_FIX)) != (SF_OPT_B_FIX | SF_OPT_C_FIX));
+            if (need_fail) {
+                b->pending[i] = (uint8_t)pending;
+                b->fail_kind[i] = SF_FAIL_GUARD;
+            }
+            if (opt & SF_OPT_C_IMM) {
+                int64_t imm = (int64_t)ins->literal;
+                sf_reg_mem(b, 0x8b, 0, ins->b);
+                if (!(opt & SF_OPT_B_FIX)) {
+                    SF_PUT(b, 0xa8, 0x01);
+                    sf_jump(b, JE, fail);
+                    ++b->guard_tests;
+                }
+                if (op == RB_Q_FIX_ADD) {
+                    if (imm) { sf_rax_imm(b, 0xc0, 0x05, imm); sf_jump(b, JO, fail); }
+                } else if (op == RB_Q_FIX_SUB) {
+                    if (imm) { sf_rax_imm(b, 0xe8, 0x2d, imm); sf_jump(b, JO, fail); }
+                } else if (op == RB_Q_FIX_MUL) {
+                    SF_PUT(b, 0x48, 0xff, 0xc8); /* dec rax */
+                    if (imm >= INT8_MIN && imm <= INT8_MAX)
+                        SF_PUT(b, 0x48, 0x6b, 0xc0, (uint8_t)(int8_t)imm);
+                    else { SF_PUT(b, 0x48, 0x69, 0xc0); sf_u32(b, (uint32_t)(int32_t)imm); }
+                    sf_jump(b, JO, fail);
+                    SF_PUT(b, 0x48, 0xff, 0xc0); /* inc rax */
+                } else if (op == RB_Q_FIX_AND) {
+                    sf_rax_imm(b, 0xe0, 0x25, imm);
+                } else if (op == RB_Q_FIX_OR) {
+                    sf_rax_imm(b, 0xc8, 0x0d, imm);
+                } else { /* RB_Q_FIX_XOR (imm has tag bit cleared) */
+                    sf_rax_imm(b, 0xf0, 0x35, imm);
+                }
+                sf_reg_mem(b, 0x89, 0, ins->dst);
+                ++pending;
+                break;
+            }
+            sf_guard_fixpair(b, ins->b, ins->c, opt, fail);
+            if (op == RB_Q_FIX_ADD) {
+                SF_PUT(b, 0x48, 0xff, 0xc9, 0x48, 0x01, 0xc8);
+                sf_jump(b, JO, fail);
+            } else if (op == RB_Q_FIX_SUB) {
+                SF_PUT(b, 0x48, 0xff, 0xc9, 0x48, 0x29, 0xc8);
+                sf_jump(b, JO, fail);
+            } else if (op == RB_Q_FIX_MUL) {
+                SF_PUT(b, 0x48, 0xff, 0xc8, 0x48, 0xd1, 0xf9, 0x48, 0x0f, 0xaf, 0xc1);
+                sf_jump(b, JO, fail);
+                SF_PUT(b, 0x48, 0xff, 0xc0);
+            } else if (op == RB_Q_FIX_AND) {
+                SF_PUT(b, 0x48, 0x21, 0xc8);
+            } else if (op == RB_Q_FIX_OR) {
+                SF_PUT(b, 0x48, 0x09, 0xc8);
+            } else if (op == RB_Q_FIX_XOR) {
+                SF_PUT(b, 0x48, 0x31, 0xc8, 0x48, 0x83, 0xc8, 0x01);
+            } else if (op == RB_Q_FIX_DIV) {
+                SF_PUT(b, 0x48, 0xd1, 0xf8, 0x48, 0xd1, 0xf9); /* sar rax,1; sar rcx,1 */
+                sf_jump(b, JE, fail);
+                SF_PUT(b, 0x48, 0x99, 0x48, 0xf7, 0xf9,        /* cqo; idiv rcx */
+                       0x48, 0x85, 0xd2, 0x74, 0x08,           /* test rdx,rdx; jz +8 */
+                       0x48, 0x31, 0xca, 0x79, 0x03,           /* xor rdx,rcx; jns +3 */
+                       0x48, 0xff, 0xc8,                       /* dec rax */
+                       0x48, 0x01, 0xc0);                      /* add rax, rax */
+                sf_jump(b, JO, fail);
+                SF_PUT(b, 0x48, 0x83, 0xc8, 0x01);             /* or rax, 1 */
+            } else { /* RB_Q_FIX_MOD / RB_Q_FIX_MOD_K */
+                SF_PUT(b, 0x48, 0xd1, 0xf8, 0x48, 0xd1, 0xf9);
+                sf_jump(b, JE, fail);
+                SF_PUT(b, 0x48, 0x99, 0x48, 0xf7, 0xf9,
+                       0x48, 0x85, 0xd2, 0x74, 0x0b,
+                       0x48, 0x89, 0xd0, 0x48, 0x31, 0xc8,
+                       0x79, 0x03, 0x48, 0x01, 0xca,
+                       0x48, 0x8d, 0x44, 0x12, 0x01);
+            }
+            sf_reg_mem(b, 0x89, 0, ins->dst);
+            ++pending;
+            break;
+        }
+        case RB_Q_FIX_MOD_POW2: case RB_Q_FIX_DIV_POW2: {
+            unsigned opt = ins->opt;
+            int need_fail = !((opt & (SF_OPT_B_FIX | SF_OPT_B_NONNEG)) == (SF_OPT_B_FIX | SF_OPT_B_NONNEG));
+            if (need_fail) {
+                b->pending[i] = (uint8_t)pending;
+                b->fail_kind[i] = SF_FAIL_GUARD;
+            }
+            sf_reg_mem(b, 0x8b, 0, ins->b);
+            if (!(opt & SF_OPT_B_FIX)) {
+                SF_PUT(b, 0xa8, 0x01);
+                sf_jump(b, JE, fail);
+                ++b->guard_tests;
+            }
+            if (!(opt & SF_OPT_B_NONNEG)) {
+                SF_PUT(b, 0x48, 0x85, 0xc0);
+                sf_jump(b, JS, fail);
+                ++b->guard_tests;
+            }
+            if (op == RB_Q_FIX_MOD_POW2) {
+                SF_PUT(b, 0x48, 0x25); sf_u32(b, ins->c);
+            } else {
+                SF_PUT(b, 0x48, 0xc1, 0xe8, (uint8_t)ins->c, 0x48, 0x83, 0xc8, 0x01);
+            }
+            sf_reg_mem(b, 0x89, 0, ins->dst);
+            ++pending;
+            break;
+        }
+        case RB_Q_FIX_EQ: case RB_Q_FIX_LT: case RB_Q_FIX_LE:
+        case RB_Q_FIX_GT: case RB_Q_FIX_GE: {
+            unsigned opt = ins->opt;
+            int need_fail = ((opt & (SF_OPT_B_FIX | SF_OPT_C_FIX)) != (SF_OPT_B_FIX | SF_OPT_C_FIX));
+            if (need_fail) {
+                b->pending[i] = (uint8_t)pending;
+                b->fail_kind[i] = SF_FAIL_GUARD;
+            }
+            if (opt & SF_OPT_C_IMM) {
+                sf_reg_mem(b, 0x8b, 0, ins->b);
+                if (!(opt & SF_OPT_B_FIX)) {
+                    SF_PUT(b, 0xa8, 0x01);
+                    sf_jump(b, JE, fail);
+                    ++b->guard_tests;
+                }
+                sf_rax_imm(b, 0xf8, 0x3d, (int64_t)ins->literal);
+            } else {
+                sf_guard_fixpair(b, ins->b, ins->c, opt, fail);
+                SF_PUT(b, 0x48, 0x39, 0xc8); /* cmp rax, rcx */
+            }
+            SF_PUT(b, 0xb8); sf_u32(b, RB_FALSE);
+            SF_PUT(b, 0xba); sf_u32(b, RB_TRUE);
+            SF_PUT(b, 0x0f, (uint8_t)(x64_cc[ins->cond] - 0x40), 0xc2); /* cmovcc eax, edx */
+            sf_reg_mem(b, 0x89, 0, ins->dst);
+            ++pending;
+            break;
+        }
+        case RB_Q_OBJ_EQ: case RB_Q_OBJ_NEQ: {
+            unsigned opt = ins->opt;
+            if (opt & SF_OPT_FOLD_CONST) {
+                SF_PUT(b, 0xb8); sf_u32(b, (uint32_t)ins->literal);
+                sf_reg_mem(b, 0x89, 0, ins->dst);
+                ++pending;
+                break;
+            }
+            b->pending[i] = (uint8_t)pending;
+            b->fail_kind[i] = SF_FAIL_GUARD;
+            if (opt & SF_OPT_C_NIL) {
+                sf_reg_mem(b, 0x8b, 0, ins->b);
+                SF_PUT(b, 0x48, 0x83, 0xf8, RB_NIL);
+                unsigned is_nil = sf_jcc8_begin(b, 0x74);
+                unsigned non_nil1 = 0, non_nil2 = 0, non_nil3 = 0;
+                if (op == RB_Q_OBJ_EQ) {
+                    SF_PUT(b, 0x48, 0x83, 0xf8, RB_TRUE);
+                    non_nil1 = sf_jcc8_begin(b, 0x74);
+                    SF_PUT(b, 0x48, 0x83, 0xf8, RB_FALSE);
+                    non_nil2 = sf_jcc8_begin(b, 0x74);
+                    SF_PUT(b, 0x3c, (uint8_t)RB_SYMBOL_TAG); /* cmp al, RB_SYMBOL_TAG */
+                    non_nil3 = sf_jcc8_begin(b, 0x74);
+                }
+                SF_PUT(b, 0xa8, 0x01); /* test al, 1 */
+                sf_jump(b, JE, fail);
+                if (op == RB_Q_OBJ_EQ) {
+                    sf_jcc8_end(b, non_nil1); sf_jcc8_end(b, non_nil2); sf_jcc8_end(b, non_nil3);
+                }
+                SF_PUT(b, 0xb8); sf_u32(b, op == RB_Q_OBJ_EQ ? RB_FALSE : RB_TRUE);
+                unsigned done = sf_jcc8_begin(b, 0xeb);
+                sf_jcc8_end(b, is_nil);
+                SF_PUT(b, 0xb8); sf_u32(b, op == RB_Q_OBJ_EQ ? RB_TRUE : RB_FALSE);
+                sf_jcc8_end(b, done);
+                sf_reg_mem(b, 0x89, 0, ins->dst);
+                ++b->guard_tests;
+                ++pending;
+                break;
+            }
+            sf_reg_mem(b, 0x8b, 0, ins->b); /* recv */
+            sf_reg_mem(b, 0x8b, 1, ins->c); /* other */
+            SF_PUT(b, 0x48, 0x83, 0xf8, RB_NIL);
+            unsigned fast1 = sf_jcc8_begin(b, 0x74);
+            unsigned fast2 = 0, fast3 = 0, fast3b = 0;
+            if (op == RB_Q_OBJ_EQ) {
+                SF_PUT(b, 0x48, 0x83, 0xf8, RB_TRUE);
+                fast2 = sf_jcc8_begin(b, 0x74);
+                SF_PUT(b, 0x48, 0x83, 0xf8, RB_FALSE);
+                fast3 = sf_jcc8_begin(b, 0x74);
+                SF_PUT(b, 0x3c, (uint8_t)RB_SYMBOL_TAG);
+                fast3b = sf_jcc8_begin(b, 0x74);
+            }
+            SF_PUT(b, 0xa8, 0x01); /* test al, 1 */
+            sf_jump(b, JE, fail);
+            SF_PUT(b, 0xf6, 0xc1, 0x01); /* test cl, 1 */
+            unsigned fast4 = sf_jcc8_begin(b, 0x75);
+            SF_PUT(b, 0x48, 0x83, 0xf9, RB_NIL);
+            sf_jump(b, JNE, fail);
+            sf_jcc8_end(b, fast1);
+            if (op == RB_Q_OBJ_EQ) {
+                sf_jcc8_end(b, fast2); sf_jcc8_end(b, fast3); sf_jcc8_end(b, fast3b);
+            }
+            sf_jcc8_end(b, fast4);
+            SF_PUT(b, 0x48, 0x39, 0xc8); /* cmp rax, rcx */
+            SF_PUT(b, 0xb8); sf_u32(b, RB_FALSE);
+            SF_PUT(b, 0xba); sf_u32(b, RB_TRUE);
+            SF_PUT(b, 0x0f, op == RB_Q_OBJ_EQ ? 0x44 : 0x45, 0xc2); /* cmove/cmovne eax, edx */
+            sf_reg_mem(b, 0x89, 0, ins->dst);
+            ++b->guard_tests;
+            ++pending;
+            break;
+        }
+        case RB_Q_STR_BYTESIZE:
+            sf_reg_mem(b, 0x8b, 2, ins->b);
+            if (!(ins->opt & SF_OPT_B_CLASS)) {
+                b->pending[i] = (uint8_t)pending;
+                b->fail_kind[i] = SF_FAIL_GUARD;
+                sf_guard_class(b, (unsigned)offsetof(rb_jit_sf_ctx, cls_string), fail);
+            }
+            SF_PUT(b, 0x8b, 0x42, (uint8_t)offsetof(rb_string, length)); /* mov eax, [rdx+len] */
+            SF_PUT(b, 0x48, 0x8d, 0x44, 0x00, 0x01); /* lea rax, [rax+rax+1] */
+            sf_reg_mem(b, 0x89, 0, ins->dst);
+            ++pending;
+            break;
+        case RB_Q_ARR_LEN: case RB_Q_ARR_EMPTY:
+            sf_reg_mem(b, 0x8b, 2, ins->b);
+            if (!(ins->opt & SF_OPT_B_CLASS)) {
+                b->pending[i] = (uint8_t)pending;
+                b->fail_kind[i] = SF_FAIL_GUARD;
+                sf_guard_class(b, (unsigned)offsetof(rb_jit_sf_ctx, cls_array), fail);
+            }
+            SF_PUT(b, 0x8b, 0x42, (uint8_t)offsetof(rb_array, length));
+            if (op == RB_Q_ARR_LEN) {
+                SF_PUT(b, 0x48, 0x8d, 0x44, 0x00, 0x01);
+            } else {
+                SF_PUT(b, 0x85, 0xc0);
+                SF_PUT(b, 0xb8); sf_u32(b, RB_FALSE);
+                SF_PUT(b, 0xba); sf_u32(b, RB_TRUE);
+                SF_PUT(b, 0x0f, 0x44, 0xc2);
+            }
+            sf_reg_mem(b, 0x89, 0, ins->dst);
+            ++pending;
+            break;
+        case RB_Q_ARR_AT: {
+            unsigned opt = ins->opt;
+            int need_fail = !((opt & (SF_OPT_B_CLASS | SF_OPT_IN_BOUNDS)) ==
+                              (SF_OPT_B_CLASS | SF_OPT_IN_BOUNDS));
+            if (need_fail) {
+                b->pending[i] = (uint8_t)pending;
+                b->fail_kind[i] = SF_FAIL_GUARD;
+            }
+            sf_reg_mem(b, 0x8b, 2, ins->b);
+            if (!(opt & SF_OPT_B_CLASS))
+                sf_guard_class(b, (unsigned)offsetof(rb_jit_sf_ctx, cls_array), fail);
+            if (opt & SF_OPT_IN_BOUNDS) {
+                unsigned off = (unsigned)ins->literal * 8u;
+                SF_PUT(b, 0x48, 0x8b, 0x52, (uint8_t)offsetof(rb_array, items));
+                if (off < 128) SF_PUT(b, 0x48, 0x8b, 0x42, (uint8_t)off);
+                else { SF_PUT(b, 0x48, 0x8b, 0x82); sf_u32(b, off); }
+                sf_reg_mem(b, 0x89, 0, ins->dst);
+                ++pending;
+                break;
+            }
+            if (opt & SF_OPT_C_IMM) {
+                uint32_t k = (uint32_t)ins->literal;
+                unsigned off = k * 8u;
+                SF_PUT(b, 0x8b, 0x42, (uint8_t)offsetof(rb_array, length)); /* mov eax, [rdx+len] */
+                if (k <= 127) SF_PUT(b, 0x83, 0xf8, (uint8_t)k);
+                else { SF_PUT(b, 0x3d); sf_u32(b, k); }
+                sf_jump(b, 0x86, fail); /* jbe fail (length <= k) */
+                ++b->guard_tests;
+                SF_PUT(b, 0x48, 0x8b, 0x52, (uint8_t)offsetof(rb_array, items));
+                if (off < 128) SF_PUT(b, 0x48, 0x8b, 0x42, (uint8_t)off);
+                else { SF_PUT(b, 0x48, 0x8b, 0x82); sf_u32(b, off); }
+                sf_reg_mem(b, 0x89, 0, ins->dst);
+                ++pending;
+                break;
+            }
+            sf_reg_mem(b, 0x8b, 1, ins->c);
+            if (!(opt & SF_OPT_C_FIX)) {
+                SF_PUT(b, 0xf6, 0xc1, 0x01); /* test cl, 1 */
+                sf_jump(b, JE, fail);
+                ++b->guard_tests;
+            }
+            SF_PUT(b, 0x48, 0xd1, 0xf9); /* sar rcx, 1 */
+            SF_PUT(b, 0x8b, 0x42, (uint8_t)offsetof(rb_array, length)); /* mov eax, [rdx+len] */
+            SF_PUT(b, 0x48, 0x39, 0xc1); /* cmp rcx, rax (unsigned catches negative too!) */
+            sf_jump(b, JB ^ 1, fail);    /* jae fail */
+            SF_PUT(b, 0x48, 0x8b, 0x52, (uint8_t)offsetof(rb_array, items),
+                   0x48, 0x8b, 0x04, 0xca); /* mov rdx,[rdx+items]; mov rax,[rdx+rcx*8] */
+            sf_reg_mem(b, 0x89, 0, ins->dst);
+            ++b->guard_tests;
+            ++pending;
+            break;
+        }
+        case RB_Q_HASH_LEN: {
+            sf_reg_mem(b, 0x8b, 2, ins->b);
+            if (!(ins->opt & SF_OPT_B_CLASS)) {
+                b->pending[i] = (uint8_t)pending;
+                b->fail_kind[i] = SF_FAIL_GUARD;
+                sf_guard_class(b, (unsigned)offsetof(rb_jit_sf_ctx, cls_hash), fail);
+            }
+            SF_PUT(b, 0x48, 0x8b, 0x4a, (uint8_t)offsetof(rb_hash, table));
+            SF_PUT(b, 0x48, 0x85, 0xc9);
+            unsigned small = sf_jcc8_begin(b, 0x74);
+            SF_PUT(b, 0x8b, 0x41, (uint8_t)offsetof(rb_table, live));
+            unsigned tag = sf_jcc8_begin(b, 0xeb);
+            sf_jcc8_end(b, small);
+            SF_PUT(b, 0x0f, 0xb7, 0x42, (uint8_t)offsetof(rb_hash, small_len));
+            sf_jcc8_end(b, tag);
+            SF_PUT(b, 0x48, 0x8d, 0x44, 0x00, 0x01);
+            sf_reg_mem(b, 0x89, 0, ins->dst);
+            ++pending;
+            break;
+        }
+        case RB_Q_STR_ADD:
+            sf_reg_mem(b, 0x8b, 6, ins->b);   /* rsi = recv */
+            sf_reg_mem(b, 0x8b, 2, ins->a);   /* rdx = arg (sp->args) */
+            sf_mov_imm32(b, 1, ins->c);       /* ecx = ordinal */
+            sf_reg_mem(b, 0x8d, 8, ins->dst); /* r8 = &regs[dst] */
+            sf_call_helper(b, (unsigned)offsetof(rb_jit_helpers, str_add), i, pending, 1);
+            ++pending;
+            break;
+        case RB_Q_STR_EQ:
+            sf_reg_mem(b, 0x8b, 6, ins->b);
+            sf_reg_mem(b, 0x8b, 2, ins->c);
+            sf_reg_mem(b, 0x8d, 1, ins->dst);
+            sf_call_helper(b, (unsigned)offsetof(rb_jit_helpers, str_eq), i, pending, 1);
+            ++pending;
+            break;
+        case RB_Q_HASH_GET:
+        case RB_Q_HASH_KEY: {
+            unsigned opt = ins->opt;
+            int is_key = op == RB_Q_HASH_KEY;
+            if (opt & (SF_OPT_KEY_SYM | SF_OPT_KEY_INTERNED | SF_OPT_KEY_FIX)) {
+                unsigned slows[14], ns = 0;
+                sf_reg_mem(b, 0x8b, 2, ins->b); /* rdx = recv */
+                if (!(opt & SF_OPT_B_CLASS))
+                    ns = sf_guard_class_slow(b, (unsigned)offsetof(rb_jit_sf_ctx, cls_hash), slows, ns);
+                /* !(h->flags & RB_HASH_IDENTITY) && h->table == NULL */
+                SF_PUT(b, 0xf6, 0x42, (uint8_t)offsetof(rb_hash, flags), (uint8_t)RB_HASH_IDENTITY);
+                slows[ns++] = sf_jcc32_begin(b, JNE);
+                SF_PUT(b, 0x48, 0x83, 0x7a, (uint8_t)offsetof(rb_hash, table), 0x00);
+                slows[ns++] = sf_jcc32_begin(b, JNE);
+                SF_PUT(b, 0x0f, 0xb7, 0x42, (uint8_t)offsetof(rb_hash, small_len)); /* eax = small_len */
+                sf_reg_mem(b, 0x8b, 6, ins->c); /* rsi = key */
+                SF_PUT(b, 0x85, 0xc0);          /* test eax, eax */
+                unsigned miss0 = sf_jcc8_begin(b, 0x74);
+                SF_PUT(b, 0x48, 0x39, 0x72, (uint8_t)offsetof(rb_hash, small[0].key));
+                unsigned try1 = sf_jcc8_begin(b, 0x75);
+                if (is_key) { SF_PUT(b, 0xb8); sf_u32(b, RB_TRUE); }
+                else SF_PUT(b, 0x48, 0x8b, 0x42, (uint8_t)offsetof(rb_hash, small[0].value));
+                unsigned hit0 = sf_jcc32_begin(b, JMP);
+                sf_jcc8_end(b, try1);
+                SF_PUT(b, 0x83, 0xf8, 0x02); /* cmp eax, 2 */
+                unsigned miss1 = sf_jcc8_begin(b, 0x75);
+                SF_PUT(b, 0x48, 0x39, 0x72, (uint8_t)offsetof(rb_hash, small[1].key));
+                unsigned miss2 = sf_jcc8_begin(b, 0x75);
+                if (is_key) { SF_PUT(b, 0xb8); sf_u32(b, RB_TRUE); }
+                else SF_PUT(b, 0x48, 0x8b, 0x42, (uint8_t)offsetof(rb_hash, small[1].value));
+                unsigned hit1 = sf_jcc32_begin(b, JMP);
+                sf_jcc8_end(b, miss0);
+                sf_jcc8_end(b, miss1);
+                sf_jcc8_end(b, miss2);
+                if (!is_key && !(opt & SF_OPT_HASH_DEFAULT)) {
+                    slows[ns++] = sf_jcc32_begin(b, JMP);
+                } else {
+                    if (opt & SF_OPT_KEY_INTERNED) {
+                        /* Verify every small[0..eax-1].key is disjoint from this fstring. */
+                        SF_PUT(b, 0x85, 0xc0);
+                        unsigned empty = sf_jcc32_begin(b, JE);
+                        SF_PUT(b, 0x4c, 0x8d, 0x42, (uint8_t)offsetof(rb_hash, small)); /* lea r8,[rdx+small] */
+                        unsigned loop_top = b->size;
+                        SF_PUT(b, 0x49, 0x8b, 0x08); /* mov rcx, [r8] */
+                        SF_PUT(b, 0xf6, 0xc1, 0x01); /* test cl, 1 (Fixnum disjoint) */
+                        unsigned dj1 = sf_jcc8_begin(b, 0x75);
+                        SF_PUT(b, 0x80, 0xf9, (uint8_t)RB_SYMBOL_TAG); /* cmp cl, RB_SYMBOL_TAG */
+                        unsigned dj2 = sf_jcc8_begin(b, 0x74);
+                        SF_PUT(b, 0x48, 0x85, 0xc9); /* test rcx, rcx */
+                        slows[ns++] = sf_jcc32_begin(b, JE);
+                        SF_PUT(b, 0xf6, 0xc1, 0x07); /* test cl, 7 */
+                        slows[ns++] = sf_jcc32_begin(b, JNE);
+                        SF_PUT(b, 0x80, 0x79, (uint8_t)offsetof(rb_header, type), (uint8_t)RB_T_STRING);
+                        slows[ns++] = sf_jcc32_begin(b, JNE);
+                        SF_PUT(b, 0xf6, 0x41, (uint8_t)offsetof(rb_string, flags), (uint8_t)RB_STR_INTERNED);
+                        slows[ns++] = sf_jcc32_begin(b, JE);
+                        SF_PUT(b, 0x66, 0x83, 0x79, (uint8_t)offsetof(rb_string, encoding), (uint8_t)ins->field_slot);
+                        slows[ns++] = sf_jcc32_begin(b, JNE);
+                        sf_jcc8_end(b, dj1);
+                        sf_jcc8_end(b, dj2);
+                        SF_PUT(b, 0x49, 0x83, 0xc0, (uint8_t)sizeof(rb_name_pair)); /* add r8, 16 */
+                        SF_PUT(b, 0xff, 0xc8); /* dec eax */
+                        int8_t back = (int8_t)((int)loop_top - (int)(b->size + 2u));
+                        SF_PUT(b, 0x75, (uint8_t)back); /* jnz loop_top */
+                        sf_jcc32_end(b, empty);
+                    }
+                    if (is_key) {
+                        SF_PUT(b, 0xb8); sf_u32(b, RB_FALSE);
+                    } else {
+                        SF_PUT(b, 0x48, 0x83, 0x7a, (uint8_t)offsetof(rb_hash, default_proc), (uint8_t)RB_NIL);
+                        slows[ns++] = sf_jcc32_begin(b, JNE);
+                        SF_PUT(b, 0x48, 0x8b, 0x42, (uint8_t)offsetof(rb_hash, default_value));
+                    }
+                }
+                sf_jcc32_end(b, hit0);
+                sf_jcc32_end(b, hit1);
+                sf_reg_mem(b, 0x89, 0, ins->dst);
+                unsigned done = sf_jcc32_begin(b, JMP);
+                for (unsigned k = 0; k < ns; ++k) sf_jcc32_end(b, slows[k]);
+                sf_reg_mem(b, 0x8b, 6, ins->b);
+                sf_reg_mem(b, 0x8b, 2, ins->c);
+                sf_reg_mem(b, 0x8d, 1, ins->dst);
+                sf_call_helper(b, (unsigned)(is_key ? offsetof(rb_jit_helpers, hash_key)
+                                                    : offsetof(rb_jit_helpers, hash_get)),
+                               i, pending, 1);
+                sf_jcc32_end(b, done);
+                ++pending;
+                break;
+            }
+            sf_reg_mem(b, 0x8b, 6, ins->b);
+            sf_reg_mem(b, 0x8b, 2, ins->c);
+            sf_reg_mem(b, 0x8d, 1, ins->dst);
+            sf_call_helper(b, (unsigned)(is_key ? offsetof(rb_jit_helpers, hash_key)
+                                                : offsetof(rb_jit_helpers, hash_get)),
+                           i, pending, 1);
+            ++pending;
+            break;
+        }
+        case RB_Q_HASH_SET: {
+            unsigned opt = ins->opt;
+            if (opt & (SF_OPT_HASH_FRESH0 | SF_OPT_HASH_FRESH1)) {
+                unsigned slot = (opt & SF_OPT_HASH_FRESH0) ? 0u : 1u;
+                unsigned ok = (unsigned)(slot ? offsetof(rb_hash, small[1].key)
+                                              : offsetof(rb_hash, small[0].key));
+                unsigned ov = (unsigned)(slot ? offsetof(rb_hash, small[1].value)
+                                              : offsetof(rb_hash, small[0].value));
+                sf_reg_mem(b, 0x8b, 2, ins->b);       /* rdx = fresh hash */
+                sf_reg_mem(b, 0x8b, 0, ins->c);       /* rax = key */
+                sf_reg_mem(b, 0x8b, 1, ins->c + 1u);  /* rcx = val */
+                SF_PUT(b, 0x48, 0x89, 0x42, (uint8_t)ok);
+                SF_PUT(b, 0x48, 0x89, 0x4a, (uint8_t)ov);
+                SF_PUT(b, 0x66, 0xc7, 0x42, (uint8_t)offsetof(rb_hash, small_len),
+                       (uint8_t)(slot + 1u), 0x00);
+                sf_reg_mem(b, 0x89, 1, ins->dst);
+                ++pending;
+                break;
+            }
+            if (opt & (SF_OPT_KEY_SYM | SF_OPT_KEY_INTERNED | SF_OPT_KEY_FIX)) {
+                unsigned slows[12], ns = 0;
+                sf_reg_mem(b, 0x8b, 2, ins->b); /* rdx = recv */
+                if (!(opt & SF_OPT_B_CLASS))
+                    ns = sf_guard_class_slow(b, (unsigned)offsetof(rb_jit_sf_ctx, cls_hash), slows, ns);
+                SF_PUT(b, 0xf6, 0x42, (uint8_t)offsetof(rb_header, flags), (uint8_t)RB_OBJ_FROZEN);
+                slows[ns++] = sf_jcc32_begin(b, JNE);
+                slows[ns++] = sf_emit_wb_guard(b);
+                SF_PUT(b, 0xf6, 0x42, (uint8_t)offsetof(rb_hash, flags), (uint8_t)RB_HASH_IDENTITY);
+                slows[ns++] = sf_jcc32_begin(b, JNE);
+                SF_PUT(b, 0x48, 0x83, 0x7a, (uint8_t)offsetof(rb_hash, table), 0x00);
+                slows[ns++] = sf_jcc32_begin(b, JNE);
+                SF_PUT(b, 0x0f, 0xb7, 0x42, (uint8_t)offsetof(rb_hash, small_len));
+                SF_PUT(b, 0x85, 0xc0);
+                slows[ns++] = sf_jcc32_begin(b, JE);
+                sf_reg_mem(b, 0x8b, 6, ins->c);      /* rsi = key */
+                sf_reg_mem(b, 0x8b, 1, ins->c + 1u); /* rcx = val */
+                SF_PUT(b, 0x48, 0x39, 0x72, (uint8_t)offsetof(rb_hash, small[0].key));
+                unsigned try1 = sf_jcc8_begin(b, 0x75);
+                SF_PUT(b, 0x48, 0x89, 0x4a, (uint8_t)offsetof(rb_hash, small[0].value));
+                unsigned hit0 = sf_jcc8_begin(b, 0xeb);
+                sf_jcc8_end(b, try1);
+                SF_PUT(b, 0x83, 0xf8, 0x02);
+                slows[ns++] = sf_jcc32_begin(b, JNE);
+                SF_PUT(b, 0x48, 0x39, 0x72, (uint8_t)offsetof(rb_hash, small[1].key));
+                slows[ns++] = sf_jcc32_begin(b, JNE);
+                SF_PUT(b, 0x48, 0x89, 0x4a, (uint8_t)offsetof(rb_hash, small[1].value));
+                sf_jcc8_end(b, hit0);
+                sf_reg_mem(b, 0x89, 1, ins->dst);
+                unsigned done = sf_jcc32_begin(b, JMP);
+                for (unsigned k = 0; k < ns; ++k) sf_jcc32_end(b, slows[k]);
+                sf_reg_mem(b, 0x8b, 6, ins->b);
+                sf_reg_mem(b, 0x8b, 2, ins->c);
+                sf_reg_mem(b, 0x8b, 1, ins->c + 1u);
+                sf_reg_mem(b, 0x8d, 8, ins->dst);
+                sf_call_helper(b, (unsigned)offsetof(rb_jit_helpers, hash_set), i, pending, 1);
+                sf_jcc32_end(b, done);
+                ++pending;
+                break;
+            }
+            sf_reg_mem(b, 0x8b, 6, ins->b);       /* rsi = recv */
+            sf_reg_mem(b, 0x8b, 2, ins->c);       /* rdx = key */
+            sf_reg_mem(b, 0x8b, 1, ins->c + 1u);  /* rcx = val */
+            sf_reg_mem(b, 0x8d, 8, ins->dst);     /* r8 = &regs[dst] */
+            sf_call_helper(b, (unsigned)offsetof(rb_jit_helpers, hash_set), i, pending, 1);
+            ++pending;
+            break;
+        }
+        case RB_Q_ARR_SET: {
+            unsigned opt = ins->opt;
+            unsigned slows[10], ns = 0;
+            sf_reg_mem(b, 0x8b, 2, ins->b); /* rdx = recv */
+            if (!(opt & SF_OPT_B_CLASS))
+                ns = sf_guard_class_slow(b, (unsigned)offsetof(rb_jit_sf_ctx, cls_array), slows, ns);
+            SF_PUT(b, 0xf6, 0x42, (uint8_t)offsetof(rb_header, flags), (uint8_t)RB_OBJ_FROZEN);
+            slows[ns++] = sf_jcc32_begin(b, JNE);
+            slows[ns++] = sf_emit_wb_guard(b);
+            sf_reg_mem(b, 0x8b, 1, ins->c); /* rcx = idx */
+            if (!(opt & SF_OPT_C_FIX)) {
+                SF_PUT(b, 0xf6, 0xc1, 0x01);
+                slows[ns++] = sf_jcc32_begin(b, JE);
+            }
+            SF_PUT(b, 0x48, 0xd1, 0xf9); /* sar rcx, 1 */
+            SF_PUT(b, 0x8b, 0x42, (uint8_t)offsetof(rb_array, length)); /* eax = length */
+            SF_PUT(b, 0x48, 0x39, 0xc1); /* cmp rcx, rax */
+            slows[ns++] = sf_jcc32_begin(b, JB ^ 1); /* jae slow */
+            SF_PUT(b, 0x48, 0x83, 0x7a, (uint8_t)offsetof(rb_array, mutation), 0xff);
+            slows[ns++] = sf_jcc32_begin(b, JE);
+            SF_PUT(b, 0x48, 0x8b, 0x42, (uint8_t)offsetof(rb_array, items)); /* rax = items */
+            sf_reg_mem(b, 0x8b, 6, ins->c + 1u); /* rsi = val */
+            SF_PUT(b, 0x48, 0x89, 0x34, 0xc8); /* mov [rax + rcx*8], rsi */
+            SF_PUT(b, 0x48, 0xff, 0x42, (uint8_t)offsetof(rb_array, mutation));
+            sf_reg_mem(b, 0x89, 6, ins->dst);
+            unsigned done = sf_jcc32_begin(b, JMP);
+            for (unsigned k = 0; k < ns; ++k) sf_jcc32_end(b, slows[k]);
+            sf_reg_mem(b, 0x8b, 6, ins->b);
+            sf_reg_mem(b, 0x8b, 2, ins->c);
+            sf_reg_mem(b, 0x8b, 1, ins->c + 1u);
+            sf_reg_mem(b, 0x8d, 8, ins->dst);
+            sf_call_helper(b, (unsigned)offsetof(rb_jit_helpers, arr_set), i, pending, 1);
+            sf_jcc32_end(b, done);
+            ++pending;
+            break;
+        }
+        case RB_Q_ARR_PUSH:
+            if (ins->c == 1) {
+                unsigned opt = ins->opt;
+                unsigned slows[10], ns = 0;
+                sf_reg_mem(b, 0x8b, 2, ins->b); /* rdx = recv */
+                if (!(opt & SF_OPT_B_CLASS))
+                    ns = sf_guard_class_slow(b, (unsigned)offsetof(rb_jit_sf_ctx, cls_array), slows, ns);
+                SF_PUT(b, 0xf6, 0x42, (uint8_t)offsetof(rb_header, flags), (uint8_t)RB_OBJ_FROZEN);
+                slows[ns++] = sf_jcc32_begin(b, JNE);
+                slows[ns++] = sf_emit_wb_guard(b);
+                SF_PUT(b, 0x8b, 0x42, (uint8_t)offsetof(rb_array, length)); /* eax = length */
+                SF_PUT(b, 0x3b, 0x42, (uint8_t)offsetof(rb_array, capacity)); /* cmp eax, capacity */
+                slows[ns++] = sf_jcc32_begin(b, JB ^ 1); /* jae slow */
+                SF_PUT(b, 0x48, 0x83, 0x7a, (uint8_t)offsetof(rb_array, mutation), 0xff);
+                slows[ns++] = sf_jcc32_begin(b, JE);
+                SF_PUT(b, 0x48, 0x8b, 0x4a, (uint8_t)offsetof(rb_array, items)); /* rcx = items */
+                sf_reg_mem(b, 0x8b, 6, ins->a); /* rsi = arg[0] */
+                SF_PUT(b, 0x48, 0x89, 0x34, 0xc1); /* mov [rcx + rax*8], rsi */
+                SF_PUT(b, 0xff, 0xc0);             /* inc eax */
+                SF_PUT(b, 0x89, 0x42, (uint8_t)offsetof(rb_array, length));
+                SF_PUT(b, 0x48, 0xff, 0x42, (uint8_t)offsetof(rb_array, mutation));
+                sf_reg_mem(b, 0x89, 2, ins->dst);
+                unsigned done = sf_jcc32_begin(b, JMP);
+                for (unsigned k = 0; k < ns; ++k) sf_jcc32_end(b, slows[k]);
+                sf_reg_mem(b, 0x8b, 6, ins->b);
+                sf_reg_mem(b, 0x8d, 2, ins->a);
+                sf_mov_imm32(b, 1, ins->c);
+                sf_reg_mem(b, 0x8d, 8, ins->dst);
+                sf_call_helper(b, (unsigned)offsetof(rb_jit_helpers, arr_push), i, pending, 1);
+                sf_jcc32_end(b, done);
+                ++pending;
+                break;
+            }
+            sf_reg_mem(b, 0x8b, 6, ins->b);   /* rsi = recv */
+            sf_reg_mem(b, 0x8d, 2, ins->a);   /* rdx = &regs[sp->args] */
+            sf_mov_imm32(b, 1, ins->c);       /* ecx = sp->argc */
+            sf_reg_mem(b, 0x8d, 8, ins->dst); /* r8 = &regs[dst] */
+            sf_call_helper(b, (unsigned)offsetof(rb_jit_helpers, arr_push), i, pending, 1);
+            ++pending;
+            break;
+        case RB_Q_ARR_POP:
+            sf_reg_mem(b, 0x8b, 6, ins->b);
+            sf_reg_mem(b, 0x8d, 2, ins->dst);
+            sf_call_helper(b, (unsigned)offsetof(rb_jit_helpers, arr_pop), i, pending, 1);
+            ++pending;
+            break;
+        case RB_Q_CLASS_NEW:
+            sf_reg_mem(b, 0x8b, 6, ins->b);   /* rsi = recv (class) */
+            sf_mov_imm32(b, 2, ins->c);       /* edx = ordinal */
+            sf_reg_mem(b, 0x8d, 1, ins->dst); /* rcx = &regs[dst] */
+            sf_call_helper(b, (unsigned)offsetof(rb_jit_helpers, class_new), i, pending, 1);
+            ++pending;
+            break;
+        case RB_Q_INT_TOF: case RB_Q_FLT_ADD: case RB_Q_FLT_SUB:
+        case RB_Q_FLT_MUL: case RB_Q_FLT_ABS: case RB_Q_FLT_TOI:
+            sf_mov_imm32(b, 6, op);
+            sf_reg_mem(b, 0x8b, 2, ins->b);
+            if (op == RB_Q_FLT_ADD || op == RB_Q_FLT_SUB || op == RB_Q_FLT_MUL)
+                sf_reg_mem(b, 0x8b, 1, ins->c);
+            else SF_PUT(b, 0x31, 0xc9); /* xor ecx, ecx */
+            sf_reg_mem(b, 0x8d, 8, ins->dst);
+            sf_call_helper(b, (unsigned)offsetof(rb_jit_helpers, flt_op), i, pending, 1);
+            ++pending;
+            break;
+        default:
+            b->failed = 1;
+            return 0;
+        }
+        i += ins->width;
+    }
+
+    /* Fallthrough at ir->length (loop exit to OP_LOOP_LEAVE or body end). */
+    sf_add_steps(b, pending);
+    sf_bind(b, ir->length);
+    sf_leave(b, ir->length, ir->is_loop ? RB_JIT_DONE : RB_JIT_SIDE);
+
+    /* Per-instruction failure stubs. */
+    int any_helper = 0, any_vmat = 0;
+    for (unsigned i = 0; i < ir->length; ++i) {
+        if (!b->fail_kind[i]) continue;
+        sf_bind(b, SF_L_FAIL + i);
+        if (b->fail_kind[i] == SF_FAIL_HELPER) {
+            any_helper = 1;
+            if (b->pending[i]) sf_mov_imm32(b, 1, b->pending[i]);
+            else SF_PUT(b, 0x31, 0xc9); /* xor ecx, ecx */
+            sf_mov_imm32(b, 2, i);
+            sf_jump(b, JMP, SF_L_HEXIT);
+        } else if ((ir->flags & SF_META_VIRTUAL) && ir->varr_nalias &&
+                   i > ir->varr_ip && i < ir->varr_end) {
+            any_vmat = 1;
+            sf_add_steps(b, b->pending[i]);
+            sf_mov_imm32(b, 3, i); /* ebx = rel_ip (callee-saved across materialization) */
+            sf_jump(b, JMP, SF_L_VMAT);
+        } else {
+            sf_add_steps(b, b->pending[i]);
+            sf_leave(b, i, RB_JIT_GUARD);
+        }
+    }
+
+    if (any_vmat) {
+        /* Cold materialization of one shared Array into all live alias slots. */
+        sf_bind(b, SF_L_VMAT);
+        SF_PUT(b, 0x4c, 0x89, 0xef); /* mov rdi, r13 (ctx) */
+        SF_PUT(b, 0x48, 0x89, 0xe6); /* mov rsi, rsp (saved elements) */
+        sf_mov_imm32(b, 2, ir->varr_count); /* edx = count */
+        sf_reg_mem(b, 0x8d, 1, ir->varr_alias[0]); /* rcx = &regs[alias[0]] */
+        sf_ctx_mem(b, 0x8b, 0, (unsigned)offsetof(rb_jit_sf_ctx, fns));
+        SF_PUT(b, 0xff, 0x50, (uint8_t)offsetof(rb_jit_helpers, array_new));
+        SF_PUT(b, 0x85, 0xc0);       /* test eax, eax */
+        unsigned mat_oom = sf_jcc8_begin(b, 0x78); /* js mat_oom */
+        if (ir->varr_nalias > 1) {
+            sf_reg_mem(b, 0x8b, 1, ir->varr_alias[0]); /* mov rcx, regs[alias[0]] */
+            for (unsigned k = 1; k < ir->varr_nalias; ++k)
+                sf_reg_mem(b, 0x89, 1, ir->varr_alias[k]); /* preserve exact object identity */
+        }
+        SF_PUT(b, 0x83, 0xf8, 0x02); /* cmp eax, 2 */
+        unsigned mat_poll = sf_jcc8_begin(b, 0x74); /* je mat_poll */
+        SF_PUT(b, 0x89, 0xd8);       /* mov eax, ebx */
+        SF_PUT(b, 0x0d); sf_u32(b, RB_JIT_GUARD << 16);
+        sf_jump(b, JMP, SF_L_RETURN);
+        sf_jcc8_end(b, mat_poll);
+        SF_PUT(b, 0x89, 0xd8);
+        SF_PUT(b, 0x0d); sf_u32(b, RB_JIT_POLL << 16);
+        sf_jump(b, JMP, SF_L_RETURN);
+        sf_jcc8_end(b, mat_oom);
+        SF_PUT(b, 0x89, 0xd8);
+        SF_PUT(b, 0x0d); sf_u32(b, RB_JIT_OOM << 16);
+        sf_jump(b, JMP, SF_L_RETURN);
+    }
+
+    if (any_helper) {
+        sf_bind(b, SF_L_HEXIT);
+        SF_PUT(b, 0x41, 0x01, 0xce); /* add r14d, ecx */
+        SF_PUT(b, 0x85, 0xc0);       /* test eax, eax */
+        sf_jump(b, JE, SF_L_HGUARD);
+        SF_PUT(b, 0x41, 0xff, 0xc6); /* inc r14d */
+        SF_PUT(b, 0xff, 0xc2);       /* inc edx */
+        SF_PUT(b, 0x85, 0xc0);       /* test eax, eax */
+        sf_jump(b, JS, SF_L_HOOM);
+        SF_PUT(b, 0x81, 0xca); sf_u32(b, RB_JIT_POLL << 16);
+        SF_PUT(b, 0x89, 0xd0);
+        sf_jump(b, JMP, SF_L_RETURN);
+        sf_bind(b, SF_L_HOOM);
+        SF_PUT(b, 0x81, 0xca); sf_u32(b, RB_JIT_OOM << 16);
+        SF_PUT(b, 0x89, 0xd0);
+        sf_jump(b, JMP, SF_L_RETURN);
+        sf_bind(b, SF_L_HGUARD);
+        SF_PUT(b, 0x81, 0xca); sf_u32(b, RB_JIT_GUARD << 16);
+        SF_PUT(b, 0x89, 0xd0);
+        sf_jump(b, JMP, SF_L_RETURN);
+    }
+
+    /* Pack (trips << 48) | ((steps & 0xffff) << 32) | (reason << 16) | exit_rel_ip. */
+    sf_bind(b, SF_L_RETURN);
+    SF_PUT(b, 0x44, 0x89, 0xfa,             /* mov edx, r15d */
+              0x48, 0xc1, 0xe2, 0x30,       /* shl rdx, 48 */
+              0x44, 0x89, 0xf1,             /* mov ecx, r14d */
+              0x81, 0xe1, 0xff, 0xff, 0x00, 0x00, /* and ecx, 0xffff */
+              0x48, 0xc1, 0xe1, 0x20,       /* shl rcx, 32 */
+              0x48, 0x09, 0xc8,             /* or rax, rcx */
+              0x48, 0x09, 0xd0);            /* or rax, rdx */
+    if (ir->flags & SF_META_VIRTUAL)
+        SF_PUT(b, 0x48, 0x83, 0xc4, (uint8_t)(SF_VARR_MAX * 8u)); /* add rsp, 64 */
+    SF_PUT(b, 0x41, 0x5f, 0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c, 0x5b, 0xc3);
+    if (!sf_resolve(b)) return 0;
+    *stats = (rb_jit_emit_stats){b->size, b->guard_tests, 0, 0};
+    return 1;
+}
+
+size_t rb_jit_arch_buffer_bytes(void) {
+    return sizeof(sf_buffer) > sizeof(x64_buffer) ? sizeof(sf_buffer) : sizeof(x64_buffer);
 }
 #endif

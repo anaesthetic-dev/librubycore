@@ -71,10 +71,18 @@ static inline void pool_give(rb_state *s, void *p, int cls) {
 
 static inline int exceeds_limit(rb_state *s, size_t growth) {
 #if RB_ENABLE_JIT
-    /* Ruby allocations have priority over the optional profile. */
+    /* Ruby allocations have priority over the optional profile. Defer unmap
+     * if native JIT code is currently active on the C call stack. */
     if (RB_UNLIKELY(growth > s->heap_limit || s->gc.allocated_bytes > s->heap_limit - growth)) {
-        if (s->jit) rb_jit_release(s);
-        else return 1;
+        if (s->jit) {
+#if RB_JIT_X64
+            if (s->jit_mode && ((rb_jit_cache *)s->jit)->in_jit) {
+                ((rb_jit_cache *)s->jit)->deferred_release = 1;
+                return 1;
+            }
+#endif
+            rb_jit_release(s);
+        } else return 1;
     }
 #endif
     return growth > s->heap_limit || s->gc.allocated_bytes > s->heap_limit - growth;
@@ -137,8 +145,56 @@ oom:
     return NULL;
 }
 
+static inline uint8_t gc_color(const rb_header *h) {
+    return (uint8_t)(h->color & RB_GC_COLOR_MASK);
+}
+static inline void gc_set_color(rb_header *h, uint8_t c) {
+    h->color = (uint8_t)((h->color & ~RB_GC_COLOR_MASK) | c);
+}
+static inline int gc_gen_enabled(const rb_state *s) {
+    return s->fast_alloc && !rb_gc_observed && !(s->flags & RB_STRESS) &&
+           s->heap_limit == SIZE_MAX;
+}
+static inline int gc_is_meta(uint8_t type) {
+    return type == RB_T_CODE || type == RB_T_CLASS || type == RB_T_MODULE ||
+           type == RB_T_METHOD || type == RB_T_ANCESTOR || type == RB_T_CREF ||
+           type == RB_T_NAME;
+}
+static inline int gc_is_pure_leaf(const rb_header *h) {
+    return (h->type == RB_T_FLOAT || h->type == RB_T_BIGINT ||
+            h->type == RB_T_STRING || h->type == RB_T_NAME) &&
+           (!h->klass || (h->klass->h.color & RB_GEN_OLD)) &&
+           (!h->ivars || (h->ivars->h.color & RB_GEN_OLD));
+}
+static inline uint64_t gc_young_threshold(const rb_state *s) {
+    uint64_t n = 262144u; /* 256 KiB L2-friendly nursery. */
+    if (s->heap_limit / 4 < n) n = s->heap_limit / 4;
+    return n < 4096 ? 4096 : n;
+}
+
+RB_NOINLINE void rb_gc_remember_old(rb_state *s, rb_header *owner) {
+    rb_gc *g = &s->gc;
+    if (g->phase == RB_GC_SWEEP && owner->epoch != g->epoch) return;
+    if (owner->color & RB_GEN_REMEMBERED) return;
+    owner->color |= RB_GEN_REMEMBERED;
+    if (g->rem_count == g->rem_cap) {
+        uint32_t cap = g->rem_cap ? g->rem_cap * 2u : 64u;
+        rb_header **p = (rb_header **)realloc(g->rem_old, (size_t)cap * sizeof(*p));
+        if (!p) {
+            /* Never inject OOM from a write barrier; degrade cleanly to Major GC. */
+            owner->color &= (uint8_t)~RB_GEN_REMEMBERED;
+            g->force_major = 1;
+            g->rem_overflow = 1;
+            return;
+        }
+        g->rem_old = p;
+        g->rem_cap = cap;
+    }
+    g->rem_old[g->rem_count++] = owner;
+}
+
 static RB_NOINLINE void shade_gray(rb_gc *g, rb_header *h) {
-    h->epoch = g->epoch; h->color = RB_GRAY;
+    h->epoch = g->epoch; gc_set_color(h, RB_GRAY);
     h->flags |= RB_GC_QUEUED;
     h->gc_next = g->gray; g->gray = h;
 }
@@ -200,6 +256,7 @@ static RB_ALWAYS_INLINE rb_header *object_alloc(rb_state *s, uint8_t type, size_
     else if (type == RB_T_CLASS || type == RB_T_MODULE)
         ((rb_class *)h)->cache_id = ++s->next_class_id;
     h->epoch = s->gc.epoch; h->color = RB_BLACK;
+    if (RB_UNLIKELY(gc_is_meta(type))) ++s->gc.young_meta;
     if (klass < RB_CORE_COUNT && rb_is_heap(s->core[klass])) {
         rb_class *c = (rb_class *)rb_header_of(s->core[klass]);
         h->klass = c;
@@ -255,18 +312,18 @@ RB_NOINLINE void rb_gc_shade_value(rb_state *s, rb_value v) {
 }
 void rb_gc_rescan(rb_state *s, rb_header *h) {
     if (!rb_gc_marking(s) || h->epoch != s->gc.epoch) return;
-    if (h->color == RB_BLACK) {
-        h->color = RB_GRAY; h->flags |= RB_GC_QUEUED;
+    if (gc_color(h) == RB_BLACK) {
+        gc_set_color(h, RB_GRAY); h->flags |= RB_GC_QUEUED;
         h->gc_next = s->gc.gray; s->gc.gray = h;
     } else if (s->gc.active == h) s->gc.overflow = 1;
 }
 
 void rb_gc_store(rb_state *s, rb_header *owner, rb_value *slot, rb_value v) {
-    if (rb_gc_marking(s) && owner->epoch == s->gc.epoch) rb_gc_shade_value(s, v);
     *slot = v;
+    rb_gc_barrier_value_fast(s, owner, v);
 }
 void rb_gc_link(rb_state *s, rb_header *owner, rb_header *child) {
-    if (child && rb_gc_marking(s) && owner->epoch == s->gc.epoch) rb_gc_shade(s, child);
+    rb_gc_link_fast(s, owner, child);
     /* Caller immediately performs the correctly typed pointer store. */
 }
 void rb_root_store(rb_state *s, rb_value *slot, rb_value v) {
@@ -571,6 +628,340 @@ static inline uint64_t gc_live_bytes(const rb_state *s) {
 #endif
     return live;
 }
+
+/* ============================================================================
+ * Non-moving Generational Minor GC (young nursery + remembered old set)
+ * ============================================================================ */
+
+static inline int minor_shade_ptr(rb_gc *g, rb_header *h, uint8_t minor_mark) {
+    if (!h || (h->color & RB_GEN_OLD)) return 0;
+    if (h->epoch != minor_mark) {
+        h->epoch = minor_mark;
+        h->gc_next = g->gray;
+        g->gray = h;
+    }
+    /* Remains young after this Minor GC unless AGE1 non-Fiber (which promotes). */
+    return !(h->color & RB_GEN_AGE1) || h->type == RB_T_FIBER;
+}
+static inline int minor_shade_sym(rb_state *s, rb_value v, uint8_t minor_mark) {
+    uint32_t i = rb_symbol_index(v);
+    if (i < s->symbol_count && s->symbols[i].name &&
+        s->symbols[i].generation == rb_symbol_generation(v))
+        return minor_shade_ptr(&s->gc, s->symbols[i].name, minor_mark);
+    return 0;
+}
+static inline int minor_shade_val(rb_state *s, rb_value v, uint8_t minor_mark) {
+    if (rb_is_heap(v)) return minor_shade_ptr(&s->gc, (rb_header *)rb_heap_get(v), minor_mark);
+    if (rb_is_symbol(v)) return minor_shade_sym(s, v, minor_mark);
+    return 0;
+}
+
+static int minor_scan_object(rb_state *s, rb_header *h, uint8_t minor_mark, int is_rem) {
+    rb_gc *g = &s->gc;
+    int young = 0;
+    unsigned kind = storage_type(h);
+    young |= minor_shade_ptr(g, (rb_header *)h->klass, minor_mark);
+    young |= minor_shade_ptr(g, (rb_header *)h->ivars, minor_mark);
+    switch (kind) {
+    case RB_T_OBJECT: case RB_T_FLOAT: case RB_T_BIGINT:
+    case RB_T_STRING: case RB_T_NAME:
+        break;
+    case RB_T_ARRAY: {
+        rb_array *a = (rb_array *)h;
+        for (uint32_t k = 0; k < a->length; ++k)
+            young |= minor_shade_val(s, a->items[k], minor_mark);
+        break;
+    }
+    case RB_T_HASH: {
+        rb_hash *v = (rb_hash *)h;
+        young |= minor_shade_ptr(g, (rb_header *)v->table, minor_mark);
+        young |= minor_shade_val(s, v->default_value, minor_mark);
+        young |= minor_shade_val(s, v->default_proc, minor_mark);
+        for (uint32_t k = 0; k < v->small_len; ++k) {
+            young |= minor_shade_val(s, v->small[k].key, minor_mark);
+            young |= minor_shade_val(s, v->small[k].value, minor_mark);
+        }
+        break;
+    }
+    case RB_T_TABLE: {
+        rb_table *t = (rb_table *)h;
+        if (t->h.flags & RB_TABLE_SHAPED) {
+            uint32_t count = rb_shape_count(t);
+            if (t->shape) {
+                if (is_rem) {
+                    for (rb_shape *sh = t->shape; sh; sh = sh->parent)
+                        young |= minor_shade_sym(s, sh->name, minor_mark);
+                } else if (!t->shape->mark_epoch) {
+                    for (rb_shape *sh = t->shape; sh && !sh->mark_epoch; sh = sh->parent) {
+                        minor_shade_sym(s, sh->name, minor_mark);
+                        sh->mark_epoch = 1;
+                    }
+                }
+            }
+            for (uint32_t k = 0; k < count; ++k)
+                young |= minor_shade_val(s, *rb_shape_slot(t, k), minor_mark);
+        } else if (t->h.flags & RB_TABLE_PAIRS) {
+            for (uint32_t k = 0; k < t->used; ++k) {
+                young |= minor_shade_val(s, t->pairs[k].key, minor_mark);
+                young |= minor_shade_val(s, t->pairs[k].value, minor_mark);
+            }
+        } else {
+            for (uint32_t k = 0; k < t->used; ++k) if (t->entries[k].state) {
+                young |= minor_shade_val(s, t->entries[k].key, minor_mark);
+                young |= minor_shade_val(s, t->entries[k].value, minor_mark);
+            }
+        }
+        break;
+    }
+    case RB_T_UPVALUE: {
+        rb_upvalue *u = (rb_upvalue *)h;
+        young |= minor_shade_ptr(g, (rb_header *)u->owner, minor_mark);
+        young |= minor_shade_ptr(g, (rb_header *)u->open_next, minor_mark);
+        young |= minor_shade_val(s, u->closed, minor_mark);
+        break;
+    }
+    case RB_T_PROC: {
+        rb_proc *v = (rb_proc *)h;
+        young |= minor_shade_ptr(g, (rb_header *)v->code, minor_mark);
+        young |= minor_shade_ptr(g, (rb_header *)v->env, minor_mark);
+        young |= minor_shade_ptr(g, (rb_header *)v->cref, minor_mark);
+        young |= minor_shade_val(s, v->self, minor_mark);
+        young |= minor_shade_val(s, v->block, minor_mark);
+        break;
+    }
+    case RB_T_ENV: {
+        rb_env *e = (rb_env *)h;
+        young |= minor_shade_ptr(g, (rb_header *)e->outer, minor_mark);
+        young |= minor_shade_ptr(g, (rb_header *)e->code, minor_mark);
+        young |= minor_shade_ptr(g, (rb_header *)e->method, minor_mark);
+        young |= minor_shade_ptr(g, (rb_header *)e->lookup_origin, minor_mark);
+        if (e->cells) {
+            for (uint32_t k = 0; k < e->nlocal; ++k)
+                young |= minor_shade_ptr(g, (rb_header *)e->cells[k], minor_mark);
+        }
+        break;
+    }
+    case RB_T_CODE: {
+        rb_code *c = (rb_code *)h;
+        young |= minor_shade_ptr(g, (rb_header *)c->cref, minor_mark);
+        for (uint32_t k = 0; k < c->constant_count; ++k)
+            young |= minor_shade_val(s, c->constants[k], minor_mark);
+        for (uint32_t k = 0; k < c->local_count; ++k)
+            young |= minor_shade_val(s, c->local_names[k], minor_mark);
+        break;
+    }
+    case RB_T_METHOD: {
+        rb_method *m = (rb_method *)h;
+        young |= minor_shade_ptr(g, (rb_header *)m->code, minor_mark);
+        young |= minor_shade_ptr(g, (rb_header *)m->owner, minor_mark);
+        young |= minor_shade_val(s, m->selector, minor_mark);
+        young |= minor_shade_ptr(g, (rb_header *)m->alias_origin, minor_mark);
+        break;
+    }
+    case RB_T_ANCESTOR: {
+        rb_ancestor *a = (rb_ancestor *)h;
+        young |= minor_shade_ptr(g, (rb_header *)a->module, minor_mark);
+        young |= minor_shade_ptr(g, (rb_header *)a->next, minor_mark);
+        young |= minor_shade_ptr(g, (rb_header *)a->host, minor_mark);
+        young |= minor_shade_ptr(g, (rb_header *)a->source, minor_mark);
+        break;
+    }
+    case RB_T_CLASS: case RB_T_MODULE: {
+        rb_class *c = (rb_class *)h;
+        young |= minor_shade_ptr(g, (rb_header *)c->superclass, minor_mark);
+        young |= minor_shade_ptr(g, (rb_header *)c->methods, minor_mark);
+        young |= minor_shade_ptr(g, (rb_header *)c->constants, minor_mark);
+        young |= minor_shade_ptr(g, (rb_header *)c->lookup_head, minor_mark);
+        young |= minor_shade_val(s, c->attached, minor_mark);
+        young |= minor_shade_val(s, c->name, minor_mark);
+        break;
+    }
+    case RB_T_CREF: {
+        rb_cref *c = (rb_cref *)h;
+        young |= minor_shade_ptr(g, (rb_header *)c->outer, minor_mark);
+        young |= minor_shade_ptr(g, (rb_header *)c->scope, minor_mark);
+        young |= minor_shade_val(s, c->refinements, minor_mark);
+        break;
+    }
+    case RB_T_FIBER: {
+        rb_fiber *f = (rb_fiber *)h;
+        young |= minor_shade_val(s, f->exception, minor_mark);
+        young |= minor_shade_val(s, f->entry_proc, minor_mark);
+        young |= minor_shade_val(s, f->storage, minor_mark);
+        young |= minor_shade_val(s, f->transfer.value, minor_mark);
+        young |= minor_shade_val(s, f->request.receiver, minor_mark);
+        young |= minor_shade_val(s, f->request.selector, minor_mark);
+        young |= minor_shade_val(s, f->request.block, minor_mark);
+        young |= minor_shade_val(s, f->request.keywords, minor_mark);
+        young |= minor_shade_val(s, f->handled_exception, minor_mark);
+        young |= minor_shade_ptr(g, (rb_header *)f->open_upvalues, minor_mark);
+        young |= minor_shade_ptr(g, (rb_header *)f->resumer, minor_mark);
+        young |= minor_shade_ptr(g, (rb_header *)f->request.lookup_origin, minor_mark);
+        for (uint32_t k = 0; k < f->value_count; ++k)
+            young |= minor_shade_val(s, f->values[k], minor_mark);
+        for (uint32_t k = 0; k < f->frame_count; ++k) {
+            const rb_frame *r = &f->frames[k];
+            young |= minor_shade_ptr(g, (rb_header *)r->code, minor_mark);
+            young |= minor_shade_ptr(g, (rb_header *)r->env, minor_mark);
+            young |= minor_shade_ptr(g, (rb_header *)r->cref, minor_mark);
+            young |= minor_shade_ptr(g, (rb_header *)r->method, minor_mark);
+            young |= minor_shade_ptr(g, (rb_header *)r->lookup_origin, minor_mark);
+            young |= minor_shade_val(s, r->self, minor_mark);
+            young |= minor_shade_val(s, r->block, minor_mark);
+            young |= minor_shade_val(s, r->keywords, minor_mark);
+        }
+        for (uint32_t k = 0; k < f->cont_count; ++k)
+            young |= minor_shade_val(s, f->continuations[k].pending.value, minor_mark);
+        break;
+    }
+    default: {
+        uint64_t cur = 2;
+        for (;;) {
+            int done;
+            rb_value v = edge(h, &cur, &done);
+            if (done) break;
+            young |= minor_shade_val(s, v, minor_mark);
+        }
+        break;
+    }
+    }
+    return young;
+}
+
+static RB_NOINLINE void gc_minor(rb_state *s) {
+    rb_gc *g = &s->gc;
+    uint8_t minor_mark = (uint8_t)(g->epoch ^ 1u);
+    uint32_t scanned = 0, swept = 0;
+    assert(g->phase == RB_GC_IDLE && !g->gray && !g->active && !g->remembered);
+    for (uint32_t c = 0; c < s->shape_chunk_count; ++c) {
+        rb_shape *chunk = s->shape_chunks[c];
+        for (uint32_t k = 0; k < RB_SHAPE_CHUNK; ++k) chunk[k].mark_epoch = 0;
+    }
+    /* 1. Trace roots into young space (stopping immediately at OLD objects). */
+    for (uint32_t k = 0; k < RB_CORE_COUNT; ++k)
+        (void)minor_shade_val(s, s->core[k], minor_mark);
+    (void)minor_shade_val(s, s->pending_error, minor_mark);
+    (void)minor_shade_val(s, s->handoff, minor_mark);
+    (void)minor_shade_ptr(g, (rb_header *)s->current, minor_mark);
+    (void)minor_shade_ptr(g, (rb_header *)s->main_fiber, minor_mark);
+    for (uint32_t k = 0; k < s->root_count; ++k)
+        (void)minor_shade_val(s, s->roots[k].value, minor_mark);
+    /* 2. Trace and compact remembered OLD objects. */
+    if (g->rem_count) {
+        uint32_t keep = 0;
+        for (uint32_t k = 0; k < g->rem_count; ++k) {
+            rb_header *o = g->rem_old[k];
+            ++scanned;
+            if (minor_scan_object(s, o, minor_mark, 1))
+                g->rem_old[keep++] = o;
+            else
+                o->color &= (uint8_t)~RB_GEN_REMEMBERED;
+        }
+        g->rem_count = keep;
+    }
+    /* 3. Drain young gray worklist completely. */
+    while (g->gray) {
+        rb_header *h = g->gray;
+        g->gray = h->gc_next;
+        h->gc_next = NULL;
+        ++scanned;
+        (void)minor_scan_object(s, h, minor_mark, 0);
+    }
+    /* 4. Prune weak caches only for dead young entries (keep live ICs/JIT warm). */
+#if RB_CALL_CACHE_SIZE
+    for (uint32_t k = 0; k < RB_CONST_CACHE_SIZE; ++k) {
+        rb_const_cache *cc = &s->const_cache[k];
+        if (cc->epoch != s->lookup_epoch) continue;
+        if ((cc->cref && !(cc->cref->h.color & RB_GEN_OLD) && cc->cref->h.epoch != minor_mark) ||
+            (rb_is_heap(cc->value) && !(rb_header_of(cc->value)->color & RB_GEN_OLD) &&
+             rb_header_of(cc->value)->epoch != minor_mark)) {
+            cc->epoch = 0;
+        } else if (rb_is_symbol(cc->name)) {
+            uint32_t si = rb_symbol_index(cc->name);
+            rb_header *nm = (si < s->symbol_count &&
+                             s->symbols[si].generation == rb_symbol_generation(cc->name))
+                                ? s->symbols[si].name : NULL;
+            if (!nm || (!(nm->color & RB_GEN_OLD) && nm->epoch != minor_mark))
+                cc->epoch = 0;
+        }
+    }
+#endif
+#if RB_ENABLE_JIT
+    if (RB_UNLIKELY(g->young_meta && s->jit)) rb_jit_prune(s, minor_mark, 1);
+#endif
+    /* 5. Sweep ONLY the young list, promoting AGE1 survivors to g->old. */
+    {
+        rb_header *h = g->objects, *young = NULL, *old_head = g->old;
+        uint64_t freed = 0;
+        int dead_meta = 0;
+        while (h) {
+            rb_header *next = h->alloc_next;
+            if (next) RB_PREFETCH(next);
+            ++swept;
+            if (h->epoch != minor_mark) {
+                if (RB_UNLIKELY(gc_is_meta(h->type))) { --g->young_meta; dead_meta = 1; }
+                if (RB_LIKELY(h->flags & RB_GC_FAST_FREE)) {
+                    uint32_t sz = h->bytes;
+                    pool_give(s, h, pool_class(sz));
+                    freed += sz;
+                } else if (h->type == RB_T_OBJECT && (h->flags & RB_TABLE_SHAPED) &&
+                           (!((rb_table *)h)->shape || ((rb_table *)h)->shape->references > 1)) {
+                    uint32_t sz = h->bytes;
+                    if (((rb_table *)h)->shape) --((rb_table *)h)->shape->references;
+                    pool_give(s, h, pool_class(sz));
+                    freed += sz;
+                } else if (h->type == RB_T_OBJECT && !(h->flags & (RB_TABLE_SHAPED | RB_TABLE_PAIRS))) {
+                    uint32_t sz = h->bytes;
+                    pool_give(s, h, pool_class(sz));
+                    freed += sz;
+                } else {
+                    g->allocated_bytes -= freed; freed = 0;
+                    g->objects = next; g->old = old_head;
+                    rb_object_free(s, h);
+                    old_head = g->old;
+                }
+            } else {
+                h->epoch = g->epoch;
+                if ((h->color & RB_GEN_AGE1) && h->type != RB_T_FIBER) {
+                    h->color = (uint8_t)((h->color & ~(RB_GEN_AGE1 | RB_GC_COLOR_MASK)) |
+                                         RB_GEN_OLD | RB_BLACK);
+                    if (RB_UNLIKELY(gc_is_meta(h->type))) --g->young_meta;
+                    h->alloc_next = old_head; old_head = h;
+                    if (!gc_is_pure_leaf(h)) rb_gc_remember_old(s, h);
+                } else {
+                    if (h->type != RB_T_FIBER) h->color |= RB_GEN_AGE1;
+                    h->alloc_next = young; young = h;
+                }
+            }
+            h = next;
+        }
+        g->allocated_bytes -= freed;
+        g->objects = young;
+        g->old = old_head;
+        if (RB_UNLIKELY(dead_meta)) rb_call_cache_clear(s);
+    }
+    g->debt = 0;
+    ++s->collections;
+    ++g->minor_collections;
+    {
+        uint32_t spent = scanned + swept;
+        metric_inc(&g->metrics.steps);
+        if (scanned) metric_add(&g->metrics.edges, scanned);
+        if (swept) metric_add(&g->metrics.sweep, swept);
+        g->metrics.last_step = spent;
+        if (spent > g->metrics.max_step) g->metrics.max_step = spent;
+        metric_add(&g->metrics.units, spent);
+    }
+    {
+        uint64_t live = gc_live_bytes(s);
+        if (live >= g->major_threshold) {
+            g->force_major = 1;
+            g->threshold = 4096;
+        } else {
+            g->threshold = gc_young_threshold(s);
+        }
+    }
+}
 #ifdef RB_MEASURE_GC
 /* Measurement-only linkage: no clock, observer, or extra state in normal builds. */
 uint64_t rb_measure_gc_begin(rb_state *s);
@@ -588,76 +979,126 @@ void rb_gc_step(rb_state *s, uint32_t budget) {
         if (g->debt < 4096 && !(s->flags & RB_STRESS)) return;
         assert(!g->remembered);
         g->debt = 0; g->epoch ^= 1; g->root_cursor = 0; g->phase = RB_GC_ROOTS;
-        if (s->shapes) {
-            uint32_t k;
-            for (k = 0; k < RB_SHAPE_LIMIT; ++k) s->shapes[k].mark_epoch = 0;
+        for (uint32_t c = 0; c < s->shape_chunk_count; ++c) {
+            rb_shape *chunk = s->shape_chunks[c];
+            for (uint32_t k = 0; k < RB_SHAPE_CHUNK; ++k) chunk[k].mark_epoch = 0;
         }
     }
     metric_inc(&g->metrics.steps);
     while (budget) {
         if (g->phase == RB_GC_SWEEP) {
-            rb_header *h = g->unswept, *objs = g->objects;
+            if (!g->unswept && g->unswept_old) {
+                g->unswept = g->unswept_old;
+                g->unswept_old = NULL;
+            }
+            rb_header *h = g->unswept, *objs = g->objects, *old_objs = g->old;
             uint8_t epoch = g->epoch;
             uint32_t swept = 0;
+            int gen_on = gc_gen_enabled(s) && !g->rem_overflow;
             if (RB_LIKELY(s->fast_alloc)) {
                 uint64_t freed = 0;
-                while (budget && h) {
-                    rb_header *next = h->alloc_next;
-                    if (next) RB_PREFETCH(next);
-                    --budget; ++swept;
-                    if (h->epoch != epoch) {
-                        if (RB_LIKELY(h->flags & RB_GC_FAST_FREE)) {
-                            uint32_t sz = h->bytes;
-                            int cls = pool_class(sz);
-                            pool_give(s, h, cls);
-                            freed += sz;
-                            h = next;
-                        } else if (h->type == RB_T_OBJECT && (h->flags & RB_TABLE_SHAPED) &&
-                                   (!((rb_table *)h)->shape || ((rb_table *)h)->shape->references > 1)) {
-                            uint32_t sz = h->bytes;
-                            if (((rb_table *)h)->shape) --((rb_table *)h)->shape->references;
-                            pool_give(s, h, pool_class(sz));
-                            freed += sz;
-                            h = next;
-                        } else if (h->type == RB_T_OBJECT && !(h->flags & (RB_TABLE_SHAPED | RB_TABLE_PAIRS))) {
-                            uint32_t sz = h->bytes;
-                            pool_give(s, h, pool_class(sz));
-                            freed += sz;
+                for (;;) {
+                    while (budget && h) {
+                        rb_header *next = h->alloc_next;
+                        if (next) RB_PREFETCH(next);
+                        --budget; ++swept;
+                        if (h->epoch != epoch) {
+                            if (RB_UNLIKELY(!(h->color & RB_GEN_OLD) && gc_is_meta(h->type)))
+                                --g->young_meta;
+                            if (RB_LIKELY(h->flags & RB_GC_FAST_FREE)) {
+                                uint32_t sz = h->bytes;
+                                int cls = pool_class(sz);
+                                pool_give(s, h, cls);
+                                freed += sz;
+                                h = next;
+                            } else if (h->type == RB_T_OBJECT && (h->flags & RB_TABLE_SHAPED) &&
+                                       (!((rb_table *)h)->shape || ((rb_table *)h)->shape->references > 1)) {
+                                uint32_t sz = h->bytes;
+                                if (((rb_table *)h)->shape) --((rb_table *)h)->shape->references;
+                                pool_give(s, h, pool_class(sz));
+                                freed += sz;
+                                h = next;
+                            } else if (h->type == RB_T_OBJECT && !(h->flags & (RB_TABLE_SHAPED | RB_TABLE_PAIRS))) {
+                                uint32_t sz = h->bytes;
+                                pool_give(s, h, pool_class(sz));
+                                freed += sz;
+                                h = next;
+                            } else {
+                                g->allocated_bytes -= freed; freed = 0;
+                                g->unswept = next; g->objects = objs; g->old = old_objs;
+                                rb_object_free(s, h);
+                                h = g->unswept; objs = g->objects; old_objs = g->old;
+                            }
+                        } else if (h->color & RB_GEN_OLD) {
+                            h->alloc_next = old_objs; old_objs = h; h = next;
+                        } else if (gen_on && h->type != RB_T_FIBER) {
+                            if (h->color & RB_GEN_AGE1) {
+                                h->color = (uint8_t)((h->color & ~(RB_GEN_AGE1 | RB_GC_COLOR_MASK)) |
+                                                     RB_GEN_OLD | RB_BLACK);
+                                if (RB_UNLIKELY(gc_is_meta(h->type))) --g->young_meta;
+                                h->alloc_next = old_objs; old_objs = h;
+                                if (!gc_is_pure_leaf(h)) rb_gc_remember_old(s, h);
+                            } else {
+                                h->color |= RB_GEN_AGE1;
+                                h->alloc_next = objs; objs = h;
+                            }
                             h = next;
                         } else {
-                            g->allocated_bytes -= freed; freed = 0;
-                            g->unswept = next; g->objects = objs;
-                            rb_object_free(s, h);
-                            h = g->unswept; objs = g->objects;
+                            h->alloc_next = objs; objs = h; h = next;
                         }
-                    } else {
-                        h->alloc_next = objs; objs = h; h = next;
                     }
+                    if (!h && g->unswept_old) {
+                        h = g->unswept_old;
+                        g->unswept_old = NULL;
+                        continue;
+                    }
+                    break;
                 }
                 g->allocated_bytes -= freed;
             } else {
-                while (budget && h) {
-                    rb_header *next = h->alloc_next;
-                    if (next) RB_PREFETCH(next);
-                    --budget; ++swept;
-                    if (h->epoch != epoch) {
-                        g->unswept = next; g->objects = objs;
-                        rb_object_free(s, h);
-                        h = g->unswept; objs = g->objects;
-                    } else {
-                        h->alloc_next = objs; objs = h; h = next;
+                for (;;) {
+                    while (budget && h) {
+                        rb_header *next = h->alloc_next;
+                        if (next) RB_PREFETCH(next);
+                        --budget; ++swept;
+                        if (h->epoch != epoch) {
+                            if (RB_UNLIKELY(!(h->color & RB_GEN_OLD) && gc_is_meta(h->type)))
+                                --g->young_meta;
+                            g->unswept = next; g->objects = objs; g->old = old_objs;
+                            rb_object_free(s, h);
+                            h = g->unswept; objs = g->objects; old_objs = g->old;
+                        } else if (h->color & RB_GEN_OLD) {
+                            h->alloc_next = old_objs; old_objs = h; h = next;
+                        } else {
+                            h->alloc_next = objs; objs = h; h = next;
+                        }
                     }
+                    if (!h && g->unswept_old) {
+                        h = g->unswept_old;
+                        g->unswept_old = NULL;
+                        continue;
+                    }
+                    break;
                 }
             }
-            g->unswept = h; g->objects = objs;
+            g->unswept = h; g->objects = objs; g->old = old_objs;
             if (swept) { metric_add(&g->metrics.sweep, swept); spent += swept; }
-            if (budget && !h) {
-                uint64_t next = gc_live_bytes(s);
-                if (s->heap_limit / 4 < next) next = s->heap_limit / 4;
-                if (next < 4096) next = 4096;
+            if (budget && !h && !g->unswept_old) {
+                uint64_t live = gc_live_bytes(s);
+                uint64_t next;
+                g->old_bytes = live;
+                g->major_threshold = live + (live > 262144u ? live : 262144u);
+                g->force_major = 0;
+                if (gc_gen_enabled(s) && !g->rem_overflow) {
+                    next = gc_young_threshold(s);
+                } else {
+                    next = live;
+                    if (s->heap_limit / 4 < next) next = s->heap_limit / 4;
+                    if (next < 4096) next = 4096;
+                }
                 --budget; ++spent;
                 metric_inc(&g->metrics.transitions);
-                g->phase = RB_GC_IDLE; ++s->collections;
+                g->phase = RB_GC_IDLE; ++s->collections; ++g->major_collections;
                 g->threshold = next;
                 rb_sync_quick_epoch(s);
                 break;
@@ -676,14 +1117,16 @@ void rb_gc_step(rb_state *s, uint32_t budget) {
                 while (budget && rc) {
                     rb_header *next = rc->alloc_next;
                     --budget; ++rec;
-                    if (rc->epoch == epoch && rc->color == RB_BLACK) {
-                        rc->color = RB_GRAY; rc->flags |= RB_GC_QUEUED;
+                    if (rc->epoch == epoch && gc_color(rc) == RB_BLACK) {
+                        gc_set_color(rc, RB_GRAY); rc->flags |= RB_GC_QUEUED;
                         rc->gc_next = g->gray; g->gray = rc;
                     }
                     rc = next;
                 }
                 g->recovery_cursor = rc;
                 metric_add(&g->metrics.recovery, rec); spent += rec;
+            } else if (g->recovery == 1 && g->old) {
+                g->recovery = 2; g->recovery_cursor = g->old;
             } else {
                 g->recovery = 0; --budget; ++spent;
                 metric_inc(&g->metrics.transitions);
@@ -856,7 +1299,7 @@ void rb_gc_step(rb_state *s, uint32_t budget) {
                     if (!budget) break;
                     goto scan_partial;
                 finish_black:
-                    h->color = RB_BLACK; g->active = NULL;
+                    gc_set_color(h, RB_BLACK); g->active = NULL;
                     budget -= need; edges += need - 1; ++trans;
                     continue;
                 }
@@ -866,7 +1309,7 @@ void rb_gc_step(rb_state *s, uint32_t budget) {
                     uint64_t off = g->scan_cursor - 2;
                     uint32_t total = (t->h.flags & RB_TABLE_SHAPED) ? rb_shape_count(t) : t->used;
                     if (off >= 2 * (uint64_t)total) {
-                        h->color = RB_BLACK; g->active = NULL;
+                        gc_set_color(h, RB_BLACK); g->active = NULL;
                         --budget; ++trans;
                         continue;
                     }
@@ -900,7 +1343,7 @@ void rb_gc_step(rb_state *s, uint32_t budget) {
                         g->scan_cursor += 2 * (uint64_t)take;
                         budget -= 2 * take; edges += 2 * take;
                         if (idx + take == total && budget) {
-                            h->color = RB_BLACK; g->active = NULL;
+                            gc_set_color(h, RB_BLACK); g->active = NULL;
                             --budget; ++trans;
                         }
                         continue;
@@ -917,7 +1360,7 @@ void rb_gc_step(rb_state *s, uint32_t budget) {
                         continue;
                     }
                     if (!budget) break;
-                    h->color = RB_BLACK; g->active = NULL;
+                    gc_set_color(h, RB_BLACK); g->active = NULL;
                     --budget; ++trans;
                     continue;
                 }
@@ -940,7 +1383,7 @@ void rb_gc_step(rb_state *s, uint32_t budget) {
                         continue;
                     }
                     if (!budget) break;
-                    h->color = RB_BLACK; g->active = NULL;
+                    gc_set_color(h, RB_BLACK); g->active = NULL;
                     --budget; ++trans;
                     continue;
                 }
@@ -979,7 +1422,7 @@ void rb_gc_step(rb_state *s, uint32_t budget) {
                     rb_value v = edge(h, &g->scan_cursor, &done);
                     --budget;
                     if (!done) { ++edges; shade_val(s, v); }
-                    else { h->color = RB_BLACK; g->active = NULL; ++trans; }
+                    else { gc_set_color(h, RB_BLACK); g->active = NULL; ++trans; }
                 }
             }
             if (edges) { metric_add(&g->metrics.edges, edges); spent += edges; }
@@ -990,7 +1433,7 @@ void rb_gc_step(rb_state *s, uint32_t budget) {
             g->phase = RB_GC_REMARK; g->root_cursor = 0;
         } else if (g->remembered) {
             rb_fiber *f = g->remembered;
-            assert(g->phase == RB_GC_REMARK && f->h.epoch == g->epoch && f->h.color == RB_BLACK);
+            assert(g->phase == RB_GC_REMARK && f->h.epoch == g->epoch && gc_color(&f->h) == RB_BLACK);
             g->remembered = f->remembered_next;
             f->remembered_next = NULL;
             f->h.flags &= (uint8_t)~RB_FIBER_REMEMBERED;
@@ -1006,11 +1449,22 @@ void rb_gc_step(rb_state *s, uint32_t budget) {
             if (budget && !g->gray) {
                 --budget; ++spent;
                 metric_inc(&g->metrics.transitions);
+                if (g->rem_count) {
+                    uint32_t keep = 0;
+                    for (uint32_t k = 0; k < g->rem_count; ++k) {
+                        rb_header *o = g->rem_old[k];
+                        if (o->epoch == g->epoch) g->rem_old[keep++] = o;
+                        else o->color &= (uint8_t)~RB_GEN_REMEMBERED;
+                    }
+                    g->rem_count = keep;
+                }
                 rb_call_cache_clear(s);
 #if RB_ENABLE_JIT
-                if (s->jit) rb_jit_prune(s, g->epoch);
+                if (s->jit) rb_jit_prune(s, g->epoch, 0);
 #endif
-                g->phase = RB_GC_SWEEP; g->unswept = g->objects; g->objects = NULL;
+                g->phase = RB_GC_SWEEP;
+                g->unswept = g->objects; g->objects = NULL;
+                g->unswept_old = g->old; g->old = NULL;
                 s->active_quick_epoch = UINT64_MAX;
             }
         }
@@ -1028,12 +1482,17 @@ void rb_gc_step(rb_state *s, uint32_t budget) {
 #endif
 void rb_gc_poll(rb_state *s) {
     rb_gc *g=&s->gc;
-    uint64_t trigger=g->threshold < 4096 ? 4096 : g->threshold, extra=g->debt/16;
+    uint64_t trigger=g->threshold < 4096 ? 4096 : g->threshold, extra;
     uint32_t budget;
     if (s->flags & (RB_BOOT | RB_IN_ALLOCATOR)) return;
     if (g->phase==RB_GC_IDLE && g->debt<trigger && !(s->flags & RB_STRESS)) {
         rb_gc_step(s,0); return;
     }
+    if (g->phase == RB_GC_IDLE && gc_gen_enabled(s) && !g->force_major && !g->rem_overflow) {
+        gc_minor(s);
+        return;
+    }
+    extra=g->debt/16;
     if (extra>248) extra=248;
     budget=8+(uint32_t)extra;
     /* On the slab allocator, short batches during tracing let many new
@@ -1050,6 +1509,10 @@ void rb_collect(rb_state *s) {
     if (s->flags & (RB_BOOT | RB_IN_ALLOCATOR)) return;
     s->gc.debt = 4096;
     do { rb_gc_step(s, 1024); } while (s->gc.phase != RB_GC_IDLE);
-    trigger = gc_live_bytes(s) >> 2;
-    s->gc.threshold = trigger < 4096 ? 4096 : trigger;
+    if (gc_gen_enabled(s) && !s->gc.rem_overflow) {
+        s->gc.threshold = gc_young_threshold(s);
+    } else {
+        trigger = gc_live_bytes(s) >> 2;
+        s->gc.threshold = trigger < 4096 ? 4096 : trigger;
+    }
 }

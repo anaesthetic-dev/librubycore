@@ -29,7 +29,9 @@ def verify(name, key, stats):
     elif name == "divisors":
         require(stats["mismatches"] == stats["recompiled"] == 1, "missing generic remainder")
     elif name == "one_page":
-        require(stats["evicted"] == 1 and stats["ranked"] and not stats["recompiled"],
+        # Packed W^X arena fits both loops inside one 4 KiB page; legacy one-region-per-page evicts once.
+        require(((stats["compiled"] >= 2 and not stats["evicted"]) or
+                 (stats["evicted"] == 1 and stats["ranked"])) and not stats["recompiled"],
                 "unexpected one-page replacement")
     elif name == "numeric_while":
         require(bool(stats["combined"]) == (key != "no_merge"), "unexpected guard configuration")

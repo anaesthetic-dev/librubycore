@@ -5,9 +5,29 @@
     const rb_value *argv, rb_leaf_args call, rb_value *out, uint32_t *effects)
 
 LEAF(object) {
-    (void)argv; (void)call; (void)effects;
+    (void)call; (void)effects;
     if (id==B_FROZEN) *out=frozen(self);
-    else if (id>=B_RANGE_BEGIN && id<=B_RANGE_EXCLUSIVE) {
+    else if (id==B_MODULE_MATCH) {
+        rb_class *mod,*klass;
+        if ((!rb_type(self,RB_T_CLASS) && !rb_type(self,RB_T_MODULE)) || rb_type(argv[0],RB_T_CLASS))
+            return 0;
+        mod=(rb_class *)rb_header_of(self);
+        klass=rb_fast_lookup_class(s,argv[0]);
+        *out=boolean(klass==mod || rb_class_has(klass,mod));
+    } else if (id==B_RESPOND_TO) {
+        rb_class *klass; rb_ancestor *origin; rb_method *entry,*body;
+        if (!rb_is_symbol(argv[0]) || rb_type(self,RB_T_CLASS)) return 0;
+        klass=rb_fast_lookup_class(s,self);
+        if (!klass->lookup_head) return 0;
+        origin=klass->lookup_head;
+        entry=rb_lookup_chain(&origin,argv[0]);
+        if (rb_method_body(entry,&origin) && !entry->visibility) { *out=RB_TRUE; return 1; }
+        origin=klass->lookup_head;
+        entry=rb_lookup_chain(&origin,s->core[RB_CORE_RESPOND_MISSING_SELECTOR]);
+        body=rb_method_body(entry,&origin);
+        if (body && !body->code && body->builtin_id==B_RESPOND_MISSING) { *out=RB_FALSE; return 1; }
+        return 0;
+    } else if (id>=B_RANGE_BEGIN && id<=B_RANGE_EXCLUSIVE) {
         if (!rb_type(self,RB_T_RANGE)) return 0;
         *out=range_part((rb_range *)rb_header_of(self),id);
     } else if (id==B_CLASS_OF) {
@@ -25,9 +45,25 @@ static int direct_not_equal(rb_state *s, rb_value self, rb_value other, rb_value
     /* Integer#== may delegate back to the right operand. */
     if (self==RB_NIL) {
         if (!(rb_fast_flags(s)&RB_FAST_NIL_EQ)) return 0;
+    } else if (rb_is_symbol(self)) {
+        if (!(rb_fast_flags(s)&RB_FAST_SYM_EQ)) return 0;
     } else if (rb_is_fixnum(self) && (rb_is_fixnum(other) || other==RB_NIL)) {
         unsigned required=RB_FAST_INT_EQ | (other==RB_NIL ? RB_FAST_NIL_EQ : 0);
         if ((rb_fast_flags(s)&required)!=required) return 0;
+    } else if (other==RB_NIL && rb_is_heap(self) && !rb_type(self,RB_T_CLASS)) {
+        rb_class *klass=rb_header_of(self)->klass;
+        rb_ancestor *origin=klass->lookup_head;
+        rb_method *entry,*body;
+        if (!origin) return 0;
+        entry=rb_lookup_chain(&origin,s->core[RB_CORE_EQ_SELECTOR]);
+        body=rb_method_body(entry,&origin);
+        if (!body || body->code) return 0;
+        if (body->builtin_id!=B_IDENTITY &&
+            !((rb_fast_flags(s)&RB_FAST_NIL_PURE) &&
+              (body->builtin_id==B_STRING_EQUAL || body->builtin_id==B_EQUAL_HASH ||
+               body->builtin_id==B_ARRAY_EQUAL)))
+            return 0;
+        *out=RB_TRUE; return 1;
     } else return 0;
     *out=boolean(self!=other); return 1;
 }
@@ -71,6 +107,10 @@ LEAF(string) {
     rb_string *left,*right;
     if (id==B_TO_TEXT) {
         if (rb_type(self,RB_T_STRING)) { *out=self; return 1; }
+        if (rb_is_fixnum(self)) {
+            *effects=RB_E_ALLOCATE; *out=fixnum_to_text(s,rb_fixnum_get(self));
+            return *out==RB_UNDEF ? -1 : 1;
+        }
         if (!rb_is_symbol(self) || ((rb_name *)s->symbols[rb_symbol_index(self)].name)->length>256) return 0;
         *effects=RB_E_ALLOCATE; *out=basic_text(s,self);
         return *out==RB_UNDEF ? -1 : 1;
@@ -82,6 +122,7 @@ LEAF(string) {
         return 1;
     }
     if (id==B_STRING_EQUAL) {
+        if (argv[0]==RB_NIL && (rb_fast_flags(s)&RB_FAST_NIL_PURE)) { *out=RB_FALSE; return 1; }
         if (!rb_type(argv[0],RB_T_STRING)) return 0;
         right=(rb_string *)rb_header_of(argv[0]);
         if (left->length>256 || right->length>256) return 0;
@@ -136,6 +177,22 @@ LEAF(compare) {
     (void)call; (void)effects;
     if (id==B_IDENTITY) { *out=boolean(self==other); return 1; }
     if (id==B_NOT_EQUAL) return direct_not_equal(s,self,other,out);
+    if (id==B_CASE_EQUAL) {
+        if (self==other) { *out=RB_TRUE; return 1; }
+        if (rb_is_symbol(self)) {
+            if (!(rb_fast_flags(s)&RB_FAST_SYM_EQ)) return 0;
+            *out=RB_FALSE; return 1;
+        }
+        if (self==RB_NIL) {
+            if (!(rb_fast_flags(s)&RB_FAST_NIL_EQ)) return 0;
+            *out=RB_FALSE; return 1;
+        }
+        if (self==RB_TRUE || self==RB_FALSE) {
+            if (!(rb_fast_flags(s)&RB_FAST_BOOL_EQ)) return 0;
+            *out=RB_FALSE; return 1;
+        }
+        return 0;
+    }
     if (id==B_INTEGER_EQUAL && rb_is_fixnum(self) && other==RB_NIL) {
         if (!(rb_fast_flags(s)&RB_FAST_NIL_EQ)) return 0;
         *out=RB_FALSE; return 1;
@@ -230,7 +287,7 @@ int rb_string_add_quick(rb_state *s, rb_value self, rb_value other, uint32_t fla
     if ((flags & RB_TEXT_CONSUME) && (left->flags & RB_STR_TEMPORARY) && total <= left->capacity) {
         if (r_len) copy_fragment(left->bytes + l_len, right->bytes, r_len);
         left->length = total;
-        left->flags &= ~RB_STR_TEMPORARY;
+        left->flags &= ~(RB_STR_TEMPORARY | RB_STR_HASHED);
         if ((flags & RB_TEXT_PRODUCE) && total < left->capacity) left->flags |= RB_STR_TEMPORARY;
         *out = self;
         return 1;

@@ -40,18 +40,19 @@ static void jit_profile_report(const rb_state *s) {
         if (site->hits < RB_JIT_HOT) continue;
         ++hot;
         int method = site->pc == RB_JIT_ENTRY;
+        int body = site->pc == RB_JIT_BODY;
         int iterator = site->pc == RB_JIT_ITER || site->pc == RB_JIT_YIELDED;
-        uint32_t pc = method || iterator ? 0 : site->pc & ~3u;
+        uint32_t pc = method || body || iterator ? 0 : site->pc & ~3u;
         uint32_t location = pc;
         /* Argument setup and hoisted loads can precede the first source line. */
-        if ((method || iterator) && site->code->linemap_offset) {
+        if ((method || body || iterator) && site->code->linemap_offset) {
             rb_site first;
             memcpy(&first, site->code->metadata + (site->code->linemap_offset - 1), sizeof(first));
             location = first.selector;
         }
         int64_t line = rb_code_location(site->code, location, &path, &length);
         fprintf(stderr, "jit_site kind=%s pc=%" PRIu32 " hits=%" PRIu32 " source=%.*s:%" PRId64 "\n",
-                method ? "method" : iterator ? "iterator" :
+                method ? "method" : body ? "body" : iterator ? "iterator" :
                 site->pc & RB_JIT_CALL ? "call" : "loop",
                 pc, site->hits, (int)length, path, line);
     }
@@ -69,6 +70,11 @@ static void jit_profile_report(const rb_state *s) {
                 " call_steps=%" PRIu64 " call_exits=%" PRIu64 " inlined=%" PRIu64
                 " scheduled=%" PRIu64 " wrapped=%" PRIu64
                 " iter_batches=%" PRIu64 " iter_steps=%" PRIu64 " iter_exits=%" PRIu64
+                " body_compiled=%" PRIu64 " body_hits=%" PRIu64 " body_steps=%" PRIu64
+                " safepoint_calls=%" PRIu64
+                " body_retries=%" PRIu64 " body_finishes=%" PRIu64
+                " body_side_exits=%" PRIu64 " body_polls=%" PRIu64
+                " sf_pauses=%" PRIu64 " sf_resumes=%" PRIu64
                 " code_bytes=%u committed=%u peak=%u limit=%u metadata=%zu scratch=%zu templates=%zu\n",
                 s->jit_mode == RB_JIT_COPY ? "copy" : "direct", cache->attempts, cache->compiled,
                 cache->retired, cache->denied, cache->compile_ns, cache->entries, cache->iterations,
@@ -77,8 +83,13 @@ static void jit_profile_report(const rb_state *s) {
                 cache->skipped, cache->guard_tests, cache->combined, cache->forwarded,
                 cache->call_compiled, cache->call_hits, cache->call_frames, cache->call_steps,
                 cache->call_exits, cache->inlined, cache->scheduled, cache->wrapped,
-                cache->iter_batches, cache->iter_steps, cache->iter_exits, cache->used,
-                cache->committed, cache->peak, s->jit_limit, sizeof(*cache) - sizeof(*profile),
+                cache->iter_batches, cache->iter_steps, cache->iter_exits,
+                cache->body_compiled, cache->body_hits, cache->body_steps, cache->safepoint_calls,
+                cache->body_retries, cache->body_finishes, cache->body_side_exits, cache->body_polls,
+                cache->sf_pauses, cache->sf_resumes,
+                cache->used,
+                cache->committed, cache->peak, s->jit_limit,
+                sizeof(*cache) - sizeof(*profile) + cache->meta_bytes,
                 rb_jit_scratch_bytes(), rb_jit_template_bytes());
     }
 #endif

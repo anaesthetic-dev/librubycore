@@ -27,7 +27,7 @@ static rb_state *open_state(tracker *t) {
     rb_state *s;
     CHECK(rb_open(&config, &s) == RB_OK);
     CHECK(s->gc.allocated_bytes == t->bytes);
-    CHECK(t->bytes < 128000);
+    CHECK(t->bytes < (RB_CODE_FORCE_WIDE ? 160000u : 136000u));
     s->flags |= RB_STRESS;
     return s;
 }

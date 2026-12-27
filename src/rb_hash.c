@@ -153,6 +153,16 @@ rb_status rb_hash_symbol_set(rb_state *s, rb_hash *h, rb_value key, rb_value val
     rb_table *t=h->table; uint32_t i,bucket; rb_entry *e; rb_status status;
     assert(rb_is_symbol(key));
     if (!t) {
+        for (i=0;i<h->small_len;++i) if (h->small[i].key==key) {
+            rb_gc_store_fast(s,&h->h,&h->small[i].value,value);
+            return RB_OK;
+        }
+        if (h->small_len<RB_HASH_SMALL && !(h->flags & RB_HASH_IDENTITY) && !h->iterators) {
+            rb_gc_store_fast(s,&h->h,&h->small[h->small_len].key,key);
+            rb_gc_store_fast(s,&h->h,&h->small[h->small_len].value,value);
+            ++h->small_len;
+            return RB_OK;
+        }
         if (h->small_len) {
             status=rb_hash_promote(s,h); if (status!=RB_OK) return status;
             t=h->table;
@@ -896,7 +906,11 @@ rb_status rb_hash_init(rb_state *s) {
     static const struct { unsigned root; const char *name; } selectors[]={
         {RB_CORE_HASH_SELECTOR,"hash"}, {RB_CORE_EQL_SELECTOR,"eql?"},
         {RB_CORE_DEFAULT_SELECTOR,"default"}, {RB_CORE_EQ_SELECTOR,"=="},
-        {RB_CORE_LT_SELECTOR,"<"}, {RB_CORE_INITIALIZE_SELECTOR,"initialize"}
+        {RB_CORE_CASE_EQ_SELECTOR,"==="}, {RB_CORE_LT_SELECTOR,"<"},
+        {RB_CORE_INITIALIZE_SELECTOR,"initialize"},
+        {RB_CORE_RESPOND_MISSING_SELECTOR,"respond_to_missing?"},
+        {RB_CORE_TO_STR_SELECTOR,"to_str"}, {RB_CORE_TO_HASH_SELECTOR,"to_hash"},
+        {RB_CORE_TO_ARY_SELECTOR,"to_ary"}
     };
     rb_class *klass=(rb_class *)rb_header_of(s->core[RB_CORE_HASH]); rb_method *literal; rb_value selector; size_t i;
     rb_status installed=rb_install_methods(s,RB_BOOT_HASH); if (installed!=RB_OK) return installed;

@@ -100,7 +100,8 @@ rb_value rb_intern(rb_state *s, const char *bytes, size_t size) {
             /* A weak hit can revive an unswept NAME. It is an immutable
              * internal leaf, so retaining it needs no tracing or allocation. */
             if (s->gc.phase == RB_GC_SWEEP) {
-                name->h.epoch = s->gc.epoch; name->h.color = RB_BLACK;
+                name->h.epoch = s->gc.epoch;
+                name->h.color = (uint8_t)((name->h.color & ~RB_GC_COLOR_MASK) | RB_BLACK);
             } else rb_publish(s, &name->h);
             profile_intern(bytes,size,i+1);
             return rb_symbol(i, s->symbols[i].generation);
@@ -387,6 +388,8 @@ rb_status rb_open(const rb_config *config, rb_state **out) {
 #endif
     s->gc.threshold = s->gc.allocated_bytes >> 2;
     if (s->gc.threshold < 4096) s->gc.threshold = 4096;
+    s->gc.old_bytes = s->gc.allocated_bytes;
+    s->gc.major_threshold = s->gc.old_bytes + (s->gc.old_bytes > 262144u ? s->gc.old_bytes : 262144u);
     s->gc.debt = 0; *out = s;
     return RB_OK;
 fail:
@@ -402,8 +405,12 @@ void rb_close(rb_state *s) {
 #endif
     rb_call_cache_clear(s);
     for (h = s->gc.objects; h; h = next) { next = h->alloc_next; rb_object_free(s, h); }
+    for (h = s->gc.old; h; h = next) { next = h->alloc_next; rb_object_free(s, h); }
     for (h = s->gc.unswept; h; h = next) { next = h->alloc_next; rb_object_free(s, h); }
-    if (s->shapes) rb_mem(s,s->shapes,RB_SHAPE_LIMIT*sizeof(*s->shapes),0);
+    for (h = s->gc.unswept_old; h; h = next) { next = h->alloc_next; rb_object_free(s, h); }
+    if (s->gc.rem_old) { free(s->gc.rem_old); s->gc.rem_old = NULL; s->gc.rem_count = s->gc.rem_cap = 0; }
+    for (uint32_t c = 0; c < s->shape_chunk_count; ++c)
+        rb_mem(s, s->shape_chunks[c], RB_SHAPE_CHUNK * sizeof(rb_shape), 0);
     if (s->roots) rb_mem(s, s->roots, (size_t)s->root_capacity * sizeof(*s->roots), 0);
     if (s->symbols) rb_mem(s, s->symbols, (size_t)s->symbol_capacity * sizeof(*s->symbols), 0);
     if (s->natives) rb_mem(s, s->natives, (size_t)s->native_capacity * sizeof(*s->natives), 0);

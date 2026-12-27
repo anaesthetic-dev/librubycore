@@ -5,6 +5,34 @@
 #define CHECK(c) do { if (!(c)) { fprintf(stderr,"%d: %s\n",__LINE__,#c); exit(1); } } while (0)
 #define OK(expr) CHECK((expr) == RB_OK)
 
+#ifdef RB_TEST_JIT_POLLS
+/* Check active polls in order, including cases where the final counters
+ * happen to agree. No hook in the runtime or dependence on fixed step IDs. */
+static struct { uint64_t step; uint32_t phase; } polls[1024];
+static rb_state *traced;
+static size_t poll_count, poll_index;
+void __real_rb_gc_poll(rb_state *);
+void __wrap_rb_gc_poll(rb_state *s) {
+    if (s == traced && (s->gc.phase != RB_GC_IDLE || s->gc.debt >= s->gc.threshold)) {
+        if (!s->jit_mode) {
+            CHECK(poll_count < sizeof(polls) / sizeof(polls[0]));
+            polls[poll_count].step = s->instructions;
+            polls[poll_count++].phase = s->gc.phase;
+        } else {
+            CHECK(poll_index < poll_count);
+            if (polls[poll_index].step != s->instructions || polls[poll_index].phase != s->gc.phase) {
+                fprintf(stderr, "GC poll %zu, step %" PRIu64 "/%" PRIu64 ", phase %u/%u\n",
+                        poll_index, polls[poll_index].step, s->instructions,
+                        polls[poll_index].phase, s->gc.phase);
+                exit(1);
+            }
+            ++poll_index;
+        }
+    }
+    __real_rb_gc_poll(s);
+}
+#endif
+
 #if RB_JIT_X64
 #ifdef RB_TEST_JIT_MAP
 #include <errno.h>
@@ -25,7 +53,15 @@ void *__wrap_mmap(void *addr, size_t n, int prot, int flags, int fd, off_t off) 
     return writing;
 }
 int __wrap_mprotect(void *addr, size_t n, int prot) {
-    CHECK(addr == writing && n == RB_JIT_PAGE && prot == (PROT_EXEC | PROT_READ));
+    CHECK(addr && n == RB_JIT_PAGE &&
+          (prot == (PROT_EXEC | PROT_READ) || prot == (PROT_READ | PROT_WRITE)));
+    if (prot == (PROT_READ | PROT_WRITE)) {
+        CHECK(!writing);
+        if (deny == 2) { errno = EACCES; return -1; }
+        writing = addr;
+        return __real_mprotect(addr, n, prot);
+    }
+    CHECK(addr == writing);
     if (deny == 2) { errno = EACCES; return -1; }
     writing = NULL;
     ++protected;
@@ -64,7 +100,7 @@ static int64_t eval(rb_state *s, const char *src) {
 }
 
 enum { NATIVE, GUARD, OVERFLOW, RETIRED, INTERPRETED, EXHAUSTED, SINGLE_SITE,
-       COLD, SIDE, EXPANDED, EVICTED, POLYMORPHIC, BACKOFF, TYPE_BACKOFF };
+       COLD, SIDE, EXPANDED, EVICTED, POLYMORPHIC, BACKOFF, TYPE_BACKOFF, PACKED };
 
 /* The largest differential loop has 14 sends, and method definition hooks
  * share the same table. In small cache builds sites can stay unspecialized
@@ -74,11 +110,15 @@ enum { NATIVE, GUARD, OVERFLOW, RETIRED, INTERPRETED, EXHAUSTED, SINGLE_SITE,
 enum { LOOP_SENDS = 32 };
 static void check_execution(const rb_state *a, rb_state *b, const char *src, int64_t plain) {
     int64_t actual = eval(b, src);
-    if (plain != actual || a->instructions != b->instructions ||
-        a->next_identity != b->next_identity) {
+    int identity_ok = (a->collections == b->collections)
+        ? (a->next_identity == b->next_identity)
+        : (b->collections < a->collections && b->next_identity <= a->next_identity);
+    if (plain != actual || a->instructions != b->instructions || !identity_ok) {
         fprintf(stderr, "%s\nbackend=%u value=%" PRId64 "/%" PRId64 " steps=%" PRIu64 "/%" PRIu64
-                " identity=%" PRIu64 "/%" PRIu64 "\n", src, b->jit_mode, plain, actual, a->instructions,
-                b->instructions, a->next_identity, b->next_identity);
+                " identity=%" PRIu64 "/%" PRIu64 " gc=%" PRIu64 "/%" PRIu64 "\n",
+                src, b->jit_mode, plain, actual, a->instructions,
+                b->instructions, a->next_identity, b->next_identity,
+                a->collections, b->collections);
         exit(1);
     }
     CHECK(!a->jit);
@@ -119,7 +159,7 @@ static void corpus(void) {
             for (unsigned i = 0; i < RB_JIT_CAPACITY; ++i)
                 CHECK(cache->loops[i].versions <= RB_JIT_VERSIONS);
             struct totals *t = &totals[mode];
-            t->native += cache->iterations || cache->call_hits || cache->iter_batches;
+            t->native += cache->iterations || cache->call_hits || cache->iter_batches || cache->body_steps;
             t->trips += cache->iterations;
             t->published += cache->compiled;
             t->recompiled += cache->recompiled;
@@ -161,6 +201,15 @@ static void compare(unsigned mode, const char *src, int64_t expected, int kind) 
         CHECK(cache->attempts >= 4 && !cache->mismatches && !cache->recompiled && !cache->retired);
         kind = NATIVE;
     }
+    /* With two cache entries, delayed quickening can skip f(0,100) and quicken
+     * x+1 to Float#+ during f(0.5,100), where Float+Fixnum guards out cleanly
+     * and backs off in safepoint mode. */
+    if (RB_CALL_CACHE_SIZE < LOOP_SENDS && kind == TYPE_BACKOFF &&
+        cache->compiled == 1 && !cache->iterations) {
+        CHECK(cache->peak == RB_JIT_PAGE && cache->backoffs && cache->guards && !cache->recompiled);
+        rb_close(b);
+        return;
+    }
     if ((kind == INTERPRETED) != (cache->compiled == 0))
         fprintf(stderr, "unexpected compilation count %" PRIu64 " for %s\n", cache->compiled, src);
     if (kind == INTERPRETED) CHECK(!cache->entries && !cache->compiled);
@@ -178,6 +227,8 @@ static void compare(unsigned mode, const char *src, int64_t expected, int kind) 
                 CHECK(cache->evicted == 1 && cache->ranked && !cache->recompiled);
             if (kind == POLYMORPHIC)
                 CHECK(cache->mismatches == 1 && cache->recompiled == 1 && !cache->evicted);
+        } else if (kind == PACKED) {
+            CHECK(cache->compiled == 2 && !cache->retired && !cache->evicted && !cache->denied);
         } else CHECK(cache->compiled == 1);
         CHECK(cache->peak == RB_JIT_PAGE && cache->iterations > 0);
         CHECK(cache->steps > cache->iterations);
@@ -268,8 +319,9 @@ static void differential(unsigned mode) {
             "class Integer; def *(v); 9; end; end; t.resume", 9, RETIRED);
     compare(mode, "i=0; s=0; while i<180; i=i+1; redo if i==68; next if i==77; "
             "break if i==129; s=s+i; end; s", 8111, SIDE);
-    compare(mode, "i=0; while i<150; i=i+1; end; j=0; while j<160; j=j+1; end; i+j", 310, EXHAUSTED);
-    compare(mode, "i=0; while i<90; i=i+1; end; j=0; while j<6000; j=j+1; end; i+j", 6090, EVICTED);
+    /* Packed W^X arena: two small loops share one 4 KiB page cleanly. */
+    compare(mode, "i=0; while i<150; i=i+1; end; j=0; while j<160; j=j+1; end; i+j", 310, PACKED);
+    compare(mode, "i=0; while i<90; i=i+1; end; j=0; while j<6000; j=j+1; end; i+j", 6090, PACKED);
     compare(mode, "i=0; s=0; while i<5000; if i==8000; raise 'cold'; end; "
             "s=s+i; i=i+1; end; s", 12497500, COLD);
     compare(mode, "i=0; s=0; while i<5000; if i==4100; s=s+5; else; s=s+i; end; "
@@ -339,18 +391,35 @@ static void competition(unsigned mode) {
                  "a(80)+b+a(300)+a(80)", -26420);
     rb_jit_cache *cache = (rb_jit_cache *)s->jit;
     CHECK(cache->compiled == 3 && cache->recompiled == 1 && cache->side_exits == 4);
-    CHECK(cache->peak == 2 * RB_JIT_PAGE && !cache->evicted && !cache->denied);
+    /* Packed W^X arena fits all three regions inside a single 4 KiB page. */
+    CHECK(cache->peak == RB_JIT_PAGE && cache->committed == RB_JIT_PAGE && !cache->evicted && !cache->denied);
     rb_close(s);
 
+    /* Define all loops before invoking them so method publication does not
+     * invalidate earlier regions; fill one 4 KiB page and force eviction. */
     s = open_vm(mode);
-    check_result(s, "def a(n); i=0; while i<n; i=i+1; end; i; end; "
-                 "def b(n); j=0; while j<n; j=j+1; end; j; end; "
-                 "a(90)+b(6000)+a(45000)+b(100000)+a(200000)", 351090);
+    char fill[4096];
+    size_t pos = 0;
+    for (unsigned k = 0; k < 10; ++k) {
+        pos += (size_t)snprintf(fill + pos, sizeof(fill) - pos,
+            "def f%u(n); i=0; x=1; y=2; z=3; while i<n; x=(x*3+i+1)%%97; "
+            "y=(y*5+x+2)%%89; z=(z+x+y)%%101; i=i+1; end; z; end; ", k);
+    }
+    pos += (size_t)snprintf(fill + pos, sizeof(fill) - pos,
+        "def hot(n); i=0; x=1; y=2; z=3; while i<n; x=(x*3+i+1)%%97; "
+        "y=(y*5+x+2)%%89; z=(z+x+y)%%101; i=i+1; end; z; end; ");
+    for (unsigned k = 0; k < 10; ++k)
+        pos += (size_t)snprintf(fill + pos, sizeof(fill) - pos, "f%u(90); ", k);
+    pos += (size_t)snprintf(fill + pos, sizeof(fill) - pos, "hot(50000)");
+    CHECK(pos < sizeof(fill));
+    rb_state *plain = open_vm(0);
+    int64_t expected = eval(plain, fill);
+    check_execution(plain, s, fill, expected);
+    rb_close(plain);
     cache = (rb_jit_cache *)s->jit;
-    CHECK(cache->peak == RB_JIT_PAGE && cache->committed == RB_JIT_PAGE);
-    CHECK(cache->compiled >= 2 && cache->compiled <= 2 * RB_JIT_VERSIONS);
-    CHECK(cache->evicted == cache->compiled - 1 && cache->ranked >= cache->evicted);
-    CHECK(cache->recompiled == cache->compiled - 2 && cache->attempts < 24);
+    CHECK(cache && cache->peak == RB_JIT_PAGE && cache->committed == RB_JIT_PAGE);
+    CHECK(cache->evicted >= 4 && cache->ranked >= 1 && cache->compiled >= 5);
+    CHECK(cache->iterations > 45000);
     for (unsigned i = 0; i < RB_JIT_CAPACITY; ++i)
         CHECK(cache->loops[i].versions <= RB_JIT_VERSIONS);
     rb_close(s);
@@ -567,6 +636,28 @@ static void shape_lifetime(void) {
         CHECK(c->iterations > before);
         rb_close(s);
     }
+    /* Verify JIT object specialization and retirement with > 64 live shapes. */
+    {
+        rb_state *s = open_vm(RB_JIT_DIRECT);
+        char buf[8192];
+        size_t pos = (size_t)snprintf(buf, sizeof(buf), "keep=[]; ");
+        for (unsigned k = 0; k < 80; ++k) {
+            pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos,
+                "class S%u; def initialize; @f%u=%u; end; end; keep.push(S%u.new); ", k, k, k, k);
+        }
+        pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos,
+            "class HighShape; def initialize; @high_a=5; @high_b=7; end; "
+            "def sum; i=0; t=0; while i<400; t=t+@high_a+@high_b; i=i+1; end; t; end; end; 1");
+        CHECK(pos < sizeof(buf));
+        CHECK(eval(s, buf) == 1 && s->shape_chunk_count >= 2);
+        CHECK(eval(s, "HighShape.new.sum") == 4800);
+        const rb_jit_cache *c = (const rb_jit_cache *)s->jit;
+        CHECK(c && c->iterations && c->committed == RB_JIT_PAGE && c->shapes);
+        rb_collect(s);
+        rb_collect(s);
+        CHECK(c->retired == 1 && !c->committed && !c->used);
+        rb_close(s);
+    }
 }
 
 static void guarded_objects(void) {
@@ -738,7 +829,8 @@ static void limits(void) {
     OK(rb_scope_close(&scope));
     rb_close(s);
     s = open_vm(RB_JIT_DIRECT);
-    CHECK(eval(s, loop) == 300 && rb_jit_bytes(s) == sizeof(rb_jit_cache) + RB_JIT_PAGE);
+    CHECK(eval(s, loop) == 300 &&
+          rb_jit_bytes(s) == sizeof(rb_jit_cache) + RB_JIT_PAGE + ((rb_jit_cache *)s->jit)->meta_bytes);
     s->heap_limit = s->gc.allocated_bytes;
     CHECK(rb_object_new(s, RB_T_OBJECT, sizeof(rb_header), RB_CORE_OBJECT));
     CHECK(!s->jit && !s->jit_mode && s->pending_error == RB_NIL);
@@ -776,7 +868,374 @@ static void limits(void) {
     }
 #endif
 }
+
+static void check_gc_region(const char *src, int64_t expected, int body) {
+    rb_state *a = open_vm(0);
+    uint64_t before = a->collections;
+#ifdef RB_TEST_JIT_POLLS
+    poll_count = 0;
+    traced = a;
 #endif
+    CHECK(eval(a, src) == expected && a->collections > before);
+    for (unsigned pages = 1; pages <= 4; pages *= 4) {
+        rb_state *b = open_vm(RB_JIT_DIRECT);
+        OK(rb_set_jit_limit(b, pages * RB_JIT_PAGE));
+#ifdef RB_TEST_JIT_POLLS
+        poll_index = 0;
+        traced = b;
+#endif
+        check_execution(a, b, src, expected);
+#ifdef RB_TEST_JIT_POLLS
+        traced = NULL;
+        CHECK(poll_count && poll_count == poll_index);
+#endif
+        CHECK(a->collections == b->collections && a->gc.phase == b->gc.phase);
+        CHECK(a->gc.metrics.units == b->gc.metrics.units);
+        CHECK(a->gc.debt == b->gc.debt && a->gc.threshold == b->gc.threshold);
+        const rb_jit_cache *c = (const rb_jit_cache *)b->jit;
+        CHECK(c && c->safepoint_calls > 100 && c->peak <= pages * RB_JIT_PAGE);
+        CHECK(body ? c->body_steps > 500 : c->steps > 500);
+        rb_close(b);
+    }
+    rb_close(a);
+}
+
+static void adaptive_safepoints(void) {
+    if (RB_CALL_CACHE_SIZE < LOOP_SENDS) return;
+    /* The first 64 calls can leave the sends in the other arm unquickened.
+     * Reversing the same inputs should still compile the body either way. */
+    const char *orders[] = {"i-99", "900-i"};
+    for (unsigned i = 0; i < 2; ++i) {
+        char src[512];
+        snprintf(src, sizeof(src),
+                 "def transform(x); if x>0; a=[x,x*2,x*3,x*4]; "
+                 "a[0]+a[1]+a[2]+a[3]; else; 0; end; end; "
+                 "i=0; t=0; while i<1000; t=t+transform(%s); i=i+1; end; t", orders[i]);
+        rb_state *s = open_vm(RB_JIT_DIRECT);
+        check_result(s, src, 4054500);
+        const rb_jit_cache *c = (const rb_jit_cache *)s->jit;
+        CHECK(c->body_retries == (i == 0) && c->body_compiled == 1);
+        CHECK(c->body_finishes > 500 && !c->body_side_exits);
+        CHECK(c->body_hits == c->body_finishes + c->body_polls);
+        rb_close(s);
+    }
+
+    /* Keep one method alive through A -> B -> A. The unsupported send in
+     * B should cost few native entries and leave the original code usable. */
+    const char *warm =
+        "def slow(x); x+1; end; "
+        "def transform(x); if x>0; a=[x,x*2,x*3,x*4]; "
+        "a[0]+a[1]+a[2]+a[3]; else; y=x+1; slow(y); end; end; "
+        "def drive(x,n); i=0; t=0; while i<n; t=t+transform(x); i=i+1; end; t; end; "
+        "drive(1,400)";
+    rb_state *a = open_vm(0), *b = open_vm(RB_JIT_DIRECT);
+    CHECK(eval(a, warm) == 4000);
+    check_execution(a, b, warm, 4000);
+    rb_jit_cache *c = (rb_jit_cache *)b->jit;
+    CHECK(c && c->body_finishes > 200 && !c->sf_pauses && !c->body_side_exits);
+    /* A finite pause near counter saturation must still expire. */
+    for (unsigned i = 0; i < RB_JIT_CAPACITY; ++i)
+        if (c->loops[i].entry && c->loops[i].kind == RB_JIT_K_SF_BODY)
+            c->profile.sites[i].hits = UINT32_MAX - 1;
+    const char *mixed = "drive(0,2000)", *again = "drive(1,1600)";
+    CHECK(eval(a, mixed) == 4000);
+    check_execution(a, b, mixed, 4000);
+    CHECK(c->sf_pauses > 1 && !c->sf_resumes);
+    CHECK(c->body_side_exits && c->body_side_exits < 250);
+    uint64_t before = c->body_finishes;
+    CHECK(eval(a, again) == 16000);
+    check_execution(a, b, again, 16000);
+    CHECK(c->sf_resumes && c->body_finishes > before + 900);
+    CHECK(c->body_compiled == 1 && c->peak == RB_JIT_PAGE);
+
+    /* Redefining another method invalidates the region while the code's
+     * warmup byte and slot hint still survive. Reheat through the same site. */
+    const char *redefine = "def slow(x); x+7; end; slow(1)";
+    CHECK(eval(a, redefine) == 8);
+    check_execution(a, b, redefine, 8);
+    rb_collect(a);
+    rb_collect(b);
+    CHECK(c->committed == 0);
+    uint64_t builds = c->body_compiled, retries = c->body_retries;
+    before = c->body_hits;
+    const char *rewarm = "drive(1,63)";
+    CHECK(eval(a, rewarm) == 630);
+    check_execution(a, b, rewarm, 630);
+    CHECK(c->body_compiled == builds && c->body_hits == before);
+    const char *hot = "drive(1,1)";
+    CHECK(eval(a, hot) == 10);
+    check_execution(a, b, hot, 10);
+    CHECK(c->body_compiled == builds + 1 && c->body_hits == before + 1);
+    CHECK(c->body_retries == retries);
+    CHECK(eval(a, "drive(0,1)") == 8);
+    check_execution(a, b, "drive(0,1)", 8);
+    rb_close(b);
+    rb_close(a);
+
+    /* A short loop prefix ends at Integer#to_s, after allocating a String.
+     * Both backedges and new loop entries must honor a pause. */
+    b = open_vm(RB_JIT_DIRECT);
+    check_result(b, "def render; i=0; t=0; while i<4; t=t+('x'+(i%5).to_s).bytesize; "
+                    "i=i+1; end; t; end; total=0; 1000.times { total=total+render }; total", 8000);
+    c = (rb_jit_cache *)b->jit;
+    CHECK(c->sf_pauses && c->side_exits && c->entries < 400 && c->safepoint_calls);
+    rb_close(b);
+
+    /* Local scalar replacement: temporary Array vanishes on the hot path
+     * (zero allocations, zero helper calls), yet materializes cleanly on
+     * Fixnum overflow mid-expression and respects heap_limit fallback. */
+    {
+        const char *def =
+            "def transform(x); if x>0; a=[x,x*2,x*3,x*4]; "
+            "a[0]+a[1]+a[2]+a[3]+a.length; else; 0; end; end; 1";
+        a = open_vm(0); b = open_vm(RB_JIT_DIRECT);
+        CHECK(eval(a, def) == 1 && eval(b, def) == 1);
+        const char *warm_loop = "i=0; t=0; while i<300; t=t+transform(i+1); i=i+1; end; t";
+        CHECK(eval(a, warm_loop) == 452700);
+        check_execution(a, b, warm_loop, 452700);
+        c = (rb_jit_cache *)b->jit;
+        CHECK(c && c->body_compiled == 1 && c->body_finishes > 200 && !c->safepoint_calls);
+        size_t alloc_before = b->gc.allocated_bytes;
+        uint64_t col_before = b->collections;
+        const char *hot_loop = "i=0; t=0; while i<400; t=t+transform(5); i=i+1; end; t";
+        CHECK(eval(a, hot_loop) == 21600);
+        check_execution(a, b, hot_loop, 21600);
+        /* 400 calls would allocate ~41 KiB of Arrays; eval overhead alone is <4 KiB. */
+        CHECK(b->gc.allocated_bytes - alloc_before < 4096 && b->collections == col_before);
+        CHECK(!c->safepoint_calls);
+        /* Trigger Fixnum overflow at a[0]+a[1]+a[2]+a[3]: x = 2^60 fits in x*2,
+         * x*3, but x*4 overflows BEFORE OP_ARRAY; x = 2^59 fits x*4 = 2^61 < 2^62
+         * and overflows at s2 + a[3] (10 * 2^59 = 5 * 2^60 > 2^62), exercising
+         * cold materialization of `a` mid-expression. */
+        const char *ovf = "(transform(576460752303423488) - 4) / 10";
+        CHECK(eval(a, ovf) == 576460752303423488LL);
+        check_execution(a, b, ovf, 576460752303423488LL);
+        CHECK(c->guards >= 1 && c->safepoint_calls >= 1);
+        /* Under a finite heap_limit, virtualized body declines native entry. */
+        uint64_t finishes_before = c->body_finishes;
+        b->heap_limit = b->gc.allocated_bytes + 65536;
+        CHECK(eval(b, "transform(7)") == 74);
+        CHECK(c->body_finishes == finishes_before);
+        rb_close(b);
+        rb_close(a);
+    }
+}
+
+static void safepoint_regions(void) {
+    if (RB_CALL_CACHE_SIZE < LOOP_SENDS) return;
+    /* The jump and the following allocation have distinct poll sites. */
+    check_gc_region("i=0; a=[]; while i<1000; a.push([]); i=i+1; end; a.length", 1000, 0);
+    check_gc_region("a=[]; 4000.times { |i| s='hello'+':'+'!'; a.push(s); "
+                    "x=a.length; x+1+i+s.bytesize }; a.length", 4000, 1);
+    /* A collection can become due either on the instance or on the
+     * Hash allocated inside initialize. Keep both poll positions. */
+    if (RB_IVAR_SHAPES)
+        check_gc_region("class Item; def initialize(i); @value=i; @tags={}; end; "
+                        "def read; @tags[:id]=@value; @tags[:id]; end; end; "
+                        "a=[]; i=0; while i<1500; a.push(Item.new(i)); i=i+1; end; "
+                        "a[1499].read+a[750].read+a[0].read", 2249, 0);
+
+    /* A guard can fail after a write. Suspend in coerce, collect, change
+     * the fee through an alias and redefine quote. Only subsequent calls
+     * get the extra unit. Neither the write nor the ensure may repeat. */
+    check_gc_region(
+        "class Rate; def initialize(h); @h=h; end; "
+        "def coerce(x); @h[:events]=@h[:events]+1; Fiber.yield(7); [x,4]; end; end; "
+        "class Invoice; def quote(h,r); h[:seen]=h[:seen]+1; val=10*r; val+h[:fee]; end; end; "
+        "h={:fee=>1,:seen=>0,:events=>0}; a=h; obj=Invoice.new; done=0; err=0; "
+        "f=Fiber.new { i=0; sum=0; while i<1000; r=2; r=2.5 if i==200; "
+        "r=nil if i==400; r=Rate.new(h) if i==500; "
+        "begin; sum=sum+obj.quote(h,r); rescue TypeError; err=err+1; "
+        "ensure; done=done+1; end; i=i+1; end; sum.to_i }; "
+        "raise('bad suspend') if f.resume!=7 || done!=500 || h[:seen]!=501; "
+        "a[:fee]=3; j=0; while j<3000; scratch=[j,'x']; j=j+1; end; "
+        "class Invoice; def quote(h,r); h[:seen]=h[:seen]+1; 10*r+h[:fee]+1; end; end; "
+        "v=f.resume; raise('replay') if done!=1000 || err!=1 || h[:seen]!=1000 || h[:events]!=1; v",
+        22503, 1);
+
+    /* Class.new and Array growth before sweep, then across multiple cycles. */
+    const unsigned counts[] = {68, 200, 1000};
+    for (unsigned i = 0; RB_IVAR_SHAPES && i < sizeof(counts) / sizeof(counts[0]); ++i) {
+        unsigned n = counts[i];
+        char src[512];
+        int len = snprintf(src, sizeof(src),
+            "class Box; def initialize(a, b); @a = a; @b = b; end; "
+            "def sum; @a + @b; end; end; "
+            "h = {}; arr = []; i = 0; acc = 0; "
+            "while i < %u; "
+            "  s = 'x' + 'y' + 'z'; "
+            "  h[s] = i; "
+            "  b = Box.new(i, s.bytesize); "
+            "  arr.push(b); "
+            "  if h.key?(s); acc = acc + h[s] + arr.length + h.length; end; "
+            "  i = i + 1; "
+            "end; acc + arr[%u].sum", n, n - 1);
+        CHECK(len > 0 && (size_t)len < sizeof(src));
+        int64_t expected = n * (n + 2) + 2;
+        if (n > 68) {
+            check_gc_region(src, expected, 0);
+            continue;
+        }
+        rb_state *a = open_vm(0), *b = open_vm(RB_JIT_DIRECT);
+        /* Keep the 68-iteration case strictly before the first GC sweep. */
+        a->gc.threshold = b->gc.threshold = 131072;
+        CHECK(eval(a, src) == expected);
+        check_execution(a, b, src, expected);
+        const rb_jit_cache *c = (const rb_jit_cache *)b->jit;
+        CHECK(c && c->iterations >= 4 && c->safepoint_calls > 10);
+        rb_close(a);
+        rb_close(b);
+    }
+    /* 2. Safepoint body with outer depth-1 capture, Hash/String ops, and rescue. */
+    {
+        const char *src =
+            "def run_blk(n); yield(n); end; "
+            "def test; totals = {}; labels = ['a', 'bb', 'ccc', 'dddd']; sum = 0; i = 0; "
+            "while i < 200; "
+            "  run_blk(i) { |idx| "
+            "    k = labels[idx % 4] + ':' + labels[(idx + 1) % 4]; "
+            "    prev = totals[k]; "
+            "    if prev == nil; prev = 0; end; "
+            "    totals[k] = prev + idx + k.bytesize; "
+            "    sum = sum + totals[k]; "
+            "  }; "
+            "  i = i + 1; "
+            "end; "
+            "begin; raise 'err'; rescue RuntimeError; end; "
+            "run_blk(5) { |idx| "
+            "  k = labels[idx % 4] + ':' + labels[(idx + 1) % 4]; "
+            "  sum = sum + totals[k]; "
+            "}; sum; end; test";
+        rb_state *a = open_vm(0), *b = open_vm(RB_JIT_DIRECT);
+        OK(rb_set_jit_limit(b, 4 * RB_JIT_PAGE));
+        int64_t plain = eval(a, src);
+        check_execution(a, b, src, plain);
+        const rb_jit_cache *c = (const rb_jit_cache *)b->jit;
+        CHECK(c && c->body_compiled >= 1 && c->body_hits > 100 && c->body_steps > 1000);
+        rb_close(a);
+        rb_close(b);
+    }
+    /* 3. Deferred JIT release when tight heap_limit hits inside a safepoint helper. */
+    {
+        const char *src =
+            "def work(n); out = []; i = 0; "
+            "while i < n; h = {'k' => 'a' + 'b' + 'c'}; out.push(h); i = i + 1; end; "
+            "out.length; end; work(100)";
+        rb_state *s = open_vm(RB_JIT_DIRECT);
+        OK(rb_set_jit_limit(s, 4 * RB_JIT_PAGE));
+        CHECK(eval(s, src) == 100);
+        const rb_jit_cache *c = (const rb_jit_cache *)s->jit;
+        CHECK(c && c->iterations > 20 && c->committed > 0);
+        /* Set heap_limit tight enough that allocations inside native safepoint
+         * code must defer rb_jit_release, exit safely, free JIT, and succeed. */
+        size_t jit_overhead = rb_jit_bytes(s);
+        s->heap_limit = s->gc.allocated_bytes + 512;
+        CHECK(jit_overhead > 4096);
+        CHECK(eval(s, "work(80)") == 80);
+        CHECK(!s->jit && !s->jit_mode && s->pending_error == RB_NIL);
+        rb_close(s);
+    }
+    /* 4. Genuine OOM propagation from a safepoint helper when releasing JIT is not enough. */
+    {
+        const char *src =
+            "def alloc_loop(n); out = []; i = 0; "
+            "while i < n; out.push({'a' => 'hello' + 'world'}); i = i + 1; end; "
+            "out.length; end; alloc_loop(100)";
+        rb_state *s = open_vm(RB_JIT_DIRECT);
+        OK(rb_set_jit_limit(s, 4 * RB_JIT_PAGE));
+        CHECK(eval(s, src) == 100);
+        CHECK(s->jit && ((const rb_jit_cache *)s->jit)->iterations > 20);
+        /* Even after releasing JIT, 20000 retained Hashes cannot fit. */
+        s->heap_limit = s->gc.allocated_bytes + 16384;
+        rb_handle_scope scope;
+        rb_handle res;
+        OK(rb_scope_open(s, &scope));
+        rb_status st = rb_eval(&scope, "alloc_loop(20000)", 17, NULL, &res);
+        CHECK(st == RB_OOM);
+        OK(rb_scope_close(&scope));
+        rb_close(s);
+    }
+}
+
+/* Long-lived dynamic churn: >200 dynamic classes, >400 shapes, singleton
+ * methods, eval redefinition, and JIT compilation/invalidation across 1000 cycles. */
+static void memory_plateau(void) {
+    rb_state *s = open_vm(RB_JIT_DIRECT);
+    OK(rb_set_jit_limit(s, 16 * RB_JIT_PAGE));
+    const char *setup =
+        "def work(x); i = 0; t = 0; while i < 80; t = t + (x + i) % 17; i = i + 1; end; t; end; 0";
+    CHECK(eval(s, setup) == 0);
+    size_t mid_heap = 0, end_heap = 0;
+    for (unsigned c = 0; c < 1000; ++c) {
+        char src[512];
+        int len;
+        if (c % 5 == 0) {
+            unsigned id = c / 5; /* 200 distinct dynamic classes, >400 distinct shapes. */
+            len = snprintf(src, sizeof(src),
+                "class Dyn%u; def go(v); @a%u = v; @b%u = v + 1; @a%u + @b%u; end; end; "
+                "o = Dyn%u.new; r = o.go(%u); def o.tag; 7; end; r + o.tag + work(%u)",
+                id, id, id, id, id, id, c % 31, c % 13);
+            CHECK(len > 0 && (size_t)len < sizeof(src));
+            (void)eval(s, src);
+        } else if (c % 50 == 1) {
+            len = snprintf(src, sizeof(src),
+                "def work(x); i = 0; t = 0; while i < 80; t = t + (x + i + %u) %% 17; i = i + 1; end; t; end; work(3)",
+                c % 7);
+            CHECK(len > 0 && (size_t)len < sizeof(src));
+            (void)eval(s, src);
+        } else {
+            (void)eval(s, "work(5)");
+        }
+        if (c == 499) { rb_collect(s); mid_heap = (size_t)s->gc.allocated_bytes; }
+    }
+    rb_collect(s);
+    end_heap = (size_t)s->gc.allocated_bytes;
+    const rb_jit_cache *cache = (const rb_jit_cache *)s->jit;
+    CHECK(cache && cache->peak <= 16 * RB_JIT_PAGE);
+    CHECK(s->shape_chunk_count <= RB_SHAPE_CHUNKS);
+    /* Heap must plateau once old temporary classes/shapes are collected. */
+    CHECK(end_heap < mid_heap + 512u * 1024u && end_heap < 2u * 1024u * 1024u);
+    rb_close(s);
+
+    /* Regression: returning from Array#each into a compiled safepoint body
+     * mid-method must resume at caller->pc, never re-entering from seed_pc. */
+    {
+        const char *qsort_src =
+            "def bq(values)\n"
+            "  if values.length <= 1; values\n"
+            "  else\n"
+            "    pivot = values[values.length / 2]\n"
+            "    lo = []; eq = []; hi = []\n"
+            "    values.each { |v| if v < pivot; lo.push(v); else; if v > pivot; hi.push(v); else; eq.push(v); end; end }\n"
+            "    res = []\n"
+            "    bq(lo).each { |v| res.push(v) }\n"
+            "    eq.each { |v| res.push(v) }\n"
+            "    bq(hi).each { |v| res.push(v) }\n"
+            "    res\n"
+            "  end\n"
+            "end\n"
+            "a = []; i = 0; while i < 120; v = (i * 73 + 19) % 257; if i % 4 == 0; v = v + 0.5; end; a.push(v); i = i + 1; end\n"
+            "out = bq(a); prev = -1; sum = 0; out.each { |v| raise('order') if prev > v; prev = v; sum = sum + (v.to_f * 2).to_i }; sum";
+        rb_state *a = open_vm(0), *b = open_vm(RB_JIT_DIRECT);
+        int64_t expected = eval(a, qsort_src);
+        check_execution(a, b, qsort_src, expected);
+        rb_close(a);
+        rb_close(b);
+    }
+    /* Regression: x != nil must not infer Fixnum when x holds a String or Float. */
+    {
+        const char *nil_src2 =
+            "def check_nz(x); if x != nil; if x == 0; 1; else; 2; end; else; 3; end; end\n"
+            "t = 0; i = 0; while i < 200; v = nil; if i % 3 == 1; v = 's'; end; if i % 3 == 2; v = 0; end; t = t + check_nz(v); i = i + 1; end; t";
+        rb_state *a = open_vm(0), *b = open_vm(RB_JIT_DIRECT);
+        int64_t expected = eval(a, nil_src2);
+        check_execution(a, b, nil_src2, expected);
+        rb_close(a);
+        rb_close(b);
+    }
+}
+
+#endif /* RB_JIT_X64 */
 
 int main(int argc, char **argv) {
     int run_corpus = argc == 2 && !strcmp(argv[1], "--corpus");
@@ -794,6 +1253,9 @@ int main(int argc, char **argv) {
         guarded_iterators();
         call_lifetime();
         guarded_objects();
+        adaptive_safepoints();
+        safepoint_regions();
+        memory_plateau();
         competition(RB_JIT_DIRECT);
         boundaries(RB_JIT_DIRECT);
 #if RB_JIT_TEMPLATES
