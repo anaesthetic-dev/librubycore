@@ -133,7 +133,7 @@ the expected compilation events.
 | `cold_arm` | An unvisited raise and one late change to the sum per call. A side exit resumes the new arm. |
 | `phase_change` | Two long runs through different arms. The second version handles both. |
 | `divisors` | Five divisors at one method site. A single replacement makes the loop reusable. |
-| `one_page` | A 90-trip loop publishes first. A 250,000-trip loop must displace it within the same page budget. |
+| `one_page` | A 90-trip loop publishes first. A 250,000-trip loop must either share the packed 4 KiB arena page with zero evictions or displace it within the same page budget. |
 
 The driver also runs the existing `numeric_while` workload. To isolate
 the two optimizations, build otherwise identical candidates with
@@ -149,17 +149,41 @@ for actual page bytes and `code_bytes` for resident instruction bytes.
 
 ### Reproduce the differential corpus
 
-The optional [generator](jit-corpus.py) writes distinct, single-line Ruby programs with a fixed seed across three suites: `--suite loops` (default, 10,000 cases covering integer expressions, products after joins, changing divisors and nested branches), `--suite calls` (10,000 cases covering recursive blocks, callbacks, enclosing blocks, rollback, guarded readers, dispatch and object fields) and `--suite iterators` (5,000 cases covering `times`/ranges, `Array#each`/`map` with bailout and rollback, `find`/`detect` predicates, Ruby `Array` extensions, and aliasing, redefinition and GC during forwarded calls). The [C test driver](../tests/jit_native.c) runs each program in fresh states under the interpreter and every native backend included in the build. The ordinary CTest suite needs only C.
+The optional [generator](jit-corpus.py) writes distinct, single-line Ruby programs with a fixed seed across four suites: `--suite loops` (default, 10,000 cases covering integer expressions, products after joins, changing divisors and nested branches), `--suite calls` (10,000 cases covering recursive blocks, callbacks, enclosing blocks, rollback, guarded readers, dispatch and object fields), `--suite iterators` (5,000 cases covering `times`/ranges, `Array#each`/`map` with bailout and rollback, `find`/`detect` predicates, Ruby `Array` extensions, and aliasing, redefinition and GC during forwarded calls), and `--suite real` (5,000 cases covering inline `Hash#small[2]`, cached String hashes, local scalar replacement and aliasing, dynamic OO/singleton methods, `Fiber` control flow, and generational GC barriers). The [C test driver](../tests/jit_native.c) runs each program in fresh states under the interpreter and every native backend included in the build. The ordinary CTest suite needs only C.
 
 ```sh
 nice -n 10 cmake --build build/both --target jit-native-test -j2
-nice -n 10 python3 -B benchmarks/jit-corpus.py --suite loops --seed 0x4444 --out build/both/loops.txt
-nice -n 10 python3 -B benchmarks/jit-corpus.py --suite calls --seed 0x4602 --out build/both/calls.txt
-nice -n 10 python3 -B benchmarks/jit-corpus.py --suite iterators --seed 0x4604 --out build/both/iterators.txt
-nice -n 10 build/both/jit-native-test --corpus < build/both/iterators.txt
+nice -n 10 python3 -B benchmarks/jit-corpus.py --suite loops --seed 0x4747 --out build/both/loops.txt
+nice -n 10 python3 -B benchmarks/jit-corpus.py --suite calls --seed 0x4747 --out build/both/calls.txt
+nice -n 10 python3 -B benchmarks/jit-corpus.py --suite iterators --seed 0x4747 --out build/both/iterators.txt
+nice -n 10 python3 -B benchmarks/jit-corpus.py --suite real --seed 0x4747 --out build/both/real.txt
+nice -n 10 build/both/jit-native-test --corpus < build/both/real.txt
 ```
 
-The generator rejects duplicate source lines and prints the SHA-256 digest. A saved line can be replayed by itself through the same driver. The driver compares the integer result, exact VM step count and invocation serial. It also checks version and page bounds. `native_cases` counts programs that completed at least one native backedge, call transaction or iterator batch. Some programs legitimately stay interpreted. This tests agreement with the C executor on these operations. It cannot detect a language bug shared by both executors.
+The generator rejects duplicate source lines and prints the SHA-256 digest. A saved line can be replayed by itself through the same driver. The driver compares the integer result, exact VM step count and invocation serial. It also checks version and page bounds. `native_cases` counts programs that completed at least one native backedge, call transaction, iterator batch or native method or block instruction. Some programs legitimately stay interpreted. This tests agreement with the C executor on these operations. It cannot detect a language bug shared by both executors.
+
+### Check incremental collection in allocating regions
+
+On Linux x86-64, build with `RB_ENABLE_JIT=ON`, `RB_BUILD_TOOLS=ON`, `RB_BUILD_TESTS=ON` and `RB_ENABLE_LTO=OFF` to include the test-only poll trace. Use a fresh JSON output path. Supply an installed CRuby 4.0.10 for the independent result check.
+
+```sh
+nice -n 10 cmake --build build/both --target jit-native-test ruby-core ruby-steady -j2
+nice -n 10 ctest --test-dir build/both -R '^jit-native-test$' --output-on-failure -j2
+nice -n 10 python3 -B benchmarks/jit-real.py --candidate build/both --cruby "$(command -v ruby)" --rounds 1 --out build/both/real-check.json
+```
+
+The six workloads in [real](real/) run sequentially. The driver checks VM steps, completed collections and GC work units between idle and direct runs of the same binary. Collection timing can differ across builds or input paths. Compare matched runs, using one round for correctness checks and additional paired rounds for timing. The native coverage estimate includes warmups in the diagnostic run.
+
+### Compare adaptive execution
+
+Save the previous `ruby-steady` in a separate directory before rebuilding. Pass that directory to `--previous` to include its direct backend in the rotation. The shared `records` case is opt-in. The following two runs compare the first invocation and the warmed workload separately.
+
+```sh
+nice -n 10 python3 -B benchmarks/jit-real.py --candidate build/both --previous build/before --workloads records gc_churn --cold --rounds 8 --out build/both/first.json
+nice -n 10 python3 -B benchmarks/jit-real.py --candidate build/both --previous build/before --workloads records gc_churn --rounds 8 --out build/both/warm.json
+```
+
+The cold window includes JIT compilation during the first invocation. Source parsing and Proc setup happen before timing in both modes. The JSON includes binary and input hashes, each timing round and separate diagnostic runs. Compare `body_side_exits` only across versions that distinguish `body_finishes` and `body_polls`. The `sf_resumes` counter records the first productive window after a pause. Use [the recovery criterion](../docs/PLAN.md#adaptive-jit-research-hypothesis) to assess timing.
 
 ## Compare speed on GitHub Actions
 

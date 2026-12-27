@@ -28,6 +28,114 @@ SIGPROF samples of each workload. It uses GNU `readelf` and `addr2line` to
 resolve sampled instruction pointers to source lines and inline frames.
 Compare candidate timings with the uninstrumented drivers.
 
+### Phase 4.7 real dynamic Ruby, adaptive JIT and generational GC (Linux x86-64)
+
+Phase 4.7 (`phase-4-experimental`) adds the six real dynamic Ruby workloads (`benchmarks/real/*.rb`), scalable shapes (4,096 descriptors, 10 inline fields), packed 4 KiB W^X RX arena pages, adaptive retry/backoff with post-invalidation re-warming, compact `rb_jit_fact` type/constant/effect propagation, inline `Hash#small[2]` and `Array#push`/`[]=` x86-64 specialization, bounded local scalar replacement with cold materialization, hot real-Ruby runtime paths (cached core selectors, fast `Integer#to_s`, `Symbol#==`, cached 32-bit String hashes, singleton-leaf invalidation avoidance), and a non-moving generational collector over the existing 32 KiB slabs. All Release LTO measurements ran sequentially on an Intel Celeron G1840 with GCC 14.2.0 (`-O3 -flto`), CRuby 4.0.10 (`--disable-yjit`), OpenResty LuaJIT 2.1.1737090214, and the Phase 4.6 Release binary (`3548f44`) as `previous`.
+
+#### Real dynamic Ruby workloads vs Phase 4.6 and CRuby 4.0.10
+
+The [real workload driver](../benchmarks/jit-real.py) ran 10 rotating and reversed rounds across five modes: Phase 4.6 direct (`previous`), Phase 4.7 interpreter without JIT (`reference`), Phase 4.7 `idle` and `direct` from one executable, and CRuby 4.0.10 (`--disable-yjit`). Every Core mode and CRuby matched exact checksums; `idle` and `direct` matched exact VM steps on every workload.
+
+Median thread CPU in milliseconds per call (`CLOCK_THREAD_CPUTIME_ID`), paired wins (`direct` < control), peak private RSS (`direct`) and separate diagnostic counters:
+
+| Workload | 4.6 direct | 4.7 ref | 4.7 idle | 4.7 direct | CRuby 4.0.10 | Direct / 4.6 | Direct / CRuby | Native % | Code B | RSS KiB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `ast_eval` | 33.794 | 11.861 | 11.722 | 14.047 | 10.306 | 0.416× (10/10) | 1.363× (0/10) | 0.0% | 0 | 1,404 |
+| `middleware_stack` | 33.726 | 18.202 | 19.640 | 20.386 | 21.352 | 0.604× (10/10) | 0.955× (5/10) | 0.0% | 0 | 1,472 |
+| `model_hydrate` | 19.541 | 14.875 | 13.323 | 13.018 | 11.596 | 0.666× (10/10) | 1.123× (3/10) | 0.1% | 3,548 | 3,056 |
+| `json_tree` | 14.897 | 6.065 | 5.738 | 6.614 | 8.290 | 0.444× (10/10) | 0.798× (10/10) | 0.0% | 0 | 1,348 |
+| `event_fiber` | 38.024 | 27.409 | 29.356 | 29.852 | 20.614 | 0.785× (10/10) | 1.448× (0/10) | 18.4% | 4,958 | 1,300 |
+| `gc_churn` | 137.684 | 60.762 | 61.059 | 67.304 | 109.587 | 0.489× (10/10) | 0.614× (10/10) | 0.4% | 6,034 | 2,636 |
+| `records` | 43.614 | 38.462 | 39.482 | 34.541 | 148.484 | 0.792× (10/10) | 0.233× (10/10) | 53.7% | 6,005 | 1,384 |
+| **Geomean (7)** | — | — | — | — | — | **0.582×** | **0.816×** | — | — | — |
+
+Across the seven workloads, Phase 4.7 `direct` is **1.72× faster** than Phase 4.6 (`0.582×`, winning 70/70 pairs) and **1.23× faster** than CRuby 4.0.10 `--disable-yjit` (`0.816×`). Generational GC cut `gc_churn` by 2.05× (`137.684 → 67.304 ms`, `0.614×` CRuby) by promoting its persistent 3,968-node tree into `gc.old`; singleton-leaf invalidation avoidance (`RB_CLASS_SINGLETON_LEAF`) removed 77 JIT retirements on `model_hydrate` (`19.541 → 13.018 ms`). Honestly noting the remaining JIT gap: `direct / idle` measured `1.046×` across the seven workloads (`direct / reference = 1.046×`). `records` wins 10/10 pairs over `idle` (`−12.5%`, `34.541 vs 39.482 ms`) and `model_hydrate` wins 6/10 (`−2.3%`), whereas uncompiled workloads (`ast_eval`, `middleware_stack`, `json_tree`, `0 B` native code) and `gc_churn` (`0.4%` native) still pay minor site-profiling overhead when `RB_JIT=direct` is enabled.
+
+#### Primary LuaJIT comparison (14 rounds)
+
+The [primary comparison](../benchmarks/README.md#native-loop-comparison-on-linux) ran 14 rotating and reversed rounds comparing Phase 4.7 `reference` (no-JIT interpreter), `idle`, `direct`, and LuaJIT `-joff` / `-jon`. Median thread CPU and wall elapsed time in milliseconds per call:
+
+| Workload | 4.7 ref | 4.7 idle | 4.7 direct | LuaJIT `-joff` | LuaJIT `-jon` | Direct / `-jon` CPU | Wins vs `-jon` | Direct wall | `-jon` wall | Direct RSS KiB | Code B |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `numeric_while` | 20.989 | 21.488 | 6.701 | 20.653 | 6.829 | 0.981× | 9/14 | 9.053 | 8.152 | 1,116 | 2,333 |
+| `numeric` | 88.208 | 93.260 | 11.553 | 69.780 | 27.290 | 0.423× | 14/14 | 16.138 | 33.288 | 1,120 | 2,472 |
+| `calls` | 33.096 | 35.215 | 5.277 | 22.207 | 9.032 | 0.584× | 14/14 | 7.726 | 12.325 | 1,124 | 1,381 |
+| `records` | 40.968 | 42.104 | 36.578 | 27.597 | 14.680 | 2.492× | 0/14 | 50.666 | 20.774 | 1,384 | 6,005 |
+| **Geomean (4)** | — | — | — | — | — | **0.882×** | — | **0.952× `-jon`** | — | — | — |
+
+Thread-CPU geometric mean improved from `0.927×` (Phase 4.6) to **0.882×** LuaJIT `-jon` (`0.361×` `-joff`), and wall-elapsed geometric mean crossed below parity at **0.952×** `-jon` (down from `1.039×`). `records` narrowed from `3.438×` to **2.492×** `-jon`. Across 32 startup pairs (`ruby-core --stats`), `reference` and `idle` medians were `2.951` and `2.675 ms` CPU (`8.634` and `7.517 ms` wall).
+
+#### Objects, iterators, specialization and long workloads
+
+The object and iterator suites ran 10 rotating and reversed rounds each (`jit-objects.py`), and `jit-specialize.py` ran 8 rounds under a 4,096-byte code limit:
+
+- **Iterators (5 workloads):** `direct` reached **0.837×** LuaJIT `-jon` (`0.177×` `idle`, `0.323×` `-joff`; down from `0.881×` in Phase 4.6): `integer_times` `0.787 ms` (`1.373` `-jon`), `range_each` `0.792 ms` (`1.396`), `array_each` `0.799 ms` (`1.432`), `array_map` `0.998 ms` (`1.772`), `enumerable_find` `0.701 ms` (`0.175`).
+- **Objects (15 workloads):** `direct` reached `0.235×` `idle`, `0.244×` `-joff`, and `1.219×` `-jon` (`poly_1..8`: `1.129–1.250 ms` vs `1.747–4.323 ms` `-jon`; `object_graph`: `1.111 vs 1.881 ms`). `object_gc` (`27.177 vs 20.183 ms` `idle`, `632 B` compiled) regressed against `idle` due to helper-heavy allocating loop entry and accounts for most of the object-suite gap vs Phase 4.6 (`1.023×`).
+- **Specialization (4 KiB limit, 8 rounds):** `cold_arm` `0.854 ms` (`6.229` `idle`, `261 B`), `phase_change` `0.558 ms` (`3.751`, `220 B`), `divisors` `0.838 ms` (`5.691`, `277 B`), `one_page` `0.449 ms` (`2.805`, `288 B` across both loops packed into one 4 KiB arena page with `0` evictions), `numeric_while` `6.688 ms` (`21.556`, `2,333 B`).
+- **Long workloads (`benchmarks/long/*.rb` vs CRuby 4.0.10 `--disable-yjit`, exact checksum parity):** `pipeline.rb` (`261690`) `4,172.8 ms` (`5,644.6` `idle`, `3,406.4` CRuby, `1.225×`), `records.rb` (`72853`) `3,445.5 ms` (`6,408.6` `idle`, `8,886.1` CRuby, `0.388×`), `search.rb` (`412303`) `1,678.9 ms` (`4,829.3` `idle`, `1,960.5` CRuby, `0.856×`), `sort.rb` (`425495`) `3,123.9 ms` (`3,534.7` `idle`, `3,905.2` CRuby, `0.800×`) — geometric mean **0.755×** CRuby 4.0.10 (`0.594×` `idle`).
+
+#### Footprint, differential corpus and verification
+
+- **Budgets:** stripped Release LTO CLI measured **`576,400 B`** (`direct`, `<= 600,000 B`) and **`428,880 B`** (`plain`, `<= 450,000 B`); CRT boot heap measured **`126,872 B`** usable (`122,283 B` requested, `<= 192,000 B`, `0` live blocks on close); prelude v2 image remained `8,688 B`; `gc-pressure` passed `16/16` recoveries (`max_step = 256`).
+- **Differential corpus (`jit-native-test --corpus`, seed `0x4747`, 30,000 programs, 0 mismatches):**
+  - `loops` (10,000, `sha256=8cd1551965806bb8f2424e26c2551961af812d57d6f552ec70f591e23f7b1e41`, `native_cases=9132`, `iterations=3158491`)
+  - `calls` (10,000, `sha256=8a02cab0ba2fb81309a0564af1d7cd71b60ca363465a8eff793281f6d35a6285`, `native_cases=8986`, `calls=949289`, `inlined=473356`)
+  - `iterators` (5,000, `sha256=cc2f88cb694f31273a52070c2fd332d1fa00bc5f34c7321f35df797fbcae8fe7`, `native_cases=5000`, `iterations=1068331`, `batches=51681`)
+  - `real` (5,000, `sha256=3cfc52253e1461ada242197599b1528ba2d8dcda706938c8d7bc43da19b28849`, `native_cases=864`)
+- **Sanitizers and compile matrix:** `19/19` Release JIT CTests, `16/16` Release interpreter CTests, `gb_generational` full-heap remembered-set invariant verification, 1,000-cycle dynamic-class/shape `memory_plateau` (`peak <= 16` pages), ASan+UBSan (`-Werror`, 0 leaks / 0 errors / 0 UB), standalone UBSan with `fast_alloc` + GenGC + JIT (0 UB), and all 11 `-Werror` build-mode and cache-size matrix configurations (`templates`, `wide`, `noshapes`, `nofix`, `nothread`, `cache0`, `cache1`, `cache2`, `cache4`, `cache8`, `cache16`) passed.
+
+### Phase 4.7 adaptive execution experiment (Linux x86-64)
+
+This development experiment used the working tree based on `19638d7` with the incremental collection fixes below, GCC 14.2, both emitters, no LTO and the default 1 MiB code limit. Three snapshots of `ruby-steady` isolate the changes. The previous direct backend predates body retries. The retry control adds retries and return accounting. The candidate adds [adaptive pauses](ARCHITECTURE.md#adaptive-execution-of-allocating-regions) and bounds retry delays. Idle runs used the candidate with native execution disabled.
+
+Eight rounds rotated and reversed the order of the four modes. Each cold process measured its first invocation. Each warm process measured two invocations after two warmups. The table reports median thread CPU in milliseconds per invocation. Each percentage is the median of the eight paired CPU changes against the named control, followed by candidate wins.
+
+| Workload | Window | Idle | Previous | Retry control | Candidate | vs previous | vs retry control |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `records` | Cold | 49.54 | 52.14 | 52.75 | 54.76 | +8.0% (2/8) | +3.0% (2/8) |
+| `records` | Warm | 50.62 | 56.54 | 56.61 | 48.53 | −9.0% (8/8) | −11.0% (7/8) |
+| `gc_churn` | Cold | 111.06 | 110.49 | 114.06 | 112.32 | +2.7% (4/8) | +1.8% (3/8) |
+| `gc_churn` | Warm | 123.37 | 124.35 | 132.20 | 129.50 | +3.6% (3/8) | −3.2% (5/8) |
+
+Separate warm profiles include all four invocations. On `records`, body side exits fell from 545,065 in the retry control to 17,360. Both recorded 274,126 returns, 242 body polls and 2,067,109 helper calls. On `gc_churn`, side exits fell from 88,907 to 2,401. Both workloads retained the same native code size and 8 KiB of executable pages. The drop in partial entries explains lower native coverage. It gave inconsistent CPU gains across windows.
+
+#### Repeat with CPU affinity
+
+The repeat used the same binary hashes and timing windows. Each CPU ran six rounds with all three modes pinned to it in rotating and reversed order. Other applications remained active. All modes matched on checksums, VM instructions, completed collections and GC work in both experiments.
+
+| Workload | Window | Idle (ms) | Previous (ms) | Candidate (ms) | vs previous | vs idle |
+|---|---|---:|---:|---:|---:|---:|
+| `records` | Cold | 44.83 | 51.08 | 44.91 | −12.1% (11/12) | −0.7% (7/12) |
+| `records` | Warm | 51.11 | 53.54 | 51.81 | −2.9% (10/12) | 0.0% (6/12) |
+| `gc_churn` | Cold | 105.11 | 104.96 | 102.61 | −0.6% (6/12) | +1.0% (6/12) |
+| `gc_churn` | Warm | 110.30 | 116.87 | 113.35 | −1.4% (7/12) | +4.6% (3/12) |
+
+Warm `records` improved against the previous JIT in both runs. Its cold result reversed direction. The data show no consistent advantage over idle. Warm `gc_churn` still costs more CPU than interpretation. Keep the policy experimental and assess the cost of complete paths as well as partial ones.
+
+#### Recovery at one method
+
+An isolated harness ran the `transform` method from [the native tests](../tests/jit_native.c) with a 4 KiB code budget. Each of 18 rounds used fresh states for the uninterrupted control and the changing input. Each window contained 256 calls. A constructed a four-element Array and added its values. B called another Ruby method on the other branch. After 16 A windows and 8 B windows, the same site returned to A for 24 windows. All three modes agreed on results, VM steps, invocation serials, collections and GC work at every window boundary.
+
+The candidate executed native body instructions in the first window after the switch in all 18 runs. The previous backend first did so in the ninth window. For [timing recovery](PLAN.md#adaptive-jit-research-hypothesis), the baseline was the median of the last 44 windows of the corresponding uninterrupted control. The candidate met the three-window timing test in 18/18 runs, with a median of 3,072 calls through the end of the third qualifying window. The previous backend met it in 15/18 runs, with a median of 2,816 calls among successes. Even the interpreter missed once.
+
+Median total thread CPU for the changing input was 2.94 ms idle, 4.00 ms previous and 4.04 ms candidate. The candidate beat idle in only 2/18 paired runs. The policy restores native execution sooner, but the work estimate can overvalue a complete path. The adaptive hypothesis remains open.
+
+#### Development checks
+
+All 19 CTests passed. The stripped CLI measured 527,248 B. CRT boot used 126,592 usable bytes and released every block at close. GC pressure recovered 16/16 injections with a maximum step of 256 work units. The seven compile configurations passed syntax checks with warnings treated as errors.
+
+Both backends matched the interpreter on the 25,000-program corpus below, 318 allocating cases and 160 additional changing-input programs. The latter mixed branch orders, nil, false, floats, writes through aliases and method redefinition. All 160 ran native bodies in direct mode. A separate comparison of collection work and marking poll positions passed on 314 allocating cases and all 160 changing-input cases. A one-round check of the six real workloads matched CRuby 4.0.10 checksums and matched VM steps, collections and GC work between idle and direct modes. The direct backend still produced no machine code for `ast_eval`, `middleware_stack` or `json_tree`.
+
+### Phase 4.7 incremental collection check (Linux x86-64)
+
+This development check used the experimental working tree based on `19638d7`, GCC 14.2, Release with both JIT emitters, and LTO disabled for [poll tracing](../benchmarks/README.md#check-incremental-collection-in-allocating-regions). All 19 CTests passed. The stripped CLI measured 523,152 B. CRT boot used 126,592 usable bytes and released every block at close. GC pressure recovered 16/16 injections with a maximum step of 256 work units.
+
+The [differential corpus](../benchmarks/README.md#reproduce-the-differential-corpus) used seed `0x47` for each suite. Both backends matched the interpreter on 10,000 loops, 10,000 calls and 5,000 iterator programs. The direct backend recorded native work in 23,100 cases and copy-and-patch in 8,117. Copy-and-patch fell back to the interpreter on the calls and iterator suites.
+
+In one check of the six real workloads, the interpreter and direct JIT matched on VM instructions, collections and GC work. CRuby 4.0.10 also agreed on the checksums. The shared `records` workload showed why all three counters matter. Before the correction both modes ran 4,011,002 instructions but completed 63 and 61 collections respectively. After the correction both completed 63 collections and 589,717 work units in every measured run.
+
+Five sequential pairs of `records` used alternating order, two warmups and one measured invocation per process. Median thread CPU [range] was 45.68 [42.45–57.76] ms idle and 52.45 [43.96–64.83] ms direct. Direct won one of five pairs. Elapsed medians were 58.20 [45.93–131.94] and 124.27 [66.36–160.34] ms respectively. Scheduling varied considerably. This check establishes agreement on collector work and leaves performance qualification open.
+
 ### Phase 4.6 calls, objects and iterators (Linux x86-64)
 
 Commit `3548f44` consolidates the JIT into [`src/rb_jit.h`](../src/rb_jit.h), [`src/rb_jit.c`](../src/rb_jit.c) and [`src/rb_jit_x64.c`](../src/rb_jit_x64.c) and extends the direct x86-64 backend to guarded object loops, bounded Ruby call graphs with literal blocks and wrapper/yield scheduling, and 32-element transactional iterator batches (`Integer#times`, `Range#each`, `Array#each`, `Array#map`, Ruby `Array` extensions and forwarded `Proc` yields). All four benchmark suites ran sequentially on an Intel Celeron G1840 with GCC 14.2.0 Release LTO and OpenResty LuaJIT 2.1.1737090214.
