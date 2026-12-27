@@ -149,15 +149,24 @@ for actual page bytes and `code_bytes` for resident instruction bytes.
 
 ### Reproduce the differential corpus
 
-The optional [generator](jit-corpus.py) writes distinct, single-line Ruby programs with a fixed seed across four suites: `--suite loops` (default, 10,000 cases covering integer expressions, products after joins, changing divisors and nested branches), `--suite calls` (10,000 cases covering recursive blocks, callbacks, enclosing blocks, rollback, guarded readers, dispatch and object fields), `--suite iterators` (5,000 cases covering `times`/ranges, `Array#each`/`map` with bailout and rollback, `find`/`detect` predicates, Ruby `Array` extensions, and aliasing, redefinition and GC during forwarded calls), and `--suite real` (5,000 cases covering inline `Hash#small[2]`, cached String hashes, local scalar replacement and aliasing, dynamic OO/singleton methods, `Fiber` control flow, and generational GC barriers). The [C test driver](../tests/jit_native.c) runs each program in fresh states under the interpreter and every native backend included in the build. The ordinary CTest suite needs only C.
+The optional [generator](jit-corpus.py) writes distinct single-line Ruby programs with a fixed seed.
+
+| Suite | Cases | Coverage |
+| --- | ---: | --- |
+| `loops` (default) | 10,000 | Integer expressions, products after joins, changing divisors and nested branches |
+| `calls` | 10,000 | Recursive blocks, callbacks, enclosing blocks, rollback, guarded readers, dispatch and fields |
+| `iterators` | 5,000 | Times, ranges, array iteration, find predicates, Ruby Array extensions, aliasing, redefinition and GC in forwarded calls |
+| `real` | 5,000 | Small Hash operations, cached String hashes, scalar replacement, aliases, singleton methods, Fibers and generational write barriers |
+| `allocating` | 2,000 | Array growth across warmup, inlined field arithmetic, receiver class and shape changes, Float fallback and recovery |
+
+The [C test driver](../tests/jit_native.c) runs each program in fresh states under the interpreter and every native backend included in the build. The ordinary CTest suite needs only C.
 
 ```sh
 nice -n 10 cmake --build build/both --target jit-native-test -j2
-nice -n 10 python3 -B benchmarks/jit-corpus.py --suite loops --seed 0x4747 --out build/both/loops.txt
-nice -n 10 python3 -B benchmarks/jit-corpus.py --suite calls --seed 0x4747 --out build/both/calls.txt
-nice -n 10 python3 -B benchmarks/jit-corpus.py --suite iterators --seed 0x4747 --out build/both/iterators.txt
-nice -n 10 python3 -B benchmarks/jit-corpus.py --suite real --seed 0x4747 --out build/both/real.txt
-nice -n 10 build/both/jit-native-test --corpus < build/both/real.txt
+for suite in loops calls iterators real allocating; do
+  nice -n 10 python3 -B benchmarks/jit-corpus.py --suite "$suite" --seed 0x4747 --out "build/both/$suite.txt" || exit 1
+  nice -n 10 build/both/jit-native-test --corpus < "build/both/$suite.txt" || exit 1
+done
 ```
 
 The generator rejects duplicate source lines and prints the SHA-256 digest. A saved line can be replayed by itself through the same driver. The driver compares the integer result, exact VM step count and invocation serial. It also checks version and page bounds. `native_cases` counts programs that completed at least one native backedge, call transaction, iterator batch or native method or block instruction. Some programs legitimately stay interpreted. This tests agreement with the C executor on these operations. It cannot detect a language bug shared by both executors.
@@ -173,6 +182,21 @@ nice -n 10 python3 -B benchmarks/jit-real.py --candidate build/both --cruby "$(c
 ```
 
 The six workloads in [real](real/) run sequentially. The driver checks VM steps, completed collections and GC work units between idle and direct runs of the same binary. Collection timing can differ across builds or input paths. Compare matched runs, using one round for correctness checks and additional paired rounds for timing. The native coverage estimate includes warmups in the diagnostic run.
+
+### Compare CRuby engines on Linux
+
+Point `--cruby` at the actual Ruby executable. Use a CRuby build with both engines available for this example. To measure only the interpreter, omit `--cruby-modes`.
+
+```sh
+nice -n 10 python3 -B benchmarks/jit-real.py --candidate build/direct --reference build/plain \
+  --previous build/previous --cruby "$CRUBY" --cruby-modes interpreter yjit zjit \
+  --workloads ast_eval middleware_stack model_hydrate json_tree event_fiber gc_churn records \
+  --private-memory --rounds 10 --out build/direct/real-engines.json
+```
+
+Each CRuby process runs with gems disabled. The driver checks the actual active engines through `RubyVM` before timing. A missing requested JIT fails the comparison even when the executable accepts the flag. The JSON identifies the interpreter as `cruby` in timing rows, records each engine's `RUBY_DESCRIPTION` and checks hashes of the executable and mapped `libruby.so` files before and after the run. Warm runs use two warmups followed by two or three measured calls. Thread CPU and wall time exclude startup, source compilation and setup. Engine activation alone says nothing about how much Ruby code was compiled.
+
+The optional `private_peak_kib` map samples each mode once in a separate process with profiling off. It sums private clean and dirty pages from `/proc/PID/smaps_rollup` roughly every 5 ms, including startup. These are sampled process peaks and can miss short spikes. The existing `rss_kib` field comes from the separate Core diagnostics run. Use the runtime counters for JIT cache accounting.
 
 ### Compare adaptive execution
 
