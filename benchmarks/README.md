@@ -70,8 +70,21 @@ nice -n 10 cmake -S . -B build/ref -DCMAKE_BUILD_TYPE=Release -DRB_BUILD_TOOLS=O
 nice -n 10 cmake -S . -B build/both -DCMAKE_BUILD_TYPE=Release -DRB_BUILD_TOOLS=ON -DRB_ENABLE_JIT=ON -DRB_JIT_TEMPLATES=ON
 nice -n 10 cmake --build build/ref --target ruby-core ruby-steady -j2
 nice -n 10 cmake --build build/both --target ruby-core ruby-steady -j2
-nice -n 10 python3 -B benchmarks/jit-loop.py --reference build/ref --candidate build/both --out build/both/loops.json
+nice -n 10 python3 -B benchmarks/jit-loop.py --reference build/ref --candidate build/both --scale-calls --out build/both/loops.json
 ```
+
+Pass `--previous PATH` to include an earlier Release build's direct emitter in the same rotation and `--scale-calls` to also bracket first-call break-even points on recursive `numeric` and `calls` (and `records`).
+
+## Objects and iterators on Linux
+
+Use [jit-objects.py](jit-objects.py) to compare object workloads (`--suite objects`, default: 15 cases covering `ivars`, constructors, field access, method dispatch, inheritance, `super`, 1–8-way polymorphism, GC turnover and object graph traversal) or iterator workloads (`--suite iterators`: `integer_times`, `range_each`, `array_each`, `array_map` and `enumerable_find`) separately from the four-workload primary mean.
+
+```sh
+nice -n 10 python3 -B benchmarks/jit-objects.py --candidate build/both --previous build/phase45-tools --rounds 10 --out build/both/objects.json
+nice -n 10 python3 -B benchmarks/jit-objects.py --suite iterators --candidate build/both --previous build/phase45-tools --rounds 10 --out build/both/iterators.json
+```
+
+Each round rotates and reverses idle, direct, optional previous direct, LuaJIT `-joff` and LuaJIT `-jon`. Every run checks the language-independent checksum, and candidate idle and direct runs must agree on the exact VM step count. A separate profile run captures native diagnostics outside timing.
 
 The default 12 rounds rotate and reverse the order of the engines. Every run
 checks the result. All Core modes must agree on the VM step count. The
@@ -136,26 +149,17 @@ for actual page bytes and `code_bytes` for resident instruction bytes.
 
 ### Reproduce the differential corpus
 
-The optional [generator](jit-corpus.py) writes 10,000 distinct, single-line
-Ruby programs with a fixed seed. The [C test driver](../tests/jit_native.c)
-runs each program in fresh states under the interpreter and every native
-backend included in the build. The ordinary CTest suite needs only C.
+The optional [generator](jit-corpus.py) writes distinct, single-line Ruby programs with a fixed seed across three suites: `--suite loops` (default, 10,000 cases covering integer expressions, products after joins, changing divisors and nested branches), `--suite calls` (10,000 cases covering recursive blocks, callbacks, enclosing blocks, rollback, guarded readers, dispatch and object fields) and `--suite iterators` (5,000 cases covering `times`/ranges, `Array#each`/`map` with bailout and rollback, `find`/`detect` predicates, Ruby `Array` extensions, and aliasing, redefinition and GC during forwarded calls). The [C test driver](../tests/jit_native.c) runs each program in fresh states under the interpreter and every native backend included in the build. The ordinary CTest suite needs only C.
 
 ```sh
 nice -n 10 cmake --build build/both --target jit-native-test -j2
-nice -n 10 python3 -B benchmarks/jit-corpus.py --seed 0x4444 --out build/both/corpus.txt
-nice -n 10 build/both/jit-native-test --corpus < build/both/corpus.txt
+nice -n 10 python3 -B benchmarks/jit-corpus.py --suite loops --seed 0x4444 --out build/both/loops.txt
+nice -n 10 python3 -B benchmarks/jit-corpus.py --suite calls --seed 0x4602 --out build/both/calls.txt
+nice -n 10 python3 -B benchmarks/jit-corpus.py --suite iterators --seed 0x4604 --out build/both/iterators.txt
+nice -n 10 build/both/jit-native-test --corpus < build/both/iterators.txt
 ```
 
-The first 4,000 cases combine assignments, arithmetic and branches. The
-next three groups of 2,000 cover products after joins, changing divisors and
-nested branches. The generator rejects duplicate source lines and prints
-the SHA-256 digest. A saved line can be replayed by itself through the same
-driver. The driver compares the integer result, exact VM step count and
-invocation serial. It also checks version and page bounds. `native_cases`
-counts programs that completed at least one native backedge. Some programs
-legitimately stay interpreted. This tests agreement with the C executor on
-these operations. It cannot detect a language bug shared by both executors.
+The generator rejects duplicate source lines and prints the SHA-256 digest. A saved line can be replayed by itself through the same driver. The driver compares the integer result, exact VM step count and invocation serial. It also checks version and page bounds. `native_cases` counts programs that completed at least one native backedge, call transaction or iterator batch. Some programs legitimately stay interpreted. This tests agreement with the C executor on these operations. It cannot detect a language bug shared by both executors.
 
 ## Compare speed on GitHub Actions
 

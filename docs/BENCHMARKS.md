@@ -28,6 +28,113 @@ SIGPROF samples of each workload. It uses GNU `readelf` and `addr2line` to
 resolve sampled instruction pointers to source lines and inline frames.
 Compare candidate timings with the uninstrumented drivers.
 
+### Phase 4.6 calls, objects and iterators (Linux x86-64)
+
+Commit `3548f44` consolidates the JIT into [`src/rb_jit.h`](../src/rb_jit.h), [`src/rb_jit.c`](../src/rb_jit.c) and [`src/rb_jit_x64.c`](../src/rb_jit_x64.c) and extends the direct x86-64 backend to guarded object loops, bounded Ruby call graphs with literal blocks and wrapper/yield scheduling, and 32-element transactional iterator batches (`Integer#times`, `Range#each`, `Array#each`, `Array#map`, Ruby `Array` extensions and forwarded `Proc` yields). All four benchmark suites ran sequentially on an Intel Celeron G1840 with GCC 14.2.0 Release LTO and OpenResty LuaJIT 2.1.1737090214.
+
+#### Primary LuaJIT comparison
+
+The [primary comparison](../benchmarks/README.md#native-loop-comparison-on-linux) ran 14 rotating and reversed rounds across seven modes: the matched Phase 4.6 interpreter without JIT (`reference`), Phase 4.5 direct (`previous`, `b743444`), Phase 4.6 `idle`, `direct` and `copy` from one executable, and LuaJIT `-joff` and `-jon`. Every Core mode checked the shared checksum and matched the exact VM step count.
+
+Median thread CPU in milliseconds per call from `CLOCK_THREAD_CPUTIME_ID`. Ratios use unrounded medians.
+
+| Workload | Reference | Idle | 4.5 direct | 4.6 direct | 4.6 copy | LuaJIT `-joff` | LuaJIT `-jon` | Direct / `-jon` | Wins vs `-jon` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `numeric_while` | 20.330 | 20.883 | 5.963 | 6.522 | 9.454 | 20.526 | 6.965 | 0.936× | 14/14 |
+| `numeric` | 93.340 | 93.827 | 90.877 | 10.932 | 92.290 | 70.586 | 27.475 | 0.398× | 14/14 |
+| `calls` | 32.314 | 32.704 | 32.463 | 4.719 | 32.470 | 21.172 | 8.191 | 0.576× | 14/14 |
+| `records` | 46.280 | 45.164 | 45.609 | 46.693 | 49.546 | 26.221 | 13.582 | 3.438× | 0/14 |
+
+Across the four primary workloads, Phase 4.6 direct reached a thread-CPU geometric mean of **0.927×** LuaJIT `-jon` (down from `2.486×` in Phase 4.5) and **0.374×** LuaJIT `-joff`. Copy-and-patch remains loop-only (`2.850×` `-jon`). Idle/reference measured `1.005×`. Compared with Phase 4.5 direct, `numeric` fell 88.0% (`90.877 → 10.932 ms`, 14/14 wins) and `calls` fell 85.5% (`32.463 → 4.719 ms`, 14/14 wins). Two limitations remain visible: `records` still produces zero native code (`4` rejected attempts, `3.438×` `-jon`), and `numeric_while` regressed 9.4% relative to Phase 4.5 (`5.963 → 6.522 ms`, 0/14 pairs vs 4.5) while still beating LuaJIT `-jon` in 14/14 CPU pairs.
+
+Median elapsed milliseconds per call and median sampled peak private resident memory in KiB (three separate processes per mode sampling `smaps_rollup` every 5 ms).
+
+| Workload | Direct ms | `-jon` ms | Reference KiB | Idle KiB | Direct KiB | Copy KiB | Native code B | Compile µs |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `numeric_while` | 11.328 | 11.005 | 860 | 932 | 948 | 952 | 547 | 44.3 |
+| `numeric` | 17.067 | 36.430 | 884 | 956 | 980 | 956 | 768 | 55.6 |
+| `calls` | 6.449 | 9.160 | 888 | 960 | 976 | 960 | 899 | 57.5 |
+| `records` | 61.764 | 17.972 | 1,052 | 1,124 | 1,136 | 1,128 | 0 | 9.9 |
+
+Elapsed geometric mean for direct was **1.039×** `-jon` and **0.395×** `-joff`. Across 32 alternating `ruby-core --stats` startup pairs, reference and idle medians were `2.309` and `2.362 ms` CPU (`6.899` and `6.483 ms` elapsed). In the six-call diagnostic runs, direct executed `99,860` scheduled/wrapped native call transactions (`4,793,280` frames, `65,308,440` steps, `0` aborts, `144,113 B` peak requested heap) in `numeric` and `71,851` transactions (`4,023,656` frames, `27,878,188` steps, `0` aborts, `149,724 B` peak requested heap) in `calls`, each within one `4,096 B` executable page.
+
+On the first call (`--cold`, excluding parsing and Proc setup), direct crossed below idle between 128 and 256 outer iterations on `numeric_while` (`131.23 vs 124.71 µs` at 128; `155.61 vs 224.52 µs` at 256; `6.561 vs 20.462 ms` at 25,000), between 160 and 192 on `numeric` (`641.10 vs 621.96 µs` at 160; `639.36 vs 732.64 µs` at 192; `11.379 vs 92.075 ms` at 25,000), and between 144 and 160 on `calls` (`488.02 vs 447.68 µs` at 144; `529.37 vs 562.78 µs` at 160; `5.063 vs 32.934 ms` at 12,000).
+
+#### Object and iterator workloads
+
+The separate [object and iterator benchmark](../benchmarks/README.md#objects-and-iterators-on-linux) ran 10 rotating and reversed rounds per suite against idle, Phase 4.5 direct, LuaJIT `-joff` and LuaJIT `-jon`. Median thread CPU in milliseconds per call:
+
+| Object workload | Idle | 4.5 direct | 4.6 direct | LuaJIT `-joff` | LuaJIT `-jon` | Direct / `-jon` | Direct / 4.5 | Code B |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `ivars` | 9.631 | 9.936 | 7.310 | 15.295 | 8.407 | 0.869× | 0.736× | 582 |
+| `object_new` | 6.118 | 6.799 | 6.554 | 10.021 | 5.505 | 1.191× | 0.964× | 0 |
+| `object_init` | 7.346 | 7.992 | 7.952 | 13.721 | 10.446 | 0.761× | 0.995× | 0 |
+| `object_init_5` | 8.584 | 9.536 | 8.895 | 18.095 | 16.381 | 0.543× | 0.933× | 0 |
+| `ivar_read` | 8.383 | 10.174 | 1.889 | 5.861 | 0.914 | 2.066× | 0.186× | 431 |
+| `ivar_write` | 7.745 | 9.290 | 0.771 | 5.828 | 0.315 | 2.448× | 0.083× | 312 |
+| `method_call` | 6.829 | 7.767 | 0.597 | 6.822 | 0.223 | 2.673× | 0.077× | 329 |
+| `inheritance` | 6.765 | 7.801 | 0.626 | 10.255 | 0.233 | 2.683× | 0.080× | 329 |
+| `super_call` | 13.695 | 15.001 | 0.701 | 10.147 | 0.277 | 2.531× | 0.047× | 348 |
+| `poly_1` | 7.377 | 8.395 | 1.073 | 8.420 | 1.719 | 0.625× | 0.128× | 458 |
+| `poly_2` | 8.333 | 9.857 | 1.180 | 8.470 | 2.904 | 0.406× | 0.120× | 524 |
+| `poly_4` | 9.601 | 10.888 | 1.243 | 8.333 | 3.353 | 0.371× | 0.114× | 632 |
+| `poly_8` | 9.681 | 11.185 | 1.263 | 8.469 | 4.285 | 0.295× | 0.113× | 848 |
+| `object_gc` | 22.565 | 24.586 | 23.824 | 24.033 | 11.849 | 2.011× | 0.969× | 0 |
+| `object_graph` | 10.608 | 11.583 | 1.202 | 13.831 | 1.864 | 0.645× | 0.104× | 404 |
+
+Across all 15 object workloads, direct CPU geometric mean measured **1.023×** LuaJIT `-jon`, **0.205×** `-joff`, **0.234×** idle and **0.208×** Phase 4.5 direct. Constructor-heavy allocation workloads (`object_new`, `object_init`, `object_init_5`, `object_gc`) remain interpreted; guarded polymorphic and graph traversal loops beat `-jon` in 10/10 pairs (`0.645×` down to `0.295×`).
+
+| Iterator workload | Idle | 4.5 direct | 4.6 direct | LuaJIT `-joff` | LuaJIT `-jon` | Direct / `-jon` | Direct / 4.5 | Code B | Batches |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `integer_times` | 3.790 | 3.800 | 0.750 | 2.241 | 1.367 | 0.549× | 0.197× | 167 | 21,528 |
+| `range_each` | 3.872 | 3.840 | 0.781 | 2.263 | 1.385 | 0.564× | 0.203× | 167 | 21,529 |
+| `array_each` | 3.983 | 3.937 | 0.809 | 2.475 | 1.454 | 0.556× | 0.205× | 175 | 21,528 |
+| `array_map` | 5.883 | 5.837 | 1.890 | 4.544 | 1.628 | 1.161× | 0.324× | 183 | 20,156 |
+| `enumerable_find` | 6.270 | 66.178 | 0.528 | 1.567 | 0.199 | 2.651× | 0.008× | 171 | 12,300 |
+
+Across the five iterator workloads, direct CPU geometric mean measured **0.881×** LuaJIT `-jon`, **0.350×** `-joff`, **0.185×** idle and **0.116×** Phase 4.5 direct. For `enumerable_find`, removing variadic packet packing for built-in `Array#each` cut interpreter time from `66.178` to `6.270 ms`, and batched native execution cut it further to `0.528 ms` (`171 B` code, `12,300` batches across the diagnostic window).
+
+#### Loop specialization check against Phase 4.5
+
+An eight-round [specialization run](../benchmarks/README.md#loop-specialization-and-cache-pressure) verified that Phase 4.5's one-page loop heuristics remain intact (median thread CPU in ms per call):
+
+| Workload | Warm idle | Warm 4.5 | Warm 4.6 direct | Warm Δ vs 4.5 | First 4.5 | First 4.6 direct |
+|---|---:|---:|---:|---:|---:|---:|
+| `cold_arm` | 6.299 | 0.843 | 0.846 | +0.28% (4/8 wins) | 0.880 | 0.937 |
+| `phase_change` | 3.607 | 0.526 | 0.558 | +5.95% (1/8 wins) | 0.604 | 0.634 |
+| `divisors` | 5.487 | 0.814 | 0.819 | +0.70% (4/8 wins) | 0.917 | 0.920 |
+| `one_page` | 2.633 | 0.415 | 0.419 | +1.02% (4/8 wins) | 0.584 | 0.603 |
+| `numeric_while` | 20.464 | 5.723 | 6.371 | +11.32% (0/8 wins) | — | — |
+
+#### Code, storage and verification
+
+Release LTO, GCC 14.2.0 on Linux x86-64. Sizes in bytes.
+
+| Build | CLI | Stripped | `.text` | `.rodata` | Requested at boot | Usable CRT boot |
+|---|---:|---:|---:|---:|---:|---:|
+| Interpreter (`plain`) | 433,472 | 412,496 | 332,606 | 26,468 | 112,776 | 117,360 |
+| Direct only (`direct`) | 509,520 | 486,288 | 397,515 | 29,044 | 112,792 | 117,376 |
+| Direct and copy (`both`) | 513,648 | 490,384 | 398,603 | 30,164 | 112,792 | 117,376 |
+
+All three builds stayed within the 500,000 B stripped CLI ceiling and 192,000 B usable CRT boot ceiling, closed with zero live CRT blocks, and passed 16/16 GC recovery injections (`588,392–588,408 B` peak, `max_step = 256`). Interpreter passed 16/16 CTests; both JIT builds passed 19/19. All seven `-Wall -Wextra -Werror` compile variants (`default`, `c11_switch`, `no_fast_fixnum`, `cache0`, `cache1`, `force_wide`, `profile_lookup`), all four additional call-cache sizes (`2`, `4`, `8`, `16`), UBSan (`-fsanitize=undefined -fno-sanitize-recover=undefined`, 3/3 JIT CTests) and ASan (3/3 JIT CTests) passed.
+
+Per active JIT state, storage with one executable page is **14,768 B** (`4,104 B` counters + `6,568 B` metadata + `4,096 B` code page), with `15,056 B` temporary stack scratch during compilation (`templates` remains `924 B` in `.rodata`).
+
+#### Differential corpus checks
+
+All **45,054** single-line Ruby programs ran in fresh states under the C interpreter, direct emitter and copy-and-patch emitter (`build/phase46-tools/jit-native-test --corpus`) with zero mismatches in integer result, VM instruction count or invocation serial:
+
+| Suite & seed | Programs | SHA-256 | Direct native cases | Compiled | Native work (backedges / calls / batches) | Aborts / exits |
+|---|---:|---|---:|---:|---:|---:|
+| `loops` `0x4444` | 10,000 | `74c759e0d4f4977c…` | 8,138 | 11,180 | 2,875,127 backedges | 10,808 side / 15,128 guard |
+| `loops` `0x4b15` | 10,000 | `57a35aa3ac75b5d6…` | 8,185 | 11,244 | 2,878,544 backedges | 11,342 side / 15,128 guard |
+| `calls` `0x4602` | 10,000 | `73bbc19a41d8efd8…` | 8,981 | 10,000 | 947,120 calls / 472,043 inlined / 685,156 backedges | 5,319 aborts / 5,488 guard |
+| `calls` `0x4603` | 10,000 | `36bcacbd6503f934…` | 8,986 | 10,000 | 945,445 calls / 470,325 inlined / 684,378 backedges | 5,301 aborts / 5,418 guard |
+| `iterators` `0x4604` | 5,000 | `5169969d1c6b3ee2…` | 4,217 | 4,901 | 49,733 batches | 2,829 aborts |
+| Targeted predicates & iterators | 54 | — | 45 | 45 | 496 batches | 22 aborts |
+
+On both 10,000-program loop corpora, copy-and-patch matched direct on every aggregate counter.
+
 ### Phase 4.5 specialization and control flow (Linux x86-64)
 
 The [specialization experiment](../benchmarks/README.md#loop-specialization-and-cache-pressure) compares the direct emitter in `d99062f` with both Phase 4.5 emitters and the same new executable running idle. Each process has a 4,096-byte code budget. Four additional Ruby workloads exercise the new behavior separately from the primary LuaJIT comparison.

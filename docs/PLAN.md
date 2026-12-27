@@ -145,7 +145,7 @@ Phase 3 initially prototyped a partial Windows x64 Assembly slice (`win64_slice.
 
 ## Phase 4 — native foundations and a low-memory JIT
 
-Stages 4.0–4.2 shipped in `800dcae`. Stage 4.3 added optional site profiling in `bbf7397`. Stage 4.4 introduced opt-in native integer loops on Linux x86-64 in `d99062f`. Stage 4.5 specializes those loops using observed branches and a bounded code cache. The C interpreter remains the default executor and the reference for differential tests.
+Stages 4.0–4.2 shipped in `800dcae`. Stage 4.3 added optional site profiling in `bbf7397`. Stage 4.4 introduced opt-in native integer loops on Linux x86-64 in `d99062f`. Stage 4.5 specialized those loops using observed branches and a bounded code cache in `f680624`. Stage 4.6 consolidated the JIT modules and added guarded native calls, object loops and batched iterators in `3548f44`. The C interpreter remains the default executor and the reference for differential tests.
 
 ### 4.0 — native extensions and built-ins
 
@@ -194,7 +194,15 @@ The [12-round measurements](BENCHMARKS.md#phase-45-specialization-and-control-fl
 
 ### 4.6 — objects, calls and blocks
 
-Use shape and method guards for stable sites. Evaluate guarded inlining of small methods and prelude blocks. Invalidate assumptions on mutation before callbacks can observe stale behavior. Check costs on `calls`, `records` and the separate object workloads. Require evidence of a speed and memory benefit before adding a second optimizing tier.
+Commit `3548f44` consolidates the JIT into three source files ([`src/rb_jit.h`](../src/rb_jit.h), [`src/rb_jit.c`](../src/rb_jit.c) and [`src/rb_jit_x64.c`](../src/rb_jit_x64.c)), separating architecture-independent profiling, caching, IR analysis, yield scheduling and transactional execution from the Linux SysV x86-64 backend so future backends (`rb_jit_arm64.c`, `rb_jit_riscv64.c`) do not duplicate analysis.
+
+The [direct emitter](ARCHITECTURE.md#guarded-object-loops-call-graphs-and-iterator-batches) now compiles guarded object loops (shaped instance variables, inline reader sends, polymorphism and explicit `super`), bounded pure Ruby call graphs with literal blocks, partial yield evaluation and enclosed wrapper blocks, and 32-element transactional iterator batches (`Integer#times`, `Range#each`, `Array#each`, `Array#map`, Ruby `Array` extensions and forwarded `Proc` yields). Weak code keys, lookup epochs and released shapes retire dependent executable pages before callbacks can observe stale assumptions. Separately, the Ruby prelude updates `Enumerable#find`/`detect` to use a one-argument `each` block only when the effective `Array#each` resolves to the built-in iterator, preserving packet semantics for overrides.
+
+In the [final Linux x86-64 measurements](BENCHMARKS.md#phase-46-calls-objects-and-iterators-linux-x86-64) against OpenResty LuaJIT 2.1:
+
+- **Primary workloads (14 rounds):** direct CPU geometric mean reached **0.927×** LuaJIT `-jon` (`0.374×` `-joff`), beating `-jon` in 14/14 pairs on `numeric_while` (`0.936×`), `numeric` (`0.398×`, −88.0% vs 4.5) and `calls` (`0.576×`, −85.5% vs 4.5). `records` still lacks a useful native region (`3.438×` `-jon`), and `numeric_while` regressed 9.4% against Phase 4.5 direct while staying below `-jon`.
+- **Objects and iterators (10 rounds each):** direct CPU geometric mean measured **1.023×** `-jon` (`0.208×` 4.5) across 15 object workloads (including `0.625×` down to `0.295×` `-jon` across `poly_1`–`poly_8`, while allocation-heavy `object_new` and `object_gc` stay interpreted) and **0.881×** `-jon` (`0.116×` 4.5) across 5 iterator workloads (`enumerable_find` dropped from `66.178` to `0.528 ms`).
+- **Footprint and verification:** stripped Release CLI stays within the 500,000 B ceiling (`486,288 B` direct-only, `490,384 B` with copy-and-patch, `412,496 B` interpreter); CRT boot heap is `117,376 B` usable (`0` live blocks on close); per-state JIT storage with one executable page is `14,768 B` (`4,104 B` counters, `6,568 B` metadata, `4,096 B` code page) plus `15,056 B` temporary stack scratch. All Release CTests, 7 `-Werror` compile variants, small-cache checks (`2/4/8/16`), UBSan, ASan and **45,054** differential corpus programs passed without mismatch. Adding a second optimizing tier remains deferred pending `records` and allocation-site evidence.
 
 ### 4.7 — recovery and stress qualification
 
