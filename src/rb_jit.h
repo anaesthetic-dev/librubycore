@@ -14,6 +14,8 @@ _Static_assert(RB_JIT_HOT <= UINT8_MAX, "body warmup fits jit_hits");
 enum { RB_JIT_OFF, RB_JIT_DIRECT, RB_JIT_COPY };
 enum { RB_JIT_PAGE = 4096, RB_JIT_MAX_PAGES = 256, RB_JIT_LIMIT = RB_JIT_MAX_PAGES * RB_JIT_PAGE };
 enum { RB_JIT_INSNS = 96, RB_JIT_SF_INSNS = 128, RB_JIT_RECORD = 16, RB_JIT_VERSIONS = 2 };
+enum { RB_JIT_SF_MIN_WORK = 10, RB_JIT_REJECTED_BODY = 2047, RB_JIT_SEND_HINTS = 12 };
+_Static_assert(RB_JIT_CAPACITY < (int)RB_JIT_REJECTED_BODY, "one-based slot plus rejection sentinel");
 enum { RB_JIT_K_LOOP = 0, RB_JIT_K_CALL = 1, RB_JIT_K_SF_LOOP = 2, RB_JIT_K_SF_BODY = 3 };
 
 #ifndef RB_JIT_TEMPLATES
@@ -65,7 +67,11 @@ typedef struct rb_jit_loop {
     void *entry;    /* Entry pointer inside pages[page_index].base, or NULL. */
     void *meta;     /* Heap-owned rb_jit_paths, call_plan or rb_jit_sf_meta. */
     uint32_t retry, last_use;
-    uint16_t size, handler, page_index, meta_bytes;
+    uint16_t size, page_index, meta_bytes;
+    union {
+        uint16_t handler;
+        uint16_t retry_send; /* Unpublished body only, one-based relative word. */
+    };
     uint8_t versions, misses, weight, cost_us, kind;
     uint8_t sf_samples, sf_work, sf_penalty;
 } rb_jit_loop;
@@ -87,6 +93,9 @@ typedef struct rb_jit_sf_ctx {
     uint64_t identities;
     uint32_t extra_steps;
     uint32_t helper_calls;
+    uint32_t reader_hits;
+    const rb_class *reader_class;
+    const rb_shape *reader_shape;
 } rb_jit_sf_ctx;
 
 typedef struct rb_jit_cache {
@@ -104,7 +113,7 @@ typedef struct rb_jit_cache {
     uint64_t iter_batches, iter_steps, iter_exits;
     uint64_t body_compiled, body_hits, body_steps, safepoint_calls;
     uint64_t body_retries, body_finishes, body_side_exits, body_polls;
-    uint64_t sf_pauses, sf_resumes;
+    uint64_t sf_pauses, sf_resumes, sf_waits;
     uint32_t shapes; /* Count of active JIT shape dependencies. */
     uint32_t committed, peak, used, meta_bytes, clock;
     uint16_t blocks[64]; /* One-based site hints, validated against the weak key. */
@@ -140,8 +149,15 @@ enum { RB_JIT_DONE, RB_JIT_GUARD, RB_JIT_OVERFLOW, RB_JIT_POLL, RB_JIT_SIDE, RB_
 #define RB_JIT_RET_POLL UINT32_C(0x40000000)
 #define RB_JIT_RET_MASK UINT32_C(0x3fffffff)
 
+/* Only cache decisions which already last until lookup invalidation.
+ * Larger ordinals keep using the normal site table. Never alias two sends. */
+static inline int rb_jit_call_ready(const rb_code *code, unsigned ordinal) {
+    return ordinal >= RB_JIT_SEND_HINTS || !(code->jit_rejected & (1u << ordinal));
+}
+
 static inline int rb_jit_body_ready(rb_state *s, const rb_code *code) {
     uint16_t slot = code->jit_slot;
+    if (slot == RB_JIT_REJECTED_BODY) return 0;
     if (RB_LIKELY(slot && slot <= RB_JIT_CAPACITY)) {
         rb_jit_cache *c = (rb_jit_cache *)s->jit;
         if (RB_LIKELY(c && c->profile.sites[slot - 1].code == code &&
@@ -157,7 +173,7 @@ static inline int rb_jit_body_ready(rb_state *s, const rb_code *code) {
             }
         }
     }
-    return slot != UINT16_MAX;
+    return 1;
 }
 #endif
 
@@ -292,11 +308,13 @@ typedef struct {
  * passed to native safepoint code in r13. No heap pointers appear in RX code. */
 enum { SF_META_LOOP = 1u, SF_META_IVAR = 2u, SF_META_OUTER = 4u, SF_META_VIRTUAL = 8u };
 typedef struct {
-    uint32_t start_ip;
     uint16_t self_shape; /* Monomorphic self shape hint, or 0 if polymorphic/unused. */
-    uint8_t flags;
-    uint8_t reserved;
+    uint16_t reader_shape; /* Zero if the region does not inline a reader. */
+    uint16_t reader_key:10, flags:6;
+    uint8_t reader_pc, retry_send; /* One-based offset of a single unresolved send. */
 } rb_jit_sf_meta;
+_Static_assert(RB_JIT_CAPACITY <= 1024, "reader key fits the profile index");
+_Static_assert(sizeof(rb_jit_sf_meta) == 8, "compact region metadata");
 
 /* Compact transient facts per bytecode slot (8 bytes/slot, stack-only during
  * safepoint compilation). Immutable value facts survive heap mutations; mutable
@@ -389,7 +407,10 @@ typedef struct {
     uint8_t label[RB_JIT_SF_INSNS + 1];
     uint32_t start_ip, length;
     uint16_t self_shape;
-    uint8_t is_loop, flags;
+    uint8_t is_loop, flags, retry_send;
+    rb_jit_inline_method reader;
+    uint16_t reader_key, reader_shape;
+    uint8_t reader_pc;
     uint8_t varr_count, varr_ip, varr_end, varr_nalias;
     uint8_t varr_alias[SF_VARR_ALIASES];
 } rb_jit_sf_ir;

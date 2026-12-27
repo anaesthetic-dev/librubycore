@@ -2,17 +2,33 @@
 """Benchmark realistic dynamic Ruby workloads against Core plain/idle/direct and CRuby."""
 import argparse
 import math
+import os
 from pathlib import Path
 from statistics import median
 import subprocess
 
 from benchmark_contract import BENCH, binary, digest, load_manifest, require, source_identity, write_json
-from jit_common import core_sample, order
+from jit_common import core_sample, order, private_peak
+
+CRUBY_MODES = {
+    "interpreter": ("--disable-yjit", "--disable-zjit"),
+    "yjit": ("--yjit", "--disable-zjit"),
+    "zjit": ("--disable-yjit", "--zjit"),
+}
+
+# A Ruby built without JIT support can accept --zjit, warn, and exit 0.
+# Check the actual VM in every timed process, outside the measured window.
+CRUBY_CHECK = r"""
+requested = ARGV.shift
+active = [:YJIT, :ZJIT, :RJIT].select do |name|
+  RubyVM.const_defined?(name, false) && RubyVM.const_get(name).enabled?
+end
+expected_jits = requested == "interpreter" ? [] : [requested.upcase.to_sym]
+abort "requested #{requested}, active JITs #{active.inspect}" unless active == expected_jits
+"""
 
 CRUBY_STEADY = r"""
 path, marker, checksum, iterations, warmups = ARGV
-abort 'YJIT must be disabled' if defined?(RubyVM::YJIT) && RubyVM::YJIT.enabled?
-abort 'RJIT must be disabled' if defined?(RubyVM::RJIT) && RubyVM::RJIT.enabled?
 expected = Integer(checksum, 10)
 count = Integer(iterations, 10)
 lines = File.binread(path).lines
@@ -68,16 +84,48 @@ def parse_diagnostics_lenient(stderr, mode):
     return out
 
 
-def cruby_sample(cruby_exe, entry, count, warmups):
-    cmd = [str(cruby_exe), "--disable-yjit", "-e", CRUBY_STEADY, "--",
-           str(BENCH / entry["source"]), entry["marker"], str(entry["checksum"]), str(count), str(warmups)]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
-    require(proc.returncode == 0, f"CRuby failed on {entry['name']}: {proc.stderr[:240]!r}")
-    fields = dict(tok.split("=") for tok in proc.stdout.strip().split())
+def run_cruby(exe, mode, code, *args, memory=False):
+    env = os.environ.copy()
+    for key in ("RUBYOPT", "RUBY_YJIT_ENABLE", "RUBY_ZJIT_ENABLE"):
+        env.pop(key, None)
+    cmd = [exe, "--disable-gems", *CRUBY_MODES[mode], "-e", CRUBY_CHECK + code, "--", mode, *args]
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env) as child:
+        try:
+            peak = private_peak(child, exe) if memory else None
+            stdout, stderr = child.communicate(timeout=180)
+        except BaseException:
+            child.kill()
+            raise
+    require(child.returncode == 0, f"CRuby {mode} failed: {stderr[:500]!r}")
+    return stdout.strip(), peak
+
+
+def cruby_identity(exe, modes):
+    # The Ruby executable may be a small dynamic loader. Include the shared
+    # runtime in the fingerprint on Linux, including paths containing spaces.
+    code = r"""
+puts RUBY_DESCRIPTION
+if File.file?('/proc/self/maps')
+  libs = File.readlines('/proc/self/maps').map { |line| line.split(' ', 6).last.strip }
+  puts libs.uniq.select { |name| File.basename(name).start_with?('libruby.so') }
+end
+"""
+    identity = {}
+    for mode in modes:
+        output, _ = run_cruby(exe, mode, code)
+        desc, *libs = output.splitlines()
+        identity[mode] = dict(description=desc, libraries={Path(lib).name: digest(lib) for lib in libs})
+    return identity
+
+
+def cruby_sample(cruby_exe, mode, entry, count, warmups, memory=False):
+    output, peak = run_cruby(cruby_exe, mode, CRUBY_STEADY, BENCH / entry["source"], entry["marker"],
+                             str(entry["checksum"]), str(count), str(warmups), memory=memory)
+    fields = dict(tok.split("=") for tok in output.split())
     require(int(fields["checksum"]) == entry["checksum"] and int(fields["iterations"]) == count,
-            f"invalid CRuby output: {proc.stdout!r}")
+            f"invalid CRuby output: {output!r}")
     return dict(checksum=entry["checksum"], iterations=count, warmups=warmups,
-                cpu_ms=float(fields["cpu_ms"]), wall_ms=float(fields["wall_ms"]))
+                cpu_ms=float(fields["cpu_ms"]), wall_ms=float(fields["wall_ms"])), peak
 
 
 def discover_checksum(core_cli, cruby_exe, entry):
@@ -86,16 +134,13 @@ def discover_checksum(core_cli, cruby_exe, entry):
     require(p_core.returncode == 0, f"Core CLI failed on {entry['name']}: {p_core.stderr[:240]!r}")
     c_val = int(p_core.stdout.strip())
     if cruby_exe:
-        p_mri = subprocess.run([str(cruby_exe), "--disable-yjit", "-e",
-                                f"puts(eval(File.binread({path!r}), nil, {path!r}))"],
-                               capture_output=True, text=True, timeout=120)
-        require(p_mri.returncode == 0, f"CRuby CLI failed on {entry['name']}: {p_mri.stderr[:240]!r}")
-        m_val = int(p_mri.stdout.strip())
+        output, _ = run_cruby(cruby_exe, "interpreter", "puts(eval(File.binread(ARGV[0]), nil, ARGV[0]))", path)
+        m_val = int(output)
         require(c_val == m_val, f"{entry['name']}: Core ({c_val}) != CRuby ({m_val})")
     return c_val
 
 
-def measure_real(entry, programs, rounds, cold):
+def measure_real(entry, programs, rounds, cold, memory=False):
     name = entry["name"]
     count, warmups = (1, 0) if cold else (entry["count"], 2)
     samples = []
@@ -103,8 +148,8 @@ def measure_real(entry, programs, rounds, cold):
         row = {}
         for key in order(list(programs), i):
             exe, mode = programs[key]
-            if mode == "cruby":
-                row[key] = cruby_sample(exe, entry, count, warmups)
+            if mode in CRUBY_MODES:
+                row[key], _ = cruby_sample(exe, mode, entry, count, warmups)
             else:
                 res, stderr, _ = core_sample(exe, mode, entry, count, cold=cold)
                 require(not stderr, f"{name} {key}: unexpected stderr {stderr[:240]!r}")
@@ -151,6 +196,17 @@ def measure_real(entry, programs, rounds, cold):
         diagnostics=diag,
         rounds=samples,
     )
+    if memory:
+        # Match process-level samples without enabling Core profiling or
+        # including smaps reads in any of the timed rounds.
+        peaks = {}
+        for key, (exe, mode) in programs.items():
+            if mode in CRUBY_MODES:
+                _, peaks[key] = cruby_sample(exe, mode, entry, count, warmups, memory=True)
+            else:
+                _, stderr, peaks[key] = core_sample(exe, mode, entry, count, memory=True, cold=cold)
+                require(not stderr, f"{name} {key}: unexpected stderr {stderr[:240]!r}")
+        result["private_peak_kib"] = peaks
     if "previous" in programs:
         exe, mode = programs["previous"]
         _, stderr, _ = core_sample(exe, mode, entry, count, profile=True, cold=cold)
@@ -164,7 +220,11 @@ def main():
     parser.add_argument("--reference", type=Path, help="Matched Release build with RB_ENABLE_JIT=OFF")
     parser.add_argument("--previous", type=Path, help="Previous build with a direct backend")
     parser.add_argument("--cold", action="store_true", help="Measure the first invocation without warmups")
-    parser.add_argument("--cruby", type=Path, default=Path("/home/anon/.rbenv/versions/4.0.10/bin/ruby"))
+    parser.add_argument("--cruby", type=Path, help="CRuby executable for the selected modes")
+    parser.add_argument("--cruby-modes", nargs="+", choices=CRUBY_MODES,
+                        help="Check and time each requested mode separately (default: interpreter)")
+    parser.add_argument("--private-memory", action="store_true",
+                        help="Sample private resident memory for each mode in a separate Linux process")
     parser.add_argument("--rounds", type=int, default=8)
     parser.add_argument("--workloads", nargs="+", help="Select real workloads or the shared records benchmark")
     parser.add_argument("--out", type=Path, required=True)
@@ -172,14 +232,21 @@ def main():
     require(args.rounds > 0 and not args.out.exists(), "check rounds and unused output path")
     exe_steady = binary(args.candidate / "ruby-steady")
     exe_cli = binary(args.candidate / "ruby-core")
-    cruby_exe = binary(args.cruby) if args.cruby and args.cruby.exists() else None
+    default_ruby = Path.home() / ".rbenv/versions/4.0.10/bin/ruby"
+    cruby_exe = binary(args.cruby or default_ruby) if args.cruby or args.cruby_modes or default_ruby.exists() else None
+    modes = args.cruby_modes or ["interpreter"]
+    require(len(set(modes)) == len(modes), "duplicate CRuby mode")
     programs = {"idle": (exe_steady, "idle"), "direct": (exe_steady, "direct")}
     if args.reference:
         programs["reference"] = (binary(args.reference / "ruby-steady"), "idle")
     if args.previous:
         programs["previous"] = (binary(args.previous / "ruby-steady"), "direct")
+    identity = {}
     if cruby_exe:
-        programs["cruby"] = (cruby_exe, "cruby")
+        identity = cruby_identity(cruby_exe, modes)
+        for mode in modes:
+            programs["cruby" if mode == "interpreter" else mode] = (cruby_exe, mode)
+            print(identity[mode]["description"], flush=True)
 
     selected = [dict(w) for w in REAL_WORKLOADS if not args.workloads or w["name"] in args.workloads]
     if args.workloads and "records" in args.workloads:
@@ -192,12 +259,16 @@ def main():
         entry["checksum"] = checksum
 
     hashes = {key: digest(exe) for key, (exe, _) in programs.items()}
-    results = {entry["name"]: measure_real(entry, programs, args.rounds, args.cold) for entry in selected}
+    results = {entry["name"]: measure_real(entry, programs, args.rounds, args.cold, args.private_memory)
+               for entry in selected}
     require(all(digest(exe) == hashes[key] for key, (exe, _) in programs.items()), "benchmark binary changed")
     means = {k: math.exp(sum(math.log(r["ratios"][k]) for r in results.values()) / len(results))
              for k in programs if k != "direct"}
     print("real geometric means", *(f"direct/{k}={r:.3f}x" for k, r in means.items()), flush=True)
-    write_json(dict(suite="real", cold=args.cold, sha256=hashes, workloads=results, geometric_means=means), args.out)
+    if cruby_exe:
+        require(cruby_identity(cruby_exe, modes) == identity, "CRuby runtime changed during measurement")
+    write_json(dict(suite="real", cold=args.cold, sha256=hashes, cruby=identity,
+                    workloads=results, geometric_means=means), args.out)
 
 
 if __name__ == "__main__":

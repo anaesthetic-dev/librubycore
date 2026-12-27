@@ -411,6 +411,46 @@ def real_generational(rng):
         "t='pad:'+lbl+':0123456789'; s=s+h['v']; if t.bytesize==0; s=s+99; end; i=i+1; end", s)
 
 
+def growing_ring(rng):
+    # Vary when []= first sees an existing element relative to warmup,
+    # the pause windows and the first opportunity to rebuild the loop.
+    width = rng.choice([7, 63, 64, 65, 80, 127, 193, 256, rng.randint(32, 400)])
+    n = rng.randint(width + 400, width + 1300)
+    factor, bias = rng.randint(-11, 11), rng.randint(-35, 35)
+    expr, score = rng.choice([
+        ("@x", lambda x, y: x),
+        (f"@x*@y+({bias})", lambda x, y: x*y+bias),
+        (f"({factor})*@y-@x", lambda x, y: factor*y-x),
+        (f"@x-@y*({factor})", lambda x, y: x-y*factor),
+    ])
+    total = sum(score(i, i+bias) for i in range(n))
+    last = ((n-1)//width)*width
+    return checked(
+        "class Pair; def initialize(x,y); @x=x; @y=y; end; "
+        f"def score; {expr}; end; end; ring=[]; i=0; s=0; while i<{n}; "
+        f"v=Pair.new(i,i+({bias})); ring[i%{width}]=v; s=s+v.score; i=i+1; end; "
+        "s=s+ring.length+ring[0].score", total+width+score(last, last+bias))
+
+
+def changing_reader(rng):
+    # A failed guard must resume after push and before score. Returning
+    # to the first receiver also exercises recovery from repeated misses.
+    x, y, k = rng.randint(-100, 100), rng.randint(-100, 100), rng.randint(-8, 8)
+    n, m = rng.randint(150, 400), rng.randint(1, 300)
+    other, value = rng.choice([
+        (f"run(Line.new({y},{x}).tag,{m})", y*k-x),
+        (f"run(Line.new({y}.0,{x}),{m}).to_i", y*k-x),
+        (f"run(Other.new({y},{x}),{m})", y+x),
+    ])
+    return checked(
+        "class Line; def initialize(x,y); @x=x; @y=y; end; def tag; @tag=1; self; end; "
+        f"def score; @x*({k})-@y; end; end; class Other < Line; def score; @y+@x; end; end; "
+        "def run(v,n); a=[]; i=0; t=0; while i<n; a.push(i); t=t+v.score; i=i+1; end; "
+        "t+a.length; end; "
+        f"obj=Line.new({x},{y}); s=run(obj,{n})+{other}+run(obj,800)",
+        (x*k-y+1)*(n+800)+(value+1)*m)
+
+
 def generate(seed, suite="loops"):
     rng = Random(seed)
     seen = set()
@@ -426,6 +466,8 @@ def generate(seed, suite="loops"):
         families = ((real_hash_string, 1000), (real_scalar_array, 1000),
                     (real_dynamic_oo, 1000), (real_control_fiber, 1000),
                     (real_generational, 1000))
+    elif suite == "allocating":
+        families = ((growing_ring, 1000), (changing_reader, 1000))
     for family, count in families:
         while count:
             program = family(rng)
@@ -438,7 +480,7 @@ def generate(seed, suite="loops"):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--seed", type=lambda value: int(value, 0), default=0x4444)
-    parser.add_argument("--suite", choices=["loops", "calls", "iterators", "real"], default="loops")
+    parser.add_argument("--suite", choices=["loops", "calls", "iterators", "real", "allocating"], default="loops")
     parser.add_argument("--out", type=Path, help="write a new corpus file instead of standard output")
     args = parser.parse_args()
     payload = "".join(line + "\n" for line in generate(args.seed, args.suite)).encode("ascii")

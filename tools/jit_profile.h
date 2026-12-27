@@ -74,7 +74,7 @@ static void jit_profile_report(const rb_state *s) {
                 " safepoint_calls=%" PRIu64
                 " body_retries=%" PRIu64 " body_finishes=%" PRIu64
                 " body_side_exits=%" PRIu64 " body_polls=%" PRIu64
-                " sf_pauses=%" PRIu64 " sf_resumes=%" PRIu64
+                " sf_pauses=%" PRIu64 " sf_resumes=%" PRIu64 " sf_waits=%" PRIu64
                 " code_bytes=%u committed=%u peak=%u limit=%u metadata=%zu scratch=%zu templates=%zu\n",
                 s->jit_mode == RB_JIT_COPY ? "copy" : "direct", cache->attempts, cache->compiled,
                 cache->retired, cache->denied, cache->compile_ns, cache->entries, cache->iterations,
@@ -86,7 +86,7 @@ static void jit_profile_report(const rb_state *s) {
                 cache->iter_batches, cache->iter_steps, cache->iter_exits,
                 cache->body_compiled, cache->body_hits, cache->body_steps, cache->safepoint_calls,
                 cache->body_retries, cache->body_finishes, cache->body_side_exits, cache->body_polls,
-                cache->sf_pauses, cache->sf_resumes,
+                cache->sf_pauses, cache->sf_resumes, cache->sf_waits,
                 cache->used,
                 cache->committed, cache->peak, s->jit_limit,
                 sizeof(*cache) - sizeof(*profile) + cache->meta_bytes,

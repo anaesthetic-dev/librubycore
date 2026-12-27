@@ -2743,7 +2743,7 @@ static rb_step vm_run_loop(rb_state *s, uint32_t limit) {
 #define VM_NATIVE_BODY() do { \
     if (RB_UNLIKELY(s->jit_mode == RB_JIT_DIRECT) && VM_DIRECT() && \
         pc == code->words + (code->seed_pc >> 2) && \
-        (code->word_count - code->seed_pc) >= 16u && \
+        (code->word_count - code->seed_pc) >= 4u * (RB_JIT_SF_MIN_WORK + 1u) && \
         (code->jit_hits >= RB_JIT_HOT ? rb_jit_body_ready(s, code) : ++code->jit_hits >= RB_JIT_HOT)) { \
         uint64_t _bres = rb_jit_body(s, r); \
         uint32_t _bsteps = (uint32_t)(_bres >> 32); \
@@ -3246,7 +3246,8 @@ L_q_send_ruby:
             rb_frame *nr;
             if (sp->flags & 2u) {
 #if RB_ENABLE_JIT && RB_JIT_X64
-                if ((sp->flags & RB_CALL_LITERAL) && s->jit_mode == RB_JIT_DIRECT)
+                if ((sp->flags & RB_CALL_LITERAL) && s->jit_mode == RB_JIT_DIRECT &&
+                    rb_jit_call_ready(code, qc))
                     VM_NATIVE_CALL();
 #endif
                 r->pc = VM_PC_LOGICAL();
@@ -3273,7 +3274,8 @@ L_q_send_ruby:
                     goto L_q_fallback;
                 }
 #if RB_ENABLE_JIT && RB_JIT_X64
-                if (!li && s->jit_mode == RB_JIT_DIRECT && target->word_count - target->seed_pc >= 20u)
+                if (!li && s->jit_mode == RB_JIT_DIRECT && target->word_count - target->seed_pc >= 20u &&
+                    rb_jit_call_ready(code, qc))
                     VM_NATIVE_CALL();
 #endif
 #endif

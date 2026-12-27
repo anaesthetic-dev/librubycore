@@ -902,6 +902,50 @@ static void check_gc_region(const char *src, int64_t expected, int body) {
 
 static void adaptive_safepoints(void) {
     if (RB_CALL_CACHE_SIZE < LOOP_SENDS) return;
+    /* One unresolved send blocks a whole arm. Skip repeated analysis until
+     * the interpreter quickens it, then compile at the next finite deadline. */
+    {
+        rb_state *a = open_vm(0), *b = open_vm(RB_JIT_DIRECT);
+        const char *cold =
+            "def later(x); if x>0; a=[x,x*2,x*3,x*4]; "
+            "a[0]+a[1]+a[2]+a[3]; else; 0; end; end; "
+            "def drive(x,n); i=0; t=0; while i<n; t=t+later(x); i=i+1; end; t; end; "
+            "drive(0,450)";
+        CHECK(eval(a, cold) == 0);
+        check_execution(a, b, cold, 0);
+        const rb_jit_cache *c = (const rb_jit_cache *)b->jit;
+        CHECK(c && c->sf_waits >= 2 && !c->body_retries && !c->body_compiled);
+        CHECK(eval(a, "drive(1,1200)") == 12000);
+        check_execution(a, b, "drive(1,1200)", 12000);
+        CHECK(c->body_retries == 1 && c->body_finishes > 900);
+        rb_close(a);
+        rb_close(b);
+    }
+    /* Rejecting an unsupported callee must not suppress a replacement at
+     * the same send. A cache release also discards the caller's hint. */
+    {
+        rb_state *s = open_vm(RB_JIT_DIRECT);
+        const char *warm =
+            "def convert(x); (x.to_s + '!').bytesize; end; "
+            "def invoke(x); convert(x); end; "
+            "def drive(n); i=0; t=0; while i<n; t=invoke(i); i=i+1; end; t; end; drive(500)";
+        check_result(s, warm, 4);
+        const rb_code *caller = NULL;
+        for (unsigned i = 0; i < RB_JIT_CAPACITY; ++i) {
+            const rb_jit_site *site = &s->jit->sites[i];
+            if (site->code && site->code->jit_rejected) caller = site->code;
+        }
+        CHECK(caller && rb_jit_call_ready(caller, RB_JIT_SEND_HINTS));
+        OK(rb_set_jit_limit(s, 0));
+        CHECK(!caller->jit_rejected);
+        OK(rb_set_jit_limit(s, RB_JIT_PAGE));
+        CHECK(eval(s, "drive(500)") == 4 && caller->jit_rejected);
+        CHECK(eval(s, "def convert(x); x*3+x*2+x*4+x*5; end; 1") == 1);
+        CHECK(!caller->jit_rejected);
+        CHECK(eval(s, "drive(500)") == 6986);
+        CHECK(((const rb_jit_cache *)s->jit)->call_hits > 200);
+        rb_close(s);
+    }
     /* The first 64 calls can leave the sends in the other arm unquickened.
      * Reversing the same inputs should still compile the body either way. */
     const char *orders[] = {"i-99", "900-i"};
@@ -981,6 +1025,19 @@ static void adaptive_safepoints(void) {
     CHECK(c->sf_pauses && c->side_exits && c->entries < 400 && c->safepoint_calls);
     rb_close(b);
 
+    /* Count initialize for exact VM steps, but do not credit its helper
+     * replay as inline work when an unsupported send ends each iteration. */
+    if (RB_IVAR_SHAPES) {
+        b = open_vm(RB_JIT_DIRECT);
+        check_result(b, "class Sample; def initialize(x,y); @x=x; @y=y; end; "
+                        "def zero; 0; end; def value; @x+@y+zero; end; end; "
+                        "a=[]; i=0; t=0; while i<2000; v=Sample.new(i,i+1); "
+                        "a[i%32]=v; t=t+v.value; i=i+1; end; t", 4000000);
+        c = (rb_jit_cache *)b->jit;
+        CHECK(c->sf_pauses && c->side_exits && c->entries < 300 && c->safepoint_calls);
+        rb_close(b);
+    }
+
     /* Local scalar replacement: temporary Array vanishes on the hot path
      * (zero allocations, zero helper calls), yet materializes cleanly on
      * Fixnum overflow mid-expression and respects heap_limit fallback. */
@@ -1019,6 +1076,72 @@ static void adaptive_safepoints(void) {
         rb_close(b);
         rb_close(a);
     }
+}
+
+static void allocating_readers(void) {
+    if (!RB_IVAR_SHAPES || RB_CALL_CACHE_SIZE < LOOP_SENDS) return;
+    const char *cells =
+        "class Cell; def initialize(x,y); @x=x; @y=y; end; def value; @x+@y; end; end; "
+        "a=[]; i=0; t=0; while i<2000; v=Cell.new(i,i+1); "
+        "a[i%256]=v; t=t+v.value; i=i+1; end; t";
+    rb_state *b = open_vm(RB_JIT_DIRECT);
+    check_result(b, cells, 4000000);
+    const rb_jit_cache *c = (const rb_jit_cache *)b->jit;
+    /* []= only quickens once the array stops growing, well past the
+     * first compilation. The replacement must reach the reader. */
+    CHECK(c && c->recompiled && c->inlined > 1000 && c->iterations > 1000 && c->safepoint_calls);
+    rb_close(b);
+    check_gc_region("class Dot; def initialize(x); @x=x; end; def value; @x; end; end; "
+                    "a=[]; i=0; total=0; while i<6000; obj=Dot.new(i); a[i%256]=obj; "
+                    "total=total+obj.value; i=i+1; end; total", 17997000, 0);
+
+    /* The caller and callee stay alive after their last receiver dies.
+     * Reusing a shape ID for a different field must retire the old code. */
+    b = open_vm(RB_JIT_DIRECT);
+    CHECK(eval(b, "class V; def initialize; @val=7; end; def value; @val; end; end; "
+               "class W; def initialize; @other=9; end; end; "
+               "def read_all(o); a=[]; t=0; i=0; while i<500; "
+               "a.push(i); t=t+o.value; i=i+1; end; t; end; read_all(V.new)") == 3500);
+    c = (const rb_jit_cache *)b->jit;
+    CHECK(c && c->inlined && c->shapes);
+    rb_collect(b);
+    rb_collect(b);
+    CHECK(c->retired && !c->shapes && !c->committed);
+    CHECK(eval(b, "W.new; read_all(V.new)") == 3500 && c->recompiled);
+    rb_close(b);
+
+    /* The push is already visible on a class, layout, tag or overflow
+     * exit. Resuming before it or after the SEND changes the checksum. */
+    const char *warm =
+        "class Part; def initialize(x,y); @x=x; @y=y; end; "
+        "def pad; @extra=1; self; end; def value; @x*3-@y; end; end; "
+        "class Other < Part; def value; 9; end; end; "
+        "ONE=Part.new(3,4); TWO=Other.new(3,4); PAD=Part.new(3,4).pad; "
+        "WIDE=Part.new(2305843009213693952,4); FLOAT=Part.new(3.0,4); "
+        "def tally(v,n); a=[]; i=0; sum=0; while i<n; "
+        "a.push(v); sum=sum+v.value; i=i+1; end; sum+a.length; end; tally(ONE,600)";
+    const char *changes[] = {
+        "tally(TWO,200)", "tally(PAD,200)", "tally(FLOAT,200).to_i",
+        "tally(WIDE,200)/200/3", "tally(ONE,3000)",
+        "class Part; def value; @x+@y+1; end; end; tally(ONE,600)"
+    };
+    const int64_t values[] = {2000, 1200, 1200, INT64_C(2305843009213693951), 18000, 5400};
+    rb_state *a = open_vm(0);
+    b = open_vm(RB_JIT_DIRECT);
+    CHECK(eval(a, warm) == 3600);
+    check_execution(a, b, warm, 3600);
+    c = (const rb_jit_cache *)b->jit;
+    CHECK(c && c->inlined > 400);
+    uint64_t hits = c->inlined;
+    for (unsigned i = 0; i < sizeof(changes)/sizeof(changes[0]); ++i) {
+        CHECK(eval(a, changes[i]) == values[i]);
+        check_execution(a, b, changes[i], values[i]);
+        if (i < 4) CHECK(c->inlined == hits && c->guards);
+        if (i == 4) CHECK(c->inlined > hits + 1000);
+    }
+    CHECK(c->retired);
+    rb_close(b);
+    rb_close(a);
 }
 
 static void safepoint_regions(void) {
@@ -1254,6 +1377,7 @@ int main(int argc, char **argv) {
         call_lifetime();
         guarded_objects();
         adaptive_safepoints();
+        allocating_readers();
         safepoint_regions();
         memory_plateau();
         competition(RB_JIT_DIRECT);

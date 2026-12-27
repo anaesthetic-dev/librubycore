@@ -48,8 +48,9 @@ static void jit_unmap(rb_state *s, rb_jit_loop *loop) {
         if (loop->meta && call_info(loop)->shape && cache->shapes) --cache->shapes;
     } else if (loop->kind == RB_JIT_K_LOOP) {
         if (loop->meta && loop_info(loop)->has_shapes && cache->shapes) --cache->shapes;
-    } else if (loop->meta && sf_info(loop)->self_shape && cache->shapes) {
-        --cache->shapes;
+    } else if (loop->meta) {
+        if (sf_info(loop)->self_shape) --cache->shapes;
+        if (sf_info(loop)->reader_shape) --cache->shapes;
     }
     if (loop->meta) {
         rb_mem(s, loop->meta, loop->meta_bytes, 0);
@@ -110,10 +111,15 @@ void rb_jit_invalidate(rb_state *s) {
         if (!site->code || site->pc == RB_JIT_ENTRY) continue;
         retire(s, i);
         site->hits = 0;
-        /* The code's saturating warmup byte survives lookup invalidation.
-         * Set the deadline here so the hint and the full runner both wait. */
-        if (site->pc == RB_JIT_BODY)
+        /* These hints live on the VM-owned code, just like quickened
+         * words. Clear them before the weak site or its cache can go away. */
+        rb_code *code = (rb_code *)site->code;
+        if (site->pc == RB_JIT_BODY) {
+            code->jit_slot = i + 1;
             ((rb_jit_cache *)s->jit)->loops[i].retry = RB_JIT_HOT;
+        } else if ((site->pc & 3u) == RB_JIT_CALL) {
+            code->jit_rejected = 0;
+        }
     }
 }
 
@@ -154,6 +160,9 @@ void rb_jit_prune(rb_state *s, uint8_t epoch, int minor) {
                     dead |= !s->jit->sites[d->key].code;
                     if (d->super_key) dead |= !s->jit->sites[d->super_key - 1].code;
                 }
+            } else {
+                const rb_jit_sf_meta *m = sf_info(&cache->loops[i]);
+                dead = m->reader_shape && !s->jit->sites[m->reader_key].code;
             }
             if (dead) {
                 retire(s, i);
@@ -266,11 +275,17 @@ void rb_jit_forget_shape(rb_state *s, const rb_shape *shape) {
             if (!loop_uses_shape(loop_info(loop), id)) continue;
         } else {
             rb_jit_sf_meta *sm = (rb_jit_sf_meta *)loop->meta;
-            if (sm && sm->self_shape == id) {
-                sm->self_shape = 0;
-                if (cache->shapes) --cache->shapes;
+            if (sm->reader_shape != id) {
+                if (sm->self_shape == id) {
+                    sm->self_shape = 0;
+                    --cache->shapes;
+                }
+                continue;
             }
-            continue;
+            /* A helper can release the last owner. No native code may
+             * observe this slot after reuse, even before the next poll. */
+            if (cache->in_jit && cache->sf_ctx.reader_shape == shape)
+                cache->sf_ctx.reader_class = NULL;
         }
         jit_unmap(s, loop);
         loop->misses = 0;
@@ -1800,7 +1815,12 @@ RB_NOINLINE uint32_t rb_jit_call(rb_state *s, const rb_frame *r, uint32_t pc, ui
     if (!loop->entry) {
         if (loop->versions >= RB_JIT_VERSIONS) return 0;
         jit_compile_call(s, r, site, loop, word);
-        if (!loop->entry) return 0;
+        if (!loop->entry) {
+            unsigned ordinal = word >> 24;
+            if (loop->retry == UINT32_MAX && ordinal < RB_JIT_SEND_HINTS && !s->jit_enabled)
+                r->code->jit_rejected |= 1u << ordinal;
+            return 0;
+        }
     }
     if (call_info(loop)->wrapper) return 0; /* This transaction starts at YIELD. */
     const rb_site *sp = &((const rb_site *)caller->metadata)[word >> 24];
@@ -2056,7 +2076,8 @@ RB_NOINLINE uint64_t rb_jit_run(rb_state *s, const rb_frame *r, uint32_t header,
 
     if (RB_UNLIKELY(candidate)) {
         if (!backedge || loop->versions >= RB_JIT_VERSIONS) return 0;
-        jit_compile_loop(s, r, site, loop);
+        if (is_sf) jit_compile_safepoint(s, r, site, loop, 1);
+        else jit_compile_loop(s, r, site, loop);
         if (!loop->entry) return 0;
         loop->misses = 0;
     }
@@ -2665,8 +2686,6 @@ static const rb_jit_helpers jit_sf_helpers = {
     sf_arr_pop, sf_class_new, sf_flt_op
 };
 
-enum { SF_MIN_WORK = 10 };
-
 static rb_jit_fact sf_fact_join(rb_jit_fact a, rb_jit_fact b) {
     rb_jit_fact r = {0, 0, 0, 0};
     if (a.types && b.types) r.types = (uint16_t)(a.types | b.types);
@@ -3244,6 +3263,14 @@ static RB_NOINLINE void sf_propagate_facts(rb_state *s, rb_jit_sf_ir *ir, const 
             cur[ins->dst] = (rb_jit_fact){0, 0, 0, orig};
             if ((int)ins->dst == nil_cmp_dst || (int)ins->dst == nil_cmp_slot) nil_cmp_dst = nil_cmp_slot = -1;
             break;
+        case RB_Q_SEND_RUBY:
+            /* The guarded reader has no stores or Ruby reentry. Its
+             * arithmetic arms check every operand and overflow first. */
+            cur[ins->dst] = ir->reader.n > 1
+                ? (rb_jit_fact){JIT_T_FIXNUM, JIT_F_TRUTHY, 0, orig}
+                : (rb_jit_fact){0, 0, 0, orig};
+            nil_cmp_dst = nil_cmp_slot = -1;
+            break;
         case RB_Q_CLASS_NEW:
             sf_invalidate_heap(cur, nreg, JIT_F_MUTABLE, UINT32_MAX);
             cur[ins->dst] = (rb_jit_fact){JIT_T_OBJECT, JIT_F_TRUTHY, 0, orig};
@@ -3500,6 +3527,37 @@ static void sf_scalar_replace_arrays(rb_state *s, rb_jit_sf_ir *ir, const rb_cod
     }
 }
 
+/* Borrow the pure-loop reader proof for one send in an allocating loop.
+ * A warm field IC supplies a candidate layout only. The generated code
+ * guards the actual receiver and shape after every intervening store. */
+static int sf_reader(rb_state *s, rb_jit_sf_ir *ir, const rb_code *caller,
+                     unsigned ordinal, unsigned pc) {
+    if (!ir->is_loop || ir->reader_shape || caller->ic_epoch != s->quick_epoch ||
+        ordinal >= caller->ic_count) return 0;
+    const rb_site *sp = &((const rb_site *)caller->metadata)[ordinal];
+    const rb_site_ic *ic = &caller->ics[ordinal];
+    const rb_code *target = ic->target;
+    if (sp->argc || (sp->flags & ~1u) || !ic->klass || !target ||
+        !target->init_regs || target->word_count - target->seed_pc > 4u * RB_JIT_READER_INSNS)
+        return 0;
+    for (unsigned j = target->seed_pc >> 2; j < target->word_count >> 2; ++j) {
+        uint32_t w = target->words[j];
+        if ((w & 255u) != OP_IVAR_GET || (w >> 16) >= target->constant_count) continue;
+        unsigned name = w >> 16;
+        const rb_ivar_cache *field = &s->ivar_cache[(target->site_base + name) & (RB_IVAR_CACHE_SIZE - 1)];
+        if (field->epoch != s->shape_epoch || !field->shape || field->name != target->constants[name])
+            continue;
+        rb_jit_inline_method reader = {0};
+        if (!inline_reader(s, target, field->shape, 0, &reader, NULL, NULL, NULL) ||
+            !jit_key(s, target, &ir->reader_key)) return 0;
+        ir->reader = reader;
+        ir->reader_shape = field->shape->id;
+        ir->reader_pc = (uint8_t)pc;
+        return 1;
+    }
+    return 0;
+}
+
 static int analyze_safepoint(rb_state *s, rb_jit_sf_ir *ir, const rb_frame *r,
                              uint32_t start_ip, uint32_t end_ip, int is_loop) {
     const rb_code *code = r->code;
@@ -3723,6 +3781,13 @@ static int analyze_safepoint(rb_state *s, rb_jit_sf_ir *ir, const rb_frame *r,
                 }
             }
             break;
+        case RB_Q_SEND_RUBY:
+            if (reach[i] && a < nreg && b < nreg && c < nmeta && sf_reader(s, ir, code, c, i)) {
+                ins->op = RB_Q_SEND_RUBY;
+                ins->dst = (uint8_t)a;
+                ins->b = (uint16_t)b;
+            }
+            break;
         case RB_Q_CLASS_NEW:
             if (a < nreg && b < nreg && c < nmeta) {
                 ins->op = RB_Q_CLASS_NEW; ins->dst = (uint8_t)a;
@@ -3735,7 +3800,11 @@ static int analyze_safepoint(rb_state *s, rb_jit_sf_ir *ir, const rb_frame *r,
             if (reach[i]) has_finish_path = 1;
             break;
         case OP_SEND:
-            if (reach[i]) saw_unquickened = 1;
+            if (reach[i]) {
+                /* With several possible exits any one could quicken first. */
+                ir->retry_send = saw_unquickened ? 0 : (uint8_t)(i + 1);
+                saw_unquickened = 1;
+            }
             break;
         default:
             break;
@@ -3769,7 +3838,7 @@ static int analyze_safepoint(rb_state *s, rb_jit_sf_ir *ir, const rb_frame *r,
             return saw_unquickened ? ANALYZE_RETRY : ANALYZE_UNSUPPORTED;
         ir->flags |= SF_META_LOOP;
     } else {
-        if (!has_finish_path || useful < SF_MIN_WORK || real_work < 3u || inline_ops < 5u)
+        if (!has_finish_path || useful < RB_JIT_SF_MIN_WORK || real_work < 3u || inline_ops < 5u)
             return saw_unquickened ? ANALYZE_RETRY : ANALYZE_UNSUPPORTED;
     }
     sf_propagate_facts(s, ir, code);
@@ -3782,6 +3851,11 @@ static int analyze_safepoint(rb_state *s, rb_jit_sf_ir *ir, const rb_frame *r,
 static uint32_t sf_retry(rb_jit_site *site, unsigned delay) {
     if (site->hits >= UINT32_MAX - delay) site->hits = HIT_HISTORY;
     return site->hits + delay;
+}
+
+static uint32_t sf_retry_analysis(rb_jit_site *site) {
+    unsigned delay = site->hits < RB_JIT_HOT ? RB_JIT_HOT : site->hits;
+    return sf_retry(site, delay > 4096 ? 4096 : delay);
 }
 
 static RB_NOINLINE void jit_compile_safepoint(rb_state *s, const rb_frame *r, rb_jit_site *site,
@@ -3801,10 +3875,27 @@ static RB_NOINLINE void jit_compile_safepoint(rb_state *s, const rb_frame *r, rb
         ? (r->handler < code->handler_count ? (code->handlers[r->handler].entry_pc >> 2) : 0u)
         : (code->word_count >> 2);
     int status = analyze_safepoint(s, &ir, r, start_ip, end_ip, is_loop);
+    /* Require progress through the rest of the basic block. Quickening
+     * one arithmetic op before another unsupported send is not enough. */
+    if (status == ANALYZE_READY && loop->entry) {
+        unsigned i = sf_info(loop)->retry_send - 1u;
+        while (i < ir.length) {
+            const rb_jit_sf_op *op = &ir.ops[i];
+            if (op->op == SF_OP_EXIT || !op->width) {
+                status = ANALYZE_UNSUPPORTED;
+                break;
+            }
+            if (op->op == OP_FINISH || op->op == OP_JUMP || op->op == OP_BRANCH_TRUE ||
+                op->op == OP_BRANCH_FALSE || op->op == RB_Q_FIX_LT_BF || op->op == RB_Q_FIX_GT_BF)
+                break;
+            i += op->width;
+        }
+    }
     if (status == ANALYZE_READY &&
         rb_jit_arch_emit_safepoint(&ir, page_code, &stats) &&
         align16(stats.size) <= RB_JIT_PAGE) {
-        rb_jit_sf_meta meta = { start_ip, ir.self_shape, ir.flags, 0 };
+        rb_jit_sf_meta meta = { ir.self_shape, ir.reader_shape, ir.reader_key, ir.flags,
+                                ir.reader_pc, ir.retry_send };
         loop->weight = (uint8_t)(ir.length > 255 ? 255 : ir.length);
         if (!make_room(s, loop, stats.size, site->hits) ||
             !publish(s, loop, page_code, stats.size, is_loop ? r->handler : 0u, &meta, sizeof(meta))) {
@@ -3816,14 +3907,23 @@ static RB_NOINLINE void jit_compile_safepoint(rb_state *s, const rb_frame *r, rb
                 ++cache->shapes;
                 mark_shape_used(s, meta.self_shape);
             }
+            if (meta.reader_shape) {
+                ++cache->shapes;
+                mark_shape_used(s, meta.reader_shape);
+            }
             if (loop->versions) ++cache->recompiled;
             ++loop->versions;
             loop->misses = 0;
             cache->guard_tests += stats.guard_tests;
         }
+    } else if (loop->entry) {
+        /* The longer path did not fit. Keep the old prefix and do not
+         * spend more compilation time on this exit in the current epoch. */
+        loop->versions = RB_JIT_VERSIONS;
+        loop->retry = 0;
     } else if (status == ANALYZE_RETRY) {
-        unsigned delay = site->hits < RB_JIT_HOT ? RB_JIT_HOT : site->hits;
-        loop->retry = sf_retry(site, delay > 4096 ? 4096 : delay);
+        if (!is_loop) loop->retry_send = ir.retry_send;
+        loop->retry = sf_retry_analysis(site);
     }
     uint64_t finish = cpu_ns();
     if (finish >= begin && begin) {
@@ -3833,12 +3933,12 @@ static RB_NOINLINE void jit_compile_safepoint(rb_state *s, const rb_frame *r, rb
     }
 }
 
-/* A partial region saves dispatch only until the first unsupported op.
- * Estimate that work in bytecodes, discounting helper calls. A completed
- * path offsets one empty exit. Keep the window in three bytes of padding. */
+/* A helper saves less dispatch than inline code and pays for the native
+ * call boundary. Score bodies even on normal return. A loop completing a
+ * backedge amortizes entry across iterations. */
 static void sf_feedback(rb_jit_cache *cache, rb_jit_site *site, rb_jit_loop *loop,
                         unsigned reason, unsigned trips, unsigned steps, unsigned helpers) {
-    enum { WINDOW = 16, TARGET = WINDOW * SF_MIN_WORK, MAX_SHIFT = 3 };
+    enum { WINDOW = 16, TARGET = WINDOW * RB_JIT_SF_MIN_WORK, MAX_SHIFT = 3, HELPER_COST = 3 };
     _Static_assert(TARGET <= UINT8_MAX, "safepoint work fits its counter");
     loop->retry = 0;
     if (reason == RB_JIT_POLL) return;
@@ -3850,10 +3950,10 @@ static void sf_feedback(rb_jit_cache *cache, rb_jit_site *site, rb_jit_loop *loo
         return;
     }
     loop->misses = 0;
-    unsigned work = steps > helpers ? steps - helpers : 0;
-    if (trips || reason == RB_JIT_DONE) {
+    unsigned work = steps > helpers * HELPER_COST ? steps - helpers * HELPER_COST : 0;
+    if (trips || (reason == RB_JIT_DONE && work >= RB_JIT_SF_MIN_WORK)) {
         if (!loop->sf_samples && !loop->sf_penalty) return;
-        work = 2 * SF_MIN_WORK;
+        work = 2 * RB_JIT_SF_MIN_WORK;
     }
     work += loop->sf_work;
     loop->sf_work = (uint8_t)(work > TARGET ? TARGET : work);
@@ -3910,6 +4010,25 @@ static uint64_t execute_safepoint(rb_state *s, const rb_frame *r, rb_jit_site *s
     ctx->identities = 0;
     ctx->extra_steps = 0;
     ctx->helper_calls = 0;
+    ctx->reader_hits = 0;
+    ctx->reader_shape = NULL;
+    uint16_t reader_key = meta->reader_key;
+    if (meta->reader_shape) {
+        unsigned w = code->words[start_ip + meta->reader_pc];
+        if ((w & 255u) != RB_Q_SEND_RUBY || code->ic_epoch != s->quick_epoch ||
+            (w >> 24) >= code->ic_count) return 0;
+        const rb_site_ic *ic = &code->ics[w >> 24];
+        /* Leave enough space to perform the original SEND on any exit.
+         * One reader and at most two identities per word per iteration. */
+        if (!ic->klass || !ic->target || ic->target != cache->profile.sites[reader_key].code ||
+            f->frame_count >= f->frame_capacity ||
+            ic->target->register_count + 3u > f->value_capacity - f->value_count ||
+            s->next_identity > UINT64_MAX - MAX_SLICES * RB_JIT_MAX_TRIPS * (2u * RB_JIT_SF_INSNS + 1u))
+            return 0;
+        ctx->reader_class = ic->klass;
+        ctx->reader_shape = rb_shape_by_id(s, meta->reader_shape);
+        if (!ctx->reader_shape) return 0;
+    }
 
     typedef uint64_t (*native_sf)(rb_value *, rb_jit_sf_ctx *);
     native_sf run;
@@ -3928,14 +4047,19 @@ static uint64_t execute_safepoint(rb_state *s, const rb_frame *r, rb_jit_site *s
         reason = (unsigned)(result >> 16) & 0xffffu;
         if (!is_loop || reason != RB_JIT_POLL) break;
         ++cache->yields;
-        if (cache->deferred_unmap || cache->deferred_release || !can_run_sf(s, code)) break;
+        if (!loop->entry || cache->deferred_unmap || cache->deferred_release || !can_run_sf(s, code)) break;
         s->gc.metrics.last_step = 0;
     } while (slices < MAX_SLICES);
     cache->in_jit = 0;
 
     unsigned relative = (unsigned)result & 0xffffu;
     steps += ctx->extra_steps;
-    s->next_identity += ctx->identities;
+    s->next_identity += ctx->identities + ctx->reader_hits;
+    if (ctx->reader_hits) {
+        cache->inlined += ctx->reader_hits;
+        rb_jit_site *method = &cache->profile.sites[reader_key];
+        if (s->jit_enabled) method->hits = after(method->hits, ctx->reader_hits);
+    }
 
     if (RB_UNLIKELY(cache->deferred_release)) {
         rb_jit_release(s);
@@ -3965,7 +4089,18 @@ static uint64_t execute_safepoint(rb_state *s, const rb_frame *r, rb_jit_site *s
     if (reason == RB_JIT_OOM) return ((uint64_t)steps << 32) | RB_JIT_RET_OOM | (start_ip + relative);
     uint32_t ret_flags = (reason == RB_JIT_POLL) ? RB_JIT_RET_POLL : 0u;
 
-    sf_feedback(cache, site, loop, reason, trips, steps, ctx->helper_calls);
+    /* Constructor bytecodes replayed inside a helper still count towards
+     * the VM budget, but do not represent inline work. */
+    if (loop->entry) {
+        sf_feedback(cache, site, loop, reason, trips, steps - ctx->extra_steps, ctx->helper_calls);
+        /* A growing collection can delay quickening past the first
+         * compilation. Only rebuild on evidence from the actual exit. */
+        if (reason == RB_JIT_SIDE && loop->versions < RB_JIT_VERSIONS &&
+            meta->retry_send == relative + 1 && (code->words[start_ip + relative] & 255u) != OP_SEND) {
+            loop->misses = REBUILD;
+            loop->retry = sf_retry(site, 1);
+        }
+    }
     return ((uint64_t)steps << 32) | ret_flags | (start_ip + relative);
 }
 
@@ -3974,12 +4109,10 @@ RB_NOINLINE uint64_t rb_jit_body(rb_state *s, const rb_frame *r) {
     if (!s->fast_alloc || s->jit_mode != RB_JIT_DIRECT || !rb_direct_local(r) ||
         r->cref != code->cref || !can_run_sf(s, code)) return 0;
     uint32_t start_ip = code->seed_pc >> 2, end_ip = code->word_count >> 2;
-    if ((code->flags & C_WORD_MASK) != C_COMPACT || !(code->h.flags & RB_CODE_SEALED) ||
-        end_ip <= start_ip ||
-        end_ip - start_ip < 4 || end_ip - start_ip > RB_JIT_SF_INSNS) {
-        if ((code->flags & C_WORD_MASK) != C_COMPACT || end_ip <= start_ip ||
-            end_ip - start_ip < 4 || end_ip - start_ip > RB_JIT_SF_INSNS)
-            code->jit_slot = UINT16_MAX;
+    if (!(code->h.flags & RB_CODE_SEALED)) return 0;
+    if ((code->flags & C_WORD_MASK) != C_COMPACT || end_ip <= start_ip ||
+        end_ip - start_ip <= RB_JIT_SF_MIN_WORK || end_ip - start_ip > RB_JIT_SF_INSNS) {
+        code->jit_slot = RB_JIT_REJECTED_BODY;
         return 0;
     }
     rb_jit_site *site = NULL;
@@ -4001,12 +4134,24 @@ RB_NOINLINE uint64_t rb_jit_body(rb_state *s, const rb_frame *r) {
     }
     rb_jit_loop *loop = &cache->loops[site - cache->profile.sites];
     if (loop->retry == UINT32_MAX || site->hits < loop->retry) return 0;
-    if (RB_UNLIKELY(!loop->entry)) {
+    if (RB_UNLIKELY(!loop->entry || loop->misses == REBUILD)) {
         if (loop->versions >= RB_JIT_VERSIONS) return 0;
+        /* A retry caused by a single unresolved send cannot advance past
+         * it until its opcode changes. Recheck only at the usual deadline. */
+        if (!loop->entry && loop->retry_send &&
+            (code->words[start_ip + loop->retry_send - 1] & 255u) == OP_SEND) {
+            loop->retry = sf_retry_analysis(site);
+            ++cache->sf_waits;
+            return 0;
+        }
         /* The initial warmup of a new lookup epoch is a fresh analysis. */
         if (loop->retry > RB_JIT_HOT) ++cache->body_retries;
         jit_compile_safepoint(s, r, site, loop, 0);
-        if (!loop->entry) return 0;
+        loop->misses = 0;
+        if (!loop->entry) {
+            if (loop->retry == UINT32_MAX) code->jit_slot = RB_JIT_REJECTED_BODY;
+            return 0;
+        }
     }
     if (r->nslot < code->register_count) return 0;
     return execute_safepoint(s, r, site, loop, start_ip);

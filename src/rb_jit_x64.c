@@ -1101,6 +1101,52 @@ static void sf_guard_class(sf_buffer *b, unsigned cls_off, unsigned fail_label) 
     b->guard_tests += 3;
 }
 
+/* A monomorphic zero-argument reader in a safepoint loop. Keep every
+ * intermediate in scratch registers. A guard resumes at the original SEND
+ * with the receiver, destination and invocation counter untouched. */
+static void sf_emit_reader(sf_buffer *b, const rb_jit_inline_method *m,
+                           const rb_jit_sf_op *ins, unsigned fail) {
+    sf_reg_mem(b, 0x8b, 2, ins->b);
+    sf_guard_class(b, (unsigned)offsetof(rb_jit_sf_ctx, reader_class), fail);
+    SF_PUT(b, 0x80, 0x7a, offsetof(rb_header, type), RB_T_OBJECT);
+    sf_jump(b, JNE, fail);
+    SF_PUT(b, 0x48, 0x8b, 0x52, offsetof(rb_header, ivars), 0x48, 0x85, 0xd2);
+    sf_jump(b, JE, fail);
+    SF_PUT(b, 0xf6, 0x42, offsetof(rb_header, flags), RB_TABLE_SHAPED);
+    sf_jump(b, JE, fail);
+    SF_PUT(b, 0x48, 0x8b, 0x42, offsetof(rb_table, shape));
+    sf_ctx_mem(b, 0x3b, 0, (unsigned)offsetof(rb_jit_sf_ctx, reader_shape));
+    sf_jump(b, JNE, fail);
+    b->guard_tests += 4;
+    for (unsigned j = 0; j < m->n; ++j) {
+        const rb_jit_term *t = &m->terms[j];
+        unsigned reg = j != 0;
+        if (t->kind == RB_JIT_TERM_CONST) {
+            SF_PUT(b, 0x48, 0xc7, 0xc0 + reg);
+            sf_u32(b, (uint32_t)t->value);
+        } else {
+            assert(t->kind == RB_JIT_TERM_FIELD);
+            SF_PUT(b, 0x48, 0x8b, 0x42 + 8 * reg, offsetof(rb_table, shaped_values) + 8 * t->slot);
+            if (m->n > 1) {
+                SF_PUT(b, 0xf6, 0xc0 + reg, 1);
+                sf_jump(b, JE, fail);
+                ++b->guard_tests;
+            }
+        }
+        if (!j) continue;
+        if (t->op == RB_Q_FIX_MUL) {
+            SF_PUT(b, 0x48,0xff,0xc8, 0x48,0xd1,0xf9, 0x48,0x0f,0xaf,0xc1);
+            sf_jump(b, JO, fail);
+            SF_PUT(b, 0x48,0xff,0xc0);
+        } else {
+            SF_PUT(b, 0x48,0xff,0xc9, 0x48,t->op == RB_Q_FIX_ADD ? 0x01 : 0x29,0xc8);
+            sf_jump(b, JO, fail);
+        }
+    }
+    sf_reg_mem(b, 0x89, 0, ins->dst);
+    SF_PUT(b, 0x41, 0xff, 0x45, offsetof(rb_jit_sf_ctx, reader_hits));
+}
+
 static void sf_guard_fixpair(sf_buffer *b, unsigned left, unsigned right,
                              unsigned opt, unsigned fail_label) {
     sf_reg_mem(b, 0x8b, 0, left);  /* mov rax, [r12 + left*8] */
@@ -1985,6 +2031,13 @@ int rb_jit_arch_emit_safepoint(const rb_jit_sf_ir *ir, uint8_t *out_code, rb_jit
             sf_reg_mem(b, 0x8d, 2, ins->dst);
             sf_call_helper(b, (unsigned)offsetof(rb_jit_helpers, arr_pop), i, pending, 1);
             ++pending;
+            break;
+        case RB_Q_SEND_RUBY:
+            b->pending[i] = (uint8_t)pending;
+            b->fail_kind[i] = SF_FAIL_GUARD;
+            sf_emit_reader(b, &ir->reader, ins, fail);
+            sf_add_steps(b, pending + 1u + ir->reader.steps);
+            pending = 0;
             break;
         case RB_Q_CLASS_NEW:
             sf_reg_mem(b, 0x8b, 6, ins->b);   /* rsi = recv (class) */

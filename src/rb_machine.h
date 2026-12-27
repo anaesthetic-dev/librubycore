@@ -253,9 +253,10 @@ struct rb_code {
     uint64_t quick_epoch; /* Lookup epoch authorizing zero-weak-pointer quickened tags. */
     uint64_t ic_epoch; /* Sweep+lookup epoch authorizing weak ics[] entries. */
     rb_site_ic *ics; /* Lazy weak per-site IC table, valid only under ic_epoch. */
-    uint16_t ic_count; /* At most 256 compact sites. */
+    /* Compact sites have an 8-bit ordinal. Keep the JIT hints in the
+     * remaining bits, without growing a code object or a site's IC. */
+    uint32_t ic_count:9, jit_slot:11, jit_rejected:12;
     uint16_t simple_arity;
-    uint16_t jit_slot; /* One-based, validated against the weak site key. */
     uint8_t seed_pc, jit_hits; /* Simple entry PC and saturating body warmup. */
     uint32_t *orig_words; /* Snapshot of compact directory words prior to quickening. */
     rb_value *init_regs; /* Pre-seeded register template for simple entry. */
