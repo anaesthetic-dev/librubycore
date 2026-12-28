@@ -28,6 +28,67 @@ SIGPROF samples of each workload. It uses GNU `readelf` and `addr2line` to
 resolve sampled instruction pointers to source lines and inline frames.
 Compare candidate timings with the uninstrumented drivers.
 
+### Phase 4.8 class tests and keyword defaults (Linux x86-64)
+
+The clearest gain is in `json_tree`. The new [class tests and keyword defaults](ARCHITECTURE.md#class-tests-keyword-defaults-and-mixed-arithmetic) let the JIT reach numeric operations in a recursive tree walk. An early version exited on `Float + Integer` when adding a node's depth. Allowing an exactly convertible Fixnum there and counting saved builtin dispatches in the scheduling heuristic raised native coverage to **49.6%** from zero on the previous build. The diagnostic run emitted 3,525 bytes on one 4 KiB page. It still took 19,305 side exits across warmup and timed invocations. Recursive calls and conversion to text still return to the VM.
+
+#### CPU time and controls
+
+Two [engine rotations](../benchmarks/README.md#compare-cruby-engines-on-linux) ran separately on the same two-core Linux host with GCC 14.2.0 Release LTO. The previous binary is the first Phase 4.8 build (`c508b33`). Idle runs the candidate with native compilation disabled. Plain uses the unchanged interpreter build. Each rotation used ten rounds, two warmups per process and two measured calls for `gc_churn` and `records`, three for each other program. All results passed the checksum checks.
+
+Ratios divide direct time by the named control. Each aggregate is a geometric mean of per-program ratios of medians. The six-program comparison excludes `records`. Host load was high throughout, with one-minute load averages above ten on two CPUs. Compare within each rotation. Wall time includes scheduling delays.
+
+| CRuby | CPU / previous | CPU / idle | CPU / plain | CPU / CRuby | CPU / YJIT | CPU / ZJIT | Six / ZJIT | Wall / previous | Wall / ZJIT |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4.0.10 | 0.955× | 0.984× | 0.953× | 0.842× | 1.055× | 0.916× | 1.093× | 0.985× | 1.063× |
+| 4.1.0 | 0.950× | 0.969× | 0.983× | 0.938× | 1.146× | 1.261× | 1.402× | 1.077× | 1.345× |
+
+Each row below gives median CPU milliseconds per invocation in the 4.1.0 rotation. Wins count faster CPU times in ten pairs against the previous build. The native column estimates the fraction of VM steps executed in generated code in a separate diagnostic run.
+
+| Workload | Previous | Idle | Direct | CRuby | YJIT | ZJIT | Wins | Native |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `ast_eval` | 12.774 | 11.723 | 12.722 | 10.307 | 6.510 | 4.911 | 4/10 | 0.0% |
+| `middleware_stack` | 23.835 | 22.214 | 22.651 | 19.417 | 19.171 | 19.286 | 6/10 | 2.5% |
+| `model_hydrate` | 13.155 | 12.560 | 12.971 | 10.343 | 9.396 | 10.064 | 6/10 | 0.7% |
+| `json_tree` | 5.953 | 5.802 | 4.533 | 6.111 | 4.337 | 4.018 | 9/10 | 49.6% |
+| `event_fiber` | 26.575 | 25.987 | 25.209 | 17.618 | 16.145 | 15.228 | 6/10 | 12.0% |
+| `gc_churn` | 55.121 | 55.988 | 57.178 | 57.077 | 54.853 | 55.214 | 3/10 | 0.4% |
+| `records` | 36.864 | 40.603 | 36.796 | 110.588 | 76.688 | 55.171 | 4/10 | 50.6% |
+
+`json_tree` won 9/10 CPU pairs in the 4.1.0 rotation and 10/10 in the 4.0.10 rotation. In the latter, direct took 4.772 ms against 6.345 ms previously, 4.486 ms for YJIT and 5.353 ms for ZJIT. Removing `json_tree` gives CPU ratios to the previous build of 0.986× with 4.1.0 and 0.993× with 4.0.10. The other workloads show little consistent change. Overall, direct won 38/70 and 44/70 pairs respectively.
+
+`middleware_stack` compiled 884 bytes and spent 2.5% of VM steps in native code. It remains sensitive to the cost of forwarding calls and building keyword packets. `ast_eval` still emitted no code. Its environment lookup reaches a short successful Hash probe or a recursive call, and the successful path alone falls below the current admission threshold.
+
+The median of seven sampled private process peaks was 1,408 KiB for direct and 15,192 KiB for ZJIT in the 4.1.0 run. With 4.0.10 those numbers were 1,412 KiB and 11,192 KiB. These samples cover the entire process, including runtime libraries and program data. The two runtimes differ in feature coverage.
+
+#### LuaJIT and previous controls
+
+The [primary](../benchmarks/jit-loop.py) and [object and iterator](../benchmarks/jit-objects.py) drivers ran sequentially on the same machine against `c508b33` (`previous`) and OpenResty LuaJIT 2.1. Each aggregate is a geometric mean of per-workload ratios of medians; the final column uses elapsed time.
+
+| Suite | Workloads | Rounds | CPU / previous | CPU / idle | CPU / LuaJIT `-joff` | CPU / LuaJIT `-jon` | Wall / `-jon` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Primary | 4 | 14 | 1.003× | 0.274× | 0.362× | 0.899× | 0.832× |
+| Objects | 15 | 10 | 1.002× | 0.214× | 0.234× | 1.153× | 1.299× |
+| Iterators | 5 | 10 | 1.006× | 0.164× | 0.304× | 0.805× | 0.815× |
+
+All three suites stayed flat in aggregate relative to `c508b33`. On primary, median CPU measured `6.950 ms` on `numeric_while` (`7.004 ms` `-jon`), `11.534 ms` on `numeric` (`27.447 ms`), `5.015 ms` on `calls` (`8.414 ms`) and `36.311 ms` on `records` (`13.826 ms`, `2.626×`). On objects, `object_gc` held at `10.912 ms` vs `10.714 ms` previous, `19.525 ms` idle and `10.826 ms` `-jon`.
+
+#### Storage and correctness
+
+Class-test analysis uses compiler-stack scratch only, and `builtin_sends` occupies existing four-byte padding in `rb_jit_sf_ctx`, leaving fixed per-state JIT storage unchanged at 62,192 bytes (`rb_code` and `rb_jit_loop` unchanged).
+
+| Release LTO | Stripped CLI (B) | Unstripped CLI (B) | `.text` / `.rodata` (B) | Usable CRT boot heap (B) | CTests |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Plain | 428,880 | — | — | 126,840 | 16/16 |
+| Direct | 580,496 | 606,440 | 486,523 / 33,364 | 126,872 | 19/19 |
+| Direct and templates | 584,592 | 610,568 | 487,611 / 34,452 | 126,872 | 19/19 |
+
+All three profiles closed with zero live CRT blocks and passed all 16 GC pressure recovery injections with `max_step=256`. The non-LTO dual build passed all four Core and JIT tests with active GC poll tracing (including missing-keyword Fiber suspension and exception unwinding without replay, and hot `===` redefinition).
+
+The [differential corpus](../benchmarks/README.md#reproduce-the-differential-corpus) at seed `0x4747` passed 34,000 distinct programs in both the direct-only Release build and the dual-backend Release build (`loops` 10,000, `calls` 10,000, `iterators` 5,000, `real` 5,000, `allocating` 2,000 and `decisions` 2,000). The new `decisions` suite (`sha256=8875ee1b8382bd54c21d5e3c149844f8ae0aba6cf10385bcf8926564805ce6f5`) exercised native execution in 2,000/2,000 direct runs (`3,820` compilations, `0` guards, `0` aborts) and fell back to the interpreter in the template backend. Native coverage in the existing `real` suite (`sha256=3cfc52253e1461ada242197599b1528ba2d8dcda706938c8d7bc43da19b28849`) rose from 864 to 1,864 of 5,000 programs.
+
+The clean 12-configuration `-Wall -Wextra -Werror` matrix passed (`default`, `c11_switch`, `no_fast_fixnum`, `force_wide`, `profile_lookup`, `noshapes` and call caches `0, 1, 2, 4, 8, 16`). Four Core and JIT CTests passed under standalone UBSan and under ASan plus UBSan (`detect_leaks=1`, zero leaks and zero errors), and standalone UBSan also passed all 2,000 `decisions` programs with native execution enabled (`2,000/2,000` native).
+
 ### Phase 4.8 allocating loops and CRuby engines (Linux x86-64)
 
 This experiment asks whether late specialization by the interpreter can rescue an already compiled loop. In `object_gc` the first 256 stores grow a ring. The JIT sees an ordinary `[]=` send at backedge 64. Once that same send becomes an in-bounds store, a side exit can request the second version. The new version reaches the reader after the write. The [guards and recovery rules](ARCHITECTURE.md#adaptive-execution-fact-propagation-and-scalar-replacement) preserve the committed write on a reader miss.

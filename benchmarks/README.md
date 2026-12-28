@@ -158,12 +158,13 @@ The optional [generator](jit-corpus.py) writes distinct single-line Ruby program
 | `iterators` | 5,000 | Times, ranges, array iteration, find predicates, Ruby Array extensions, aliasing, redefinition and GC in forwarded calls |
 | `real` | 5,000 | Small Hash operations, cached String hashes, scalar replacement, aliases, singleton methods, Fibers and generational write barriers |
 | `allocating` | 2,000 | Array growth across warmup, inlined field arithmetic, receiver class and shape changes, Float fallback and recovery |
+| `decisions` | 2,000 | Reordered `case` arms, subclasses, changes to `===`, mixed Float arithmetic and keyword defaults with absent, false and nil values |
 
 The [C test driver](../tests/jit_native.c) runs each program in fresh states under the interpreter and every native backend included in the build. The ordinary CTest suite needs only C.
 
 ```sh
 nice -n 10 cmake --build build/both --target jit-native-test -j2
-for suite in loops calls iterators real allocating; do
+for suite in loops calls iterators real allocating decisions; do
   nice -n 10 python3 -B benchmarks/jit-corpus.py --suite "$suite" --seed 0x4747 --out "build/both/$suite.txt" || exit 1
   nice -n 10 build/both/jit-native-test --corpus < "build/both/$suite.txt" || exit 1
 done
