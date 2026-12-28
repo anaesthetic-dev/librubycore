@@ -451,6 +451,37 @@ def changing_reader(rng):
         (x*k-y+1)*(n+800)+(value+1)*m)
 
 
+def class_decisions(rng):
+    """Vary the order of the arms and change dispatch after warmup."""
+    arms = [("String", "11"), ("Hash", "13"), ("Array", "17"),
+            ("Float", f"((v+y)*{rng.randint(2, 5)}-y).to_i"), ("Integer", "v+19")]
+    rng.shuffle(arms)
+    body = " ".join(f"when {klass}; {expr};" for klass, expr in arms)
+    inputs = ["'x'", "{}", "[]", "Child.new", "-2.5", "0.0", "9", "true", ":k", "nil"]
+    rng.shuffle(inputs)
+    # A late match can send an unexpected type into an arithmetic arm.
+    # Only replace a predicate whose result selects a constant expression.
+    change = rng.choice(["String", "Hash", "Array"])
+    return (f"class Child<Hash; end; def score(v,y); case v; {body} else; 23; end; end; "
+            f"a=[{','.join(inputs)}]; b=[{rng.randint(-7, 7)},1.5]; i=0; t=0; "
+            f"while i<{rng.randint(185, 350)}; t=t+score(a[i%10],b[i%2]); i=i+1; end; "
+            f"def {change}.===(x); true; end; t+score(nil,1)")
+
+
+def keyword_decisions(rng):
+    """Exercise small and table-backed keyword packets at the same method."""
+    defaults = [rng.randint(1, 50) for _ in range(4)]
+    signature = ", ".join(f"{k}: {v}" for k, v in zip("abcd", defaults))
+    calls = []
+    for n in rng.sample(range(5), 5):
+        args = ", ".join(f"{k}: {rng.choice(['nil', 'false', str(rng.randint(1, 30))])}"
+                         for k in rng.sample("abcd", n))
+        calls.append(f"score({args})")
+    return (f"def score({signature}); x=(a || 0)+(b || 0)*2; "
+            f"y=(c || 0)*3+(d || 0)*4; x+y; end; i=0; t=0; "
+            f"while i<{rng.randint(65, 135)}; t=t+{'+'.join(calls)}; i=i+1; end; t")
+
+
 def generate(seed, suite="loops"):
     rng = Random(seed)
     seen = set()
@@ -468,6 +499,8 @@ def generate(seed, suite="loops"):
                     (real_generational, 1000))
     elif suite == "allocating":
         families = ((growing_ring, 1000), (changing_reader, 1000))
+    elif suite == "decisions":
+        families = ((class_decisions, 1000), (keyword_decisions, 1000))
     for family, count in families:
         while count:
             program = family(rng)
@@ -480,7 +513,8 @@ def generate(seed, suite="loops"):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--seed", type=lambda value: int(value, 0), default=0x4444)
-    parser.add_argument("--suite", choices=["loops", "calls", "iterators", "real", "allocating"], default="loops")
+    parser.add_argument("--suite", choices=["loops", "calls", "iterators", "real", "allocating", "decisions"],
+                        default="loops")
     parser.add_argument("--out", type=Path, help="write a new corpus file instead of standard output")
     args = parser.parse_args()
     payload = "".join(line + "\n" for line in generate(args.seed, args.suite)).encode("ascii")

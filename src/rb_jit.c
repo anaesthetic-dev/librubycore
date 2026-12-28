@@ -2346,20 +2346,43 @@ slow_set:
     }
 }
 
+static rb_value sf_cached_constant(const rb_state *s, const rb_frame *r, rb_value name) {
+    uint32_t idx = (rb_symbol_index(name) ^ (uint32_t)((uintptr_t)r->cref >> 5)) &
+                   (RB_CONST_CACHE_SIZE - 1);
+    const rb_const_cache *cc = &s->const_cache[idx];
+    if (s->gc.phase == RB_GC_SWEEP || cc->epoch != s->lookup_epoch ||
+        cc->cref != r->cref || cc->name != name) return RB_UNDEF;
+    return cc->value;
+}
+
 static int sf_const_get(rb_jit_sf_ctx *ctx, uint32_t kidx, rb_value *dst) {
-    rb_state *s = ctx->s;
-    rb_value name = ctx->constants[kidx];
     ++ctx->helper_calls;
-    if (RB_LIKELY(s->gc.phase != RB_GC_SWEEP)) {
-        uint32_t idx = (rb_symbol_index(name) ^ (uint32_t)((uintptr_t)ctx->r->cref >> 5)) &
-                       (RB_CONST_CACHE_SIZE - 1);
-        const rb_const_cache *cc = &s->const_cache[idx];
-        if (RB_LIKELY(cc->epoch == s->lookup_epoch && cc->cref == ctx->r->cref && cc->name == name)) {
-            *dst = cc->value;
-            return 1;
-        }
-    }
-    return 0;
+    rb_value value = sf_cached_constant(ctx->s, ctx->r, ctx->constants[kidx]);
+    if (value == RB_UNDEF) return 0;
+    *dst = value;
+    return 1;
+}
+
+/* OP_KEY_DEFAULT tests presence. A caller can explicitly supply nil or
+ * false and a previous default expression may have changed the local. */
+static int sf_key_given(rb_jit_sf_ctx *ctx, uint32_t local) {
+    rb_value kw = ctx->r->keywords;
+    ++ctx->helper_calls;
+    return rb_type(kw, RB_T_HASH) &&
+        rb_hash_symbol_get((const rb_hash *)rb_header_of(kw), ctx->code->local_names[local]) != RB_UNDEF;
+}
+
+/* For disjoint classes immediately below Object a single walk answers
+ * every arm of a case, including subclass and singleton-class instances.
+ * Class objects use a different lookup rule in the interpreter. */
+static const rb_class *sf_case_class(rb_jit_sf_ctx *ctx, rb_value value) {
+    ++ctx->helper_calls;
+    if (rb_type(value, RB_T_CLASS)) return NULL;
+    const rb_class *root = (const rb_class *)rb_header_of(ctx->s->core[RB_CORE_OBJECT]);
+    const rb_class *actual = rb_fast_lookup_class(ctx->s, value);
+    while (actual && actual->superclass && actual->superclass != root)
+        actual = actual->superclass;
+    return actual;
 }
 
 static int sf_hash_new(rb_jit_sf_ctx *ctx, rb_value *dst) {
@@ -2668,13 +2691,23 @@ static int sf_flt_op(rb_jit_sf_ctx *ctx, uint32_t op, rb_value left, rb_value ri
         *dst = rb_fixnum((int64_t)d);
         return 1;
     }
-    if (RB_UNLIKELY(!rb_is_flonum(right))) return 0;
-    uint64_t xb = rb_flonum_bits(left), yb = rb_flonum_bits(right), zb;
+    uint64_t xb = rb_flonum_bits(left), zb;
     double x, y, z; rb_value val;
-    memcpy(&x, &xb, 8); memcpy(&y, &yb, 8);
+    memcpy(&x, &xb, 8);
+    if (rb_is_flonum(right)) {
+        uint64_t yb = rb_flonum_bits(right);
+        memcpy(&y, &yb, 8);
+    } else {
+        if (!rb_is_fixnum(right)) return 0;
+        int64_t n = rb_fixnum_get(right);
+        if (n < -INT64_C(9007199254740992) || n > INT64_C(9007199254740992)) return 0;
+        y = (double)n;
+    }
     z = op == RB_Q_FLT_ADD ? x + y : op == RB_Q_FLT_SUB ? x - y : x * y;
     memcpy(&zb, &z, 8);
     if (RB_UNLIKELY(!rb_try_flonum_bits(zb, &val))) return 0;
+    /* The mixed case takes the ordinary builtin send in the VM. */
+    if (rb_is_fixnum(right)) ++ctx->builtin_sends;
     *dst = val;
     return 1;
 }
@@ -2683,7 +2716,7 @@ static const rb_jit_helpers jit_sf_helpers = {
     sf_const_str, sf_get_outer, sf_set_outer, sf_ivar_get, sf_ivar_set,
     sf_const_get, sf_hash_new, sf_array_new, sf_str_add, sf_str_eq,
     sf_hash_get, sf_hash_set, sf_hash_key, sf_arr_set, sf_arr_push,
-    sf_arr_pop, sf_class_new, sf_flt_op
+    sf_arr_pop, sf_class_new, sf_flt_op, sf_key_given, sf_case_class
 };
 
 static rb_jit_fact sf_fact_join(rb_jit_fact a, rb_jit_fact b) {
@@ -2916,6 +2949,11 @@ static RB_NOINLINE void sf_propagate_facts(rb_state *s, rb_jit_sf_ir *ir, const 
         case OP_IVAR_SET:
             cur[ins->a].flags &= (uint16_t)~(JIT_F_FRESH | JIT_F_HASH_PLAIN);
             break;
+        case SF_OP_CLASS_MATCH:
+            cur[ins->dst] = (rb_jit_fact){JIT_T_BOOL, 0, 0, orig};
+            nil_cmp_dst = nil_cmp_slot = -1;
+            break;
+        case SF_OP_CORE:
         case OP_CONSTANT:
             cur[ins->dst] = (rb_jit_fact){0, 0, 0, orig};
             if ((int)ins->dst == nil_cmp_dst || (int)ins->dst == nil_cmp_slot) nil_cmp_dst = nil_cmp_slot = -1;
@@ -2951,6 +2989,7 @@ static RB_NOINLINE void sf_propagate_facts(rb_state *s, rb_jit_sf_ir *ir, const 
                 ins->c, orig};
             if ((int)ins->dst == nil_cmp_dst || (int)ins->dst == nil_cmp_slot) nil_cmp_dst = nil_cmp_slot = -1;
             break;
+        case OP_KEY_DEFAULT:
         case OP_JUMP:
             if (ins->target > i && merge_id[ins->target]) {
                 unsigned id = merge_id[ins->target] - 1u;
@@ -2962,7 +3001,7 @@ static RB_NOINLINE void sf_propagate_facts(rb_state *s, rb_jit_sf_ir *ir, const 
                         merges[id][k] = sf_fact_join(merges[id][k], cur[k]);
                 }
             }
-            live = 0;
+            if (op == OP_JUMP) live = 0;
             nil_cmp_dst = nil_cmp_slot = -1;
             break;
         case OP_BRANCH_FALSE:
@@ -3288,7 +3327,10 @@ static RB_NOINLINE void sf_propagate_facts(rb_state *s, rb_jit_sf_ir *ir, const 
             break;
         case RB_Q_FLT_ADD: case RB_Q_FLT_SUB: case RB_Q_FLT_MUL: case RB_Q_FLT_ABS:
             cur[ins->b].types = JIT_T_FLONUM; cur[ins->b].flags |= JIT_F_TRUTHY;
-            if (op != RB_Q_FLT_ABS) { cur[ins->c].types = JIT_T_FLONUM; cur[ins->c].flags |= JIT_F_TRUTHY; }
+            if (op != RB_Q_FLT_ABS) {
+                cur[ins->c].types = JIT_T_FLONUM | JIT_T_FIXNUM;
+                cur[ins->c].flags |= JIT_F_TRUTHY;
+            }
             cur[ins->dst] = (rb_jit_fact){JIT_T_FLONUM, JIT_F_TRUTHY, 0, orig};
             if ((int)ins->dst == nil_cmp_dst || (int)ins->dst == nil_cmp_slot) nil_cmp_dst = nil_cmp_slot = -1;
             break;
@@ -3558,6 +3600,23 @@ static int sf_reader(rb_state *s, rb_jit_sf_ir *ir, const rb_code *caller,
     return 0;
 }
 
+/* The preceding load has a known core class for this lexical scope and
+ * lookup epoch. A branch into the send would bypass that proof. */
+static int sf_class_case(rb_state *s, const rb_code *code, const rb_jit_sf_ir *ir,
+                         unsigned i, unsigned receiver, const rb_site *sp) {
+    if (!i || ir->label[i] || ir->ops[i - 1].op != SF_OP_CORE ||
+        ir->ops[i - 1].dst != receiver || sp->argc != 1 || sp->flags ||
+        sp->args >= code->register_count || sp->selector >= code->constant_count ||
+        code->constants[sp->selector] != s->core[RB_CORE_CASE_EQ_SELECTOR]) return 0;
+    rb_value klass = s->core[ir->ops[i - 1].b];
+    if (((const rb_class *)rb_header_of(klass))->superclass !=
+        (const rb_class *)rb_header_of(s->core[RB_CORE_OBJECT])) return 0;
+    rb_ancestor *origin = rb_lookup_class(s, klass)->lookup_head;
+    rb_method *entry = rb_lookup_chain(&origin, s->core[RB_CORE_CASE_EQ_SELECTOR]);
+    rb_method *body = rb_method_body(entry, &origin);
+    return body && !entry->visibility && !body->code && body->builtin_id == B_MODULE_MATCH;
+}
+
 static int analyze_safepoint(rb_state *s, rb_jit_sf_ir *ir, const rb_frame *r,
                              uint32_t start_ip, uint32_t end_ip, int is_loop) {
     const rb_code *code = r->code;
@@ -3587,6 +3646,7 @@ static int analyze_safepoint(rb_state *s, rb_jit_sf_ir *ir, const rb_frame *r,
     for (uint32_t i = 0; i < n; ++i) {
         uint32_t w = code->words[start_ip + i], op = w & 255u;
         if (op == OP_JUMP || op == RB_I_AD + OP_JUMP ||
+            op == OP_KEY_DEFAULT || op == RB_I_AD + OP_KEY_DEFAULT ||
             op == OP_BRANCH_FALSE || op == OP_BRANCH_TRUE ||
             op == RB_I_AD + OP_BRANCH_FALSE || op == RB_I_AD + OP_BRANCH_TRUE) {
             uint32_t t = op >= RB_I_AD ? (w >> 16) : ((w >> 16) & 255u);
@@ -3600,6 +3660,7 @@ static int analyze_safepoint(rb_state *s, rb_jit_sf_ir *ir, const rb_frame *r,
 
     /* Pass 2: translate instructions into safepoint IR with forward reachability. */
     uint8_t reach[RB_JIT_SF_INSNS + 1] = {0};
+    uint16_t case_slot[RB_JIT_SF_INSNS + 1] = {0};
     reach[0] = 1;
     unsigned useful = 0, real_work = 0, inline_ops = 0;
     int saw_unquickened = 0, has_finish_path = 0;
@@ -3680,6 +3741,17 @@ static int analyze_safepoint(rb_state *s, rb_jit_sf_ir *ir, const rb_frame *r,
         case OP_CONSTANT:
             if (a < nreg && b < code->constant_count && rb_is_symbol(code->constants[b])) {
                 ins->op = OP_CONSTANT; ins->dst = (uint8_t)a; ins->b = (uint16_t)b;
+                /* Constant stores and changes to class-side dispatch retire
+                 * the region. Encode only a root index, never a pointer. */
+                rb_value v = sf_cached_constant(s, r, code->constants[b]);
+                if (rb_type(v, RB_T_CLASS)) {
+                    for (unsigned id = 0; id < RB_CORE_TOP_SELF; ++id)
+                        if (s->core[id] == v) {
+                            ins->op = SF_OP_CORE;
+                            ins->b = (uint16_t)id;
+                            break;
+                        }
+                }
             }
             break;
         case OP_HASH:
@@ -3699,6 +3771,12 @@ static int analyze_safepoint(rb_state *s, rb_jit_sf_ir *ir, const rb_frame *r,
             }
             break;
         }
+        case OP_KEY_DEFAULT:
+            if (a < code->local_count && a < nreg && code->local_names && !c &&
+                b > start_ip + i && b <= end_ip) {
+                ins->op = OP_KEY_DEFAULT; ins->a = (uint8_t)a; ins->target = (uint8_t)(b - start_ip);
+            }
+            break;
         case OP_BRANCH_FALSE: case OP_BRANCH_TRUE: {
             uint32_t t = b;
             if (a < nreg && t > start_ip + i && t <= end_ip) {
@@ -3801,6 +3879,16 @@ static int analyze_safepoint(rb_state *s, rb_jit_sf_ir *ir, const rb_frame *r,
             break;
         case OP_SEND:
             if (reach[i]) {
+                if (a < nreg && b < nreg && c < nmeta) {
+                    const rb_site *sp = &((const rb_site *)code->metadata)[c];
+                    if (sf_class_case(s, code, ir, i, b, sp)) {
+                        ins->op = SF_OP_CLASS_MATCH;
+                        ins->cond = reach[i - 1] == 1 && case_slot[i - 1] == sp->args + 1u &&
+                                    sp->args != b;
+                        ins->dst = (uint8_t)a; ins->b = (uint16_t)b; ins->c = (uint16_t)sp->args;
+                        break;
+                    }
+                }
                 /* With several possible exits any one could quicken first. */
                 ir->retry_send = saw_unquickened ? 0 : (uint8_t)(i + 1);
                 saw_unquickened = 1;
@@ -3816,19 +3904,30 @@ static int analyze_safepoint(rb_state *s, rb_jit_sf_ir *ir, const rb_frame *r,
                 !((ins->op == OP_GET || ins->op == OP_SET) && !ins->b))
                 ++real_work;
             if (ins->op != SF_OP_CONST_STR && ins->op != OP_HASH && ins->op != OP_ARRAY &&
-                ins->op != OP_IVAR_SET && ins->op != OP_CONSTANT &&
+                ins->op != OP_IVAR_SET && ins->op != OP_CONSTANT && ins->op != OP_KEY_DEFAULT &&
+                ins->op != SF_OP_CLASS_MATCH &&
                 ins->op != RB_Q_STR_ADD && ins->op != RB_Q_STR_EQ &&
                 ins->op != RB_Q_HASH_GET && ins->op != RB_Q_HASH_SET && ins->op != RB_Q_HASH_KEY &&
                 ins->op != RB_Q_ARR_SET && ins->op != RB_Q_ARR_PUSH && ins->op != RB_Q_ARR_POP &&
                 ins->op != RB_Q_CLASS_NEW)
                 ++inline_ops;
             if (ins->op == OP_JUMP) {
-                if (ins->target > i) reach[ins->target] = 1;
+                if (ins->target > i) {
+                    ++reach[ins->target];
+                    /* Only carry the classified argument across a straight
+                     * MATCH, conditional branch, JUMP sequence. A join,
+                     * an overwritten input or a call kills the proof. */
+                    if (i >= 2 && !ir->label[i] && !ir->label[i - 1] &&
+                        ir->ops[i - 1].op == OP_BRANCH_TRUE &&
+                        ir->ops[i - 2].op == SF_OP_CLASS_MATCH &&
+                        ir->ops[i - 2].dst != ir->ops[i - 2].c)
+                        case_slot[ins->target] = (uint16_t)(ir->ops[i - 2].c + 1u);
+                }
             } else {
-                if (ins->op == OP_BRANCH_FALSE || ins->op == OP_BRANCH_TRUE ||
+                if (ins->op == OP_BRANCH_FALSE || ins->op == OP_BRANCH_TRUE || ins->op == OP_KEY_DEFAULT ||
                     ins->op == RB_Q_FIX_LT_BF || ins->op == RB_Q_FIX_GT_BF)
-                    reach[ins->target] = 1;
-                reach[i + ins->width] = 1;
+                    ++reach[ins->target];
+                ++reach[i + ins->width];
             }
         }
         i += ins->width;
@@ -3885,7 +3984,7 @@ static RB_NOINLINE void jit_compile_safepoint(rb_state *s, const rb_frame *r, rb
                 status = ANALYZE_UNSUPPORTED;
                 break;
             }
-            if (op->op == OP_FINISH || op->op == OP_JUMP || op->op == OP_BRANCH_TRUE ||
+            if (op->op == OP_FINISH || op->op == OP_JUMP || op->op == OP_KEY_DEFAULT || op->op == OP_BRANCH_TRUE ||
                 op->op == OP_BRANCH_FALSE || op->op == RB_Q_FIX_LT_BF || op->op == RB_Q_FIX_GT_BF)
                 break;
             i += op->width;
@@ -3983,6 +4082,10 @@ static uint64_t execute_safepoint(rb_state *s, const rb_frame *r, rb_jit_site *s
     assert(s->gc.phase == RB_GC_IDLE && s->gc.debt < s->gc.threshold);
     if ((meta->flags & SF_META_VIRTUAL) && (s->heap_limit != SIZE_MAX || rb_gc_observed))
         return 0;
+    /* Inlined sends (including ===) still consume invocation serials.
+     * Reserve headroom for a reader and two identities per word. */
+    if (RB_UNLIKELY(s->next_identity > UINT64_MAX -
+                    MAX_SLICES * RB_JIT_MAX_TRIPS * (2u * RB_JIT_SF_INSNS + 1u))) return 0;
 
     rb_jit_sf_ctx *ctx = &cache->sf_ctx;
     if (RB_UNLIKELY(!ctx->s)) {
@@ -4011,6 +4114,7 @@ static uint64_t execute_safepoint(rb_state *s, const rb_frame *r, rb_jit_site *s
     ctx->extra_steps = 0;
     ctx->helper_calls = 0;
     ctx->reader_hits = 0;
+    ctx->builtin_sends = 0;
     ctx->reader_shape = NULL;
     uint16_t reader_key = meta->reader_key;
     if (meta->reader_shape) {
@@ -4018,12 +4122,10 @@ static uint64_t execute_safepoint(rb_state *s, const rb_frame *r, rb_jit_site *s
         if ((w & 255u) != RB_Q_SEND_RUBY || code->ic_epoch != s->quick_epoch ||
             (w >> 24) >= code->ic_count) return 0;
         const rb_site_ic *ic = &code->ics[w >> 24];
-        /* Leave enough space to perform the original SEND on any exit.
-         * One reader and at most two identities per word per iteration. */
+        /* Leave enough space to perform the original SEND on any exit. */
         if (!ic->klass || !ic->target || ic->target != cache->profile.sites[reader_key].code ||
             f->frame_count >= f->frame_capacity ||
-            ic->target->register_count + 3u > f->value_capacity - f->value_count ||
-            s->next_identity > UINT64_MAX - MAX_SLICES * RB_JIT_MAX_TRIPS * (2u * RB_JIT_SF_INSNS + 1u))
+            ic->target->register_count + 3u > f->value_capacity - f->value_count)
             return 0;
         ctx->reader_class = ic->klass;
         ctx->reader_shape = rb_shape_by_id(s, meta->reader_shape);
@@ -4054,7 +4156,7 @@ static uint64_t execute_safepoint(rb_state *s, const rb_frame *r, rb_jit_site *s
 
     unsigned relative = (unsigned)result & 0xffffu;
     steps += ctx->extra_steps;
-    s->next_identity += ctx->identities + ctx->reader_hits;
+    s->next_identity += ctx->identities + ctx->reader_hits + ctx->builtin_sends;
     if (ctx->reader_hits) {
         cache->inlined += ctx->reader_hits;
         rb_jit_site *method = &cache->profile.sites[reader_key];
@@ -4092,7 +4194,10 @@ static uint64_t execute_safepoint(rb_state *s, const rb_frame *r, rb_jit_site *s
     /* Constructor bytecodes replayed inside a helper still count towards
      * the VM budget, but do not represent inline work. */
     if (loop->entry) {
-        sf_feedback(cache, site, loop, reason, trips, steps - ctx->extra_steps, ctx->helper_calls);
+        /* An unquickened builtin send also bypasses method dispatch.
+         * Credit that work only in feedback, never in VM step counts. */
+        sf_feedback(cache, site, loop, reason, trips,
+                    steps - ctx->extra_steps + ctx->builtin_sends, ctx->helper_calls);
         /* A growing collection can delay quickening past the first
          * compilation. Only rebuild on evidence from the actual exit. */
         if (reason == RB_JIT_SIDE && loop->versions < RB_JIT_VERSIONS &&

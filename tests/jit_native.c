@@ -1144,6 +1144,82 @@ static void allocating_readers(void) {
     rb_close(a);
 }
 
+static void guarded_decisions(void) {
+    if (RB_CALL_CACHE_SIZE < LOOP_SENDS) return;
+    /* A single case input crosses several forward edges. A subclass and a
+     * singleton instance still belong to their public superclass. */
+    const char *warm =
+        "class Child<Hash; end; sub=Child.new; def sub.tag; 1; end; "
+        "def kind(v); case v; when Array; 1; when String; 2; when Integer; 3; "
+        "when Float; 4; when Hash; 5; else; 6; end; end; "
+        "a=[[], 'a', 7, 0.0, sub, nil, false, :s]; i=0; t=0; "
+        "while i<1600; t=t+kind(a[i%8]); i=i+1; end; t";
+    rb_state *a = open_vm(0), *b = open_vm(RB_JIT_DIRECT);
+    CHECK(eval(a, warm) == 6600);
+    check_execution(a, b, warm, 6600);
+    const rb_jit_cache *c = (const rb_jit_cache *)b->jit;
+    CHECK(c && c->body_compiled && c->body_finishes > 500);
+    /* Falling back at the send must preserve the receiver and argument.
+     * Replacing === must invalidate even a previously hot case chain. */
+    const char *changes[] = {
+        "kind(Hash)",
+        "def Integer.===(x); true; end; i=0; t=0; while i<500; t=t+kind(nil); i=i+1; end; t",
+        "class Local; Hash=String; def tag(v); case v; when Hash; 8; when Array; 9; "
+        "when String; 10; else; 11; end; end; end; "
+        "o=Local.new; i=0; t=0; while i<500; t=t+o.tag('x'); i=i+1; end; t",
+        "class Local; Hash=Array; end; Local.new.tag('x')"
+    };
+    const int64_t expected[] = {6, 1500, 4000, 10};
+    for (size_t i = 0; i < sizeof(changes) / sizeof(changes[0]); ++i) {
+        CHECK(eval(a, changes[i]) == expected[i]);
+        check_execution(a, b, changes[i], expected[i]);
+    }
+    rb_close(a);
+    rb_close(b);
+
+    /* The VM charges a send for a mixed arithmetic operation, but not for
+     * two immediate Floats. Out-of-range conversions exit before charging. */
+    b = open_vm(RB_JIT_DIRECT);
+    check_result(b, "def blend(x, y); case x; when Hash; 1; when Array; 2; "
+                    "when String; 3; when Float; ((x+y)*2-y).to_i; else; 4; end; end; "
+                    "i=0; t=0; while i<1200; t=t+blend(2.5,2)+blend(2.5,3.0); i=i+1; end; "
+                    "t+blend(0.0,9007199254740993)", INT64_C(9007199254758992));
+    c = (const rb_jit_cache *)b->jit;
+    CHECK(c && c->body_finishes > 1000);
+    rb_close(b);
+
+    /* Defaults are taken only for absent names, even across allocating
+     * expressions and GC polls. Explicit nil and false are both present. */
+    check_gc_region(
+        "def response(v, status: 7, label: 'ok'); "
+        "a=[status, label, v, v+1, v+2]; "
+        "if status; if label; a[0]+v; else; 2; end; else; 1; end; end; "
+        "i=0; t=0; while i<1600; t=t+response(3)+response(3,status: nil)+"
+        "response(3,label: false)+response(3,status: 8,label: true); i=i+1; end; t",
+        38400, 1);
+    b = open_vm(RB_JIT_DIRECT);
+    check_result(b, "def total(a: 1, b: 2, c: 3, d: 4); x=a+b; y=c+d; x+y; end; "
+                    "i=0; t=0; while i<600; t=t+total(c: 1, b: 4, a: 2)+total(d: 1); "
+                    "i=i+1; end; t", 10800);
+    c = (const rb_jit_cache *)b->jit;
+    CHECK(c && c->body_finishes > 500);
+    rb_close(b);
+
+    /* The first missing keyword after warmup reaches a Ruby callback.
+     * It must be safe to suspend and raise there, with no replay. */
+    b = open_vm(RB_JIT_DIRECT);
+    check_result(b, "def missing(log); log.push(1); Fiber.yield(7); raise 'missing'; end; "
+                    "def charge(log, fee: missing(log)); x=fee+1; y=x*2; z=y+3; z+4; end; "
+                    "log=[]; f=Fiber.new { i=0; t=0; while i<400; "
+                    "t=t+charge(log,fee: 3); i=i+1; end; "
+                    "begin; charge(log); rescue RuntimeError; t=t+1; ensure; log.push(2); end; t }; "
+                    "raise 'bad suspend' if f.resume!=7 || log.length!=1; "
+                    "v=f.resume; raise 'replay' if log.length!=2; v", 6001);
+    c = (const rb_jit_cache *)b->jit;
+    CHECK(c && c->body_finishes && c->body_side_exits);
+    rb_close(b);
+}
+
 static void safepoint_regions(void) {
     if (RB_CALL_CACHE_SIZE < LOOP_SENDS) return;
     /* The jump and the following allocation have distinct poll sites. */
@@ -1378,6 +1454,7 @@ int main(int argc, char **argv) {
         guarded_objects();
         adaptive_safepoints();
         allocating_readers();
+        guarded_decisions();
         safepoint_regions();
         memory_plateau();
         competition(RB_JIT_DIRECT);

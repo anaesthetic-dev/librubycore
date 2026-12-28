@@ -1366,6 +1366,34 @@ int rb_jit_arch_emit_safepoint(const rb_jit_sf_ir *ir, uint8_t *out_code, rb_jit
             sf_call_helper(b, (unsigned)offsetof(rb_jit_helpers, ivar_set), i, pending, 1);
             ++pending;
             break;
+        case SF_OP_CORE:
+            sf_ctx_mem(b, 0x8b, 2, (unsigned)offsetof(rb_jit_sf_ctx, s));
+            SF_PUT(b, 0x48, 0x8b, 0x82); /* mov rax, [rdx + core[id]] */
+            sf_u32(b, (unsigned)offsetof(rb_state, core) + ins->b * 8u);
+            sf_reg_mem(b, 0x89, 0, ins->dst);
+            ++pending;
+            break;
+        case SF_OP_CLASS_MATCH:
+            /* r10 survives only the proven branch, jump and next core load.
+             * All VM-visible temporaries still live in their usual slots. */
+            if (!ins->cond) {
+                sf_reg_mem(b, 0x8b, 6, ins->c);
+                sf_call_helper(b, (unsigned)offsetof(rb_jit_helpers, case_class), i, pending, 0);
+                b->pending[i] = (uint8_t)pending;
+                b->fail_kind[i] = SF_FAIL_GUARD;
+                SF_PUT(b, 0x48, 0x85, 0xc0); /* test rax, rax */
+                sf_jump(b, JE, fail);
+                ++b->guard_tests;
+                SF_PUT(b, 0x49, 0x89, 0xc2); /* mov r10, rax */
+            }
+            SF_PUT(b, 0x41, 0xff, 0x45, offsetof(rb_jit_sf_ctx, builtin_sends)); /* incl */
+            sf_reg_mem(b, 0x3b, 10, ins->b); /* cmp r10, regs[klass] */
+            sf_mov_imm32(b, 0, RB_FALSE);
+            sf_mov_imm32(b, 2, RB_TRUE);
+            SF_PUT(b, 0x0f, 0x44, 0xc2); /* cmove eax, edx */
+            sf_reg_mem(b, 0x89, 0, ins->dst);
+            ++pending;
+            break;
         case OP_CONSTANT:
             sf_mov_imm32(b, 6, ins->b);
             sf_reg_mem(b, 0x8d, 2, ins->dst);
@@ -1416,6 +1444,49 @@ int rb_jit_arch_emit_safepoint(const rb_jit_sf_ir *ir, uint8_t *out_code, rb_jit
                 sf_jump(b, JMP, ins->target);
             }
             break;
+        case OP_KEY_DEFAULT: {
+            sf_add_steps(b, pending + 1);
+            pending = 0;
+            /* Match rb_hash_symbol_get on the keyword packet. Values in
+             * locals can already have been changed by earlier defaults. */
+            _Static_assert(RB_HASH_SMALL == 2, "two inline keyword slots");
+            sf_ctx_mem(b, 0x8b, 2, offsetof(rb_jit_sf_ctx, r));
+            SF_PUT(b, 0x48, 0x8b, 0x52, offsetof(rb_frame, keywords)); /* rdx = kw */
+            SF_PUT(b, 0xf6, 0xc2, 0x07); /* absent keywords are immediate */
+            unsigned absent = sf_jcc8_begin(b, 0x75);
+            SF_PUT(b, 0x48, 0x85, 0xd2);
+            unsigned null_kw = sf_jcc8_begin(b, 0x74);
+            SF_PUT(b, 0x80, 0x7a, offsetof(rb_header, type), RB_T_HASH);
+            unsigned other = sf_jcc8_begin(b, 0x75);
+            SF_PUT(b, 0x48, 0x83, 0x7a, offsetof(rb_hash, table), 0);
+            unsigned table = sf_jcc8_begin(b, 0x75);
+            sf_ctx_mem(b, 0x8b, 0, offsetof(rb_jit_sf_ctx, code));
+            SF_PUT(b, 0x48, 0x8b, 0x40, offsetof(rb_code, local_names));
+            SF_PUT(b, 0x48, 0x8b, 0x80); sf_u32(b, ins->a * 8u); /* rax = name */
+            for (unsigned k = 0; k < RB_HASH_SMALL; ++k) {
+                SF_PUT(b, 0x66, 0x83, 0x7a, offsetof(rb_hash, small_len), (uint8_t)k);
+                unsigned done = sf_jcc8_begin(b, 0x76); /* small_len <= k */
+                SF_PUT(b, 0x48, 0x39, 0x42, (uint8_t)(offsetof(rb_hash, small[0].key) +
+                        k * sizeof(rb_name_pair)));
+                unsigned next = sf_jcc8_begin(b, 0x75);
+                SF_PUT(b, 0x48, 0x83, 0x7a, (uint8_t)(offsetof(rb_hash, small[0].value) +
+                        k * sizeof(rb_name_pair)), RB_UNDEF);
+                sf_jump(b, JNE, ins->target);
+                sf_jcc8_end(b, next);
+                sf_jcc8_end(b, done);
+            }
+            unsigned miss = sf_jcc8_begin(b, 0xeb);
+            sf_jcc8_end(b, table);
+            sf_mov_imm32(b, 6, ins->a);
+            sf_call_helper(b, (unsigned)offsetof(rb_jit_helpers, key_given), i, 0, 0);
+            SF_PUT(b, 0x85, 0xc0); /* test eax, eax */
+            sf_jump(b, JNE, ins->target);
+            sf_jcc8_end(b, miss);
+            sf_jcc8_end(b, other);
+            sf_jcc8_end(b, null_kw);
+            sf_jcc8_end(b, absent);
+            break;
+        }
         case OP_BRANCH_FALSE: case OP_BRANCH_TRUE:
             if (ins->opt & SF_OPT_FOLD_CONST) {
                 if (ins->literal) {

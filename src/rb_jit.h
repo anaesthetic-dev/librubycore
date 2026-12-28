@@ -93,7 +93,7 @@ typedef struct rb_jit_sf_ctx {
     uint64_t identities;
     uint32_t extra_steps;
     uint32_t helper_calls;
-    uint32_t reader_hits;
+    uint32_t reader_hits, builtin_sends;
     const rb_class *reader_class;
     const rb_shape *reader_shape;
 } rb_jit_sf_ctx;
@@ -387,10 +387,12 @@ struct rb_jit_helpers {
     int (*arr_pop)(rb_jit_sf_ctx *ctx, rb_value recv, rb_value *dst);
     int (*class_new)(rb_jit_sf_ctx *ctx, rb_value recv, uint32_t ordinal, rb_value *dst);
     int (*flt_op)(rb_jit_sf_ctx *ctx, uint32_t op, rb_value left, rb_value right, rb_value *dst);
+    int (*key_given)(rb_jit_sf_ctx *ctx, uint32_t local);
+    const rb_class *(*case_class)(rb_jit_sf_ctx *ctx, rb_value value);
 };
 
 enum { SF_OP_EXIT = 256, SF_OP_CONST_IMM, SF_OP_CONST_TBL, SF_OP_CONST_STR,
-       SF_OP_VARRAY, SF_OP_VLOAD, SF_OP_VNOP };
+       SF_OP_VARRAY, SF_OP_VLOAD, SF_OP_VNOP, SF_OP_CORE, SF_OP_CLASS_MATCH };
 typedef struct {
     uint16_t op;
     uint8_t width, dst, a, cond, target;
