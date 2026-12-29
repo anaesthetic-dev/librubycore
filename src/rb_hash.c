@@ -323,7 +323,7 @@ int rb_hash_get_quick(rb_state *s, rb_hash *h, rb_value key, rb_value *out) {
     }
     return 0;
 }
-int rb_hash_key_quick(rb_state *s, rb_hash *h, rb_value key) {
+int rb_hash_probe_quick(rb_state *s, rb_hash *h, rb_value key, rb_value *out) {
     rb_table *t = h->table;
     uint64_t code; int kind; uint32_t idx;
     if (RB_UNLIKELY(h->flags & RB_HASH_IDENTITY)) return -1;
@@ -333,8 +333,8 @@ int rb_hash_key_quick(rb_state *s, rb_hash *h, rb_value key) {
         if (rb_type(key, RB_T_STRING)) {
             const rb_string *ks = (const rb_string *)rb_header_of(key);
             if (RB_LIKELY((ks->flags & RB_STR_INTERNED) && (rb_fast_flags(s) & RB_FAST_STR_KEY))) {
-                if (h->small[0].key == key) return 1;
-                if (n == 2 && h->small[1].key == key) return 1;
+                if (h->small[0].key == key) { if (out) *out = h->small[0].value; return 1; }
+                if (n == 2 && h->small[1].key == key) { if (out) *out = h->small[1].value; return 1; }
                 if (hash_key_disjoint_fstr(h->small[0].key, ks->encoding) &&
                     (n == 1 || hash_key_disjoint_fstr(h->small[1].key, ks->encoding))) return 0;
             }
@@ -344,20 +344,23 @@ int rb_hash_key_quick(rb_state *s, rb_hash *h, rb_value key) {
                 for (i = 0; i < n; ++i) {
                     rb_value ek = h->small[i].key;
                     if (ek == key || (rb_type(ek, RB_T_STRING) &&
-                        rb_eql_string_fast(ks, (const rb_string *)rb_header_of(ek)))) return 1;
+                        rb_eql_string_fast(ks, (const rb_string *)rb_header_of(ek)))) {
+                        if (out) *out = h->small[i].value;
+                        return 1;
+                    }
                 }
                 return 0;
             }
             return -1;
         }
         if (rb_is_symbol(key)) {
-            if (h->small[0].key == key) return 1;
-            if (n == 2 && h->small[1].key == key) return 1;
+            if (h->small[0].key == key) { if (out) *out = h->small[0].value; return 1; }
+            if (n == 2 && h->small[1].key == key) { if (out) *out = h->small[1].value; return 1; }
             return 0;
         }
         if (rb_is_fixnum(key) && (rb_fast_flags(s) & RB_FAST_INT_KEY)) {
-            if (h->small[0].key == key) return 1;
-            if (n == 2 && h->small[1].key == key) return 1;
+            if (h->small[0].key == key) { if (out) *out = h->small[0].value; return 1; }
+            if (n == 2 && h->small[1].key == key) { if (out) *out = h->small[1].value; return 1; }
             return 0;
         }
         return -1;
@@ -365,7 +368,11 @@ int rb_hash_key_quick(rb_state *s, rb_hash *h, rb_value key) {
     if (RB_UNLIKELY(!hash_fast_key(s, key, &code, &kind))) return -1;
     idx = hash_fast_find(t, key, code, kind);
     if (RB_UNLIKELY(idx == RB_NO_INDEX - 1)) return -1;
-    return idx != RB_NO_INDEX ? 1 : 0;
+    if (idx != RB_NO_INDEX) { if (out) *out = t->entries[idx].value; return 1; }
+    return 0;
+}
+int rb_hash_key_quick(rb_state *s, rb_hash *h, rb_value key) {
+    return rb_hash_probe_quick(s, h, key, NULL);
 }
 static RB_NOINLINE int hash_set_table(rb_state *s, rb_hash *h, rb_value key, rb_value value) {
     rb_table *t = h->table;
@@ -907,7 +914,7 @@ rb_status rb_hash_init(rb_state *s) {
         {RB_CORE_HASH_SELECTOR,"hash"}, {RB_CORE_EQL_SELECTOR,"eql?"},
         {RB_CORE_DEFAULT_SELECTOR,"default"}, {RB_CORE_EQ_SELECTOR,"=="},
         {RB_CORE_CASE_EQ_SELECTOR,"==="}, {RB_CORE_LT_SELECTOR,"<"},
-        {RB_CORE_INITIALIZE_SELECTOR,"initialize"},
+        {RB_CORE_PLUS_SELECTOR,"+"}, {RB_CORE_INITIALIZE_SELECTOR,"initialize"},
         {RB_CORE_RESPOND_MISSING_SELECTOR,"respond_to_missing?"},
         {RB_CORE_TO_STR_SELECTOR,"to_str"}, {RB_CORE_TO_HASH_SELECTOR,"to_hash"},
         {RB_CORE_TO_ARY_SELECTOR,"to_ary"}

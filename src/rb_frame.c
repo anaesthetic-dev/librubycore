@@ -1479,6 +1479,9 @@ static RB_NOINLINE void quicken_site(rb_state *s, const rb_frame *caller, uint32
                  klass==(rb_class *)rb_header_of(s->core[RB_CORE_NIL_CLASS]) &&
                  (rb_fast_flags(s) & (RB_FAST_NIL_EQ|RB_FAST_INT_EQ))==(RB_FAST_NIL_EQ|RB_FAST_INT_EQ))
             tag=RB_Q_OBJ_NEQ;
+        else if ((body->builtin_id==B_IDENTITY || body->builtin_id==B_NOT_EQUAL) &&
+                 (rb_fast_flags(s) & RB_FAST_NIL_CMP))
+            tag=body->builtin_id==B_IDENTITY ? RB_Q_OBJ_EQ : RB_Q_OBJ_NEQ;
     }
     if (!tag) return;
     if (!quicken_prepare(s,code)) return;

@@ -187,6 +187,7 @@ rb_status rb_code_seal(rb_state *s, rb_code *c, enum rb_code_origin origin) {
               w[1]>=c->local_count && w[1]<c->register_count && c->register_count-w[1]>=2 && !w[2] && !w[3]) ||
              (w[0]==OP_DECOMPOSE && (c->flags & C_DECOMPOSE) && !(c->flags & C_ARGMAP) &&
               w[1]==c->local_count && !w[2] && !w[3]));
+        uint32_t init_pc=0;
         if (!c->unwind_reserve && !(c->flags & C_FOR) &&
             ((!(c->flags & C_DECOMPOSE) && w[0]!=OP_AUTOSPLIT) || has_autosplit)) {
             unsigned kind=c->flags & (C_METHOD|C_PROC|C_CLASS);
@@ -195,13 +196,27 @@ rb_status rb_code_seal(rb_state *s, rb_code *c, enum rb_code_origin origin) {
                 else if (params.pre+1==(c->flags&0xffffu) && params.block==params.pre) {
                     for (i=0;i<params.pre;++i) if (rb_parameter_at(c,i).local!=i) break;
                     simple_parameters=i==params.pre;
+                } else if (kind==C_METHOD && params.optional && params.rest==RB_NO_INDEX &&
+                           !params.post && !rb_accepts_keywords(&params) &&
+                           params.block==RB_NO_INDEX &&
+                           params.pre+params.optional==(c->flags&0xffffu) && w[0]==OP_DEFAULT) {
+                    uint32_t total=params.pre+params.optional, dpc=0;
+                    for (i=0;i<total;++i) if (rb_parameter_at(c,i).local!=i) break;
+                    if (i==total) {
+                        while (dpc<n && w[dpc]==OP_DEFAULT && w[dpc+2]>dpc && w[dpc+2]<n && !(w[dpc+2]&3u))
+                            dpc=w[dpc+2];
+                        if (dpc && dpc<n && w[dpc]!=OP_DEFAULT) {
+                            simple_parameters=1;
+                            init_pc=dpc;
+                        }
+                    }
                 }
             }
         }
         /* A fresh self will need ivar storage before any branch, call or
          * escape. Inspect only the straight-line prefix of a simple method. */
         if (simple_parameters && (c->flags&C_METHOD)) {
-            for (i=0;i<n;i+=4) {
+            for (i=init_pc;i<n;i+=4) {
                 if (w[i]==OP_CONST || w[i]==OP_MOVE || w[i]==OP_SELF || (w[i]==OP_GET && !w[i+2])) continue;
                 initial_ivar=w[i]==OP_IVAR_SET;
                 break;
@@ -338,7 +353,7 @@ rb_status rb_code_seal(rb_state *s, rb_code *c, enum rb_code_origin origin) {
                 uint32_t slot=c->words[i]>>8;
                 if (slot>=c->local_count && slot<c->register_count) c->seed_self=(uint16_t)(slot+1);
             }
-            c->simple_arity=(uint16_t)((c->flags&0xffffu)-((c->flags&C_ARGMAP)!=0));
+            c->simple_arity=(uint16_t)((c->flags&C_ARGMAP) ? (params.pre+params.optional) : (c->flags&0xffffu));
             c->seed_pc=(uint8_t)(((uint32_t)c->seed_count+(c->seed_self!=0))<<2);
             c->leaf_insns=0;
             c->h.flags |= RB_CODE_SIMPLE_PARAMETERS;

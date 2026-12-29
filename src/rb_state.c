@@ -385,6 +385,9 @@ rb_status rb_open(const rb_config *config, rb_state **out) {
     s->flags = 0;
 #ifndef RB_NO_PRELUDE
     status=rb_prelude_init(s); if (status!=RB_OK) goto fail;
+    /* Prelude defines Comparable#== (unincluded on Object) and Range#==
+     * (whose nil check only invokes Range.===, guarded in rb_fast_flags). */
+    s->flags &= ~RB_STATE_CUSTOM_EQ;
 #endif
     s->gc.threshold = s->gc.allocated_bytes >> 2;
     if (s->gc.threshold < 4096) s->gc.threshold = 4096;

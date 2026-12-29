@@ -14,9 +14,11 @@ _Static_assert(RB_JIT_HOT <= UINT8_MAX, "body warmup fits jit_hits");
 enum { RB_JIT_OFF, RB_JIT_DIRECT, RB_JIT_COPY };
 enum { RB_JIT_PAGE = 4096, RB_JIT_MAX_PAGES = 256, RB_JIT_LIMIT = RB_JIT_MAX_PAGES * RB_JIT_PAGE };
 enum { RB_JIT_INSNS = 96, RB_JIT_SF_INSNS = 128, RB_JIT_RECORD = 16, RB_JIT_VERSIONS = 2 };
-enum { RB_JIT_SF_MIN_WORK = 10, RB_JIT_REJECTED_BODY = 2047, RB_JIT_SEND_HINTS = 12 };
-_Static_assert(RB_JIT_CAPACITY < (int)RB_JIT_REJECTED_BODY, "one-based slot plus rejection sentinel");
-enum { RB_JIT_K_LOOP = 0, RB_JIT_K_CALL = 1, RB_JIT_K_SF_LOOP = 2, RB_JIT_K_SF_BODY = 3 };
+enum { RB_JIT_SF_MIN_WORK = 10, RB_JIT_REJECTED_CALLEE = 2045,
+       RB_JIT_WANT_CALLEE = 2046, RB_JIT_REJECTED_BODY = 2047, RB_JIT_SEND_HINTS = 12 };
+_Static_assert(RB_JIT_CAPACITY < (int)RB_JIT_REJECTED_CALLEE, "one-based slot plus sentinels");
+enum { RB_JIT_K_LOOP = 0, RB_JIT_K_CALL = 1, RB_JIT_K_SF_LOOP = 2,
+       RB_JIT_K_SF_BODY = 3, RB_JIT_K_SF_CALLEE = 4 };
 
 #ifndef RB_JIT_TEMPLATES
 #define RB_JIT_TEMPLATES 0
@@ -78,7 +80,25 @@ typedef struct rb_jit_loop {
 
 typedef struct rb_jit_helpers rb_jit_helpers;
 
+enum { RB_JIT_SF_MAX_DEPTH = 32, RB_JIT_SF_MAX_TAIL = 16 };
+typedef struct {
+    rb_code *code;
+    rb_method *body;
+    rb_ancestor *origin;
+    rb_value self;
+    uint32_t base, pc, caller_dst;
+    uint16_t argc, call_flags;
+    uint64_t invocation;
+} rb_jit_sf_unwind;
+
+typedef struct {
+    rb_value self, arg0, arg1;
+    uint64_t inv;
+} rb_jit_sf_tail;
+_Static_assert(sizeof(rb_jit_sf_tail) == 32, "power-of-two tail frame entry");
+
 typedef struct rb_jit_sf_ctx {
+    /* Fields up to `regs` stay within signed disp8 (< 128 B) for x86-64 access. */
     rb_state *s;
     const rb_frame *r;
     const rb_code *code;
@@ -86,23 +106,51 @@ typedef struct rb_jit_sf_ctx {
     rb_value *outer_regs;
     rb_table *self_ivars;
     rb_value self;
+    rb_value hash_cached_val;
     const rb_jit_helpers *fns;
     const rb_class *cls_array;
     const rb_class *cls_string;
     const rb_class *cls_hash;
-    uint64_t identities;
-    uint32_t extra_steps;
-    uint32_t helper_calls;
-    uint32_t reader_hits, builtin_sends;
     const rb_class *reader_class;
     const rb_shape *reader_shape;
+    uint32_t reader_hits, builtin_sends;
+    /* C-only runtime state and cold nested-call unwind stack. */
+    rb_value *regs;
+    rb_fiber *f;
+    struct rb_jit_sf_edge *sf_edges;
+    uint64_t identities;
+    uint32_t extra_steps;
+    uint32_t call_steps;
+    uint32_t helper_calls;
+    uint32_t nested_hits, nested_inlined;
+    uint32_t tail_depth, tail_max, tail_info;
+    uint16_t reader_key, unwind_len, unwind_reason;
+    uint8_t depth, promoting;
+    rb_jit_sf_tail tail[RB_JIT_SF_MAX_TAIL];
+    rb_jit_sf_unwind unwind[RB_JIT_SF_MAX_DEPTH];
 } rb_jit_sf_ctx;
+
+enum { RB_JIT_SF_EDGES = 128 };
+typedef struct rb_jit_sf_edge {
+    const rb_code *caller;
+    const rb_class *klass;
+    const rb_shape *shape;
+    void *entry; /* Native entry pointer, or NULL for a shaped 1-ivar getter. */
+    rb_code *target;
+    const rb_value *init_regs;
+    uint32_t packed;
+    uint16_t nslot, cstart;
+    uint8_t args_off, argc, seed_self, finish_reg, ivar_slot, call_flags;
+    uint16_t slot;
+} rb_jit_sf_edge;
+_Static_assert(sizeof(rb_jit_sf_edge) == 64, "one cache line per call edge");
 
 typedef struct rb_jit_cache {
     rb_jit_profile profile; /* Prefix shared with the counters-only allocation. */
     rb_jit_loop loops[RB_JIT_CAPACITY];
     rb_jit_arena_page pages[RB_JIT_MAX_PAGES];
     rb_jit_sf_ctx sf_ctx;
+    rb_jit_sf_edge *sf_edges;
     uint64_t attempts, compiled, denied, retired, compile_ns;
     uint64_t entries, iterations, steps, guards, overflows, yields;
     uint64_t side_exits, recompiled, evicted, backoffs, ranked, mismatches;
@@ -120,7 +168,7 @@ typedef struct rb_jit_cache {
     rb_jit_site *recorded;
     rb_jit_paths paths;
     uint8_t trace_fuel, block_hints;
-    uint8_t in_jit, deferred_release, deferred_unmap;
+    uint8_t in_jit, deferred_release, deferred_unmap, sf_edges_used;
 } rb_jit_cache;
 
 static inline size_t rb_jit_bytes(const rb_state *s) {
@@ -145,9 +193,10 @@ void rb_jit_forget_shape(rb_state *s, const rb_shape *shape);
 size_t rb_jit_scratch_bytes(void);
 size_t rb_jit_template_bytes(void);
 enum { RB_JIT_DONE, RB_JIT_GUARD, RB_JIT_OVERFLOW, RB_JIT_POLL, RB_JIT_SIDE, RB_JIT_MISMATCH, RB_JIT_OOM };
-#define RB_JIT_RET_OOM  UINT32_C(0x80000000)
-#define RB_JIT_RET_POLL UINT32_C(0x40000000)
-#define RB_JIT_RET_MASK UINT32_C(0x3fffffff)
+#define RB_JIT_RET_OOM     UINT32_C(0x80000000)
+#define RB_JIT_RET_POLL    UINT32_C(0x40000000)
+#define RB_JIT_RET_UNWOUND UINT32_C(0x20000000)
+#define RB_JIT_RET_MASK    UINT32_C(0x1fffffff)
 
 /* Only cache decisions which already last until lookup invalidation.
  * Larger ordinals keep using the normal site table. Never alias two sends. */
@@ -157,11 +206,12 @@ static inline int rb_jit_call_ready(const rb_code *code, unsigned ordinal) {
 
 static inline int rb_jit_body_ready(rb_state *s, const rb_code *code) {
     uint16_t slot = code->jit_slot;
-    if (slot == RB_JIT_REJECTED_BODY) return 0;
+    if (slot == RB_JIT_REJECTED_BODY || slot == RB_JIT_REJECTED_CALLEE) return 0;
     if (RB_LIKELY(slot && slot <= RB_JIT_CAPACITY)) {
         rb_jit_cache *c = (rb_jit_cache *)s->jit;
         if (RB_LIKELY(c && c->profile.sites[slot - 1].code == code &&
                       c->profile.sites[slot - 1].pc == RB_JIT_BODY)) {
+            if (c->loops[slot - 1].kind == RB_JIT_K_SF_CALLEE) return 0;
             uint32_t retry = c->loops[slot - 1].retry;
             if (retry == UINT32_MAX) return 0;
             /* Count skipped visits here. rb_jit_body counts the visit
@@ -306,7 +356,8 @@ typedef struct {
 
 /* Safepoint region metadata (heap-owned in loop->meta) and runtime context
  * passed to native safepoint code in r13. No heap pointers appear in RX code. */
-enum { SF_META_LOOP = 1u, SF_META_IVAR = 2u, SF_META_OUTER = 4u, SF_META_VIRTUAL = 8u };
+enum { SF_META_LOOP = 1u, SF_META_IVAR = 2u, SF_META_OUTER = 4u, SF_META_VIRTUAL = 8u,
+       SF_META_TAIL = 16u };
 typedef struct {
     uint16_t self_shape; /* Monomorphic self shape hint, or 0 if polymorphic/unused. */
     uint16_t reader_shape; /* Zero if the region does not inline a reader. */
@@ -389,10 +440,12 @@ struct rb_jit_helpers {
     int (*flt_op)(rb_jit_sf_ctx *ctx, uint32_t op, rb_value left, rb_value right, rb_value *dst);
     int (*key_given)(rb_jit_sf_ctx *ctx, uint32_t local);
     const rb_class *(*case_class)(rb_jit_sf_ctx *ctx, rb_value value);
+    int (*call_ruby)(rb_jit_sf_ctx *ctx, rb_value recv, uint32_t packed, rb_value *dst);
 };
 
 enum { SF_OP_EXIT = 256, SF_OP_CONST_IMM, SF_OP_CONST_TBL, SF_OP_CONST_STR,
-       SF_OP_VARRAY, SF_OP_VLOAD, SF_OP_VNOP, SF_OP_CORE, SF_OP_CLASS_MATCH };
+       SF_OP_VARRAY, SF_OP_VLOAD, SF_OP_VNOP, SF_OP_CORE, SF_OP_CLASS_MATCH,
+       SF_OP_HASH_CACHED, SF_OP_CALL_RUBY, SF_OP_TAIL_SELF };
 typedef struct {
     uint16_t op;
     uint8_t width, dst, a, cond, target;
@@ -415,12 +468,13 @@ typedef struct {
     uint8_t reader_pc;
     uint8_t varr_count, varr_ip, varr_end, varr_nalias;
     uint8_t varr_alias[SF_VARR_ALIASES];
+    uint8_t has_tail, tail_argc, tail_args, tail_seed_self, tail_locals, tail_fin_steps;
 } rb_jit_sf_ir;
 
 _Static_assert(RB_JIT_CAPACITY <= UINT16_MAX && RB_SHAPE_LIMIT <= UINT16_MAX, "call guard indices");
 _Static_assert(sizeof(loop_inputs) < 128, "disp8 input offsets");
 _Static_assert(sizeof(call_work) < 128, "disp8 work offsets");
-_Static_assert(sizeof(rb_jit_sf_ctx) <= 128, "disp8 safepoint ctx offsets");
+_Static_assert(offsetof(rb_jit_sf_ctx, regs) <= 128, "disp8 safepoint ctx offsets");
 _Static_assert(sizeof(rb_jit_helpers) <= 256, "safepoint helper table");
 _Static_assert(CALL_BUDGET * 2 <= 512, "identity reserve");
 _Static_assert(RB_JIT_MAX_TRIPS * (RB_JIT_INSNS + 2 * RB_JIT_INLINE * RB_JIT_READER_INSNS) < UINT16_MAX,

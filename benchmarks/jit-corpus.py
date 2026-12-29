@@ -482,6 +482,190 @@ def keyword_decisions(rng):
             f"while i<{rng.randint(65, 135)}; t=t+{'+'.join(calls)}; i=i+1; end; t")
 
 
+def nested_ast_poly(rng):
+    """Polymorphic recursive AST evaluation with lexical chains and rescue."""
+    trips = rng.randint(120, 220)
+    k1, k2 = rng.randint(2, 7), rng.randint(3, 11)
+    bias = rng.randint(1, 19)
+    div_hit = rng.randint(13, 37)
+    s = 0
+    for i in range(trips):
+        x = i % 23
+        d = 0 if i % div_hit == 0 else (5 + i % 11)
+        if d == 0:
+            res = x * k2 + bias
+        else:
+            res = (x * k1 + bias) % d + (x + 1 if x < 10 else x - 1)
+        s = (s * 31 + res) % 1000003
+    return checked(
+        "class EE < StandardError; end; "
+        "class EF; def initialize(p = nil); @p = p; @v = {}; end; "
+        "def bind(k, v); @v[k] = v; v; end; "
+        "def get(k); if @v.key?(k); @v[k]; else; if @p != nil; @p.get(k); else; raise(EE, k); end; end; end; end; "
+        "class Lit; def initialize(v); @v = v; end; def ev(e); @v; end; end; "
+        "class Var; def initialize(n); @n = n; end; def ev(e); e.get(@n); end; end; "
+        "class Bin; def initialize(op, l, r); @op = op; @l = l; @r = r; end; "
+        "def ev(e); a = @l.ev(e); b = @r.ev(e); "
+        "case @op; when :add; a + b; when :sub; a - b; when :mul; a * b; "
+        "when :mod; raise(EE, 'z') if b == 0; a % b; when :lt; a < b; else; 0; end; end; end; "
+        "class IfN; def initialize(c, y, n); @c = c; @y = y; @n = n; end; "
+        "def ev(e); if @c.ev(e); @y.ev(e); else; @n.ev(e); end; end; end; "
+        "class TryN; def initialize(a, b); @a = a; @b = b; end; "
+        "def ev(e); begin; @a.ev(e); rescue EE; @b.ev(e); end; end; end; "
+        f"p1 = Bin.new(:mod, Bin.new(:add, Bin.new(:mul, Var.new('x'), Lit.new({k1})), Var.new('b')), Var.new('d')); "
+        "p2 = IfN.new(Bin.new(:lt, Var.new('x'), Lit.new(10)), Bin.new(:add, Var.new('x'), Lit.new(1)), Bin.new(:sub, Var.new('x'), Lit.new(1))); "
+        f"fb = Bin.new(:add, Bin.new(:mul, Var.new('x'), Lit.new({k2})), Var.new('b')); "
+        "prog = TryN.new(Bin.new(:add, p1, p2), fb); "
+        f"s = 0; i = 0; while i < {trips}; "
+        f"e0 = EF.new(nil); e0.bind('x', i % 23); e0.bind('b', {bias}); "
+        f"dv = if i % {div_hit} == 0; 0; else; 5 + i % 11; end; "
+        "e1 = EF.new(e0); e1.bind('d', dv); "
+        "e2 = EF.new(e1); e2.bind('u', i); "
+        "s = (s * 31 + prog.ev(e2)) % 1000003; i = i + 1; end", s)
+
+
+def nested_tail_chain(rng):
+    """Self-tail recursion across short/deep chains, subclasses, shapes, locals and raises."""
+    depth = rng.choice([2, 4, 8, 15, 16, 17, 24, rng.randint(3, 28)])
+    trips = rng.randint(90, 160)
+    mode = rng.choice(["plain", "subclass", "shape", "raise_bt", "local_nil", "acc2"])
+    if mode == "acc2":
+        n = rng.randint(5, 24)
+        base = rng.randint(1, 25)
+        per = base + n * (n + 1) // 2
+        return checked(
+            "class Acc; def go(n, s); if n == 0; s; else; go(n - 1, s + n); end; end; end; "
+            f"o = Acc.new; s = 0; i = 0; while i < {trips}; s = s + o.go({n}, {base}); i = i + 1; end",
+            trips * per)
+    if mode == "local_nil":
+        return checked(
+            "class Loc; def go(n); if n > 0; tmp = n; end; if n == 0; if tmp == nil; 3; else; 99; end; else; go(n - 1); end; end; end; "
+            f"o = Loc.new; s = 0; i = 0; while i < {trips}; s = s + o.go({depth}); i = i + 1; end",
+            trips * 3)
+    if mode == "raise_bt":
+        d = rng.randint(2, 12)
+        return checked(
+            "class Nd; def initialize(p, v); @p = p; @v = v; end; "
+            "def find(k); if @v == k; @v; else; if @p != nil; @p.find(k); else; raise('e'); end; end; end; end; "
+            f"c = Nd.new(nil, 0); j = 1; while j <= {d}; c = Nd.new(c, j); j = j + 1; end; "
+            f"s = 0; i = 0; while i < {trips}; s = s + c.find(0); i = i + 1; end; "
+            "begin; c.find(-1); rescue RuntimeError => e; s = s + e.backtrace.length; end",
+            d + 2)
+    if mode == "subclass":
+        hit = rng.randint(1, depth)
+        val = rng.randint(10, 99)
+        return checked(
+            "class Nd; def initialize(p, v); @p = p; @v = v; end; "
+            "def find(k); if @v == k; @v; else; if @p != nil; @p.find(k); else; -1; end; end; end; end; "
+            f"class Sub < Nd; def find(k); {val}; end; end; "
+            f"c = Nd.new(nil, 0); j = 1; while j <= {depth}; c = if j == {hit}; Sub.new(c, j); else; Nd.new(c, j); end; j = j + 1; end; "
+            f"s = 0; i = 0; while i < {trips}; s = s + c.find(0); i = i + 1; end",
+            trips * val)
+    if mode == "shape":
+        hit = rng.randint(0, depth)
+        return checked(
+            "class Nd; def initialize(p, v); @p = p; @v = v; end; "
+            "def mark; @extra = 1; self; end; "
+            "def find(k); if @v == k; @v; else; if @p != nil; @p.find(k); else; -1; end; end; end; end; "
+            f"c = Nd.new(nil, 0); c.mark if {hit} == 0; "
+            f"j = 1; while j <= {depth}; c = Nd.new(c, j); c.mark if j == {hit}; j = j + 1; end; "
+            f"s = 0; i = 0; while i < {trips}; s = s + c.find(0) + c.find({depth}); i = i + 1; end",
+            trips * depth)
+    target = rng.randint(0, depth)
+    return checked(
+        "class Nd; def initialize(p, v); @p = p; @v = v; end; "
+        "def find(k); if @v == k; @v; else; if @p != nil; @p.find(k); else; -1; end; end; end; end; "
+        f"c = Nd.new(nil, 0); j = 1; while j <= {depth}; c = Nd.new(c, j); j = j + 1; end; "
+        f"s = 0; i = 0; while i < {trips}; s = s + c.find({target}); i = i + 1; end",
+        trips * target)
+
+
+def nested_hash_key_get(rng):
+    """Hash key? + [] probe reuse on small/table Hashes, falsy values and mutations."""
+    trips = rng.randint(120, 240)
+    nkeys = rng.choice([1, 2, 3, 5, 7])
+    vals = [rng.choice([None, False, rng.randint(1, 50)]) for _ in range(nkeys)]
+    keys = [f"k{j}" for j in range(nkeys)]
+    mutate = rng.choice([False, True])
+    lit = ", ".join(
+        f"'{k}' => {'nil' if v is None else ('false' if v is False else v)}"
+        for k, v in zip(keys, vals)
+    )
+    probe_keys = keys + ["miss"]
+    s = 0
+    for i in range(trips):
+        idx = i % len(probe_keys)
+        if idx < nkeys:
+            if mutate:
+                s += 77
+            else:
+                v = vals[idx]
+                s += 100 if v is None else (200 if v is False else v)
+        else:
+            s += 3
+    if mutate:
+        body = "if @h.key?(k); @h[k] = 77; @h[k]; else; 3; end"
+    else:
+        body = "if @h.key?(k); v = @h[k]; if v == nil; 100; elsif v == false; 200; else; v; end; else; 3; end"
+    pk_lit = ", ".join(f"'{k}'" for k in probe_keys)
+    return checked(
+        f"class Box; def initialize; @h = {{{lit}}}; end; def step(k); {body}; end; end; "
+        f"b = Box.new; ks = [{pk_lit}]; s = 0; i = 0; "
+        f"while i < {trips}; s = s + b.step(ks[i % {len(probe_keys)}]); i = i + 1; end", s)
+
+
+def nested_poly_plus_nil(rng):
+    """Polymorphic Fixnum/String + and guard-free nil comparisons with late override."""
+    trips = rng.randint(110, 220)
+    str_first = rng.choice([True, False])
+    a_val = rng.randint(1, 40)
+    redef = rng.choice(["none", "eq", "neq", "int_plus"])
+    s = 0
+    for i in range(trips):
+        is_str = (i < 70) if str_first else (i >= 70 and i % 2 == 0)
+        v = 3 if is_str else (i + a_val)
+        s += v + (1 if i % 3 == 0 else 2)
+    extra = 0
+    tail = ""
+    if redef == "eq":
+        tail = "class Tag; def ==(o); true; end; end; s = s + chk(Tag.new, 1, 2)"
+        extra = (1 + 2) + 1
+    elif redef == "neq":
+        tail = "class Tag; def !=(o); false; end; end; s = s + chk(Tag.new, 1, 2)"
+        extra = (1 + 2) + 2
+    elif redef == "int_plus":
+        tail = "class Integer; alias _o +; def +(x); _o(x)._o(5); end; end; s = s._o(chk(nil, 3, 4))"
+        extra = (3 + 4 + 5) + 1 + 5
+    cond = "i < 70" if str_first else "i >= 70 && i % 2 == 0"
+    return checked(
+        "class Tag; end; def chk(x, a, b); r = a + b; "
+        "v = if r == nil; 0; elsif x == nil; 1; else; 2; end; "
+        "if x != nil; v = v; end; "
+        "n = case r; when String; r.bytesize; else; r; end; n + v; end; "
+        f"tg = Tag.new; s = 0; i = 0; while i < {trips}; "
+        "x = if i % 3 == 0; nil; else; tg; end; "
+        f"s = s + (if {cond}; chk(x, 'a', 'bc'); else; chk(x, i, {a_val}); end); i = i + 1; end; {tail}",
+        s + extra)
+
+
+def nested_opt_ctor(rng):
+    """Optional-default constructors with varying arity, inline ivars and GC."""
+    trips = rng.randint(120, 240)
+    d1, d2 = rng.randint(1, 30), rng.randint(1, 30)
+    s = 0
+    for i in range(trips):
+        m = i % 3
+        b = d1 if m == 0 else (i % 7)
+        c = d2 if m < 2 else (i % 5)
+        s += i + b + c
+    return checked(
+        f"class Rec; def initialize(a, b = {d1}, c = {d2}); @a = a; @b = b; @c = c; end; "
+        "def total; @a + @b + @c; end; end; "
+        f"s = 0; i = 0; while i < {trips}; m = i % 3; "
+        "r = if m == 0; Rec.new(i); elsif m == 1; Rec.new(i, i % 7); else; Rec.new(i, i % 7, i % 5); end; "
+        "s = s + r.total; i = i + 1; end", s)
+
+
 def generate(seed, suite="loops"):
     rng = Random(seed)
     seen = set()
@@ -501,6 +685,10 @@ def generate(seed, suite="loops"):
         families = ((growing_ring, 1000), (changing_reader, 1000))
     elif suite == "decisions":
         families = ((class_decisions, 1000), (keyword_decisions, 1000))
+    elif suite == "nested":
+        families = ((nested_ast_poly, 500), (nested_tail_chain, 500),
+                    (nested_hash_key_get, 400), (nested_poly_plus_nil, 300),
+                    (nested_opt_ctor, 300))
     for family, count in families:
         while count:
             program = family(rng)
@@ -513,7 +701,7 @@ def generate(seed, suite="loops"):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--seed", type=lambda value: int(value, 0), default=0x4444)
-    parser.add_argument("--suite", choices=["loops", "calls", "iterators", "real", "allocating", "decisions"],
+    parser.add_argument("--suite", choices=["loops", "calls", "iterators", "real", "allocating", "decisions", "nested"],
                         default="loops")
     parser.add_argument("--out", type=Path, help="write a new corpus file instead of standard output")
     args = parser.parse_args()

@@ -177,6 +177,7 @@ static void gb_generational(void) {
     GB(rb_eval(&scope, prog, strlen(prog), NULL, &res) == RB_OK);
     GB(rb_get_integer(&scope, res, &val) == RB_OK && val == 12);
     if (s->fast_alloc) GB(s->gc.minor_collections >= 2 && s->gc.old != NULL);
+    else while (s->gc.phase != RB_GC_IDLE) rb_gc_step(s, 256);
     gb_verify_gen_invariants(s);
     /* 2. Mutate every OLD container with freshly allocated YOUNG objects & Symbols,
      * including inline Array set/push, Hash small/table, shaped Object ivar + new shape,
@@ -207,6 +208,8 @@ static void gb_generational(void) {
     if (s->fast_alloc) {
         GB(s->gc.minor_collections >= minors_before + 4);
         GB(s->gc.major_collections <= majors_before + 2);
+    } else {
+        while (s->gc.phase != RB_GC_IDLE) rb_gc_step(s, 256);
     }
     gb_verify_gen_invariants(s);
     /* 3. Dynamic heap_limit forces Major GC cleanly with existing OLD objects,

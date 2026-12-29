@@ -139,7 +139,7 @@ static void corpus(void) {
         uint64_t native, trips, published, recompiled, exits, guards, calls, inlined, aborts, batches;
     } totals[RB_JIT_COPY + 1] = {{0}};
     const unsigned last = RB_JIT_TEMPLATES ? RB_JIT_COPY : RB_JIT_DIRECT;
-    char line[1024];
+    char line[2048];
     unsigned count = 0;
     while (fgets(line, sizeof(line), stdin)) {
         CHECK(strchr(line, '\n'));
@@ -967,7 +967,7 @@ static void adaptive_safepoints(void) {
     /* Keep one method alive through A -> B -> A. The unsupported send in
      * B should cost few native entries and leave the original code usable. */
     const char *warm =
-        "def slow(x); x+1; end; "
+        "def slow(x, *rest); x+1; end; "
         "def transform(x); if x>0; a=[x,x*2,x*3,x*4]; "
         "a[0]+a[1]+a[2]+a[3]; else; y=x+1; slow(y); end; end; "
         "def drive(x,n); i=0; t=0; while i<n; t=t+transform(x); i=i+1; end; t; end; "
@@ -1030,7 +1030,7 @@ static void adaptive_safepoints(void) {
     if (RB_IVAR_SHAPES) {
         b = open_vm(RB_JIT_DIRECT);
         check_result(b, "class Sample; def initialize(x,y); @x=x; @y=y; end; "
-                        "def zero; 0; end; def value; @x+@y+zero; end; end; "
+                        "def value(*r); @x+@y; end; end; "
                         "a=[]; i=0; t=0; while i<2000; v=Sample.new(i,i+1); "
                         "a[i%32]=v; t=t+v.value; i=i+1; end; t", 4000000);
         c = (rb_jit_cache *)b->jit;
@@ -1434,6 +1434,250 @@ static void memory_plateau(void) {
     }
 }
 
+/* Native-to-native calls, in-place self-tail recursion, guard-free nil
+ * comparisons, optional-default constructors, Hash key?+[] reuse and
+ * polymorphic Fixnum/String +. */
+static void nested_calls_and_tail(void) {
+    if (RB_CALL_CACHE_SIZE < LOOP_SENDS) return;
+
+    /* 1. RB_FAST_NIL_CMP: user objects, Strings and Symbol case, then
+     * invalidation via ==, !=, singleton ==, Range.=== and String#==. */
+    {
+        const char *warm =
+            "class Box; end; class Flag; end; "
+            "def probe(x, s, op); r = 0; "
+            "r = r + 1 if x != nil; r = r + 2 if x == nil; "
+            "r = r + 4 if s == nil; "
+            "case op; when :a; r + 10; when :b; r + 20; else; r + 30; end; end; "
+            "BX = Box.new; FL = Flag.new; "
+            "t = 0; i = 0; while i < 300; "
+            "x = if i % 3 == 0; nil; elsif i % 3 == 1; BX; else; FL; end; "
+            "s = if i % 2 == 0; 'ok'; else; nil; end; "
+            "op = if i % 3 == 0; :a; elsif i % 3 == 1; :b; else; :c; end; "
+            "t = t + probe(x, s, op); i = i + 1; end; t";
+        rb_state *a = open_vm(0), *b = open_vm(RB_JIT_DIRECT);
+        int64_t expected = eval(a, warm);
+        check_execution(a, b, warm, expected);
+        const rb_jit_cache *c = (const rb_jit_cache *)b->jit;
+        CHECK(c && c->body_compiled >= 1 && c->body_finishes > 200);
+
+        const char *overrides[] = {
+            "class Box; def ==(o); true; end; end; probe(BX, 'ok', :a)",
+            "class Flag; def !=(o); false; end; end; probe(FL, 'ok', :b)",
+            "o = Object.new; def o.==(x); x == nil; end; probe(o, 'ok', :a)",
+            "def Range.===(x); true; end; probe(FL, nil, :c)",
+            "class String; def ==(o); true; end; end; probe(nil, 'hi', :a)"
+        };
+        for (size_t k = 0; k < sizeof(overrides) / sizeof(overrides[0]); ++k) {
+            int64_t ev = eval(a, overrides[k]);
+            check_execution(a, b, overrides[k], ev);
+        }
+        rb_close(a);
+        rb_close(b);
+    }
+
+    /* 2. Optional-default positional initialize(parent = nil) in fast_construct,
+     * inline shaped ivars and sf_class_new, plus redefinition and OOM. */
+    if (RB_IVAR_SHAPES) {
+        const char *src =
+            "class Frame; def initialize(parent = nil); @parent = parent; @v = {}; end; "
+            "def val; if @parent == nil; 1; else; 2; end; end; end; "
+            "class Opt2; def initialize(a, b = 10, c = 20); @a = a; @b = b; @c = c; end; "
+            "def sum; @a + @b + @c; end; end; "
+            "def build(n); i = 0; t = 0; p = nil; while i < n; "
+            "f = if i % 4 == 0; Frame.new; else; Frame.new(p); end; "
+            "p = f; o = if i % 3 == 0; Opt2.new(i); elsif i % 3 == 1; Opt2.new(i, 5); else; Opt2.new(i, 5, 7); end; "
+            "t = t + f.val + o.sum; i = i + 1; end; t; end; build(300)";
+        rb_state *a = open_vm(0), *b = open_vm(RB_JIT_DIRECT);
+        int64_t expected = eval(a, src);
+        check_execution(a, b, src, expected);
+        const char *redef =
+            "class Frame; def initialize(parent = nil); @parent = parent; @v = { :k => 9 }; end; end; build(100)";
+        check_execution(a, b, redef, eval(a, redef));
+        rb_close(a);
+        rb_close(b);
+
+        /* OOM inside optional-default constructor under tight heap_limit. */
+        b = open_vm(RB_JIT_DIRECT);
+        CHECK(eval(b, src) == expected);
+        b->heap_limit = b->gc.allocated_bytes + 4096;
+        rb_handle_scope sc; rb_handle res;
+        OK(rb_scope_open(b, &sc));
+        const char *oom_frame = "a=[]; i=0; while i<2000; a.push(Frame.new(nil)); i=i+1; end; a.length";
+        CHECK(rb_eval(&sc, oom_frame, strlen(oom_frame), NULL, &res) == RB_OOM);
+        OK(rb_scope_close(&sc));
+        rb_close(b);
+    }
+
+    /* 3. Hash key? + [] probe reuse (SF_OP_HASH_CACHED): local & @ivar,
+     * small & table-backed, falsy values, default_proc and intervening writes. */
+    {
+        const char *src =
+            "class Store; def initialize(h); @h = h; end; "
+            "def read_ivar(k); if @h.key?(k); v = @h[k]; if v == nil; 100; elsif v == false; 200; else; v; end; else; -1; end; end; "
+            "def mutate_after(k); if @h.key?(k); @h[k] = 77; @h[k]; else; 0; end; end; end; "
+            "def read_local(h, k); if h.key?(k); v = h[k]; if v == nil; 10; elsif v == false; 20; else; v; end; else; h[k] || -5; end; end; "
+            "hs = {'a' => nil, 'b' => false}; "
+            "ht = {'a' => 1, 'b' => 2, 'c' => nil, 'd' => false, 'e' => 5, 'f' => 6}; "
+            "hd = Hash.new { |h, k| k.bytesize * 3 }; hd['x'] = 9; "
+            "s1 = Store.new(hs); s2 = Store.new(ht); "
+            "ks = ['a', 'b', 'c', 'd', 'e', 'f', 'z']; "
+            "t = 0; i = 0; while i < 350; k = ks[i % 7]; "
+            "t = t + s1.read_ivar(k) + s2.read_ivar(k) + read_local(hs, k) + read_local(ht, k) + read_local(hd, k); "
+            "i = i + 1; end; "
+            "s3 = Store.new({'m' => 1, 'n' => 2}); "
+            "j = 0; while j < 100; t = t + s3.mutate_after('m'); j = j + 1; end; t";
+        rb_state *a = open_vm(0), *b = open_vm(RB_JIT_DIRECT);
+        int64_t expected = eval(a, src);
+        check_execution(a, b, src, expected);
+        rb_close(a);
+        rb_close(b);
+    }
+
+    /* 4. Polymorphic Fixnum/String + (RB_FAST_INT_ADD): String-first, Fixnum-first,
+     * Bignum overflow and redefinition of Integer#+ and String#+. */
+    {
+        const char *src =
+            "def add_sf(a, b); a + b; end; "
+            "def add_fs(a, b); a + b; end; "
+            "t = 0; i = 0; while i < 120; t = t + add_sf('a', 'bc').bytesize + add_fs(i, 3); i = i + 1; end; "
+            "i = 0; while i < 200; "
+            "if i % 2 == 0; t = t + add_sf(i, 7) + add_fs('x', 'yz').bytesize; "
+            "else; t = t + add_sf('p', 'q').bytesize + add_fs(i, 11); end; "
+            "i = i + 1; end; "
+            "big = add_sf(2305843009213693952, 2305843009213693952); "
+            "t + (big / 2305843009213693952)";
+        rb_state *a = open_vm(0), *b = open_vm(RB_JIT_DIRECT);
+        int64_t expected = eval(a, src);
+        check_execution(a, b, src, expected);
+        const char *redef1 = "class Integer; alias _p +; def +(o); _p(o)._p(1); end; end; add_sf(10, 20)";
+        check_execution(a, b, redef1, eval(a, redef1));
+        const char *redef2 = "class String; def +(o); 'override'; end; end; add_sf('a', 'b').bytesize";
+        check_execution(a, b, redef2, eval(a, redef2));
+        rb_close(a);
+        rb_close(b);
+    }
+
+    /* 5. Native-to-native calls (SF_OP_CALL_RUBY) and self-tail recursion
+     * (SF_OP_TAIL_SELF): argc 0/1/2, local reset, depth > MAX_TAIL, subclass
+     * & shape guards, exact backtrace on raise, SystemStackError, GC polls,
+     * caller self-shape mutation, Fiber yield and heap_limit OOM. */
+    {
+        const char *src =
+            "class Chain; def initialize(p, v); @p = p; @v = v; end; "
+            "def last; if @p != nil; @p.last; else; @v; end; end; "
+            "def find(k); if @v == k; @v; else; if @p != nil; @p.find(k); else; raise('miss'); end; end; end; "
+            "def acc(n, s); if n == 0; s; else; acc(n - 1, s + n); end; end; "
+            "def nil_local(n); if n > 0; x = 42; end; if n == 0; if x == nil; 1; else; 99; end; else; nil_local(n - 1); end; end; "
+            "def tag; @extra = 1; self; end; end; "
+            "class SubChain < Chain; def find(k); 777; end; end; "
+            "class Wrap; def initialize(c); @c = c; end; def go(k); @c.find(k); end; end; "
+            "class Lit; def initialize(v); @v = v; end; def go(k); @v; end; end; "
+            "class Pair; def initialize(a, b); @a = a; @b = b; end; "
+            "def run(k); a = @a.go(k); b = @b.go(k); d = @b.go(k); if a >= 0; a + b + d + 1; else; a - b; end; end; end; "
+            "c = Chain.new(nil, 0); i = 1; while i <= 28; c = Chain.new(c, i); i = i + 1; end; CHAIN_C = c; "
+            "sub = Chain.new(Chain.new(SubChain.new(nil, 0), 1), 2); "
+            "sh = Chain.new(Chain.new(Chain.new(nil, 0).tag, 1), 2); "
+            "w1 = Wrap.new(c); w2 = Wrap.new(Chain.new(Chain.new(Chain.new(Chain.new(nil, 0), 1), 2), 3)); "
+            "lit = Lit.new(5); p1 = Pair.new(w2, lit); p2 = Pair.new(lit, w2); "
+            "t = 0; i = 0; while i < 240; "
+            "t = t + c.last + c.find(24) + c.find(0) + c.acc(20, 0) + c.nil_local(5) + "
+            "sub.find(99) + sh.find(0) + (if i % 2 == 0; p1.run(0); else; p2.run(0); end); "
+            "i = i + 1; end; t";
+        rb_state *a = open_vm(0), *b = open_vm(RB_JIT_DIRECT);
+        OK(rb_set_jit_limit(b, 8 * RB_JIT_PAGE));
+        int64_t expected = eval(a, src);
+        check_execution(a, b, src, expected);
+        const rb_jit_cache *c = (const rb_jit_cache *)b->jit;
+        CHECK(c && c->body_compiled >= 4 && c->body_finishes > 2000 &&
+              (!RB_IVAR_SHAPES || c->inlined > 30));
+
+        /* Exact Ruby backtrace parity on raise inside SF_OP_TAIL_SELF (both
+         * top-level and nested inside SF_OP_CALL_RUBY). */
+        const char *bt_src =
+            "def check_bt(obj, nested); "
+            "begin; if nested; Wrap.new(obj).go(-1); else; obj.find(-1); end; "
+            "rescue RuntimeError => e; bt = e.backtrace; "
+            "h = bt.length * 1000; i = 0; while i < bt.length; h = h + bt[i].bytesize * (i + 1); i = i + 1; end; h; "
+            "end; end; "
+            "small = Chain.new(Chain.new(Chain.new(Chain.new(Chain.new(nil, 0), 1), 2), 3), 4); "
+            "check_bt(small, false) + check_bt(small, true) + check_bt(CHAIN_C, true)";
+        int64_t bt_expected = eval(a, bt_src);
+        check_execution(a, b, bt_src, bt_expected);
+
+        /* Unbounded self-tail recursion under a finite heap_limit must hit RB_OOM
+         * cleanly rather than spinning forever without frame growth. */
+        {
+            rb_state *lim = open_vm(RB_JIT_DIRECT);
+            OK(rb_set_jit_limit(lim, 4 * RB_JIT_PAGE));
+            const char *inf_def = "class Inf; def spin(n); if n == 0; 0; else; spin(n - 1); end; end; end; "
+                                  "INF = Inf.new; i = 0; t = 0; while i < 80; t = t + INF.spin(3); i = i + 1; end; t";
+            CHECK(eval(lim, inf_def) == 0);
+            lim->heap_limit = lim->gc.allocated_bytes + 65536;
+            rb_handle_scope sc; rb_handle res;
+            OK(rb_scope_open(lim, &sc));
+            const char *inf_run = "INF.spin(-1)";
+            CHECK(rb_eval(&sc, inf_run, strlen(inf_run), NULL, &res) == RB_OOM);
+            OK(rb_scope_close(&sc));
+            rb_close(lim);
+        }
+
+        /* Callee mutating caller's self shape must invalidate caller's cached ivar table. */
+        const char *shape_src =
+            "class Mut; def initialize; @x = 10; end; "
+            "def grow(flag); @y = 20 if flag; 1; end; "
+            "def run(flag); a = @x; grow(flag); a + @x; end; end; "
+            "m = Mut.new; t = 0; i = 0; while i < 200; t = t + m.run(i == 150); i = i + 1; end; t";
+        int64_t sh_expected = eval(a, shape_src);
+        check_execution(a, b, shape_src, sh_expected);
+
+        /* Fiber.yield + GC + method redefinition inside nested SF_OP_CALL_RUBY. */
+        const char *fib_src =
+            "class Stepper; def leaf(x); Fiber.yield(x) if x == 120; x + 1; end; "
+            "def mid(x); leaf(x) + 2; end; end; "
+            "st = Stepper.new; f = Fiber.new { i = 0; s = 0; while i < 200; s = s + st.mid(i); i = i + 1; end; s }; "
+            "r1 = f.resume; raise('yield') if r1 != 120; "
+            "j = 0; while j < 1500; tmp = [j, 'x']; j = j + 1; end; "
+            "class Stepper; def leaf(x); x + 10; end; end; "
+            "r1 + f.resume";
+        int64_t fib_expected = eval(a, fib_src);
+        check_execution(a, b, fib_src, fib_expected);
+
+        rb_close(a);
+        rb_close(b);
+
+        /* Active GC polls mid-recursion with allocating nodes and tail chains. */
+        check_gc_region(
+            "class Env; def initialize(p = nil); @p = p; @h = {}; end; "
+            "def put(k, v); @h[k] = v; v; end; "
+            "def get(k); if @h.key?(k); @h[k]; else; if @p != nil; @p.get(k); else; 0; end; end; end; end; "
+            "class Ref; def initialize(k); @k = k; end; def eval(e); e.get(@k); end; end; "
+            "class Add; def initialize(l, r); @l = l; @r = r; end; def eval(e); @l.eval(e) + @r.eval(e); end; end; "
+            "tree = Add.new(Ref.new('a'), Add.new(Ref.new('b'), Ref.new('c'))); "
+            "i = 0; t = 0; while i < 300; "
+            "e0 = Env.new(nil); e0.put('a', i % 17); e0.put('b', i % 13); "
+            "e1 = Env.new(e0); e1.put('c', i % 7); e2 = Env.new(e1); e2.put('d', 1); "
+            "t = t + tree.eval(e2); i = i + 1; end; t",
+            5058, 1);
+
+        /* Tight heap_limit deferred JIT release inside nested SF_OP_CALL_RUBY. */
+        b = open_vm(RB_JIT_DIRECT);
+        OK(rb_set_jit_limit(b, 8 * RB_JIT_PAGE));
+        const char *oom_src =
+            "class Maker; def leaf(i); h = {}; h['k'] = 'a' + 'b'; h['v'] = i * 2 + 1; h; end; "
+            "def outer(n); out = []; i = 0; while i < n; out.push(leaf(i)); i = i + 1; end; out.length; end; end; "
+            "MK = Maker.new; MK.outer(200)";
+        CHECK(eval(b, oom_src) == 200);
+        CHECK(b->jit && ((const rb_jit_cache *)b->jit)->body_compiled >= 1 &&
+              ((const rb_jit_cache *)b->jit)->body_hits >= 16 &&
+              ((const rb_jit_cache *)b->jit)->committed > 0);
+        b->heap_limit = b->gc.allocated_bytes + 512;
+        CHECK(eval(b, "MK.outer(80)") == 80);
+        CHECK(!b->jit && !b->jit_mode && b->pending_error == RB_NIL);
+        rb_close(b);
+    }
+}
+
 #endif /* RB_JIT_X64 */
 
 int main(int argc, char **argv) {
@@ -1456,6 +1700,7 @@ int main(int argc, char **argv) {
         allocating_readers();
         guarded_decisions();
         safepoint_regions();
+        nested_calls_and_tail();
         memory_plateau();
         competition(RB_JIT_DIRECT);
         boundaries(RB_JIT_DIRECT);

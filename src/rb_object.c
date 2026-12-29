@@ -231,6 +231,29 @@ static rb_status mixin(rb_state *s, rb_class *host, rb_class *module, int prepen
         }
         rb_gc_link(s,&p->host->h,&p->items[0]->h); p->host->lookup_head=p->items[0];
     }
+    if (!(s->flags & RB_BOOT) && !(s->flags & RB_STATE_CUSTOM_EQ)) {
+        for (i=0;i<count;++i) {
+            rb_table *mt=source[i]->module->methods;
+            if (!mt) continue;
+            if (rb_table_get(mt,s->core[RB_CORE_EQ_SELECTOR])!=RB_UNDEF) {
+                s->flags |= RB_STATE_CUSTOM_EQ; break;
+            }
+            for (uint32_t j=0;j<mt->used;++j) {
+                rb_value k=mt->pairs[j].key;
+                if (rb_is_symbol(k)) {
+                    uint32_t si=rb_symbol_index(k);
+                    if (si<s->symbol_count && s->symbols[si].name &&
+                        s->symbols[si].generation==rb_symbol_generation(k)) {
+                        const rb_name *nm=(const rb_name *)s->symbols[si].name;
+                        if (nm->length==2 && nm->bytes[0]=='!' && nm->bytes[1]=='=') {
+                            s->flags |= RB_STATE_CUSTOM_EQ; break;
+                        }
+                    }
+                }
+            }
+            if (s->flags & RB_STATE_CUSTOM_EQ) break;
+        }
+    }
     rb_lookup_changed(s);
 done:
     while (plans) {

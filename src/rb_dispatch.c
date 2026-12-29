@@ -56,6 +56,13 @@ uint32_t rb_fast_flags_refresh(rb_state *s) {
             !rb_lookup(nil_cls,s->core[RB_CORE_TO_ARY_SELECTOR]))
             flags|=RB_FAST_NIL_PURE;
     }
+    if (builtin_public(s,RB_CORE_INTEGER,RB_CORE_PLUS_SELECTOR,B_ADD))
+        flags|=RB_FAST_INT_ADD;
+    if (!(s->flags & RB_STATE_CUSTOM_EQ) &&
+        builtin_public(s,RB_CORE_CLASS,RB_CORE_CASE_EQ_SELECTOR,B_MODULE_MATCH) &&
+        (flags & (RB_FAST_NIL_EQ|RB_FAST_INT_EQ|RB_FAST_BOOL_EQ|RB_FAST_SYM_EQ|RB_FAST_NIL_PURE))==
+            (RB_FAST_NIL_EQ|RB_FAST_INT_EQ|RB_FAST_BOOL_EQ|RB_FAST_SYM_EQ|RB_FAST_NIL_PURE))
+        flags|=RB_FAST_NIL_CMP;
     s->fast_flags=flags;
     s->fast_epoch=s->lookup_epoch;
     return flags;

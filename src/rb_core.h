@@ -59,6 +59,7 @@ int rb_hash_leaf(rb_state *s, unsigned id, rb_value self, const rb_value *argv,
 #if RB_FAST_FIXNUM
 int rb_hash_get_quick(rb_state *s, rb_hash *h, rb_value key, rb_value *out);
 int rb_hash_set_quick(rb_state *s, rb_hash *h, rb_value key, rb_value value);
+int rb_hash_probe_quick(rb_state *s, rb_hash *h, rb_value key, rb_value *out);
 int rb_hash_key_quick(rb_state *s, rb_hash *h, rb_value key);
 #endif
 rb_step rb_hash_step(rb_state *s, rb_index frame, unsigned id);

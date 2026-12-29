@@ -48,7 +48,8 @@ void rb_profile_vm(unsigned event,unsigned detail);
 #define RB_IVAR_SHAPES 1
 #endif
 
-enum { RB_BOOT = 1u, RB_STRESS = 2u, RB_IN_ALLOCATOR = 4u, RB_COMPILE_PRELUDE = 8u, RB_COMPILE_RBC = 16u };
+enum { RB_BOOT = 1u, RB_STRESS = 2u, RB_IN_ALLOCATOR = 4u, RB_COMPILE_PRELUDE = 8u, RB_COMPILE_RBC = 16u,
+       RB_STATE_CUSTOM_EQ = 32u };
 #define RB_PORTABLE_CODE (RB_COMPILE_PRELUDE|RB_COMPILE_RBC)
 enum { RB_GLOBAL_READ, RB_GLOBAL_WRITE, RB_CONSTANT_WRITE };
 #define RB_SOURCE_LIMIT (8u * 1024u * 1024u)
@@ -372,7 +373,8 @@ void rb_call_cache_clear(rb_state *s);
 void rb_quick_epoch_bump(rb_state *s);
 enum { RB_FAST_STR_KEY = 1u, RB_FAST_INT_KEY = 2u, RB_FAST_HASH_DEFAULT = 4u,
        RB_FAST_NIL_EQ = 8u, RB_FAST_INT_EQ = 16u, RB_FAST_BOOL_EQ = 32u, RB_FAST_INT_LT = 64u,
-       RB_FAST_SYM_EQ = 128u, RB_FAST_NIL_PURE = 256u };
+       RB_FAST_SYM_EQ = 128u, RB_FAST_NIL_PURE = 256u, RB_FAST_NIL_CMP = 512u,
+       RB_FAST_INT_ADD = 1024u };
 uint32_t rb_fast_flags_refresh(rb_state *s);
 static RB_ALWAYS_INLINE uint32_t rb_fast_flags(rb_state *s) {
 #if RB_FAST_FIXNUM
