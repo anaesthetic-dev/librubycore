@@ -19,7 +19,7 @@ on:
         options: [quick, real, full, qualify]
         default: full
       rounds:
-        description: Rounds for jit-real.py (0 uses mode default: 5 for quick, 10 for real/full)
+        description: 'Rounds for jit-real.py (0 uses mode default: 5 for quick, 10 for real/full)'
         type: string
         default: '0'
       ruby_version:
@@ -31,13 +31,13 @@ permissions:
   contents: read
 
 concurrency:
-  group: jit-bench-${{ github.ref }}-${{ inputs.mode || 'full' }}
+  group: jit-bench-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
   qualify-builds:
     name: Release LTO (plain/direct/dual), Budgets & 36k Corpus
-    if: ${{ (inputs.mode || 'full') == 'full' || (inputs.mode || 'full') == 'qualify' }}
+    if: github.event_name == 'push' || inputs.mode == 'full' || inputs.mode == 'qualify'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -47,7 +47,7 @@ jobs:
           persist-credentials: false
 
       - name: Check out candidate revision
-        if: ${{ inputs.candidate != '' }}
+        if: github.event_name == 'workflow_dispatch' && inputs.candidate != ''
         run: git checkout --detach "${{ inputs.candidate }}"
 
       - name: Build and test devboth (active GC poll trace)
@@ -125,7 +125,7 @@ jobs:
 
   matrix-sanitizers:
     name: 12-Mode -Werror Matrix, UBSan & ASan+UBSan
-    if: ${{ (inputs.mode || 'full') == 'full' || (inputs.mode || 'full') == 'qualify' }}
+    if: github.event_name == 'push' || inputs.mode == 'full' || inputs.mode == 'qualify'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -135,7 +135,7 @@ jobs:
           persist-credentials: false
 
       - name: Check out candidate revision
-        if: ${{ inputs.candidate != '' }}
+        if: github.event_name == 'workflow_dispatch' && inputs.candidate != ''
         run: git checkout --detach "${{ inputs.candidate }}"
 
       - name: Run 12-mode -Wall -Wextra -Werror compile matrix
@@ -203,13 +203,13 @@ jobs:
           rm -rf build/asan
 
   bench-real:
-    name: Release LTO Benchmarks vs Baseline, CRuby ${{ inputs.ruby_version || '4.1' }} & LuaJIT
-    if: ${{ (inputs.mode || 'full') != 'qualify' }}
+    name: Release LTO Benchmarks vs Baseline, CRuby & LuaJIT
+    if: github.event_name == 'push' || inputs.mode != 'qualify'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
       MODE: ${{ inputs.mode || 'full' }}
-      BASELINE: ${{ inputs.baseline || (github.event_name == 'push' && !github.event.created && !github.event.forced && github.event.before) || '06d4445' }}
+      BASELINE: ${{ inputs.baseline || '06d4445' }}
       CANDIDATE: ${{ inputs.candidate || github.sha }}
       REQ_ROUNDS: ${{ inputs.rounds || '0' }}
     steps:
@@ -218,7 +218,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Set up CRuby ${{ inputs.ruby_version || '4.1' }}
+      - name: Set up CRuby
         uses: ruby/setup-ruby@v1
         with:
           ruby-version: ${{ inputs.ruby_version || '4.1' }}
