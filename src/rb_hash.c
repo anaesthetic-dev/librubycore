@@ -125,10 +125,29 @@ rb_value rb_hash_copy(rb_state *s, rb_value value) {
     rb_value result=rb_hash_new(s); rb_hash *from,*to; rb_table *a,*b; uint32_t i;
     if (result==RB_UNDEF || !rb_type(value,RB_T_HASH)) return result;
     from=(rb_hash *)rb_header_of(value); to=(rb_hash *)rb_header_of(result);
+    a=from->table;
+    if (RB_LIKELY(!rb_gc_marking(s))) {
+        /* Both to and any fresh table b are young and GC is not marking. */
+        to->h.klass=from->h.klass; to->flags=from->flags;
+        to->default_value=from->default_value;
+        to->default_proc=from->default_proc;
+        if (!a) {
+            if (from->small_len) {
+                memcpy(to->small,from->small,(size_t)from->small_len*sizeof(*to->small));
+                to->small_len=from->small_len;
+            }
+            return result;
+        }
+        if (!a->live) return result;
+        b=hash_table(s,a->capacity); if (!b) return RB_UNDEF;
+        to->table=b;
+        memcpy(b->buckets,a->buckets,(size_t)a->bucket_count*sizeof(*b->buckets));
+        memcpy(b->entries,a->entries,(size_t)a->used*sizeof(*b->entries));
+        b->used=a->used; b->live=a->live; return result;
+    }
     rb_gc_link(s,&to->h,(rb_header *)from->h.klass); to->h.klass=from->h.klass; to->flags=from->flags;
     rb_gc_store(s,&to->h,&to->default_value,from->default_value);
     rb_gc_store(s,&to->h,&to->default_proc,from->default_proc);
-    a=from->table;
     if (!a) {
         if (!from->small_len) return result;
         for (i=0;i<from->small_len;++i) {

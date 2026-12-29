@@ -221,6 +221,58 @@ static void gb_generational(void) {
     s->heap_limit = SIZE_MAX;
     rb_collect(s);
     gb_verify_gen_invariants(s);
+    /* 4. Shape mark_epoch wraparound (>260 minor GCs) with dynamic ivar symbols,
+     * recycled shapes, and rb_hash_copy under active incremental marking. */
+    if (s->fast_alloc && RB_IVAR_SHAPES) {
+        const char *wrap_src =
+            "class WrapBox; def initialize(a, b); @wb_a = a; @wb_b = b; end; "
+            "def add_c(v); @wb_c = v; end; def sum; @wb_a.bytesize + @wb_b.bytesize + @wb_c.bytesize; end; end; "
+            "WB = WrapBox.new('alpha', 'beta'); WB.add_c('gamma'); WB.sum";
+        GB(rb_eval(&scope, wrap_src, strlen(wrap_src), NULL, &res) == RB_OK);
+        GB(rb_get_integer(&scope, res, &val) == RB_OK && val == 14);
+        uint64_t m0 = s->gc.minor_collections;
+        for (int cyc = 0; cyc < 265; ++cyc) {
+            s->gc.debt = s->gc.threshold;
+            rb_gc_poll(s);
+            if (s->gc.phase != RB_GC_IDLE) {
+                while (s->gc.phase != RB_GC_IDLE) rb_gc_step(s, 256);
+            }
+        }
+        GB(s->gc.minor_collections > m0 + 200);
+        const char *late_shape =
+            "class LateBox; def initialize(x); @late_wrap_sym = x; end; def get; @late_wrap_sym.bytesize; end; end; "
+            "LB = LateBox.new('after_' + 'wrap'); LB.get + WB.sum";
+        GB(rb_eval(&scope, late_shape, strlen(late_shape), NULL, &res) == RB_OK);
+        GB(rb_get_integer(&scope, res, &val) == RB_OK && val == 24);
+        rb_collect(s);
+        gb_verify_gen_invariants(s);
+    }
+    /* Exercise rb_hash_copy both when GC is idle and mid-marking. */
+    {
+        rb_value src_h = rb_hash_new(s);
+        GB(src_h != RB_UNDEF);
+        gb_root(&scope, src_h);
+        rb_value k1 = rb_intern(s, "k1", 2), k2 = rb_intern(s, "k2", 2);
+        rb_value k3 = rb_intern(s, "k3", 2), v1 = rb_string_new(s, "val_one", 7);
+        GB(k1 != RB_UNDEF && k2 != RB_UNDEF && k3 != RB_UNDEF && v1 != RB_UNDEF);
+        GB(rb_hash_symbol_set(s, (rb_hash *)rb_header_of(src_h), k1, v1) == RB_OK);
+        GB(rb_hash_symbol_set(s, (rb_hash *)rb_header_of(src_h), k2, rb_fixnum(42)) == RB_OK);
+        rb_value c_small = rb_hash_copy(s, src_h);
+        GB(rb_type(c_small, RB_T_HASH) && rb_hash_symbol_get((const rb_hash *)rb_header_of(c_small), k1) == v1);
+        GB(rb_hash_symbol_set(s, (rb_hash *)rb_header_of(src_h), k3, rb_fixnum(99)) == RB_OK);
+        rb_value c_big = rb_hash_copy(s, src_h);
+        GB(rb_type(c_big, RB_T_HASH) && rb_hash_symbol_get((const rb_hash *)rb_header_of(c_big), k3) == rb_fixnum(99));
+        /* Now start an incremental mark cycle and copy again while rb_gc_marking(s) is true. */
+        s->gc.debt = 4096;
+        rb_gc_step(s, 1);
+        GB(rb_gc_marking(s));
+        rb_value c_mark = rb_hash_copy(s, src_h);
+        GB(rb_type(c_mark, RB_T_HASH));
+        gb_root(&scope, c_mark);
+        while (s->gc.phase != RB_GC_IDLE) rb_gc_step(s, 256);
+        GB(rb_hash_symbol_get((const rb_hash *)rb_header_of(c_mark), k1) == v1 &&
+           rb_hash_symbol_get((const rb_hash *)rb_header_of(c_mark), k3) == rb_fixnum(99));
+    }
     printf("Generational GC: minors=%" PRIu64 " majors=%" PRIu64 " rem=%u invariants+barriers+singleton: passed\n",
            s->gc.minor_collections, s->gc.major_collections, s->gc.rem_count);
     GB(rb_scope_close(&scope) == RB_OK);

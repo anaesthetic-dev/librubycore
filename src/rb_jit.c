@@ -4723,7 +4723,8 @@ static void sf_feedback(rb_jit_cache *cache, rb_jit_site *site, rb_jit_loop *loo
     }
     loop->misses = 0;
     unsigned work = steps > helpers * HELPER_COST ? steps - helpers * HELPER_COST : 0;
-    if (trips || (reason == RB_JIT_DONE && work >= 2u)) {
+    unsigned min_done = helpers ? RB_JIT_SF_MIN_WORK : 4u;
+    if (trips || (reason == RB_JIT_DONE && work >= min_done)) {
         if (trips >= WINDOW && loop->sf_penalty) {
             loop->sf_samples = loop->sf_work = loop->sf_penalty = 0;
             ++cache->sf_resumes;
@@ -4925,8 +4926,10 @@ static uint64_t execute_safepoint(rb_state *s, const rb_frame *r, rb_jit_site *s
             loop->last_use = cache->clock;
         }
         if (loop->entry && ureason != RB_JIT_OOM && !(ureason == RB_JIT_GUARD && ctx->promoting)) {
+            uint64_t nested = ctx->nested_hits + ctx->nested_inlined;
+            unsigned nbonus = nested > 64u ? 256u : (unsigned)(nested * 4u);
             sf_feedback(cache, site, loop, ureason == RB_JIT_POLL ? RB_JIT_POLL : RB_JIT_SIDE,
-                        trips, steps + ctx->call_steps + ctx->builtin_sends, ctx->helper_calls);
+                        trips, steps + ctx->call_steps + ctx->builtin_sends + nbonus, ctx->helper_calls);
         }
         uint32_t uflags = RB_JIT_RET_UNWOUND;
         if (ureason == RB_JIT_OOM) uflags |= RB_JIT_RET_OOM;
@@ -4973,8 +4976,10 @@ static uint64_t execute_safepoint(rb_state *s, const rb_frame *r, rb_jit_site *s
     if (loop->entry && !(reason == RB_JIT_GUARD && ctx->promoting)) {
         /* An unquickened builtin send also bypasses method dispatch.
          * Credit that work only in feedback, never in VM step counts. */
+        uint64_t nested = ctx->nested_hits + ctx->nested_inlined;
+        unsigned nbonus = nested > 64u ? 256u : (unsigned)(nested * 4u);
         sf_feedback(cache, site, loop, reason, trips,
-                    steps - ctx->extra_steps + ctx->builtin_sends, ctx->helper_calls);
+                    steps - ctx->extra_steps + ctx->builtin_sends + nbonus, ctx->helper_calls);
         /* A growing collection can delay quickening past the first
          * compilation. Only rebuild on evidence from the actual exit. */
         if (reason == RB_JIT_SIDE && loop->versions < RB_JIT_VERSIONS &&

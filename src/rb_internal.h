@@ -64,6 +64,9 @@ enum { C_SPARE_WORDS=1u<<25, C_SPARE_CONSTANTS=1u<<26, C_SPARE_LOCALS=1u<<27,
 /* Checked one-argument decomposition, before the block body or its positional default. */
 #define C_DECOMPOSE UINT32_C(0x80000000)
 #define RB_PARAMETER_LIMIT 128u
+/* Packed into rb_code.simple_arity when RB_CODE_SIMPLE_PARAMETERS is clear. */
+#define RB_SIMPLE_KW_FLAG 0x8000u
+_Static_assert(RB_PARAMETER_LIMIT < RB_SIMPLE_KW_FLAG, "simple_arity keyword flag");
 /* RB_T_CODE header bit, derived from the code tree; never an image field. */
 #define RB_CODE_REDO_CATCH 4u
 #define RB_CODE_SEALED 8u
@@ -456,6 +459,10 @@ rb_step rb_push_iter_block(rb_state *s, uint32_t frame, uint32_t args, uint32_t 
 int rb_fast_push_method(rb_state *s, rb_method *method, rb_ancestor *origin,
                         rb_value receiver, rb_value block, uint32_t flags,
                         uint32_t args, uint32_t argc, uint32_t destination);
+int rb_fast_push_kw(rb_state *s, rb_fiber *f, rb_code *code, rb_env *env, rb_cref *cref,
+                    rb_method *method, rb_ancestor *origin, rb_value self, uint32_t flags,
+                    uint32_t args, uint32_t argc, rb_value kw_val, uint32_t destination,
+                    int extra_id, int is_lambda);
 int rb_fast_send_site(rb_state *s, const rb_frame *caller, uint32_t ordinal,
                       rb_value receiver, uint32_t args, uint32_t destination);
 rb_status rb_parameters_read(rb_state *s, rb_code *code, rb_parameters *out);

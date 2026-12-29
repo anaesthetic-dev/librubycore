@@ -121,7 +121,7 @@ enum {
     RB_SHAPE_CHUNK = 64, RB_SHAPE_CHUNKS = 64,
     RB_SHAPE_LIMIT = RB_SHAPE_CHUNK * RB_SHAPE_CHUNKS
 };
-enum { RB_SHAPE_JIT_USED = 1u };
+enum { RB_SHAPE_JIT_USED = 1u, RB_SHAPE_OLD_NAMES = 2u };
 struct rb_shape {
     rb_shape *parent;
     rb_value name;
@@ -458,7 +458,7 @@ typedef struct rb_gc {
     uint64_t scan_cursor, root_cursor, debt, allocated_bytes, threshold;
     uint64_t old_bytes, major_threshold, minor_collections, major_collections;
     uint32_t phase, young_meta;
-    uint8_t epoch, overflow, recovery, force_major, rem_overflow;
+    uint8_t epoch, overflow, recovery, force_major, rem_overflow, shape_mark_epoch;
     rb_gc_metrics metrics;
 } rb_gc;
 typedef void *(*rb_alloc_fn)(void *context, void *old, size_t old_bytes, size_t new_bytes);

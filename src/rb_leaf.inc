@@ -34,6 +34,24 @@ LEAF(object) {
         rb_class *klass=rb_class_of(s,self);
         while (klass->attached!=RB_NIL) klass=klass->superclass;
         *out=rb_heap_value(klass);
+    } else if (id==B_ENUM_NEXT) {
+        rb_enumerator *e; rb_array *a;
+        if (!rb_type(self,RB_T_ENUMERATOR)) return 0;
+        e=(rb_enumerator *)rb_header_of(self);
+        if ((e->flags & RB_ENUM_DONE) || !(e->flags & RB_ENUM_HAVE)) return 0;
+        a=(rb_array *)rb_header_of(e->peek);
+        *out=a->length>1 ? e->peek : a->length ? a->items[0] : RB_NIL;
+        e->flags&=~RB_ENUM_HAVE; e->peek=RB_UNDEF;
+    } else if (id==B_ENUM_FEED) {
+        rb_enumerator *e;
+        if (!rb_type(self,RB_T_ENUMERATOR)) return 0;
+        e=(rb_enumerator *)rb_header_of(self);
+        if (e->flags & RB_ENUM_FEED) return 0;
+        rb_gc_store(s,&e->h,&e->feed,argv[0]);
+        e->flags|=RB_ENUM_FEED; *out=RB_NIL;
+    } else if (id==B_STOP_RESULT) {
+        if (!rb_type(self,RB_T_EXCEPTION)) return 0;
+        *out=((rb_exception *)rb_header_of(self))->result;
     } else {
         if (!rb_type(self,RB_T_PROC)) return 0;
         *out=id==B_PROC_TO_PROC ? self : boolean(((rb_proc *)rb_header_of(self))->flags & RB_PROC_LAMBDA);

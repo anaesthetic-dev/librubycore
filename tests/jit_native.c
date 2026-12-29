@@ -1678,6 +1678,67 @@ static void nested_calls_and_tail(void) {
     }
 }
 
+static void fast_keywords_super_enum(void) {
+    /* Fast sealed keyword entry (pre + keyreq + key + keyrest), keyword lambdas,
+     * zero-env keyword super with prepend/include, public_send with kwargs,
+     * OP_KEY_DEFAULT fast dispatch, and Enumerator#next/#feed/StopIteration#result leaves. */
+    const char *src =
+        "module KwTrace; def call(v, **opts); super(v + 1, **opts) + (opts[:bonus] || 0); end; end; "
+        "class KwBase; def call(v, scale: 2, **opts); v * scale + (opts[:extra] || 0); end; "
+        "def req_only(x, mult:); x * mult; end; "
+        "def defaults_only(x, a: 3, b: 5); x + a * b; end; end; "
+        "class KwSub < KwBase; prepend KwTrace; "
+        "def call(v, flag: false, **opts); r = super(v, **opts); if flag; r + 100; else; r; end; end; end; "
+        "obj = KwSub.new; "
+        "lam = ->(a, b, k:) { a * k + b }; "
+        "def make_enum(n); i = 0; fed = 0; while i < n; fed = fed + yield(i * 2 + 1); i = i + 1; end; fed; end; "
+        "t = 0; i = 0; while i < 120; "
+        "t = t + obj.call(i % 7, flag: (i % 2 == 0), scale: 3, extra: i % 5, bonus: 2); "
+        "t = t + obj.defaults_only(i); "
+        "t = t + obj.defaults_only(i, a: 4); "
+        "t = t + obj.public_send(:req_only, i % 11, mult: 3); "
+        "t = t + lam.call(i % 5, 1, k: 4); "
+        "i = i + 1; end; "
+        "en = to_enum(:make_enum, 12); es = 0; "
+        "while true; begin; p = en.peek; v = en.next; raise('m') if p != v; en.feed(v % 5); es = es + v; "
+        "rescue StopIteration => st; es = es + st.result; break; end; end; "
+        "err = 0; "
+        "begin; obj.req_only(1); rescue ArgumentError; err = err + 1; end; "
+        "begin; obj.defaults_only(1, nope: 9); rescue ArgumentError; err = err + 2; end; "
+        "begin; lam.call(1, 2); rescue ArgumentError; err = err + 4; end; "
+        "begin; lam.call(1, 2, k: 1, bad: 2); rescue ArgumentError; err = err + 8; end; "
+        "begin; en2 = to_enum(:make_enum, 2); en2.feed(1); en2.feed(2); rescue TypeError; err = err + 16; end; "
+        "t + es + err";
+    rb_state *a = open_vm(0), *b = open_vm(RB_JIT_DIRECT);
+    int64_t expected = eval(a, src);
+    check_execution(a, b, src, expected);
+    /* Verify multi-value Enumerator yield packet and OOM during **opts hash copy. */
+    const char *multi =
+        "def pairs; yield(1, 2); yield(3, 4); 99; end; "
+        "e = to_enum(:pairs); p1 = e.peek; n1 = e.next; n2 = e.next; "
+        "r = 0; begin; e.next; rescue StopIteration => st; r = st.result; end; "
+        "p1[0] + p1[1] + n1[0] + n1[1] + n2[0] + n2[1] + r";
+    CHECK(eval(a, multi) == 112);
+    check_execution(a, b, multi, 112);
+    rb_close(a);
+    rb_close(b);
+
+    /* Tight heap_limit OOM during **opts copy inside super and send. */
+    rb_state *lim = open_vm(RB_JIT_DIRECT);
+    CHECK(eval(lim, "class B; def f(x, **kw); kw; end; end; "
+                    "class S < B; def f(x, **kw); super(x, **kw); end; end; "
+                    "O = S.new; def run_oom; a = []; i = 0; "
+                    "while i < 500; a.push(O.f(i, a: 1, b: 2, c: 3)); i = i + 1; end; a.length; end; "
+                    "i = 0; while i < 80; O.f(i, a: 1, b: 2, c: 3); i = i + 1; end; 1") == 1);
+    rb_collect(lim);
+    lim->heap_limit = lim->gc.allocated_bytes + 4096;
+    rb_handle_scope sc; rb_handle res;
+    OK(rb_scope_open(lim, &sc));
+    CHECK(rb_eval(&sc, "run_oom", 7, NULL, &res) == RB_OOM);
+    OK(rb_scope_close(&sc));
+    rb_close(lim);
+}
+
 #endif /* RB_JIT_X64 */
 
 int main(int argc, char **argv) {
@@ -1701,6 +1762,7 @@ int main(int argc, char **argv) {
         guarded_decisions();
         safepoint_regions();
         nested_calls_and_tail();
+        fast_keywords_super_enum();
         memory_plateau();
         competition(RB_JIT_DIRECT);
         boundaries(RB_JIT_DIRECT);

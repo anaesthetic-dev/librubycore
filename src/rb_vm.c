@@ -584,10 +584,20 @@ static rb_status prepare_call(rb_state *s, int site, const rb_call_cache *resolv
     /* A cold or displaced SEND still has a resolved, visibility-checked
      * target. Never bypass B_CALL for API entry or block forwarding. */
     if (site && (m->code || m->builtin_id==B_CALL) && q.keywords==RB_UNDEF &&
-        !(q.call_flags&~(3u|RB_CALL_LITERAL)) &&
-        rb_fast_push_method(s,m,origin,q.receiver,q.block,q.call_flags,q.args_base,q.argc,q.destination)) {
-        if ((q.call_flags & 2u) && rb_is_sblock(q.block)) f->values[q.args_base + q.argc] = RB_NIL;
-        return RB_OK;
+        !(q.call_flags&~(3u|RB_CALL_LITERAL))) {
+        int pushed=rb_fast_push_method(s,m,origin,q.receiver,q.block,q.call_flags,q.args_base,q.argc,q.destination);
+        if (pushed<0) return RB_OOM;
+        if (pushed>0) {
+            if ((q.call_flags & 2u) && rb_is_sblock(q.block)) f->values[q.args_base + q.argc] = RB_NIL;
+            return RB_OK;
+        }
+    }
+    if (f->frame_count && m->code && (m->code->simple_arity & RB_SIMPLE_KW_FLAG) && q.block==RB_NIL &&
+        !(q.call_flags & ~(3u|4u|RB_CALL_PUBLIC|RB_CALL_LITERAL|RB_CALL_SUPER))) {
+        int pushed=rb_fast_push_kw(s,f,m->code,NULL,m->code->cref,m,origin,q.receiver,
+                                   q.call_flags,q.args_base,q.argc,q.keywords,q.destination,0,0);
+        if (pushed<0) return RB_OOM;
+        if (pushed>0) return RB_OK;
     }
 #if RB_FAST_FIXNUM
     if (!resolved && immediate_call(s,m,&q)) return RB_OK;
@@ -1319,7 +1329,7 @@ resolve_constant:
         break;
     }
     case OP_SUPER: {
-        rb_site site; rb_env *e; uint32_t count, args, extra; rb_value block, keywords;
+        rb_site site; rb_env *e; rb_method *sm; rb_ancestor *so; uint32_t count, args, extra; rb_value block, keywords;
         if (c || a >= r->nslot || b > code->metadata_bytes || sizeof(site) > code->metadata_bytes - b)
             return vm_error(s, RB_CORE_RUNTIME_ERROR, "invalid super metadata");
         memcpy(&site, code->metadata + b, sizeof(site));
@@ -1328,10 +1338,17 @@ resolve_constant:
             site.args > r->nslot || site.argc > r->nslot - site.args || site.argc < extra ||
             ((site.flags & RB_ARGS_PACKED) && site.argc != extra + 1))
             return vm_error(s, RB_CORE_RUNTIME_ERROR, "invalid super argument window");
-        status = rb_method_environment(s, f->frame_count - 1, &e);
-        if (status != RB_OK) return failed(s, status);
-        r = &f->frames[f->frame_count - 1];
-        if (!e || !e->lookup_origin) return vm_error(s, RB_CORE_NO_METHOD_ERROR, "super called outside of method");
+        if (r->method) {
+            sm = r->method;
+            so = r->lookup_origin;
+        } else {
+            status = rb_method_environment(s, f->frame_count - 1, &e);
+            if (status != RB_OK) return failed(s, status);
+            r = &f->frames[f->frame_count - 1];
+            sm = e ? e->method : NULL;
+            so = e ? e->lookup_origin : NULL;
+        }
+        if (!sm || !so) return vm_error(s, RB_CORE_NO_METHOD_ERROR, "super called outside of method");
         count = site.argc - extra;
         block = site.flags & 2u ? f->values[base + site.args + site.argc - 1] : r->block; args = base + site.args;
         if (rb_is_sblock(block)) {
@@ -1348,10 +1365,10 @@ resolve_constant:
             if (status != RB_OK) return failed(s, status);
         }
         rb_root_store(s, &f->request.receiver, f->frames[f->frame_count - 1].self);
-        rb_root_store(s, &f->request.selector, e->method->selector);
+        rb_root_store(s, &f->request.selector, sm->selector);
         rb_root_store(s, &f->request.block, block);
         rb_root_store(s, &f->request.keywords, keywords);
-        rb_gc_link(s, &f->h, &e->lookup_origin->h); f->request.lookup_origin = e->lookup_origin;
+        rb_gc_link(s, &f->h, &so->h); f->request.lookup_origin = so;
         f->request.args_base = args; f->request.argc = count; f->request.destination = base + a;
         f->request.call_flags = RB_CALL_SUPER | 4u | (site.flags & RB_CALL_LITERAL); return RB_STEP_CALL;
     }
@@ -1741,26 +1758,40 @@ static RB_NOINLINE int vm_ivar_set_step(rb_state *s, rb_fiber *f, rb_frame *r, r
  * contains exactly the selector and occurrence that its env would expose.
  * Keep the normal super lookup (including aliases and prepends). Decline
  * before publishing a frame for blocks, argument adaptation or misses. */
-static RB_NOINLINE rb_frame *vm_push_super(rb_state *s, rb_frame *r, uint32_t h) {
+static RB_NOINLINE rb_frame *vm_push_super(rb_state *s, rb_frame *r, uint32_t h, int *oom) {
     uint32_t dst=(h>>8)&255u, ordinal=h>>16;
     rb_site site;
     rb_request q={0};
     rb_method *entry,*body;
     rb_ancestor *origin;
     rb_class *klass;
+    int has_kw;
+    *oom=0;
     if (!(r->flags & RB_F_LAZY_ENV) || !r->method || !r->lookup_origin ||
         r->block!=RB_NIL || (s->flags & RB_STRESS) || h>>24 ||
         dst>=r->nslot || ordinal>=r->code->metadata_bytes/sizeof(rb_site)) return NULL;
     site=((const rb_site *)r->code->metadata)[ordinal];
-    if (site.flags!=RB_META_SUPER || site.args>r->nslot ||
-        site.argc>r->nslot-site.args || s->next_identity==UINT64_MAX) return NULL;
+    has_kw=(site.flags & RB_ARGS_KEYWORDS)!=0;
+    if ((site.flags & ~RB_ARGS_KEYWORDS)!=RB_META_SUPER || site.args>r->nslot ||
+        site.argc>r->nslot-site.args || site.argc<(uint32_t)has_kw || s->next_identity==UINT64_MAX) return NULL;
     klass=rb_fast_lookup_class(s,r->self);
     if (!klass || !klass->lookup_head) return NULL;
     q.selector=r->method->selector;
     q.lookup_origin=r->lookup_origin;
     q.call_flags=RB_CALL_SUPER|4u;
     body=rb_call_lookup(s,klass,&q,&entry,&origin);
-    if (!body || !body->code || !(body->code->h.flags & RB_CODE_SIMPLE_PARAMETERS) ||
+    if (!body || !body->code) return NULL;
+    if (body->code->simple_arity & RB_SIMPLE_KW_FLAG) {
+        rb_fiber *f=s->current;
+        uint32_t pos=site.argc-(uint32_t)has_kw;
+        uint32_t base=r->base;
+        rb_value kw_val=has_kw ? f->values[base+site.args+pos] : RB_UNDEF;
+        int ok=rb_fast_push_kw(s,f,body->code,NULL,body->code->cref,body,origin,r->self,
+                               q.call_flags,base+site.args,pos,kw_val,base+dst,0,0);
+        if (ok<0) { *oom=1; return NULL; }
+        return ok>0 ? &f->frames[f->frame_count-1] : NULL;
+    }
+    if (has_kw || !(body->code->h.flags & RB_CODE_SIMPLE_PARAMETERS) ||
         body->code->simple_arity!=site.argc) return NULL;
     rb_site_ic target={{{klass,body,origin,body->code}}};
     site.flags=q.call_flags;
@@ -2611,6 +2642,7 @@ static rb_step vm_run_loop(rb_state *s, uint32_t limit) {
         [OP_LOOP_ENTER] = &&L_abc_loop_enter,
         [OP_LOOP_LEAVE] = &&L_abc_loop_leave,
         [OP_DEFAULT] = &&L_abc_default,
+        [OP_KEY_DEFAULT] = &&L_abc_key_default,
         [RB_I_AD + OP_BRANCH_FALSE] = &&L_ad_bfalse,
         [RB_I_AD + OP_BRANCH_TRUE] = &&L_ad_btrue,
         [RB_I_AD + OP_JUMP] = &&L_ad_jump,
@@ -4301,13 +4333,19 @@ L_op_finish: {
 }
 
 L_abc_super: {
+    int oom;
     rb_frame *nr;
     r->pc = VM_PC_LOGICAL();
-    nr = vm_push_super(s, r, h);
+    nr = vm_push_super(s, r, h, &oom);
     if (RB_LIKELY(nr != NULL)) {
         RB_PROFILE(RB_PROF_OPCODE, OP_SUPER);
+        if (RB_UNLIKELY(s->gc.debt >= s->gc.threshold || s->gc.phase != RB_GC_IDLE)) {
+            VM_FLUSH_STEPS();
+            goto enter_simple;
+        }
         VM_ENTER_METHOD(s->current, nr);
     }
+    if (RB_UNLIKELY(oom)) { VM_FLUSH_STEPS(); return failed(s, RB_OOM); }
     /* A declined reserve may have relocated the stack. */
     r = &s->current->frames[s->current->frame_count - 1];
     goto L_abc_cold;
@@ -4752,6 +4790,16 @@ L_wide_dispatch:
     case OP_PRIMITIVE: goto L_op_primitive;
     default: goto L_op_cold;
     }
+}
+
+L_abc_key_default: {
+    rb_value kw = r->keywords;
+    uint32_t qa = (h >> 8) & 255u, qb = (h >> 16) & 255u;
+    RB_PROFILE(RB_PROF_OPCODE, OP_KEY_DEFAULT);
+    if (rb_type(kw, RB_T_HASH) &&
+        rb_hash_symbol_get((const rb_hash *)rb_header_of(kw), code->local_names[qa]) != RB_UNDEF)
+        pc = code->words + qb;
+    VM_NEXT();
 }
 
 L_abc_default:

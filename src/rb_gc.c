@@ -687,15 +687,28 @@ static int minor_scan_object(rb_state *s, rb_header *h, uint8_t minor_mark, int 
         rb_table *t = (rb_table *)h;
         if (t->h.flags & RB_TABLE_SHAPED) {
             uint32_t count = rb_shape_count(t);
-            if (t->shape) {
-                if (is_rem) {
-                    for (rb_shape *sh = t->shape; sh; sh = sh->parent)
-                        young |= minor_shade_sym(s, sh->name, minor_mark);
-                } else if (!t->shape->mark_epoch) {
-                    for (rb_shape *sh = t->shape; sh && !sh->mark_epoch; sh = sh->parent) {
-                        minor_shade_sym(s, sh->name, minor_mark);
-                        sh->mark_epoch = 1;
+            if (t->shape && !(t->shape->flags & RB_SHAPE_OLD_NAMES)) {
+                uint8_t me = g->shape_mark_epoch;
+                if (is_rem || t->shape->mark_epoch != me) {
+                    rb_shape *chain[RB_INLINE_FIELDS];
+                    rb_shape *sh = t->shape;
+                    uint32_t depth = 0;
+                    int any_young = 0;
+                    while (sh && !(sh->flags & RB_SHAPE_OLD_NAMES) && depth < RB_INLINE_FIELDS) {
+                        chain[depth++] = sh;
+                        sh = sh->parent;
                     }
+                    for (; sh && !(sh->flags & RB_SHAPE_OLD_NAMES); sh = sh->parent) {
+                        any_young |= minor_shade_sym(s, sh->name, minor_mark);
+                        sh->mark_epoch = me;
+                    }
+                    for (uint32_t j = depth; j > 0; --j) {
+                        rb_shape *node = chain[j - 1];
+                        any_young |= minor_shade_sym(s, node->name, minor_mark);
+                        if (!any_young) node->flags |= RB_SHAPE_OLD_NAMES;
+                        node->mark_epoch = me;
+                    }
+                    young |= any_young;
                 }
             }
             for (uint32_t k = 0; k < count; ++k)
@@ -828,15 +841,22 @@ static int minor_scan_object(rb_state *s, rb_header *h, uint8_t minor_mark, int 
     return young;
 }
 
+static void gc_bump_shape_epoch(rb_state *s) {
+    if (++s->gc.shape_mark_epoch == 0) {
+        for (uint32_t c = 0; c < s->shape_chunk_count; ++c) {
+            rb_shape *chunk = s->shape_chunks[c];
+            for (uint32_t k = 0; k < RB_SHAPE_CHUNK; ++k) chunk[k].mark_epoch = 0;
+        }
+        s->gc.shape_mark_epoch = 1;
+    }
+}
+
 static RB_NOINLINE void gc_minor(rb_state *s) {
     rb_gc *g = &s->gc;
     uint8_t minor_mark = (uint8_t)(g->epoch ^ 1u);
     uint32_t scanned = 0, swept = 0;
     assert(g->phase == RB_GC_IDLE && !g->gray && !g->active && !g->remembered);
-    for (uint32_t c = 0; c < s->shape_chunk_count; ++c) {
-        rb_shape *chunk = s->shape_chunks[c];
-        for (uint32_t k = 0; k < RB_SHAPE_CHUNK; ++k) chunk[k].mark_epoch = 0;
-    }
+    gc_bump_shape_epoch(s);
     /* 1. Trace roots into young space (stopping immediately at OLD objects). */
     for (uint32_t k = 0; k < RB_CORE_COUNT; ++k)
         (void)minor_shade_val(s, s->core[k], minor_mark);
@@ -979,10 +999,7 @@ void rb_gc_step(rb_state *s, uint32_t budget) {
         if (g->debt < 4096 && !(s->flags & RB_STRESS)) return;
         assert(!g->remembered);
         g->debt = 0; g->epoch ^= 1; g->root_cursor = 0; g->phase = RB_GC_ROOTS;
-        for (uint32_t c = 0; c < s->shape_chunk_count; ++c) {
-            rb_shape *chunk = s->shape_chunks[c];
-            for (uint32_t k = 0; k < RB_SHAPE_CHUNK; ++k) chunk[k].mark_epoch = 0;
-        }
+        gc_bump_shape_epoch(s);
     }
     metric_inc(&g->metrics.steps);
     while (budget) {
@@ -1319,11 +1336,12 @@ void rb_gc_step(rb_state *s, uint32_t budget) {
                         uint32_t take = (budget >> 1) < rem ? (budget >> 1) : rem;
                         uint32_t k;
                         if (t->h.flags & RB_TABLE_SHAPED) {
-                            if (t->shape && !t->shape->mark_epoch) {
+                            uint8_t me = g->shape_mark_epoch;
+                            if (t->shape && t->shape->mark_epoch != me) {
                                 rb_shape *sh;
-                                for (sh = t->shape; sh && !sh->mark_epoch; sh = sh->parent) {
+                                for (sh = t->shape; sh && sh->mark_epoch != me; sh = sh->parent) {
                                     shade_symbol(s, sh->name);
-                                    sh->mark_epoch = 1;
+                                    sh->mark_epoch = me;
                                 }
                             }
                             for (k = 0; k < take; ++k) shade_val(s, *rb_shape_slot(t, idx + k));

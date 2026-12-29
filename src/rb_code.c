@@ -155,7 +155,7 @@ static int code_can_borrow_block(const rb_code *c, const rb_parameters *params) 
 rb_status rb_code_seal(rb_state *s, rb_code *c, enum rb_code_origin origin) {
     uint32_t pc,i,line=0,redo=RB_NO_INDEX,n=c->word_count; const uint32_t *w=c->words;
     rb_parameters params; rb_status status;
-    int simple_parameters=0, initial_ivar=0, block_borrow=0, has_autosplit=0;
+    int simple_parameters=0, simple_kw=0, initial_ivar=0, block_borrow=0, has_autosplit=0;
     rb_value fields[RB_INLINE_FIELDS];
     uint32_t field_count=0;
     if (!w || !n || (n&3u) || (c->flags&C_WORD_MASK) || !c->register_count || c->local_count>c->register_count ||
@@ -176,6 +176,7 @@ rb_status rb_code_seal(rb_state *s, rb_code *c, enum rb_code_origin origin) {
     } else {
         if (origin!=RB_SEAL_SOURCE || (c->flags&C_RAW_ARGS)) goto invalid;
         c->h.flags &= (uint8_t)(UINT8_MAX ^ (RB_CODE_SEALED|RB_CODE_SIMPLE_PARAMETERS|RB_CODE_INITIAL_IVAR|RB_CODE_BLOCK_BORROW));
+        c->simple_arity=0;
         status=rb_parameters_read(s,c,&params); if (status!=RB_OK) return status;
         /* Only a positional prefix and an optional final &block can bind
          * without running argument conversion or reserving unwind state.
@@ -210,6 +211,12 @@ rb_status rb_code_seal(rb_state *s, rb_code *c, enum rb_code_origin origin) {
                             init_pc=dpc;
                         }
                     }
+                } else if (!(c->flags&C_FORWARD) && rb_accepts_keywords(&params) && !params.nokey &&
+                           !params.optional && params.rest==RB_NO_INDEX && !params.post &&
+                           params.block==RB_NO_INDEX && params.pre<=4 && params.keyreq+params.key<=4 &&
+                           params.pre+params.keyreq+params.key+(params.keyrest!=RB_NO_INDEX)==(c->flags&0xffffu)) {
+                    for (i=0;i<params.pre;++i) if (rb_parameter_at(c,i).local!=i) break;
+                    simple_kw=i==params.pre;
                 }
             }
         }
@@ -334,7 +341,7 @@ rb_status rb_code_seal(rb_state *s, rb_code *c, enum rb_code_origin origin) {
         c->site_base=s->next_site;
         s->next_site+=c->metadata_bytes/sizeof(rb_site);
         if (origin==RB_SEAL_SOURCE) c->h.flags |= RB_CODE_SEALED;
-        if (simple_parameters) {
+        if (simple_parameters || simple_kw) {
             /* Only ABC loads of untraced immediates into temporaries may
              * run during frame initialization. Derive this after packing,
              * including for images with a mixture of compact and WIDE slots. */
@@ -353,10 +360,16 @@ rb_status rb_code_seal(rb_state *s, rb_code *c, enum rb_code_origin origin) {
                 uint32_t slot=c->words[i]>>8;
                 if (slot>=c->local_count && slot<c->register_count) c->seed_self=(uint16_t)(slot+1);
             }
-            c->simple_arity=(uint16_t)((c->flags&C_ARGMAP) ? (params.pre+params.optional) : (c->flags&0xffffu));
             c->seed_pc=(uint8_t)(((uint32_t)c->seed_count+(c->seed_self!=0))<<2);
             c->leaf_insns=0;
-            c->h.flags |= RB_CODE_SIMPLE_PARAMETERS;
+            if (simple_parameters) {
+                c->simple_arity=(uint16_t)((c->flags&C_ARGMAP) ? (params.pre+params.optional) : (c->flags&0xffffu));
+                c->h.flags |= RB_CODE_SIMPLE_PARAMETERS;
+            } else {
+                c->simple_arity=(uint16_t)(RB_SIMPLE_KW_FLAG | params.pre |
+                    ((params.keyreq+params.key)<<4) | (params.keyreq<<8) |
+                    ((params.keyrest!=RB_NO_INDEX)<<12));
+            }
         }
         if (initial_ivar) {
             /* Only reserve storage. Branches, dynamic writes and re-entry
@@ -375,7 +388,7 @@ rb_status rb_code_seal(rb_state *s, rb_code *c, enum rb_code_origin origin) {
             memcpy(copy,c->words,(size_t)n*sizeof(*copy));
             c->orig_words=copy;
         }
-        if (origin==RB_SEAL_SOURCE && !(s->flags & RB_BOOT) && simple_parameters &&
+        if (origin==RB_SEAL_SOURCE && !(s->flags & RB_BOOT) && (simple_parameters || simple_kw) &&
             !c->init_regs && c->register_count && c->register_count<=256 && (c->flags & C_WORD_MASK)) {
             uint32_t padded=c->register_count+3u;
             rb_value *tpl=rb_mem(s,NULL,0,(size_t)padded*sizeof(*tpl));

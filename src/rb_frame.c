@@ -294,6 +294,10 @@ static rb_status push_code(rb_state *s, rb_code *code, rb_env *outer, rb_binding
     r->unwind_base = f->cont_count; r->continuation = r->handler = RB_NO_INDEX;
     r->self = r->block = RB_NIL; r->keywords = RB_UNDEF;
     r->flags = RB_F_BYTECODE | flags | (lazy ? RB_F_LAZY_ENV : 0);
+    if (lazy && (code->h.flags & RB_CODE_SEALED) && (code->flags & C_WORD_MASK)) {
+        if (!code->unwind_reserve && destination < r->base) r->flags |= RB_F_FAST_EXIT;
+        if (cref == code->cref) r->flags |= RB_F_FAST_RETURN;
+    }
     rb_gc_link(s, &f->h, &code->h); r->code = code;
     rb_gc_link(s, &f->h, (rb_header *)e); r->env = e;
     rb_gc_link(s, &f->h, (rb_header *)cref); r->cref = cref;
@@ -426,9 +430,12 @@ static RB_NOINLINE void publish_frame_mark(rb_state *s, rb_fiber *f, rb_frame *r
         else if (rb_is_symbol(r->self)) rb_gc_shade_value(s,r->self);
         if (rb_is_heap(r->block)) { h=rb_header_of(r->block); if (h->epoch!=epoch) rb_gc_shade(s,h); }
         else if (rb_is_symbol(r->block)) rb_gc_shade_value(s,r->block);
+        if (rb_is_heap(r->keywords)) { h=rb_header_of(r->keywords); if (h->epoch!=epoch) rb_gc_shade(s,h); }
     }
-    /* A trailing &block slot holds the already shaded block or nil. */
-    for (i=0;i<r->argc;++i) {
+    /* A trailing &block slot holds the already shaded block or nil.
+     * Keyword frames also populate local keyword slots before publishing. */
+    uint32_t limit = (r->code->simple_arity & RB_SIMPLE_KW_FLAG) ? r->code->local_count : r->argc;
+    for (i=0;i<limit;++i) {
         rb_value v=f->values[r->base+i];
         if (rb_is_heap(v) || rb_is_symbol(v)) rb_register_store(s,f,r->base+i,v);
     }
@@ -822,6 +829,83 @@ static RB_ALWAYS_INLINE void publish_method(rb_state *s, rb_fiber *f, rb_frame *
     RB_JIT_METHOD(s,code);
 }
 
+RB_NOINLINE int rb_fast_push_kw(rb_state *s, rb_fiber *f, rb_code *code, rb_env *env, rb_cref *cref,
+                                rb_method *method, rb_ancestor *origin, rb_value self, uint32_t flags,
+                                uint32_t args, uint32_t argc, rb_value kw_val, uint32_t destination,
+                                int extra_id, int is_lambda) {
+    uint16_t desc;
+    uint32_t pre, kw_count, keyreq, has_keyrest, live, found = 0, i;
+    uint32_t kw_locals[4];
+    rb_value kw_vals[4], rest = RB_UNDEF;
+    const rb_hash *kw = NULL;
+    rb_frame *r;
+    if (RB_UNLIKELY(s->gc.phase==RB_GC_SWEEP || (s->flags & RB_STRESS) ||
+                    !code || !((desc=code->simple_arity) & RB_SIMPLE_KW_FLAG)))
+        return 0;
+    if (kw_val!=RB_UNDEF && kw_val!=RB_NIL) {
+        if (RB_UNLIKELY(!rb_type(kw_val,RB_T_HASH))) return 0;
+        kw=(const rb_hash *)rb_header_of(kw_val);
+    }
+    pre=desc & 15u;
+    if (RB_UNLIKELY(argc!=pre || s->next_identity>=UINT64_MAX-(uint64_t)extra_id)) return 0;
+    kw_count=(desc>>4) & 15u;
+    keyreq=(desc>>8) & 15u;
+    has_keyrest=(desc>>12) & 1u;
+    live=kw ? rb_hash_live(kw) : 0;
+    for (i=0;i<kw_count;++i) {
+        rb_parameter p=rb_parameter_at(code,pre+i);
+        rb_value v=rb_hash_symbol_get(kw,code->local_names[p.local]);
+        if (RB_UNLIKELY(v==RB_UNDEF && i<keyreq)) return 0;
+        kw_vals[i]=v;
+        kw_locals[i]=p.local;
+        if (v!=RB_UNDEF) ++found;
+    }
+    if (!has_keyrest && RB_UNLIKELY(live!=found)) return 0;
+    if (RB_UNLIKELY(f->frame_count>=f->frame_capacity ||
+                    code->register_count+3u>f->value_capacity-f->value_count)) {
+        if (!s->fast_alloc) return 0;
+        rb_status st=rb_stack_reserve(s,f->value_count+code->register_count+3u,f->frame_count+1,f->cont_count);
+        if (st!=RB_OK) return st==RB_OOM ? -1 : 0;
+    }
+    if (has_keyrest) {
+        rest=rb_hash_copy(s,kw_val);
+        if (RB_UNLIKELY(rest==RB_UNDEF)) return -1;
+        if (found) {
+            rb_hash *rh=(rb_hash *)rb_header_of(rest);
+            for (i=0;i<kw_count;++i)
+                if (kw_vals[i]!=RB_UNDEF) rb_hash_symbol_delete(rh,code->local_names[kw_locals[i]]);
+        }
+    }
+    r=simple_frame(s,f,code,args,argc,destination);
+    if (RB_UNLIKELY(!r)) return 0;
+    if (extra_id) r->invocation=++s->next_identity;
+    r->env=env;
+    r->cref=cref;
+    r->method=method;
+    r->lookup_origin=origin;
+    r->call_flags=method ? flags : 0u;
+    r->self=self;
+    r->block=RB_NIL;
+    r->keywords=kw_val;
+    if (cref==code->cref) r->flags|=RB_F_FAST_RETURN;
+    r->return_home.fiber=f->identity;
+    r->return_home.invocation=r->invocation;
+    if (is_lambda) {
+        r->flags|=RB_F_LAMBDA;
+        r->break_home=r->return_home;
+    } else {
+        r->break_home=(rb_target){0,0};
+    }
+    {
+        rb_value *dst=f->values+r->base;
+        for (i=0;i<kw_count;++i) if (kw_vals[i]!=RB_UNDEF) dst[kw_locals[i]]=kw_vals[i];
+        if (has_keyrest) dst[rb_parameter_at(code,pre+kw_count).local]=rest;
+    }
+    publish_frame(s,f,r);
+    if (method) RB_JIT_METHOD(s,code);
+    return 1;
+}
+
 static inline int push_method_fast(rb_state *s, rb_fiber *f, rb_method *method, rb_ancestor *origin,
                                    rb_value receiver, rb_value block, uint32_t flags,
                                    uint32_t args, uint32_t argc, uint32_t destination) {
@@ -831,9 +915,19 @@ static inline int push_method_fast(rb_state *s, rb_fiber *f, rb_method *method, 
         /* Proc#call consumes both invocation serials even when the builtin
          * frame is elided. Exhaustion must fail at the same logical entry. */
         if (method->builtin_id!=B_CALL || (flags&2u) || !rb_type(receiver,RB_T_PROC)) return 0;
-        return simple_proc(s,f,(rb_proc *)rb_header_of(receiver),args,argc,destination,1)!=NULL;
+        rb_proc *proc=(rb_proc *)rb_header_of(receiver);
+        if (proc->code && (proc->code->simple_arity & RB_SIMPLE_KW_FLAG) && (proc->flags & RB_PROC_LAMBDA))
+            return rb_fast_push_kw(s,f,proc->code,proc->env,proc->cref,NULL,NULL,proc->self,
+                                   flags,args,argc,RB_UNDEF,destination,1,1);
+        return simple_proc(s,f,proc,args,argc,destination,1)!=NULL;
     }
-    if (!(code->h.flags&RB_CODE_SIMPLE_PARAMETERS) || argc!=simple_arity(code)) return 0;
+    if (!(code->h.flags&RB_CODE_SIMPLE_PARAMETERS)) {
+        if ((code->simple_arity & RB_SIMPLE_KW_FLAG) && !(flags&2u))
+            return rb_fast_push_kw(s,f,code,NULL,code->cref,method,origin,receiver,
+                                   flags,args,argc,RB_UNDEF,destination,0,0);
+        return 0;
+    }
+    if (argc!=simple_arity(code)) return 0;
     frame=simple_frame(s,f,code,args,argc,destination);
     if (!frame) return 0;
     publish_method(s,f,frame,method,origin,receiver,block,flags);
@@ -1564,9 +1658,10 @@ int rb_fast_send_site(rb_state *s, const rb_frame *caller, uint32_t ordinal,
         return fast;
     }
 #endif
-    if (s->gc.phase==RB_GC_SWEEP || (flags & ~(3u|RB_CALL_LITERAL|RB_ARGS_TEXT|RB_TEXT_CHAIN))) return 0;
+    if (s->gc.phase==RB_GC_SWEEP || (flags & ~(3u|RB_CALL_LITERAL|RB_ARGS_TEXT|RB_TEXT_CHAIN|RB_ARGS_KEYWORDS))) return 0;
+    if ((flags & RB_ARGS_KEYWORDS) && (flags & (2u|RB_ARGS_TEXT|RB_TEXT_CHAIN))) return 0;
     klass=rb_fast_lookup_class(s,receiver);
-    lookup_flags=(flags & ~(RB_ARGS_TEXT|RB_TEXT_CHAIN)) | RB_CACHE_SITE;
+    lookup_flags=(flags & ~(RB_ARGS_TEXT|RB_TEXT_CHAIN|RB_ARGS_KEYWORDS)) | RB_CACHE_SITE;
     pc=caller->pc-4;
     index=rb_receiver_index(s,ccode,pc,ordinal,klass);
     cache=&s->call_cache[index];
@@ -1591,6 +1686,22 @@ int rb_fast_send_site(rb_state *s, const rb_frame *caller, uint32_t ordinal,
          * through the common fallback before exposing the String to Ruby. */
         if ((flags&RB_TEXT_CONSUME) && rb_type(receiver,RB_T_STRING)) return 0;
         flags&=~RB_TEXT_CHAIN;
+    }
+    if (flags & RB_ARGS_KEYWORDS) {
+        int kw;
+        uint32_t pos=site.argc-1u;
+        rb_value kw_val=f->values[args+pos];
+        if (body->code) {
+            kw=rb_fast_push_kw(s,f,body->code,NULL,body->code->cref,body,cache->origin,receiver,
+                               flags & ~RB_ARGS_KEYWORDS,args,pos,kw_val,destination,0,0);
+        } else if (body->builtin_id==B_CALL && rb_type(receiver,RB_T_PROC)) {
+            rb_proc *proc=(rb_proc *)rb_header_of(receiver);
+            if (!(proc->flags & RB_PROC_LAMBDA)) return 0;
+            kw=rb_fast_push_kw(s,f,proc->code,proc->env,proc->cref,NULL,NULL,proc->self,
+                               flags & ~RB_ARGS_KEYWORDS,args,pos,kw_val,destination,1,1);
+        } else return 0;
+        if (kw>0) RB_CACHE_EVENT(s,RB_CACHE_HIT);
+        return kw;
     }
     if (!body->code && body->builtin_id!=B_CALL) {
 #if RB_FAST_FIXNUM
@@ -1644,8 +1755,11 @@ int rb_fast_send_site(rb_state *s, const rb_frame *caller, uint32_t ordinal,
             quicken_site(s,caller,ip,ordinal,site,klass,body,cache->origin);
     }
 #endif
-    if (!push_method_fast(s,f,body,cache->origin,receiver,block,flags,
-                          args,site.argc-((flags&2u)!=0),destination)) return 0;
+    {
+        int pushed=push_method_fast(s,f,body,cache->origin,receiver,block,flags,
+                                    args,site.argc-((flags&2u)!=0),destination);
+        if (pushed<=0) return pushed;
+    }
     if ((flags&2u) && rb_is_sblock(block)) f->values[args+site.argc-1]=RB_NIL;
     RB_CACHE_EVENT(s,RB_CACHE_HIT);
     return 1;
@@ -1682,6 +1796,8 @@ static rb_status push_proc(rb_state *s, rb_proc *proc, uint32_t argc, uint32_t a
     if (proc->cref == proc->code->cref && (r->flags & RB_F_LAZY_ENV) &&
         (proc->code->h.flags & RB_CODE_SEALED) && (proc->code->flags & C_WORD_MASK))
         r->flags |= RB_F_FAST_RETURN;
+    else
+        r->flags &= ~RB_F_FAST_RETURN;
     rb_gc_store(s, &f->h, &r->block, proc->block);
     r->return_home = proc->return_home; r->break_home = proc->break_home;
     if ((proc->flags & RB_PROC_LAMBDA) && !blockarg) {

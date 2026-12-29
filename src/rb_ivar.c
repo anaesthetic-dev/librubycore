@@ -8,6 +8,7 @@ static const rb_shape *shape_find(const rb_shape *shape, rb_value name) {
 void rb_shape_release(rb_state *s, rb_shape *shape) {
     while (shape && !--shape->references) {
         shape->child_hint = 0;
+        shape->flags &= (uint8_t)~RB_SHAPE_OLD_NAMES;
 #if RB_ENABLE_JIT && RB_JIT_X64
         if (shape->flags & RB_SHAPE_JIT_USED) {
             shape->flags &= (uint8_t)~RB_SHAPE_JIT_USED;
