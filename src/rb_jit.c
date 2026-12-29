@@ -9,6 +9,14 @@
 #include <time.h>
 #endif
 
+/* Clang 18+ UBSan enables -fsanitize=function, which reads 8 bytes before an
+ * indirect call target. JIT RX pages are page-aligned with no prefix header. */
+#if defined(__clang__)
+#define RB_NO_UBSAN_FN __attribute__((no_sanitize("function")))
+#else
+#define RB_NO_UBSAN_FN
+#endif
+
 _Static_assert(sizeof(rb_jit_profile) <= 32768, "JIT profile budget");
 _Static_assert(sizeof(rb_jit_cache) <= 65536, "JIT metadata budget");
 _Static_assert(!(RB_JIT_CAPACITY & (RB_JIT_CAPACITY - 1)), "power of two");
@@ -1794,7 +1802,7 @@ static native_call call_entry(const rb_jit_loop *loop) {
 /* Speculate only into dead capacity above value_count. Every native call
  * checks the same frame and register space it would consume in the VM.
  * No helper, allocation, poll or Ruby callback runs before commit. */
-static uint32_t execute_call(rb_state *s, const rb_frame *r, rb_jit_site *site,
+static RB_NO_UBSAN_FN uint32_t execute_call(rb_state *s, const rb_frame *r, rb_jit_site *site,
                              rb_jit_loop *loop, const rb_site_ic *ic, rb_value recv,
                              rb_value *args, rb_value *dst) {
     rb_jit_cache *cache = (rb_jit_cache *)s->jit;
@@ -1906,7 +1914,7 @@ RB_NOINLINE uint32_t rb_jit_yield(rb_state *s, const rb_frame *r, uint32_t arg, 
  * Leave at least one item for that frame so exhaustion, break and ordinary
  * returns always use the interpreter. On failure neither the cursor, the
  * captured slots nor an Array#map result have been touched by the batch. */
-RB_NOINLINE uint32_t rb_jit_iter(rb_state *s, rb_frame *r, rb_cont *cont) {
+RB_NOINLINE RB_NO_UBSAN_FN uint32_t rb_jit_iter(rb_state *s, rb_frame *r, rb_cont *cont) {
     enum { N = RB_JIT_BATCH };
     _Static_assert(!(N & (N - 1)) && N <= 64, "iterator sampling and poll interval");
     const rb_code *code = r->code;
@@ -2090,12 +2098,12 @@ static inline int can_run_sf(const rb_state *s, const rb_code *code) {
     return native_ready(s) && (!code->quick_epoch || code->quick_epoch == s->lookup_epoch);
 }
 
-static uint64_t execute_safepoint(rb_state *s, const rb_frame *r, rb_jit_site *site,
+static RB_NO_UBSAN_FN uint64_t execute_safepoint(rb_state *s, const rb_frame *r, rb_jit_site *site,
                                   rb_jit_loop *loop, uint32_t start_ip);
 
 /* Enter at a taken JUMP or a warm LOOP_ENTER. The VM counts that instruction.
  * Return packed steps and the next directory index, or zero to interpret. */
-RB_NOINLINE uint64_t rb_jit_run(rb_state *s, const rb_frame *r, uint32_t header, int backedge) {
+RB_NOINLINE RB_NO_UBSAN_FN uint64_t rb_jit_run(rb_state *s, const rb_frame *r, uint32_t header, int backedge) {
     const rb_code *code = r->code;
     rb_jit_site *site = probe(s, code, header, backedge);
     s->jit_trace = NULL;
@@ -3099,7 +3107,7 @@ static RB_NOINLINE int sf_call_slow(rb_jit_sf_ctx *ctx, rb_value recv, uint32_t 
 
 /* Hot native-to-native call dispatcher backed by a 2-way 128-entry
  * edge cache. Keeps all cold lookup, promotion, and unwind logic out of line. */
-static int sf_call_ruby(rb_jit_sf_ctx *ctx, rb_value recv, uint32_t packed, rb_value *dst) {
+static RB_NO_UBSAN_FN int sf_call_ruby(rb_jit_sf_ctx *ctx, rb_value recv, uint32_t packed, rb_value *dst) {
     rb_state *s = ctx->s;
     if (RB_UNLIKELY(!rb_is_heap(recv) || rb_type(recv, RB_T_CLASS) ||
                     ctx->depth >= RB_JIT_SF_MAX_DEPTH || ctx->identities >= 32768u ||
@@ -4749,7 +4757,7 @@ static void sf_feedback(rb_jit_cache *cache, rb_jit_site *site, rb_jit_loop *loo
     }
 }
 
-static uint64_t execute_safepoint(rb_state *s, const rb_frame *r, rb_jit_site *site,
+static RB_NO_UBSAN_FN uint64_t execute_safepoint(rb_state *s, const rb_frame *r, rb_jit_site *site,
                                   rb_jit_loop *loop, uint32_t start_ip) {
     rb_jit_cache *cache = (rb_jit_cache *)s->jit;
     rb_fiber *f = s->current;
