@@ -28,6 +28,67 @@ SIGPROF samples of each workload. It uses GNU `readelf` and `addr2line` to
 resolve sampled instruction pointers to source lines and inline frames.
 Compare candidate timings with the uninstrumented drivers.
 
+### Phase 4.8 native-to-native calls, tail self-recursion and dynamic fast paths (Linux x86-64)
+
+The clearest gain is in `ast_eval`, which moves from **0.0%** to **83.8%** native steps (`8,362 B` of native code across three 4 KiB pages, 10 compiled bodies, `235,861` body hits and `14,615` inlined single-ivar getter calls) and cuts median thread CPU roughly in half (`10.301 → 5.177 ms` in the 4.1.0 rotation, `10.454 → 4.948 ms` in the 4.0.10 rotation; 10/10 wins in both). Both the [runtime specializations and native call/tail-recursion paths](ARCHITECTURE.md#native-to-native-calls-tail-self-recursion-and-runtime-fast-paths) contribute: `idle` alone improves from `10.301` to `5.945 ms` via guard-free `== nil`/`!= nil`, optional-default inline constructors and polymorphic `+`, and `direct` cuts a further 12.9% via `SF_OP_CALL_RUBY`, `SF_OP_TAIL_SELF` and `SF_OP_HASH_CACHED`.
+
+#### CPU time and controls
+
+Two [engine rotations](../benchmarks/README.md#compare-cruby-engines-on-linux) ran sequentially on the two-core Linux x86-64 host (Intel Celeron G1840, GCC 14.2.0 Release LTO). `previous` is the earlier Phase 4.8 build (`ea01a33`). `idle` runs the candidate with native compilation disabled; `plain` is the rebuilt JIT-off interpreter from the same revision. Each rotation ran ten rounds with two warmups per process, two measured calls for `gc_churn` and `records`, and three for the remaining five workloads. All runs passed checksum and VM-step parity checks.
+
+Ratios divide `direct` time by the named control. Aggregates are geometric means of per-program ratios of medians. `Six / ZJIT` excludes `records`.
+
+| CRuby | CPU / previous | CPU / idle | CPU / plain | CPU / CRuby | CPU / YJIT | CPU / ZJIT | Six / ZJIT | Wall / previous | Wall / ZJIT |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4.0.10 | 0.908× | 0.956× | 0.953× | 0.769× | 0.954× | 0.853× | 0.985× | 0.887× | 0.818× |
+| 4.1.0 | 0.909× | 0.958× | 0.956× | 0.812× | 1.005× | 1.149× | 1.248× | 0.874× | 1.056× |
+
+Each row below gives median thread CPU milliseconds per invocation in the 4.1.0 rotation. Wins count faster CPU times in ten pairs against `ea01a33`.
+
+| Workload | Previous | Idle | Direct | CRuby | YJIT | ZJIT | Wins | Native |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `ast_eval` | 10.301 | 5.945 | 5.177 | 8.650 | 5.171 | 4.294 | 10/10 | 83.8% |
+| `middleware_stack` | 17.099 | 16.412 | 16.227 | 14.968 | 14.475 | 14.564 | 9/10 | 2.5% |
+| `model_hydrate` | 10.117 | 10.016 | 9.886 | 8.001 | 7.397 | 7.238 | 7/10 | 8.6% |
+| `json_tree` | 3.621 | 4.749 | 3.854 | 5.258 | 3.727 | 3.125 | 0/10 | 55.1% |
+| `event_fiber` | 21.174 | 19.963 | 20.844 | 14.133 | 13.060 | 11.183 | 6/10 | 18.4% |
+| `gc_churn` | 37.327 | 34.863 | 37.237 | 46.481 | 43.438 | 41.565 | 4/10 | 5.7% |
+| `records` | 30.556 | 33.222 | 32.080 | 95.637 | 65.950 | 45.850 | 1/10 | 53.7% |
+
+In the 4.1.0 rotation, `direct` ties YJIT 4.1.0 overall (`1.005×` across all seven workloads; `5.177` vs `5.171 ms` on `ast_eval`) and trims the ZJIT 4.1.0 gap from `1.261×` to `1.149×` (`1.402× → 1.248×` on the six dynamic workloads excluding `records`). In the 4.0.10 rotation, `direct` beats CRuby (`0.769×`), YJIT (`0.954×`), and ZJIT both overall (`0.853×`) and on the six dynamic workloads (`0.985×`), with `ast_eval` at `4.948 ms` against `5.596 ms` YJIT and `6.517 ms` ZJIT. Overall `direct` won 37/70 pairs in 4.1.0 and 32/70 in 4.0.10.
+
+Two honest regressions appeared against `ea01a33`: `json_tree` moved from `3.621` to `3.854 ms` (+6.4%, 0/10 wins in both rotations) despite native coverage rising from 49.6% to 55.1%, because short recursive `SF_OP_CALL_RUBY` calls currently pay the C-helper dispatch boundary on every node; and `records` moved from `30.556` to `32.080 ms` (+5.0%, 1/10 wins in 4.1.0 and 0/10 in 4.0.10) while remaining well ahead of CRuby (`95.637 ms`), YJIT (`65.950 ms`) and ZJIT (`45.850 ms`). `middleware_stack` (9/10 in 4.1.0, 7/10 in 4.0.10) and `model_hydrate` (7/10 in both; native 0.7% → 8.6%) both improved.
+
+The median of seven sampled private process peaks stayed at **1,404 KiB** for `direct` in both rotations (vs `1,408 KiB` previously), compared with `13,160 KiB` for CRuby 4.1.0, `14,556 KiB` for YJIT 4.1.0 and `14,992 KiB` for ZJIT 4.1.0 (`11,480 KiB` for ZJIT 4.0.10).
+
+#### LuaJIT and previous controls
+
+The [primary](../benchmarks/jit-loop.py) and [object and iterator](../benchmarks/jit-objects.py) suites ran sequentially against `ea01a33` (`previous`) and OpenResty LuaJIT 2.1.
+
+| Suite | Workloads | Rounds | CPU / previous | CPU / idle | CPU / LuaJIT `-joff` | CPU / LuaJIT `-jon` | Wall / `-jon` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Primary | 4 | 14 | 1.014× | 0.276× | 0.360× | 0.919× | 0.967× |
+| Objects | 15 | 10 | 0.998× | 0.218× | 0.224× | 1.138× | 1.133× |
+| Iterators | 5 | 10 | 0.994× | 0.162× | 0.298× | 0.779× | 0.842× |
+
+On primary, median CPU measured `6.272 ms` on `numeric_while` (`6.770 ms` `-jon`), `10.861 ms` on `numeric` (`24.277 ms`), `4.727 ms` on `calls` (`7.585 ms`) and `31.807 ms` on `records` (`11.506 ms`, vs `30.406 ms` previous — accounting for the `1.014×` primary ratio). On objects, `object_gc` measured `9.462 ms` vs `9.581 ms` previous and `9.708 ms` `-jon`. On iterators, `enumerable_find` measured `0.467 ms` and `array_map` `0.814 ms`.
+
+#### Storage and correctness
+
+Fixed per-state JIT storage is `64,568 B` (`16,392 B` counters + `48,176 B` metadata/context including `tail[16]` and `unwind[16]`, staying within the 64 KiB `rb_jit_cache` ceiling); the 2-way 128-entry `sf_edges` table (`8,192 B`) allocates lazily only when nested native calls run (`0 B` on non-nested workloads). Outlining cold x86-64 emitter helpers (`emit`/`sf_emit`) kept both JIT Release LTO binaries well below the 600,000 B ceiling.
+
+| Release LTO | Stripped CLI (B) | Unstripped CLI (B) | `.text` / `.rodata` (B) | Usable CRT boot heap (B) | CTests |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Plain | 428,880 | 450,496 | 351,481 / 26,500 | 128,512 | 16/16 |
+| Direct | 588,688 | 615,296 | 487,291 / 34,452 | 128,528 | 19/19 |
+| Direct and templates | 588,688 | 615,296 | 488,699 / 35,572 | 128,528 | 19/19 |
+
+All three profiles closed with zero live CRT blocks and passed all 16 GC pressure recovery injections (`max_step=256`). The non-LTO dual build passed all Core and JIT CTests with active GC poll tracing, including GC polls mid-recursion, exact Ruby backtraces across `SF_OP_TAIL_SELF` and nested `SF_OP_CALL_RUBY`, body-local `RB_NIL` reset on tail re-entry, shape/subclass guards, `Fiber.yield` + redefinition inside nested calls, and tight `heap_limit` deferred JIT release and OOM propagation.
+
+The [differential corpus](../benchmarks/README.md#reproduce-the-differential-corpus) at seed `0x4747` passed **36,000** distinct programs in both the direct-only and dual-backend Release LTO builds (`loops` 10,000, `calls` 10,000, `iterators` 5,000, `real` 5,000, `allocating` 2,000, `decisions` 2,000 and `nested` 2,000). The new `nested` suite (`sha256=fb8c1d0b4f0a9bb9dd6e0879b0fa9d79f5fdcb9d28d11408fff32674a9439b01`) exercised native execution in `1,924/2,000` direct runs (`5,169` compilations, `300` recompilations, `119,743` inlined calls, `0` aborts) and fell back to interpretation in `copy`. Native coverage in `real` rose from `1,864` to `2,000/5,000`.
+
+The 12-configuration `-Wall -Wextra -Werror` compile matrix passed (`default`, `c11_switch`, `no_fast_fixnum`, `force_wide`, `profile_lookup`, `noshapes` and call caches `0, 1, 2, 4, 8, 16`). Standalone UBSan passed 4/4 Core and JIT CTests plus all 2,000 `nested` corpus programs with active native JIT (`1,924/2,000` native, zero errors). ASan plus UBSan (`detect_leaks=1`) passed 4/4 Core and JIT CTests with zero leaks and zero errors.
+
 ### Phase 4.8 class tests and keyword defaults (Linux x86-64)
 
 The clearest gain is in `json_tree`. The new [class tests and keyword defaults](ARCHITECTURE.md#class-tests-keyword-defaults-and-mixed-arithmetic) let the JIT reach numeric operations in a recursive tree walk. An early version exited on `Float + Integer` when adding a node's depth. Allowing an exactly convertible Fixnum there and counting saved builtin dispatches in the scheduling heuristic raised native coverage to **49.6%** from zero on the previous build. The diagnostic run emitted 3,525 bytes on one 4 KiB page. It still took 19,305 side exits across warmup and timed invocations. Recursive calls and conversion to text still return to the VM.
