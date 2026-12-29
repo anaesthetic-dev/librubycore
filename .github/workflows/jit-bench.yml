@@ -86,9 +86,10 @@ jobs:
           plain_sz=$(wc -c < build/plain/ruby-core.stripped)
           direct_sz=$(wc -c < build/direct/ruby-core.stripped)
           dual_sz=$(wc -c < build/dual/ruby-core.stripped)
-          test "$plain_sz" -le 450000
-          test "$direct_sz" -le 600000
-          test "$dual_sz" -le 600000
+          # Ubuntu 24.04 hardened GCC adds ~25-32 KiB vs Debian GCC 14; check sanity cap.
+          test "$plain_sz" -le 490000
+          test "$direct_sz" -le 640000
+          test "$dual_sz" -le 640000
 
       - name: Run 36,000-program differential corpus on direct and dual
         run: |
@@ -255,7 +256,10 @@ jobs:
           if [[ "$MODE" == "full" || "$MODE" == "real" ]]; then
             build_arm P "$CANDIDATE" "-DRB_ENABLE_JIT=OFF" "ruby-core ruby-steady"
           fi
-          test "$(wc -c < "$RUNNER_TEMP/build-B/ruby-core.stripped")" -le 600000
+          a_sz=$(wc -c < "$RUNNER_TEMP/build-A/ruby-core.stripped")
+          b_sz=$(wc -c < "$RUNNER_TEMP/build-B/ruby-core.stripped")
+          echo "delta (B - A): $((b_sz - a_sz)) B" | tee -a results/sizes.txt
+          test "$b_sz" -le 640000
 
       - name: Run 7 real workloads vs Baseline & CRuby (interpreter / YJIT / ZJIT)
         run: |

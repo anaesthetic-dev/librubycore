@@ -382,10 +382,10 @@ rb_status rb_code_seal(rb_state *s, rb_code *c, enum rb_code_origin origin) {
         }
         if (block_borrow) c->h.flags |= RB_CODE_BLOCK_BORROW;
         if (origin==RB_SEAL_SOURCE && !(s->flags & RB_BOOT) && !c->orig_words && (c->flags & C_WORD_MASK)) {
-            uint32_t n=c->word_count>>2;
-            uint32_t *copy=rb_mem(s,NULL,0,(size_t)n*sizeof(*copy));
+            uint32_t nw=c->word_count>>2;
+            uint32_t *copy=rb_mem(s,NULL,0,(size_t)nw*sizeof(*copy));
             if (!copy) return RB_OOM;
-            memcpy(copy,c->words,(size_t)n*sizeof(*copy));
+            memcpy(copy,c->words,(size_t)nw*sizeof(*copy));
             c->orig_words=copy;
         }
         if (origin==RB_SEAL_SOURCE && !(s->flags & RB_BOOT) && (simple_parameters || simple_kw) &&
@@ -395,8 +395,8 @@ rb_status rb_code_seal(rb_state *s, rb_code *c, enum rb_code_origin origin) {
             if (!tpl) return RB_OOM;
             for (i=0;i<padded;++i) tpl[i]=RB_NIL;
             for (i=c->seed_start;i<c->seed_count;++i) {
-                uint32_t w=c->words[i];
-                tpl[(w>>8)&255u]=c->constants[w>>16];
+                uint32_t sw=c->words[i];
+                tpl[(sw>>8)&255u]=c->constants[sw>>16];
             }
             c->init_regs=tpl;
         }

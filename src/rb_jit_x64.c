@@ -844,7 +844,7 @@ static void emit_node(x64_buffer *b, rb_jit_call_ir *g, unsigned index) {
             call_steps(b, pending);
             pending = 0;
             load_reg(b, body, 0, left);
-            _Static_assert((RB_NIL ^ RB_FALSE) == 8 && (RB_FALSE & 8), "truth test");
+            _Static_assert((RB_NIL ^ RB_FALSE) == 8 && (RB_FALSE & 8) != 0, "truth test");
             PUT(b, 0x48,0x83,0xc8,8, 0x48,0x83,0xf8,RB_FALSE);
             jump(b, x64_cc[ins->condition], ins->target);
             b->acc = RB_NO_INDEX;
@@ -1508,7 +1508,7 @@ int rb_jit_arch_emit_safepoint(const rb_jit_sf_ir *ir, uint8_t *out_code, rb_jit
             sf_add_steps(b, pending + 1);
             pending = 0;
             sf_reg_mem(b, 0x8b, 0, ins->a);
-            _Static_assert((RB_NIL ^ RB_FALSE) == 8 && (RB_FALSE & 8), "truth test");
+            _Static_assert((RB_NIL ^ RB_FALSE) == 8 && (RB_FALSE & 8) != 0, "truth test");
             SF_PUT(b, 0x48, 0x83, 0xc8, 0x08, 0x48, 0x83, 0xf8, RB_FALSE);
             sf_jump(b, op == OP_BRANCH_FALSE ? JE : JNE, ins->target);
             break;
