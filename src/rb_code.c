@@ -154,7 +154,7 @@ static int code_can_borrow_block(const rb_code *c, const rb_parameters *params) 
  * ownership are checked against the actual frame when a transfer is taken. */
 rb_status rb_code_seal(rb_state *s, rb_code *c, enum rb_code_origin origin) {
     uint32_t pc,i,line=0,redo=RB_NO_INDEX,n=c->word_count; const uint32_t *w=c->words;
-    rb_parameters params; rb_status status;
+    rb_parameters params = {0}; rb_status status;
     int simple_parameters=0, simple_kw=0, initial_ivar=0, block_borrow=0, has_autosplit=0;
     rb_value fields[RB_INLINE_FIELDS];
     uint32_t field_count=0;
