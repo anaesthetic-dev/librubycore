@@ -1,0 +1,439 @@
+name: Phase 4 JIT Benchmark & Qualification
+
+on:
+  push:
+    branches: ['phase-4-experimental', 'bench/**']
+  workflow_dispatch:
+    inputs:
+      baseline:
+        description: Baseline commit, branch, or tag for A/B comparison
+        type: string
+        default: '06d4445'
+      candidate:
+        description: Candidate commit, branch, or tag (blank uses workflow ref HEAD)
+        type: string
+        default: ''
+      mode:
+        description: 'quick (5r real + profile), real (10r real + mem + profile), full (all jobs), qualify (tests/corpus/matrix/sanitizers only)'
+        type: choice
+        options: [quick, real, full, qualify]
+        default: full
+      rounds:
+        description: Rounds for jit-real.py (0 uses mode default: 5 for quick, 10 for real/full)
+        type: string
+        default: '0'
+      ruby_version:
+        description: CRuby version via ruby/setup-ruby (e.g. 4.1 or 4.0)
+        type: string
+        default: '4.1'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: jit-bench-${{ github.ref }}-${{ inputs.mode || 'full' }}
+  cancel-in-progress: false
+
+jobs:
+  qualify-builds:
+    name: Release LTO (plain/direct/dual), Budgets & 36k Corpus
+    if: ${{ (inputs.mode || 'full') == 'full' || (inputs.mode || 'full') == 'qualify' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check out candidate revision
+        if: ${{ inputs.candidate != '' }}
+        run: git checkout --detach "${{ inputs.candidate }}"
+
+      - name: Build and test devboth (active GC poll trace)
+        run: |
+          set -euo pipefail
+          cmake -S . -B build/devboth -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_C_FLAGS="-Wall -Wextra -Werror" -DRB_ENABLE_JIT=ON -DRB_JIT_TEMPLATES=ON -DRB_BUILD_TOOLS=ON
+          cmake --build build/devboth --target core-test jit-test jit-native-test ruby-measure --parallel 4
+          ctest --test-dir build/devboth --output-on-failure -R '^(core-test|jit-test|jit-native-test|gc-pressure)$'
+
+      - name: Build and test Release LTO plain, direct, and dual
+        run: |
+          set -euo pipefail
+          mkdir -p results
+          git rev-parse HEAD > results/candidate.sha
+
+          build_profile() {
+            local name="$1"; shift
+            local dir="build/$name"
+            cmake -S . -B "$dir" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON -DRB_BUILD_TOOLS=ON "$@"
+            cmake --build "$dir" --parallel 4
+            ctest --test-dir "$dir" --output-on-failure
+            strip -o "$dir/ruby-core.stripped" "$dir/ruby-core"
+            local sz
+            sz=$(wc -c < "$dir/ruby-core.stripped")
+            echo "$name stripped_bytes=$sz" | tee -a results/footprints.txt
+            "$dir/ruby-core" --stats 2>&1 | tee -a results/footprints.txt
+            "$dir/ruby-measure-control" memory crt 2>&1 | tee -a results/footprints.txt
+          }
+
+          build_profile plain -DRB_ENABLE_JIT=OFF
+          build_profile direct -DRB_ENABLE_JIT=ON -DRB_JIT_TEMPLATES=OFF
+          build_profile dual -DRB_ENABLE_JIT=ON -DRB_JIT_TEMPLATES=ON
+
+          plain_sz=$(wc -c < build/plain/ruby-core.stripped)
+          direct_sz=$(wc -c < build/direct/ruby-core.stripped)
+          dual_sz=$(wc -c < build/dual/ruby-core.stripped)
+          test "$plain_sz" -le 450000
+          test "$direct_sz" -le 600000
+          test "$dual_sz" -le 600000
+
+      - name: Run 36,000-program differential corpus on direct and dual
+        run: |
+          set -euo pipefail
+          mkdir -p results/corpus
+          for suite in loops calls iterators real allocating decisions nested; do
+            python3 -B benchmarks/jit-corpus.py --suite "$suite" --out "results/corpus/$suite.txt"
+            sha256sum "results/corpus/$suite.txt" >> results/corpus/sha256.txt
+            for prof in direct dual; do
+              "build/$prof/jit-native-test" --corpus < "results/corpus/$suite.txt" | tee -a "results/corpus/$prof.log"
+            done
+          done
+
+      - name: Publish qualification summary
+        if: always()
+        run: |
+          {
+            echo "## Qualification: Release LTO, Budgets & Corpus"
+            echo '```'
+            cat results/footprints.txt 2>/dev/null || true
+            echo "--- Corpus SHA256 ---"
+            cat results/corpus/sha256.txt 2>/dev/null || true
+            echo "--- Corpus direct ---"
+            cat results/corpus/direct.log 2>/dev/null || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: qualify-builds-${{ github.run_id }}
+          path: results/
+          retention-days: 14
+
+  matrix-sanitizers:
+    name: 12-Mode -Werror Matrix, UBSan & ASan+UBSan
+    if: ${{ (inputs.mode || 'full') == 'full' || (inputs.mode || 'full') == 'qualify' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check out candidate revision
+        if: ${{ inputs.candidate != '' }}
+        run: git checkout --detach "${{ inputs.candidate }}"
+
+      - name: Run 12-mode -Wall -Wextra -Werror compile matrix
+        run: |
+          set -euo pipefail
+          run_mode() {
+            local name="$1" has_jit="$2"; shift 2
+            local dir="build/mx-$name"
+            echo "=== Matrix mode: $name ==="
+            cmake -S . -B "$dir" -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+              -DCMAKE_C_FLAGS="-Wall -Wextra -Werror" "$@"
+            if [[ "$has_jit" == "1" ]]; then
+              cmake --build "$dir" --target core-test jit-test jit-native-test --parallel 4
+              "$dir/jit-test"
+              "$dir/jit-native-test"
+            else
+              cmake --build "$dir" --target core-test --parallel 4
+              "$dir/core-test"
+            fi
+            rm -rf "$dir"
+          }
+          run_mode default 1 -DRB_ENABLE_JIT=ON -DRB_JIT_TEMPLATES=OFF
+          run_mode dual 1 -DRB_ENABLE_JIT=ON -DRB_JIT_TEMPLATES=ON
+          run_mode plain 0 -DRB_ENABLE_JIT=OFF
+          echo "=== Matrix mode: strict C11 ==="
+          cc -std=c11 -Wall -Wextra -Werror -O2 src/*.c tools/ruby_core.c -lm -o build/c11-cli
+          test "$(build/c11-cli -e '1 + 2 * 3')" = "7"
+          rm -f build/c11-cli
+          run_mode nofast 1 -DRB_ENABLE_JIT=ON -DRB_FAST_FIXNUM=0
+          run_mode noshapes 1 -DRB_ENABLE_JIT=ON -DRB_IVAR_SHAPES=0
+          run_mode wide 1 -DRB_ENABLE_JIT=ON -DRB_CODE_FORCE_WIDE=ON
+          run_mode cache0 1 -DRB_ENABLE_JIT=ON -DRB_CALL_CACHE_SIZE=0
+          run_mode cache1 1 -DRB_ENABLE_JIT=ON -DRB_CALL_CACHE_SIZE=1
+          run_mode cache2 1 -DRB_ENABLE_JIT=ON -DRB_CALL_CACHE_SIZE=2
+          run_mode cache4 1 -DRB_ENABLE_JIT=ON -DRB_CALL_CACHE_SIZE=4
+          run_mode cache8 1 -DRB_ENABLE_JIT=ON -DRB_CALL_CACHE_SIZE=8
+          run_mode cache16 1 -DRB_ENABLE_JIT=ON -DRB_CALL_CACHE_SIZE=16
+
+      - name: Run standalone UBSan with native JIT active
+        run: |
+          set -euo pipefail
+          cmake -S . -B build/ubsan -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_C_FLAGS="-fsanitize=undefined -fno-sanitize-recover=all -fno-omit-frame-pointer" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=undefined" \
+            -DRB_ENABLE_JIT=ON -DRB_JIT_TEMPLATES=ON -DRB_BUILD_TOOLS=ON
+          cmake --build build/ubsan --target core-test jit-test jit-native-test ruby-measure --parallel 4
+          UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
+            ctest --test-dir build/ubsan --output-on-failure -R '^(core-test|jit-test|jit-native-test|gc-pressure)$'
+          python3 -B benchmarks/jit-corpus.py --suite nested | \
+            UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 build/ubsan/jit-native-test --corpus
+          rm -rf build/ubsan
+
+      - name: Run ASan + UBSan with LeakSanitizer
+        run: |
+          set -euo pipefail
+          cmake -S . -B build/asan -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined" \
+            -DRB_ENABLE_JIT=ON -DRB_JIT_TEMPLATES=ON -DRB_BUILD_TOOLS=ON
+          cmake --build build/asan --target core-test jit-test jit-native-test ruby-measure --parallel 4
+          ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
+            ctest --test-dir build/asan --output-on-failure -R '^(core-test|jit-test|jit-native-test|gc-pressure)$'
+          rm -rf build/asan
+
+  bench-real:
+    name: Release LTO Benchmarks vs Baseline, CRuby ${{ inputs.ruby_version || '4.1' }} & LuaJIT
+    if: ${{ (inputs.mode || 'full') != 'qualify' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      MODE: ${{ inputs.mode || 'full' }}
+      BASELINE: ${{ inputs.baseline || (github.event_name == 'push' && !github.event.created && !github.event.forced && github.event.before) || '06d4445' }}
+      CANDIDATE: ${{ inputs.candidate || github.sha }}
+      REQ_ROUNDS: ${{ inputs.rounds || '0' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up CRuby ${{ inputs.ruby_version || '4.1' }}
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: ${{ inputs.ruby_version || '4.1' }}
+
+      - name: Install LuaJIT 2.1
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends luajit
+          luajit -v
+
+      - name: Build baseline and candidate Release LTO binaries on the same host
+        run: |
+          set -euo pipefail
+          mkdir -p results
+          { uname -a; lscpu; gcc --version; cmake --version; ruby -v; luajit -v; } > results/host.txt
+
+          build_arm() {
+            local arm="$1" ref="$2" extra="$3" targets="$4"
+            local sha src="$RUNNER_TEMP/src-$arm" build="$RUNNER_TEMP/build-$arm"
+            sha=$(git rev-parse --verify --quiet --end-of-options "refs/remotes/origin/$ref^{commit}" ||
+                  git rev-parse --verify --end-of-options "$ref^{commit}")
+            echo "$sha" > "results/$arm.sha"
+            git worktree add --detach "$src" "$sha"
+            cmake -S "$src" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON -DRB_BUILD_TOOLS=ON -DRB_BUILD_TESTS=OFF $extra
+            cmake --build "$build" --parallel 4 --target $targets
+            strip -o "$build/ruby-core.stripped" "$build/ruby-core"
+            echo "$arm ($sha): stripped=$(wc -c < "$build/ruby-core.stripped") B" | tee -a results/sizes.txt
+          }
+
+          build_arm A "$BASELINE" "-DRB_ENABLE_JIT=ON -DRB_JIT_TEMPLATES=OFF" "ruby-core ruby-steady"
+          build_arm B "$CANDIDATE" "-DRB_ENABLE_JIT=ON -DRB_JIT_TEMPLATES=OFF" "ruby-core ruby-steady ruby-steady-sample"
+          if [[ "$MODE" == "full" || "$MODE" == "real" ]]; then
+            build_arm P "$CANDIDATE" "-DRB_ENABLE_JIT=OFF" "ruby-core ruby-steady"
+          fi
+          test "$(wc -c < "$RUNNER_TEMP/build-B/ruby-core.stripped")" -le 600000
+
+      - name: Run 7 real workloads vs Baseline & CRuby (interpreter / YJIT / ZJIT)
+        run: |
+          set -euo pipefail
+          ROUNDS="$REQ_ROUNDS"
+          if [[ "$ROUNDS" == "0" || -z "$ROUNDS" ]]; then
+            if [[ "$MODE" == "quick" ]]; then ROUNDS=5; else ROUNDS=10; fi
+          fi
+          CRUBY_EXE="$(command -v ruby)"
+          CRUBY_MODES=(interpreter)
+          if "$CRUBY_EXE" --disable-gems --yjit -e 'exit(RubyVM::YJIT.enabled? ? 0 : 1)' 2>/dev/null; then
+            CRUBY_MODES+=(yjit)
+          fi
+          if "$CRUBY_EXE" --disable-gems --zjit -e 'exit(RubyVM::ZJIT.enabled? ? 0 : 1)' 2>/dev/null; then
+            CRUBY_MODES+=(zjit)
+          fi
+          echo "CRuby=$CRUBY_EXE modes=${CRUBY_MODES[*]} rounds=$ROUNDS" | tee results/cruby-modes.txt
+          EXTRA_ARGS=()
+          if [[ "$MODE" == "full" || "$MODE" == "real" ]]; then
+            EXTRA_ARGS+=(--reference "$RUNNER_TEMP/build-P" --private-memory)
+          fi
+          python3 -B benchmarks/jit-real.py \
+            --candidate "$RUNNER_TEMP/build-B" \
+            --previous "$RUNNER_TEMP/build-A" \
+            --cruby "$CRUBY_EXE" \
+            --cruby-modes "${CRUBY_MODES[@]}" \
+            --rounds "$ROUNDS" \
+            --workloads ast_eval middleware_stack model_hydrate json_tree event_fiber gc_churn records \
+            "${EXTRA_ARGS[@]}" \
+            --out results/real.json | tee results/real.log
+
+      - name: Capture SIGPROF CPU profiles on all 7 real workloads
+        run: |
+          set -euo pipefail
+          python3 -B - << 'PY' > results/profiles.txt
+          import bisect, collections, json, os, subprocess
+          from pathlib import Path
+
+          exe = Path(os.environ["RUNNER_TEMP"]) / "build-B" / "ruby-steady-sample"
+          real = json.loads(Path("results/real.json").read_text())["workloads"]
+          nm_out = subprocess.check_output(["nm", "-n", "--defined-only", str(exe)], text=True)
+          sym_addrs, sym_names = [], []
+          for line in nm_out.splitlines():
+              parts = line.split()
+              if len(parts) >= 3 and parts[1] in ("T", "t", "W", "w"):
+                  sym_addrs.append(int(parts[0], 16))
+                  sym_names.append(parts[2])
+
+          workloads = [
+              ("ast_eval", "benchmarks/real/ast_eval.rb", "# timed", 60),
+              ("middleware_stack", "benchmarks/real/middleware_stack.rb", "# timed", 30),
+              ("model_hydrate", "benchmarks/real/model_hydrate.rb", "# timed", 50),
+              ("json_tree", "benchmarks/real/json_tree.rb", "# timed", 100),
+              ("event_fiber", "benchmarks/real/event_fiber.rb", "# timed", 25),
+              ("gc_churn", "benchmarks/real/gc_churn.rb", "# timed", 12),
+              ("records", "benchmarks/lua_compare/records.rb", "checksum = 0", 16),
+          ]
+          env = dict(os.environ, RB_JIT="direct", RB_STEADY_SAMPLE_US="1000")
+          for name, path, marker, count in workloads:
+              checksum = str(real[name]["checksum"])
+              p = subprocess.run([str(exe), path, marker, checksum, str(count)], env=env,
+                                 capture_output=True, text=True, timeout=180)
+              if p.returncode != 0:
+                  print(f"=== {name} FAILED rc={p.returncode}: {p.stderr[:240]} ===")
+                  continue
+              base = None
+              maps_mode = False
+              rips = []
+              exe_name = exe.name
+              for line in p.stdout.splitlines():
+                  if line == "maps_begin":
+                      maps_mode = True
+                      continue
+                  if line == "maps_end":
+                      maps_mode = False
+                      continue
+                  if maps_mode:
+                      if exe_name in line and base is None:
+                          parts = line.split()
+                          start = int(parts[0].split("-")[0], 16)
+                          off = int(parts[2], 16)
+                          base = start - off
+                  elif line.startswith("rip="):
+                      rips.append(int(line[4:], 16))
+              counts = collections.Counter()
+              for rip in rips:
+                  if base is not None and rip >= base:
+                      rel = rip - base
+                      idx = bisect.bisect_right(sym_addrs, rel) - 1
+                      if idx >= 0 and rel - sym_addrs[idx] < 0x100000:
+                          counts[sym_names[idx]] += 1
+                          continue
+                  counts["[JIT/libc]"] += 1
+              total = len(rips)
+              print(f"=== {name} ({total} samples) ===")
+              for fn, n in counts.most_common(14):
+                  print(f"  {100.0 * n / total:5.1f}% ({n:4d}) {fn}")
+          PY
+          cat results/profiles.txt
+
+      - name: Run LuaJIT primary, objects, and iterators suites
+        if: ${{ env.MODE == 'full' }}
+        run: |
+          set -euo pipefail
+          python3 -B benchmarks/jit-loop.py \
+            --reference "$RUNNER_TEMP/build-P" \
+            --candidate "$RUNNER_TEMP/build-B" \
+            --previous "$RUNNER_TEMP/build-A" \
+            --direct-only --rounds 12 \
+            --out results/primary.json | tee results/primary.log
+          python3 -B benchmarks/jit-objects.py \
+            --suite objects \
+            --candidate "$RUNNER_TEMP/build-B" \
+            --previous "$RUNNER_TEMP/build-A" \
+            --rounds 10 \
+            --out results/objects.json | tee results/objects.log
+          python3 -B benchmarks/jit-objects.py \
+            --suite iterators \
+            --candidate "$RUNNER_TEMP/build-B" \
+            --previous "$RUNNER_TEMP/build-A" \
+            --rounds 10 \
+            --out results/iterators.json | tee results/iterators.log
+
+      - name: Format Markdown summary for GitHub Step Summary
+        if: always()
+        run: |
+          python3 -B - << 'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json, math
+          from pathlib import Path
+
+          res = Path("results")
+          print("## Phase 4 JIT Benchmark Summary\n")
+          if (res / "sizes.txt").exists():
+              print("### Binary sizes (stripped Release LTO)\n```")
+              print((res / "sizes.txt").read_text().strip())
+              print("```\n")
+          if (res / "real.json").exists():
+              data = json.loads((res / "real.json").read_text())
+              wls = data["workloads"]
+              keys = [k for k in ("previous", "idle", "reference", "cruby", "yjit", "zjit")
+                      if k in next(iter(wls.values()))["cpu_ms"]]
+              hdr = ["Workload", "direct (ms)"] + [f"{k} (ms)" for k in keys] + ["vs prev", "native%", "code B"]
+              print("### Real dynamic Ruby workloads (median CPU ms/iter)\n")
+              print("| " + " | ".join(hdr) + " |")
+              print("|" + "|".join(["---"] + ["---:"] * (len(hdr) - 1)) + "|")
+              for name, row in wls.items():
+                  d = row["cpu_ms"]["direct"]
+                  prev_pct = f"{(d / row['cpu_ms']['previous'] - 1.0) * 100:+.2f}%" if "previous" in row["cpu_ms"] else "-"
+                  vals = [name, f"{d:.3f}"] + [f"{row['cpu_ms'][k]:.3f}" for k in keys] + [
+                      prev_pct, f"{row['native_pct']:.1f}%", str(row["diagnostics"]["code_bytes"])
+                  ]
+                  print("| " + " | ".join(vals) + " |")
+              print("\n**Geometric means (direct / competitor, < 1.000x means Core JIT is faster):**\n")
+              for k, v in data["geometric_means"].items():
+                  print(f"- `direct / {k}`: **{v:.3f}x**")
+              six = [r for n, r in wls.items() if n != "records"]
+              if "zjit" in data["geometric_means"] and six:
+                  six_z = math.exp(sum(math.log(r["ratios"]["zjit"]) for r in six) / len(six))
+                  print(f"- `Six dynamic (excl. records) / zjit`: **{six_z:.3f}x**")
+              if any("private_peak_kib" in r for r in wls.values()):
+                  print("\n**Median private peak RSS (KiB):**\n")
+                  all_k = list(next(iter(wls.values())).get("private_peak_kib", {}).keys())
+                  for k in all_k:
+                      vals = sorted(r["private_peak_kib"][k] for r in wls.values() if k in r.get("private_peak_kib", {}))
+                      if vals:
+                          print(f"- `{k}`: **{vals[len(vals)//2]} KiB**")
+          for label, fname in [("LuaJIT primary", "primary.log"), ("Objects", "objects.log"), ("Iterators", "iterators.log")]:
+              p = res / fname
+              if p.exists():
+                  print(f"\n### {label}\n```")
+                  for line in p.read_text().splitlines()[-12:]:
+                      print(line)
+                  print("```")
+          PY
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: jit-bench-${{ github.run_id }}-${{ github.run_attempt }}
+          path: results/
+          retention-days: 14
