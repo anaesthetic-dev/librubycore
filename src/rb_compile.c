@@ -1421,6 +1421,30 @@ static uint32_t parsed_expression(compiler *c, int precedence) {
                 error(p, "equality operators require parentheses to chain");
         }
     }
+    if (!precedence && p->status==RB_OK && p->token=='?') {
+        /* Below ranges, right associative. A trailing rescue protects the
+         * whole conditional. As in if, only a reachable arm adds effects. */
+        int truth=guard_truth(c,left),effects=c->effects,command=c->command;
+        uint32_t result=temp(c),skip,done,arm;
+        if (c->void_value) error(p,"unexpected void value expression");
+        skip=emit(c,OP_BRANCH_FALSE,left,0,0);
+        c->command=1; c->effects=0;
+        next(p); newlines(p); arm=expression(c,0);
+        emit(c,OP_MOVE,result,arm,0);
+        if (truth!=0) effects|=c->effects;
+        done=emit(c,OP_JUMP,0,0,0);
+        jump_target(c,skip,c->code->word_count);
+        /* After a complete arm, the colon in e.g. 1:-1 is a separator. */
+        if (p->token==T_SYMBOL || p->token==T_QUOTED_SYMBOL) {
+            p->position=p->start+1; p->token=':';
+        }
+        c->effects=0; expect(p,':'); newlines(p); arm=expression(c,0);
+        emit(c,OP_MOVE,result,arm,0);
+        if (truth!=1) effects|=c->effects;
+        c->effects=effects; c->command=command;
+        jump_target(c,done,c->code->word_count);
+        left=result; query_record(c,left,start,"expression",0);
+    }
     if (!precedence && !c->command && p->status==RB_OK && word(p,"rescue")) left=rescue_modifier(c,start,first,left);
     --p->depth; return left;
 }

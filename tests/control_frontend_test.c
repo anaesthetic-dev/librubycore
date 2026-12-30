@@ -267,6 +267,7 @@ static void control_classification(void) {
 
 static void control_syntax(void) {
     static const char *const invalid[] = {
+        "true ? 1", "false ? : 2", "1 ? 2 :", "self ? 3 : 4 : 5",
         "break", "next", "begin; break; ensure; 1; end", "begin; next; ensure; 1; end",
         "def bad(); break; end", "def bad(); next; end", "class ControlBad; break; end",
         "class ControlBad; next; end", "[1].each { def bad(); next; end }",
@@ -296,6 +297,13 @@ static void control_syntax(void) {
         rb_collect(s);
         control_number(&scope, "6+1", NULL, 7);
     }
+    control_number(&scope, "x=0; y=(x+=1) == 1 ? x+=2 : x+=10; x*10+y", NULL, 33);
+    control_number(&scope, "nil ? missing : 0 ? 42 : missing", NULL, 42);
+    control_number(&scope, "x=false || true ? false ? 1 : 2 : 3; x", NULL, 2);
+    control_number(&scope, "(true ? :a : :b) == :a ?\n 42 :\n 0", NULL, 42);
+    control_number(&scope, "false ? 1:-1", NULL, -1);
+    control_number(&scope, "true ? missing : 3 rescue 42", NULL, 42);
+    control_number(&scope, "n=0; defined?(true ? n+=1 : n+=2); n", NULL, 0);
     binding = control_eval(&scope, "seed=4; binding", NULL);
     b = (rb_binding *)rb_header_of(control_value(&scope, binding));
     control_error(&scope, "seed=99; introduced=8; n!=", &binding, RB_CORE_SYNTAX_ERROR);
