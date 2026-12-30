@@ -454,7 +454,10 @@ static void call_case(const char *src, int64_t expected, unsigned flags) {
         if (flags & FIELDS) CHECK(cache->iterations);
         if (flags & EXITED) CHECK(cache->guards);
         if (flags & INVALID) CHECK(cache->retired);
-        if (flags & BATCHED) CHECK(cache->iter_batches && cache->iter_steps >= cache->iter_batches * RB_JIT_BATCH);
+        if (flags & BATCHED) {
+            if (!cache->iter_batches) fprintf(stderr, "No native iterator batches: %s\n", src);
+            CHECK(cache->iter_batches && cache->iter_steps >= cache->iter_batches * RB_JIT_BATCH);
+        }
         if (flags & ROLLBACK) CHECK(cache->iter_exits);
         if (!flags) CHECK(!cache->call_hits && !cache->iter_batches);
     }
@@ -1937,12 +1940,77 @@ static void leaf_and_return_ops(void) {
     }
 }
 
+/* A one-page arena must fall back cleanly. Coverage requires room for
+ * both the caller and several different constructors and super methods. */
+static void check_orm_regions(const char *src) {
+    rb_state *a = open_vm(0);
+    int64_t expected = eval(a, src);
+    for (unsigned pages = 1; pages <= 16; pages *= 16) {
+#ifdef RB_TEST_JIT_MAP
+        unsigned live = mapped - unmapped;
+#endif
+        rb_state *b = open_vm(RB_JIT_DIRECT);
+        OK(rb_set_jit_limit(b, pages * RB_JIT_PAGE));
+        check_execution(a, b, src, expected);
+        const rb_jit_cache *c = (const rb_jit_cache *)b->jit;
+        CHECK(c && c->committed <= c->peak && c->peak <= pages * RB_JIT_PAGE);
+        if (pages > 1 && RB_IVAR_SHAPES && RB_JIT_ORM_OPS) {
+            if (c->iterations <= 100 || c->body_finishes <= 400)
+                fprintf(stderr, "ORM trips=%" PRIu64 " finishes=%" PRIu64 " peak=%u denied=%" PRIu64 "\n",
+                        c->iterations, c->body_finishes, c->peak, c->denied);
+            CHECK(c->iterations > 100 && c->body_finishes > 400);
+        }
+        rb_close(b);
+#ifdef RB_TEST_JIT_MAP
+        CHECK(mapped - unmapped == live && !writing);
+#endif
+    }
+    rb_close(a);
+}
+
+static void cold_sends(void) {
+    /* Check against a known answer too. The interpreter and JIT share
+     * quickening, including on a positional send to a keyword constructor. */
+    const char *src =
+        "class Empty; def initialize(**rest); @n = rest.length; rest[:seen] = 1; end; "
+        "def count; @n; end; end; "
+        "class Keys; def initialize(x: 7, **rest); @n = x + rest.length; end; def count; @n; end; end; "
+        "class Required; def initialize(x:); @n = x; end; def count; @n; end; end; "
+        "i = 0; s = 0; while i < 120; "
+        "s = s + Empty.new.count + Empty.new(**{}).count + Empty.new(a: 1).count; "
+        "s = s + Keys.new.count + Keys.new(x: 3, y: 1).count + Required.new(x: 5).count; "
+        "if i == 59; class Empty; def initialize(**rest); @n = 1 + rest.length; end; end; end; "
+        "i = i + 1; end; "
+        "begin; Required.new; rescue ArgumentError; s = s + 11; end; "
+        "begin; Required.new(x: 1, bad: 2); rescue ArgumentError; s = s + 13; end; s";
+    rb_state *a = open_vm(0), *b = open_vm(RB_JIT_DIRECT);
+    int64_t expected = 120 * (1 + 7 + 4 + 5) + 60 * 3 + 11 + 13;
+    CHECK(eval(a, src) == expected);
+    check_execution(a, b, src, expected);
+    rb_close(b);
+    rb_close(a);
+
+    /* Flush just the weak call cache on one side. The Hash#each SEND
+     * must consume the same steps and serials on both dispatch paths. */
+    a = open_vm(0);
+    b = open_vm(0);
+    src = "def pairs; n = 0; {a: 1, b: 2, c: 3}.each { |k,v| n = n + v }; n; end; pairs";
+    CHECK(eval(a, src) == 6);
+    check_execution(a, b, src, 6);
+    memset(b->call_cache, 0, sizeof(b->call_cache));
+    memset(b->fixnum_op, 0, sizeof(b->fixnum_op));
+    CHECK(eval(a, "pairs") == 6);
+    check_execution(a, b, "pairs", 6);
+    rb_close(b);
+    rb_close(a);
+}
+
 /* Phase 4.8.8: polymorphic ORM JIT (Class#new, OP_SUPER, simple keywords,
  * prefix-shape inline ivars, singleton constants, and RB_F_CONSTRUCT unwind). */
 static void orm_ops(void) {
     if (RB_CALL_CACHE_SIZE < LOOP_SENDS) return;
 
-    /* 1. 20-class model_hydrate-style polymorphic Class#new, super, keywords,
+    /* 1. Eight-class model_hydrate-style polymorphic Class#new, super, keywords,
      * alias_method, prefix-shape inline ivars, and rare singleton bonus. */
     {
         const char *src =
@@ -1969,16 +2037,7 @@ static void orm_ops(void) {
             "total = 0; items.each { |o| if o.valid?(strict: true); "
             "v = o.metric(weight: 2); if o.respond_to?(:bonus); v = v + o.bonus; end; "
             "total = total + v; end }; total";
-        rb_state *a = open_vm(0), *b = open_vm(RB_JIT_DIRECT);
-        int64_t expected = eval(a, src);
-        check_execution(a, b, src, expected);
-        const rb_jit_cache *c = (const rb_jit_cache *)b->jit;
-        if (RB_IVAR_SHAPES && RB_JIT_ORM_OPS)
-            CHECK(c && c->iterations > 100 && c->body_finishes > 400);
-        else
-            (void)c;
-        rb_close(b);
-        rb_close(a);
+        check_orm_regions(src);
     }
 
     /* 2. 4-tier prepend + 2 includes + multi-keyword super + nested Meta +
@@ -2014,16 +2073,7 @@ static void orm_ops(void) {
             "idx = 0; s = 0; items.each { |o| idx = idx + 1; "
             "if o.valid?(strict: idx % 3 != 0, floor: 3); "
             "s = s + o.score_total(weight: 2, bias: idx % 4) + o.metric(weight: 1, bias: 0) + o.late; end }; s";
-        rb_state *a = open_vm(0), *b = open_vm(RB_JIT_DIRECT);
-        int64_t expected = eval(a, src);
-        check_execution(a, b, src, expected);
-        const rb_jit_cache *c = (const rb_jit_cache *)b->jit;
-        if (RB_IVAR_SHAPES && RB_JIT_ORM_OPS)
-            CHECK(c && c->iterations > 100 && c->body_finishes > 400);
-        else
-            (void)c;
-        rb_close(b);
-        rb_close(a);
+        check_orm_regions(src);
     }
 
     /* 3. Adversarial ORM semantics: return inside initialize (including GC poll
@@ -2117,6 +2167,8 @@ int main(int argc, char **argv) {
         rb_close(s);
         if (run_corpus) { corpus(); return 0; }
         differential(RB_JIT_DIRECT);
+        cold_sends();
+        orm_ops();
         guarded_calls();
         guarded_iterators();
         call_lifetime();
@@ -2128,7 +2180,6 @@ int main(int argc, char **argv) {
         nested_calls_and_tail();
         fast_keywords_super_enum();
         leaf_and_return_ops();
-        orm_ops();
         memory_plateau();
         competition(RB_JIT_DIRECT);
         boundaries(RB_JIT_DIRECT);

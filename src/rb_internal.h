@@ -476,8 +476,23 @@ int rb_fast_push_kw(rb_state *s, rb_fiber *f, rb_code *code, rb_env *env, rb_cre
                     rb_method *method, rb_ancestor *origin, rb_value self, uint32_t flags,
                     uint32_t args, uint32_t argc, rb_value kw_val, uint32_t destination,
                     int extra_id, int is_lambda);
+#if RB_CALL_CACHE_SIZE && RB_FAST_FIXNUM
+int rb_fast_construct(rb_state *s, rb_fiber *f, rb_value receiver,
+                      uint32_t args, uint32_t argc, rb_value kw_val, uint32_t destination);
+static inline int rb_core_iter_id(unsigned id) {
+    return id==B_EACH || id==B_ARRAY_MAP || id==B_TIMES || id==B_RANGE_EACH ||
+           (id>=B_HASH_EACH && id<=B_HASH_EACH_VALUE);
+}
+int rb_fast_core_iter(rb_state *s, rb_fiber *f, const rb_frame *caller,
+                      rb_method *body, rb_ancestor *origin, rb_value receiver,
+                      uint32_t args, uint32_t argc, uint32_t flags, uint32_t destination);
+#endif
 int rb_fast_send_site(rb_state *s, const rb_frame *caller, uint32_t ordinal,
                       rb_value receiver, uint32_t args, uint32_t destination);
+#if RB_THREADED_DISPATCH && RB_FAST_FIXNUM && RB_CALL_CACHE_SIZE && !defined(RB_MEASURE_LOOKUP)
+void rb_quicken_cold_send(rb_state *s, const rb_frame *caller, rb_class *klass,
+                          rb_method *body, rb_ancestor *origin, rb_value receiver);
+#endif
 rb_status rb_parameters_read(rb_state *s, rb_code *code, rb_parameters *out);
 uint32_t rb_decompose_header(const rb_code *code); /* checked body PC, or zero */
 static inline uint32_t rb_local_index(const rb_code *c,rb_value name,uint32_t start) {

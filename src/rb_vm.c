@@ -512,16 +512,21 @@ fallback:
 }
 #endif
 
+#if RB_THREADED_DISPATCH && RB_FAST_FIXNUM && RB_CALL_CACHE_SIZE && !defined(RB_MEASURE_LOOKUP)
+static RB_NOINLINE uint32_t vm_quicken_fixnum(rb_state *s, const rb_frame *r, rb_code *code,
+                                              const uint32_t *insnp, unsigned fop, rb_value right);
+#endif
 static rb_status prepare_call(rb_state *s, int site, const rb_call_cache *resolved) {
     rb_fiber *f = s->current;
     rb_request q = f->request;
     rb_method *entry, *m;
     rb_ancestor *origin=NULL;
+    rb_class *recv_klass=NULL;
     rb_status status;
     rb_frame *r;
     uint32_t i, count=q.argc, slots; int missing=0;
     if (resolved) {
-        entry=resolved->entry; m=resolved->body; origin=resolved->origin;
+        entry=resolved->entry; m=resolved->body; origin=resolved->origin; recv_klass=resolved->klass;
     } else if (q.call_flags & RB_CALL_AUTOLOAD) {
         if (!rb_type(q.receiver,RB_T_AUTOLOAD) || q.argc) return RB_BAD_HANDLE;
         entry=m=(rb_method *)rb_header_of(s->core[RB_CORE_AUTOLOAD_DRIVER]);
@@ -550,6 +555,7 @@ static rb_status prepare_call(rb_state *s, int site, const rb_call_cache *resolv
         entry=m=(rb_method *)rb_header_of(s->core[RB_CORE_HASH_PAIRS]);
     } else {
         rb_class *klass=rb_lookup_class(s,q.receiver);
+        recv_klass=klass;
         status=rb_class_prepare(s,klass); if (status!=RB_OK) return status;
         if ((q.call_flags & RB_CALL_SUPER) && !q.lookup_origin)
             return rb_fail(s,RB_CORE_NO_METHOD_ERROR,"super called outside of method");
@@ -568,6 +574,12 @@ static rb_status prepare_call(rb_state *s, int site, const rb_call_cache *resolv
         if (!m && selector_is(s,q.selector,"method_missing")) return rb_fail(s,RB_CORE_NO_METHOD_ERROR,"undefined method_missing");
         m=(rb_method *)rb_header_of(s->core[RB_CORE_MISSING_DRIVER]); origin=NULL; missing=1;
     }
+#if RB_THREADED_DISPATCH && RB_FAST_FIXNUM && RB_CALL_CACHE_SIZE && !defined(RB_MEASURE_LOOKUP)
+    /* A protected call needs the caller check again at the next SEND. */
+    if (missing || !site || !entry || entry->visibility==2) recv_klass=NULL;
+#else
+    (void)recv_klass;
+#endif
     if (rb_is_sblock(q.block) &&
         (q.keywords != RB_UNDEF ||
          (m->code ? !(m->code->h.flags & RB_CODE_BLOCK_BORROW)
@@ -583,11 +595,28 @@ static rb_status prepare_call(rb_state *s, int site, const rb_call_cache *resolv
     }
     /* A cold or displaced SEND still has a resolved, visibility-checked
      * target. Never bypass B_CALL for API entry or block forwarding. */
+#if RB_CALL_CACHE_SIZE && RB_FAST_FIXNUM
+    /* A cache miss must not add a builtin step before the first yield.
+     * The request's argc excludes the block slot counted by the site. */
+    if (site && !m->code && rb_is_sblock(q.block) && !q.argc &&
+        q.keywords==RB_UNDEF && rb_core_iter_id(m->builtin_id) &&
+        q.args_base<f->value_count && f->values[q.args_base]==q.block &&
+        s->next_identity<UINT64_MAX && s->gc.phase!=RB_GC_SWEEP) {
+        int fast=rb_fast_core_iter(s,f,&f->frames[f->frame_count-1],m,origin,
+                                   q.receiver,q.args_base,1,q.call_flags,q.destination);
+        if (fast<0) return RB_OOM;
+        if (fast>0) return RB_OK;
+    }
+#endif
     if (site && (m->code || m->builtin_id==B_CALL) && q.keywords==RB_UNDEF &&
         !(q.call_flags&~(3u|RB_CALL_LITERAL))) {
         int pushed=rb_fast_push_method(s,m,origin,q.receiver,q.block,q.call_flags,q.args_base,q.argc,q.destination);
         if (pushed<0) return RB_OOM;
         if (pushed>0) {
+#if RB_THREADED_DISPATCH && RB_FAST_FIXNUM && RB_CALL_CACHE_SIZE && !defined(RB_MEASURE_LOOKUP)
+            if (!missing && recv_klass && m->code && f->frame_count >= 2)
+                rb_quicken_cold_send(s, &f->frames[f->frame_count - 2], recv_klass, m, origin, q.receiver);
+#endif
             if ((q.call_flags & 2u) && rb_is_sblock(q.block)) f->values[q.args_base + q.argc] = RB_NIL;
             return RB_OK;
         }
@@ -600,7 +629,29 @@ static rb_status prepare_call(rb_state *s, int site, const rb_call_cache *resolv
         if (pushed>0) return RB_OK;
     }
 #if RB_FAST_FIXNUM
-    if (!resolved && immediate_call(s,m,&q)) return RB_OK;
+    if (!resolved && immediate_call(s,m,&q)) {
+#if RB_THREADED_DISPATCH && RB_CALL_CACHE_SIZE && !defined(RB_MEASURE_LOOKUP)
+        if (s->gc.phase!=RB_GC_SWEEP && f->frame_count && recv_klass == (rb_class *)rb_header_of(s->core[RB_CORE_INTEGER]) &&
+            !entry->visibility && !(q.call_flags & ~1u)) {
+            const rb_frame *caller = &f->frames[f->frame_count - 1];
+            if ((caller->flags & RB_F_BYTECODE) && caller->pc >= 4 && !(caller->pc & 3u) &&
+                (caller->code->h.flags & RB_CODE_SEALED) && (caller->code->flags & C_WORD_MASK) == C_COMPACT &&
+                rb_direct_local(caller)) {
+                uint32_t ip = (caller->pc >> 2) - 1u;
+                if (ip < (caller->code->word_count >> 2) && (caller->code->words[ip] & 255u) == OP_SEND) {
+                    uint32_t ord = caller->code->words[ip] >> 24;
+                    if (ord < caller->code->metadata_bytes / (uint32_t)sizeof(rb_site)) {
+                        const rb_site *sp = &((const rb_site *)caller->code->metadata)[ord];
+                        if (sp->args <= 255u && !(sp->flags & ~1u))
+                            (void)vm_quicken_fixnum(s, caller, caller->code, caller->code->words + ip,
+                                                    rb_fixnum_op(m->builtin_id), f->values[q.args_base]);
+                    }
+                }
+            }
+        }
+#endif
+        return RB_OK;
+    }
     if (!m->code && f->frame_count && q.destination<f->value_count && q.block==RB_NIL &&
         !rb_keyword_count(q.keywords) && s->next_identity<UINT64_MAX &&
         (!q.argc || (q.args_base<f->value_count && q.argc<=f->value_count-q.args_base))) {
@@ -610,9 +661,27 @@ static rb_status prepare_call(rb_state *s, int site, const rb_call_cache *resolv
         if (fast>0) {
             ++s->next_identity;
             rb_call_store(s,f,q.destination,result);
+#if RB_THREADED_DISPATCH && RB_CALL_CACHE_SIZE && !defined(RB_MEASURE_LOOKUP)
+            if (site && !missing && recv_klass && !(q.call_flags & ~(3u|RB_CALL_LITERAL|RB_TEXT_CHAIN)))
+                rb_quicken_cold_send(s, &f->frames[f->frame_count - 1], recv_klass, m, origin, q.receiver);
+#endif
             return RB_OK;
         }
     }
+#if RB_CALL_CACHE_SIZE
+    if (site && !m->code && m->builtin_id==B_NEW && f->frame_count && q.block==RB_NIL &&
+        !(q.call_flags & ~(1u|RB_CALL_LITERAL))) {
+        int fast=rb_fast_construct(s,f,q.receiver,q.args_base,q.argc,q.keywords,q.destination);
+        if (fast<0) return RB_OOM;
+        if (fast>0) {
+#if RB_THREADED_DISPATCH && !defined(RB_MEASURE_LOOKUP)
+            if (fast==1 && q.keywords==RB_UNDEF && recv_klass && f->frame_count >= 2)
+                rb_quicken_cold_send(s, &f->frames[f->frame_count - 2], recv_klass, m, origin, q.receiver);
+#endif
+            return RB_OK;
+        }
+    }
+#endif
 #endif
     if (m->code) {
         status = rb_push_code_keywords(s,m->code,q.receiver,q.argc,q.args_base,q.destination,q.keywords);

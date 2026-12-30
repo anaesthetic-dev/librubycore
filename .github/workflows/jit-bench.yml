@@ -35,6 +35,40 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  debian-footprint:
+    name: Debian GCC 14 Release CLI budgets
+    if: github.event_name == 'push' || inputs.mode == 'full' || inputs.mode == 'qualify'
+    runs-on: ubuntu-24.04
+    container: debian:trixie-slim
+    timeout-minutes: 20
+    steps:
+      - name: Prepare the reference compiler
+        run: |
+          apt-get update -qq
+          apt-get install -y --no-install-recommends build-essential cmake ninja-build git ca-certificates
+          gcc --version
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.candidate || github.sha }}
+          persist-credentials: false
+      - name: Measure all three Release CLIs
+        run: |
+          set -eu
+          status=0
+          for profile in plain direct dual; do
+            jit=ON; templates=OFF; limit=600000
+            if [ "$profile" = plain ]; then jit=OFF; limit=450000; fi
+            if [ "$profile" = dual ]; then templates=ON; fi
+            cmake -S . -B "build/$profile" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+              -DRB_ENABLE_JIT="$jit" -DRB_JIT_TEMPLATES="$templates" -DRB_BUILD_TESTS=OFF
+            cmake --build "build/$profile" --target ruby-core --parallel 4
+            strip -o "build/$profile/cli" "build/$profile/ruby-core"
+            bytes=$(wc -c < "build/$profile/cli")
+            echo "$profile stripped_bytes=$bytes limit=$limit" | tee -a "$GITHUB_STEP_SUMMARY"
+            if [ "$bytes" -gt "$limit" ]; then status=1; fi
+          done
+          exit "$status"
+
   qualify-builds:
     name: Release LTO (plain/direct/dual), Budgets & 42k Corpus
     if: github.event_name == 'push' || inputs.mode == 'full' || inputs.mode == 'qualify'
@@ -257,6 +291,7 @@ jobs:
           build_arm B "$CANDIDATE" "-DRB_ENABLE_JIT=ON -DRB_JIT_TEMPLATES=OFF" "ruby-core ruby-steady ruby-steady-sample"
           build_arm B0 "$CANDIDATE" "-DRB_ENABLE_JIT=ON -DRB_JIT_TEMPLATES=OFF -DCMAKE_C_FLAGS=-DRB_JIT_ORM_OPS=0" "ruby-core ruby-steady"
           if [[ "$MODE" == "full" || "$MODE" == "real" ]]; then
+            build_arm C16 "$CANDIDATE" "-DRB_ENABLE_JIT=ON -DRB_JIT_TEMPLATES=OFF -DCMAKE_C_FLAGS=-DRB_JIT_NESTED_CREDIT=16" "ruby-core ruby-steady"
             build_arm P "$CANDIDATE" "-DRB_ENABLE_JIT=OFF" "ruby-core ruby-steady"
           fi
           a_sz=$(wc -c < "$RUNNER_TEMP/build-A/ruby-core.stripped")
@@ -326,6 +361,25 @@ jobs:
           PY
           cat results/size-report.txt
 
+      - name: Check cold and repeated ORM execution
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/build-B"
+          for name in model_hydrate model_hydrate_hard; do
+            path="$GITHUB_WORKSPACE/benchmarks/real/$name.rb"
+            expected=$(ruby --disable-gems -e 'puts(eval(File.binread(ARGV[0]), nil, ARGV[0]))' "$path")
+            for n in 1 10; do
+              args=("$path" "# timed" "$expected" "$n")
+              if [[ "$n" == 1 ]]; then args+=(--cold); fi
+              for mode in idle direct; do
+                result=$(RB_JIT="$mode" ./ruby-steady "${args[@]}")
+                echo "$name $mode $result" | tee -a "$GITHUB_WORKSPACE/results/orm-steps.log"
+                [[ "$result" =~ vm_steps=([0-9]+) ]]
+                if [[ "$mode" == idle ]]; then steps="${BASH_REMATCH[1]}"; else test "$steps" = "${BASH_REMATCH[1]}"; fi
+              done
+            done
+          done
+
       - name: Run same-commit Phase 4.8.8 ORM A/B (B vs B0)
         run: |
           set -euo pipefail
@@ -345,6 +399,13 @@ jobs:
             --rounds "$ROUNDS" \
             --workloads model_hydrate model_hydrate_hard \
             --out results/orm-ab.json | tee results/orm-ab.log
+          if [[ -d "$RUNNER_TEMP/build-C16" ]]; then
+            python3 -B benchmarks/jit-real.py \
+              --candidate "$RUNNER_TEMP/build-C16" --previous "$RUNNER_TEMP/build-B" \
+              --rounds "$ROUNDS" \
+              --workloads ast_eval middleware_stack model_hydrate model_hydrate_hard json_tree event_fiber gc_churn records \
+              --out results/nested-credit.json | tee results/nested-credit.log
+          fi
 
       - name: Run 7 real workloads & scaled ORM stress vs Baseline & CRuby (interpreter / YJIT / ZJIT)
         run: |

@@ -5632,6 +5632,15 @@ static RB_NOINLINE void jit_compile_safepoint(rb_state *s, const rb_frame *r, rb
     }
 }
 
+/* Feedback only. Never include this credit in a region's VM step count. */
+static unsigned sf_nested_credit(uint64_t nested) {
+#ifndef RB_JIT_NESTED_CREDIT
+#define RB_JIT_NESTED_CREDIT 4u
+#endif
+    _Static_assert(RB_JIT_NESTED_CREDIT == 4 || RB_JIT_NESTED_CREDIT == 16, "nested credit");
+    return nested > 256u / RB_JIT_NESTED_CREDIT ? 256u : (unsigned)nested * RB_JIT_NESTED_CREDIT;
+}
+
 /* A helper saves less dispatch than inline code and pays for the native
  * call boundary. Score bodies even on normal return. A loop completing a
  * backedge amortizes entry across iterations. */
@@ -5894,7 +5903,7 @@ static RB_NO_UBSAN_FN uint64_t execute_safepoint(rb_state *s, const rb_frame *r,
         }
         if (loop->entry && ureason != RB_JIT_OOM && !(ureason == RB_JIT_GUARD && ctx->promoting)) {
             uint64_t nested = ctx->nested_hits + ctx->nested_inlined;
-            unsigned nbonus = nested > 64u ? 256u : (unsigned)(nested * 4u);
+            unsigned nbonus = sf_nested_credit(nested);
             sf_feedback(cache, site, loop, ureason == RB_JIT_POLL ? RB_JIT_POLL : RB_JIT_SIDE,
                         trips, steps + ctx->call_steps + ctx->builtin_sends + nbonus,
                         ctx->helper_calls, (unsigned)(nested > 255u ? 255u : nested));
@@ -5987,7 +5996,7 @@ static RB_NO_UBSAN_FN uint64_t execute_safepoint(rb_state *s, const rb_frame *r,
         /* An unquickened builtin send also bypasses method dispatch.
          * Credit that work only in feedback, never in VM step counts. */
         uint64_t nested = ctx->nested_hits + ctx->nested_inlined;
-        unsigned nbonus = nested > 64u ? 256u : (unsigned)(nested * 4u);
+        unsigned nbonus = sf_nested_credit(nested);
         sf_feedback(cache, site, loop, reason, trips,
                     steps - ctx->extra_steps + ctx->builtin_sends + nbonus,
                     ctx->helper_calls, (unsigned)(nested > 255u ? 255u : nested));
