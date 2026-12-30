@@ -381,13 +381,22 @@ rb_status rb_open(const rb_config *config, rb_state **out) {
     s->core[RB_CORE_OOM] = s->pending_error; s->pending_error = RB_NIL;
     status=rb_constants_init(s); if (status!=RB_OK) goto fail;
     status=rb_load_init(s); if (status!=RB_OK) goto fail;
-    status=rb_install_builtin(s,rb_math_init); if (status!=RB_OK) goto fail;
     s->flags = 0;
 #ifndef RB_NO_PRELUDE
     status=rb_prelude_init(s); if (status!=RB_OK) goto fail;
     /* Prelude defines Comparable#== (unincluded on Object) and Range#==
      * (whose nil check only invokes Range.===, guarded in rb_fast_flags). */
     s->flags &= ~RB_STATE_CUSTOM_EQ;
+#endif
+    status=rb_gems_install(s); if (status!=RB_OK) goto fail;
+    if (f->values || f->frames || f->continuations) {
+        /* These vectors served installation only; no published state has used them. */
+        rb_mem(s,f->values,(size_t)f->value_capacity*sizeof(*f->values),0); f->values=NULL; f->value_capacity=0;
+        rb_mem(s,f->frames,(size_t)f->frame_capacity*sizeof(*f->frames),0); f->frames=NULL; f->frame_capacity=0;
+        rb_mem(s,f->continuations,(size_t)f->cont_capacity*sizeof(*f->continuations),0); f->continuations=NULL; f->cont_capacity=0;
+    }
+#if !defined(RB_NO_PRELUDE) || !defined(RB_NO_GEMS)
+    rb_collect(s); rb_collect(s);
 #endif
     s->gc.threshold = s->gc.allocated_bytes >> 2;
     if (s->gc.threshold < 4096) s->gc.threshold = 4096;

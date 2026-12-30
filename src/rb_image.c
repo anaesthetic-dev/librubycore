@@ -7,6 +7,7 @@ typedef struct image_reader {
     size_t position, length;
     rb_status status;
     const char *path; /* Non-NULL for an external .rbc unit. */
+    int external;
 } image_reader;
 static uint32_t image_u32(const unsigned char *p) {
     return (uint32_t)p[0] | (uint32_t)p[1]<<8 | (uint32_t)p[2]<<16 | (uint32_t)p[3]<<24;
@@ -38,7 +39,7 @@ static rb_code *image_code(image_reader *r, unsigned depth) {
     words=image_number(r); constants=image_number(r); meta=image_number(r); c->argmap_offset=image_number(r); handlers=image_number(r);
     if (r->status!=RB_OK || (c->flags & (C_WORD_MASK|C_SPARE_MASK)) || !c->register_count || locals>c->register_count ||
         !words || words%4 || meta%16 ||
-        (r->path ? (locals>4096 || c->register_count>65536 || words>1048576 || constants>65536 ||
+        (r->external ? (locals>4096 || c->register_count>65536 || words>1048576 || constants>65536 ||
                     meta>4194304 || handlers>4096 || (c->flags&0xffffu)>RB_PARAMETER_LIMIT ||
                     words+locals+constants+meta/4+handlers*8>r->length-r->position)
                  : (locals>128 || c->register_count>4096 || words>4096 || constants>512 || meta>4096 || handlers>256))) { r->status=RB_EXCEPTION; return NULL; }
@@ -305,19 +306,22 @@ static rb_code *image_units(image_reader *r) {
     root->word_count=(n+1)*4; memset(root->words,0,(size_t)root->word_count*sizeof(uint32_t));
     for(i=0;i<n;++i) {
         rb_code *ancestors[32],*unit=image_code(r,0); if (r->status!=RB_OK) return NULL;
-        if (rb_code_flags(unit) || !image_verify(unit,ancestors,0,0)) {r->status=RB_EXCEPTION;return NULL;}
+        if (rb_code_flags(unit) || !image_verify(unit,ancestors,0,r->external)) {r->status=RB_EXCEPTION;return NULL;}
         rb_gc_store(r->s,&root->h,&root->constants[i],rb_heap_value(unit)); root->words[4*i]=OP_UNIT;root->words[4*i+2]=i;
     }
     root->words[n*4]=OP_FINISH; r->status=rb_code_seal(r->s,root,RB_SEAL_UNITS); return root;
 }
 rb_status rb_image_load(rb_state *s, const unsigned char *bytes, size_t length, rb_code **out) {
-    image_reader reader; rb_code *code=NULL; uint32_t hash=UINT32_C(2166136261); size_t i;
+    image_reader reader; rb_code *code=NULL; uint32_t hash=UINT32_C(2166136261); size_t i; int gem_image;
     *out=NULL;
-    if (!bytes || length<16 || length>RB_IMAGE_LIMIT || memcmp(bytes,"RBCP",4) ||
+    if (!bytes || length<16) goto invalid;
+    gem_image=!memcmp(bytes,"RBGM",4);
+    if ((!gem_image && memcmp(bytes,"RBCP",4)) || length>(gem_image ? RB_RBC_LIMIT : RB_IMAGE_LIMIT) ||
         image_u32(bytes+4)!=RB_IMAGE_VERSION || image_u32(bytes+8)!=length) goto invalid;
     for (i=16;i<length;++i) hash=(hash ^ bytes[i])*UINT32_C(16777619);
     if (hash!=image_u32(bytes+12)) goto invalid;
     memset(&reader,0,sizeof(reader)); reader.s=s; reader.bytes=bytes; reader.length=length; reader.position=16;
+    reader.external=gem_image;
     reader.status=rb_scope_open(s,&reader.roots);
     if (reader.status!=RB_OK) return reader.status;
     code=image_units(&reader);
@@ -337,7 +341,7 @@ rb_status rb_rbc_load(rb_state *s,const unsigned char *bytes,size_t length,const
         image_u32(bytes+4)!=RB_RBC_VERSION || image_u32(bytes+8)!=length) goto invalid;
     for (i=16;i<length;++i) hash=(hash^bytes[i])*UINT32_C(16777619);
     if (hash!=image_u32(bytes+12)) goto invalid;
-    r.s=s; r.bytes=bytes; r.length=length; r.position=16; r.path=path;
+    r.s=s; r.bytes=bytes; r.length=length; r.position=16; r.path=path; r.external=1;
     r.status=rb_scope_open(s,&r.roots);
     if (r.status!=RB_OK) return r.status;
     unit=image_code(&r,0);
@@ -349,12 +353,11 @@ rb_status rb_rbc_load(rb_state *s,const unsigned char *bytes,size_t length,const
 invalid:
     return rb_fail(s,RB_CORE_LOAD_ERROR,"invalid or incompatible .rbc file");
 }
-#ifndef RB_NO_PRELUDE
-rb_status rb_prelude_init(rb_state *s) {
+rb_status rb_image_exec(rb_state *s, const unsigned char *bytes, size_t length) {
     rb_handle_scope roots; rb_handle keep; rb_code *code; rb_value result;
     rb_target home={0,0}; rb_fiber *f=s->current; rb_status status=rb_scope_open(s,&roots);
     if (status!=RB_OK) return status;
-    status=rb_image_load(s,rb_prelude_image,rb_prelude_image_size,&code);
+    status=rb_image_load(s,bytes,length,&code);
     if (status==RB_OK) status=rb_handle_push(&roots,rb_heap_value(code),&keep);
     if (status==RB_OK) status=rb_push_code(s,code,NULL,NULL,s->core[RB_CORE_TOP_SELF],home,0,0,RB_NO_INDEX);
     if (status==RB_OK) { f->frames[0].flags|=RB_F_API_BOUNDARY; status=rb_run(s,0,&result); }
@@ -362,11 +365,10 @@ rb_status rb_prelude_init(rb_state *s) {
     if (status!=RB_OK) return status;
     assert(!f->frame_count && !f->cont_count && !f->open_upvalues);
     rb_request_clear(s); f->value_count=0;
-    /* These vectors served installation only; no published state has used them. */
-    rb_mem(s,f->values,(size_t)f->value_capacity*sizeof(*f->values),0); f->values=NULL; f->value_capacity=0;
-    rb_mem(s,f->frames,(size_t)f->frame_capacity*sizeof(*f->frames),0); f->frames=NULL; f->frame_capacity=0;
-    rb_mem(s,f->continuations,(size_t)f->cont_capacity*sizeof(*f->continuations),0); f->continuations=NULL; f->cont_capacity=0;
-    rb_collect(s); rb_collect(s);
     return RB_OK;
+}
+#ifndef RB_NO_PRELUDE
+rb_status rb_prelude_init(rb_state *s) {
+    return rb_image_exec(s,rb_prelude_image,rb_prelude_image_size);
 }
 #endif

@@ -1,5 +1,5 @@
-/* BUILTIN extension. This file deliberately has no access to VM internals. */
-#include "../include/ruby_core.h"
+/* Built-in Math gem. Uses only the public opaque ruby_core.h C API. */
+#include <ruby_core.h>
 #include <math.h>
 
 #define TRY(expr) do { rb_status st=(expr); if (st!=RB_OK) return st; } while (0)
@@ -61,7 +61,7 @@ static rb_status math_call(rb_handle_scope *sc,rb_handle self,uint32_t argc,
     }
     return rb_make_float(sc,base ? z/log(y) : z,out);
 }
-rb_status rb_math_init(rb_handle_scope *sc) {
+rb_status rb_gem_math_init(rb_handle_scope *sc) {
     rb_handle math,value,parent; size_t i;
     TRY(rb_define_module(sc,NULL,"Math",&math));
     TRY(rb_get_constant(sc,NULL,"StandardError",&parent));

@@ -238,6 +238,43 @@ rb_step rb_load_step(rb_state *s,uint32_t frame,unsigned id) {
     if (!entry && r->argc!=1 && !(id==B_LOAD && r->argc==2)) return rb_builtin_error(s,RB_CORE_ARGUMENT_ERROR,"wrong number of arguments");
     input=entry ? entry->path : f->values[r->base];
     if (!rb_type(input,RB_T_STRING)) return rb_builtin_error(s,RB_CORE_TYPE_ERROR,"path must be String");
+    if (id==B_REQUIRE || id==B_AUTOLOAD_DRIVER) {
+        rb_string *str=(rb_string *)rb_header_of(input);
+        const rb_gem_desc *gem=NULL;
+        if (str->length && str->bytes[0]!='.' &&
+            !memchr(str->bytes,0,str->length) && !memchr(str->bytes,'/',str->length) &&
+            !memchr(str->bytes,'\\',str->length))
+            gem=rb_gems_find(s,(const char *)str->bytes,str->length);
+        if (gem) {
+            n=str->length;
+            for (i=0;i<features->length;++i) if (same_path(features->items[i],gem->name,n))
+                return entry ? finish_autoload(s,entry,1) : rb_builtin_return(s,RB_FALSE);
+            if (pending(f,frame,gem->name,n)) return entry ? finish_autoload(s,entry,0) : rb_builtin_return(s,RB_FALSE);
+            if (features->h.flags&RB_OBJ_FROZEN) return rb_builtin_error(s,RB_CORE_FROZEN_ERROR,"frozen features");
+            path=rb_string_new(s,gem->name,n);
+            if (path==RB_UNDEF) return load_fail(s,RB_OOM);
+            rb_header_of(path)->flags|=RB_OBJ_FROZEN;
+            rb_root_store(s,&f->values[slot],path);
+            if (gem->init) {
+                status=rb_install_builtin(s,gem->init);
+                if (status!=RB_OK) return load_fail(s,status);
+                f=s->current; r=f->frames+frame; c=f->continuations+r->continuation;
+                features=(rb_array *)rb_header_of(s->core[RB_CORE_FEATURES]);
+                if (entry) entry=(rb_autoload *)rb_header_of(r->self);
+            }
+            if (gem->image && gem->image_size && *gem->image_size) {
+                status=rb_image_load(s,gem->image,*gem->image_size,&code);
+                if (status!=RB_OK) return load_fail(s,status);
+                c->stage=1;
+                status=rb_push_code(s,code,NULL,NULL,s->core[RB_CORE_TOP_SELF],home,0,0,slot+1);
+                return status==RB_OK ? RB_STEP_DISPATCH : load_fail(s,status);
+            }
+            if (features->h.flags&RB_OBJ_FROZEN) return rb_builtin_error(s,RB_CORE_FROZEN_ERROR,"frozen features");
+            status=rb_array_append(s,features,f->values[slot]);
+            if (status!=RB_OK) return load_fail(s,status);
+            return entry ? finish_autoload(s,entry,1) : rb_builtin_return(s,RB_TRUE);
+        }
+    }
     status=resolve(s,frame,id,(rb_string *)rb_header_of(input),resolved);
     if (status!=RB_OK) return load_fail(s,status);
     n=strlen(resolved);

@@ -431,7 +431,18 @@ rb_cref *rb_new_cref(rb_state *,rb_class *,rb_cref *,unsigned);
 rb_status rb_load_init(rb_state *);
 rb_status rb_file_code(rb_state *,const char *,rb_code **);
 rb_step rb_load_step(rb_state *,uint32_t,unsigned);
-rb_status rb_math_init(rb_handle_scope *);
+enum { RB_GEM_STARTUP = 1u, RB_GEM_REQUIRE = 2u };
+typedef struct rb_gem_desc {
+    const char *name;
+    rb_extension_init init;
+    const unsigned char *image;
+    const size_t *image_size;
+    uint32_t flags;
+} rb_gem_desc;
+extern const rb_gem_desc rb_builtin_gems[];
+rb_status rb_gems_install(rb_state *s);
+const rb_gem_desc *rb_gems_find(const rb_state *s, const char *name, size_t length);
+rb_status rb_image_exec(rb_state *s, const unsigned char *bytes, size_t length);
 rb_status rb_define_private(rb_state *, rb_class *, rb_value, unsigned);
 rb_status rb_const_store(rb_state *, rb_class *, rb_value, rb_value);
 /* Lexical lookup only. The VM handles absent names and autoload entries. */

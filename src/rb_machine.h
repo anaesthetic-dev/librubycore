@@ -527,6 +527,7 @@ struct rb_state {
     struct rb_jit_site *jit_trace; /* Weak site in the current native cache. */
 #endif
     uint16_t shape_trans_cache[256]; /* Weak (parent, name) -> shape id transition cache. */
+    const struct rb_gem_desc *gem_table; /* Optional per-state override for built-in gems. */
 };
 
 /* Must never allocate, collect, execute Ruby, or invoke an allocator callback. */
