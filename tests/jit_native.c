@@ -1831,14 +1831,14 @@ static void leaf_and_return_ops(void) {
             "f = x + 0.5; if extra == nil; r = r + 1; else; r = r + extra.to_i; end; "
             "k = (x % 7).to_s; s = :sym.to_s; "
             "b = ((x & 15) << 2) + ((x >> 1) & 7) + x.succ + (x <=> 10) + (-1); "
-            "del = h.delete(k); e = (h.empty? && 1 || 0) + (s.empty? && 2 || 0); "
-            "fr = (txt.frozen? && 4 || 0) + txt.to_s.bytesize; "
-            "r + f.to_i + b + (del || 0) + e + fr + k.bytesize; end; "
+            "e = (h.empty? && 1 || 0) + (s.empty? && 2 || 0) + (x.class == Integer && 4 || 0); "
+            "fr = (txt.frozen? && 8 || 0) + txt.to_s.bytesize; "
+            "r + f.to_i + b + e + fr + k.bytesize; end; "
             "o1 = M1.new(4); o2 = M2.new(5); def o2.bonus; 13; end; o3 = M3.new(6); "
             "objs = [o1, o2, o3, M2.new(7)]; ss = 'abc'; def ss.bytesize; 77; end; "
             "i = 0; t = 0; while i < 200; "
             "h = {'0' => 11, '3' => 17}; "
-            "ex = if i % 4 == 0; nil; else; i + 0.5; end; "
+            "ex = if i >= 100 && i % 4 == 0; nil; else; i + 0.5; end; "
             "tx = if i == 150; ss; else; 'hi'; end; "
             "t = t + work(objs[i % 4], i, ex, h, tx); i = i + 1; end; t";
         rb_state *a = open_vm(0), *b = open_vm(RB_JIT_DIRECT);

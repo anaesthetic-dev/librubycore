@@ -343,14 +343,14 @@ int rb_leaf_meta(unsigned id, uint32_t argc, uint32_t flags, uint8_t *effects, u
     }
     switch (id) {
     case B_FROZEN: case B_MODULE_MATCH: case B_RESPOND_TO: case B_PROC_LAMBDA_P:
-    case B_RANGE_EXCLUSIVE: case B_STRING_EMPTY: case B_HASH_EMPTY: case B_CASE_EQUAL:
+    case B_STRING_EMPTY: case B_HASH_EMPTY:
     case B_FLOAT_ZERO: case B_FLOAT_NAN: case B_FLOAT_FINITE: case B_FLOAT_INFINITE:
     case B_FLOAT_POSITIVE: case B_FLOAT_NEGATIVE:
         ret = RB_LEAF_RET_BOOL;
         break;
-    case B_IDENTITY: case B_NOT_EQUAL: case B_INTEGER_EQUAL:
+    case B_IDENTITY: case B_NOT_EQUAL: case B_INTEGER_EQUAL: case B_CASE_EQUAL:
     case B_LESS: case B_LESS_EQUAL: case B_GREATER: case B_GREATER_EQUAL:
-    case B_STRING_EQUAL: case B_ARRAY_EMPTY: case B_HASH_KEY:
+    case B_STRING_EQUAL: case B_ARRAY_EMPTY: case B_HASH_KEY: case B_RANGE_EXCLUSIVE:
         eff = RB_LEAF_HAS_QUICKEN;
         ret = RB_LEAF_RET_BOOL;
         break;
@@ -362,10 +362,10 @@ int rb_leaf_meta(unsigned id, uint32_t argc, uint32_t flags, uint8_t *effects, u
         eff = RB_LEAF_HAS_QUICKEN;
         ret = RB_LEAF_RET_FIXNUM;
         break;
-    case B_CMP: case B_CLASS_OF: case B_RANGE_BEGIN: case B_RANGE_END:
+    case B_CMP: case B_CLASS_OF:
     case B_STOP_RESULT: case B_PROC_TO_PROC: case B_UNARY_PLUS:
         break;
-    case B_ARRAY_AT: case B_HASH_GET:
+    case B_ARRAY_AT: case B_HASH_GET: case B_RANGE_BEGIN: case B_RANGE_END:
         eff = RB_LEAF_HAS_QUICKEN;
         break;
     case B_TO_TEXT:
@@ -384,11 +384,8 @@ int rb_leaf_meta(unsigned id, uint32_t argc, uint32_t flags, uint8_t *effects, u
     case B_ENUM_NEXT: case B_ENUM_FEED:
         eff = RB_LEAF_EFF_MUTATES;
         break;
-    case B_ARRAY_STORE: case B_ARRAY_POP:
+    case B_ARRAY_STORE: case B_ARRAY_POP: case B_HASH_DELETE:
         eff = RB_LEAF_EFF_MUTATES | RB_LEAF_HAS_QUICKEN;
-        break;
-    case B_HASH_DELETE:
-        eff = RB_LEAF_EFF_MUTATES;
         break;
     case B_STRING_ADD:
         eff = RB_LEAF_EFF_MAY_ALLOC | RB_LEAF_EFF_MUTATES | RB_LEAF_HAS_QUICKEN;

@@ -3456,17 +3456,19 @@ static int sf_leaf_call(rb_jit_sf_ctx *ctx, rb_value recv, uint32_t packed, rb_v
     rb_state *s = ctx->s;
     const rb_code *ccode = ctx->code;
     uint32_t ordinal = packed & 255u;
-    uint32_t send_pc = ((packed >> 8) & 0xffffu) << 2;
+    uint32_t send_ip = (packed >> 8) & 0xffffu;
     uint8_t allowed_eff = (uint8_t)((packed >> 24) & 7u);
     uint8_t expected_ret = (uint8_t)((packed >> 27) & 7u);
     const rb_site *sp = &((const rb_site *)ccode->metadata)[ordinal];
     uint32_t flags = sp->flags;
     ++ctx->helper_calls;
-    if (RB_UNLIKELY(s->next_identity + ctx->identities + ctx->reader_hits + ctx->builtin_sends >= UINT64_MAX))
+    if (RB_UNLIKELY((ccode->words[send_ip] & 255u) != OP_SEND ||
+                    s->next_identity + ctx->identities + ctx->reader_hits + ctx->builtin_sends >= UINT64_MAX))
         return 0;
     rb_class *klass = rb_fast_lookup_class(s, recv);
     rb_method *entry = NULL, *body = NULL;
 #if RB_CALL_CACHE_SIZE
+    uint32_t send_pc = send_ip << 2;
     uint32_t lookup_flags = (flags & ~(RB_ARGS_TEXT | RB_TEXT_CHAIN)) | RB_CACHE_SITE;
     uint32_t index = rb_receiver_index(s, ccode, send_pc, ordinal, klass);
     const rb_call_cache *cc = &s->call_cache[index];
@@ -3487,8 +3489,6 @@ static int sf_leaf_call(rb_jit_sf_ctx *ctx, rb_value recv, uint32_t packed, rb_v
         entry = cc->entry;
         body = cc->body;
     } else
-#else
-    (void)send_pc;
 #endif
     {
         if (RB_UNLIKELY(rb_type(recv, RB_T_CLASS))) return 0;
@@ -3505,6 +3505,15 @@ static int sf_leaf_call(rb_jit_sf_ctx *ctx, rb_value recv, uint32_t packed, rb_v
     }
     uint8_t beff = 0, bret = 0;
     if (RB_UNLIKELY(!rb_leaf_meta(body->builtin_id, sp->argc, flags, &beff, &bret))) return 0;
+    /* Never intercept a quickenable op whose VM quickening would skip serial
+     * counting; allow only the non-quickening Float== and Fixnum<op>Float cases. */
+    if (RB_UNLIKELY((beff & RB_LEAF_HAS_QUICKEN) &&
+                    !(body->builtin_id == B_INTEGER_EQUAL &&
+                      (rb_is_flonum(recv) || rb_type(recv, RB_T_FLOAT))) &&
+                    !(rb_is_fixnum(recv) &&
+                      (body->builtin_id == B_ADD || body->builtin_id == B_SUB ||
+                       body->builtin_id == B_INTEGER_MUL || body->builtin_id == B_INTEGER_DIVIDE))))
+        return 0;
     if (RB_UNLIKELY(((beff & 7u) & ~allowed_eff) != 0 ||
                     (expected_ret && bret != expected_ret)))
         return 0;
@@ -4518,14 +4527,50 @@ static int sf_class_case(rb_state *s, const rb_code *code, const rb_jit_sf_ir *i
 }
 
 #if RB_JIT_LEAF_OPS
+/* True if register `slot` at IR index `cur_i` is definitely loaded from a Float constant. */
+static int sf_is_const_float(const rb_code *code, const rb_jit_sf_ir *ir,
+                             uint32_t cur_i, uint32_t slot) {
+    for (uint32_t j = cur_i; j > 0; ) {
+        if (ir->label[j]) break;
+        --j;
+        const rb_jit_sf_op *op = &ir->ops[j];
+        if (!op->width) continue;
+        if (op->op == SF_OP_CONST_IMM && op->dst == slot)
+            return rb_is_flonum(op->literal);
+        if (op->op == SF_OP_CONST_TBL && op->dst == slot)
+            return op->b < code->constant_count && rb_type(code->constants[op->b], RB_T_FLOAT);
+        if (op->op == OP_SET && !op->b && op->c == slot) return 0;
+        if (op->op != OP_FINISH && op->op != OP_RETURN && op->op != SF_OP_EXIT &&
+            op->op != OP_JUMP && op->op != OP_BRANCH_FALSE && op->op != OP_BRANCH_TRUE &&
+            op->op != OP_KEY_DEFAULT && op->op != OP_IVAR_SET &&
+            op->op != RB_Q_FIX_LT_BF && op->op != RB_Q_FIX_GT_BF && op->dst == slot)
+            return 0;
+    }
+    if (slot >= code->local_count) {
+        const uint32_t *words = code->orig_words ? code->orig_words : code->words;
+        uint32_t end = code->seed_pc >> 2;
+        for (uint32_t p = 0; p < end; ++p) {
+            uint32_t w = words[p], pop = w & 255u, pa, pb;
+            if (pop >= RB_I_PAIR) break;
+            if (pop >= RB_I_AD) { pop -= RB_I_AD; pa = (w >> 8) & 255u; pb = w >> 16; }
+            else { pa = (w >> 8) & 255u; pb = (w >> 16) & 255u; }
+            if (pop == OP_CONST && pa == slot && pb < code->constant_count) {
+                rb_value v = code->constants[pb];
+                return rb_is_flonum(v) || rb_type(v, RB_T_FLOAT);
+            }
+        }
+    }
+    return 0;
+}
+
 /* Admit a plain positional OP_SEND for generic SF_OP_LEAF dispatch when at
  * least one core class maps its selector to an unquickened leaf builtin, or
- * when a quickenable leaf builtin already has a warm call-cache entry at this
- * site (e.g. Fixnum + Float or Float == nil), while computing the conservative
- * effect and return-type union across core classes. */
-static int sf_probe_leaf(const rb_state *s, const rb_code *code, uint32_t send_ip,
-                         uint32_t ordinal, const rb_site *sp,
-                         uint8_t *out_eff, uint8_t *out_ret) {
+ * for the two non-quickening mixed numeric forms (Fixnum <op> const Float,
+ * and warm Float == nil), while computing the conservative effect and return
+ * type union across core classes. */
+static int sf_probe_leaf(const rb_state *s, const rb_code *code, const rb_jit_sf_ir *ir,
+                         uint32_t cur_i, uint32_t send_ip, uint32_t ordinal,
+                         const rb_site *sp, uint8_t *out_eff, uint8_t *out_ret) {
     static const uint8_t core_ids[] = {
         RB_CORE_INTEGER, RB_CORE_FLOAT, RB_CORE_STRING, RB_CORE_SYMBOL,
         RB_CORE_ARRAY, RB_CORE_HASH, RB_CORE_RANGE, RB_CORE_PROC,
@@ -4540,7 +4585,7 @@ static int sf_probe_leaf(const rb_state *s, const rb_code *code, uint32_t send_i
         return 0;
     rb_value selector = code->constants[sp->selector];
     if (!rb_is_symbol(selector)) return 0;
-    int admitted = 0, ret_set = 0;
+    int admitted = 0, ret_set = 0, float_rhs = -1;
     uint8_t eff_union = 0, ret_common = RB_LEAF_RET_ANY;
 #if RB_CALL_CACHE_SIZE
     uint32_t send_pc = send_ip << 2;
@@ -4549,7 +4594,8 @@ static int sf_probe_leaf(const rb_state *s, const rb_code *code, uint32_t send_i
     (void)ordinal;
 #endif
     for (unsigned ci = 0; ci < sizeof(core_ids); ++ci) {
-        rb_class *k = (rb_class *)rb_header_of(s->core[core_ids[ci]]);
+        uint8_t cid = core_ids[ci];
+        rb_class *k = (rb_class *)rb_header_of(s->core[cid]);
         rb_ancestor *origin = k->lookup_head;
         rb_method *entry = rb_lookup_chain(&origin, selector);
         rb_method *body = rb_method_body(entry, &origin);
@@ -4563,26 +4609,38 @@ static int sf_probe_leaf(const rb_state *s, const rb_code *code, uint32_t send_i
         else if (ret_common != ret) ret_common = RB_LEAF_RET_ANY;
         if (!(eff & RB_LEAF_HAS_QUICKEN)) {
             admitted = 1;
-        }
+        } else if (!admitted) {
+            int ok_mixed = 0;
+            if (cid == RB_CORE_INTEGER && sp->argc == 1 &&
+                (body->builtin_id == B_ADD || body->builtin_id == B_SUB ||
+                 body->builtin_id == B_INTEGER_MUL || body->builtin_id == B_INTEGER_DIVIDE)) {
+                if (float_rhs < 0) float_rhs = sf_is_const_float(code, ir, cur_i, sp->args);
+                ok_mixed = float_rhs;
+            } else if (cid == RB_CORE_FLOAT && sp->argc == 1 && body->builtin_id == B_INTEGER_EQUAL) {
+                ok_mixed = 1;
+            }
 #if RB_CALL_CACHE_SIZE
-        else if (!admitted) {
-            uint32_t idx = rb_receiver_index(s, code, send_pc, ordinal, k);
-            const rb_call_cache *cc = &s->call_cache[idx];
-            if (cc->epoch == s->lookup_epoch && cc->klass == k && cc->code == code &&
-                cc->pc == send_pc && cc->call_flags == lookup_flags && cc->cref == code->cref &&
-                cc->body == body)
-                admitted = 1;
-#if RB_CALL_CACHE_SIZE > 1
-            else {
-                cc = &s->call_cache[idx ^ RB_CACHE_OTHER];
+            if (ok_mixed) {
+                uint32_t idx = rb_receiver_index(s, code, send_pc, ordinal, k);
+                const rb_call_cache *cc = &s->call_cache[idx];
                 if (cc->epoch == s->lookup_epoch && cc->klass == k && cc->code == code &&
                     cc->pc == send_pc && cc->call_flags == lookup_flags && cc->cref == code->cref &&
                     cc->body == body)
                     admitted = 1;
+#if RB_CALL_CACHE_SIZE > 1
+                else {
+                    cc = &s->call_cache[idx ^ RB_CACHE_OTHER];
+                    if (cc->epoch == s->lookup_epoch && cc->klass == k && cc->code == code &&
+                        cc->pc == send_pc && cc->call_flags == lookup_flags && cc->cref == code->cref &&
+                        cc->body == body)
+                        admitted = 1;
+                }
+#endif
             }
+#else
+            if (ok_mixed && float_rhs == 1) admitted = 1;
 #endif
         }
-#endif
     }
     if (!admitted) return 0;
     *out_eff = eff_union;
@@ -4896,7 +4954,7 @@ static int analyze_safepoint(rb_state *s, rb_jit_sf_ir *ir, const rb_frame *r,
 #if RB_JIT_LEAF_OPS
                     {
                         uint8_t leff = 0, lret = 0;
-                        if (sf_probe_leaf(s, code, start_ip + i, c, sp, &leff, &lret)) {
+                        if (sf_probe_leaf(s, code, ir, i, start_ip + i, c, sp, &leff, &lret)) {
                             ins->op = SF_OP_LEAF;
                             ins->dst = (uint8_t)a;
                             ins->b = (uint16_t)b;

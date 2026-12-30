@@ -756,7 +756,7 @@ def leaf_respond_and_singletons(rng):
 
 
 def leaf_mixed_float_bits_alias(rng):
-    """Mix Fixnum+Float, Float==nil, bit shifts, succ, <=>, Hash#delete, and subclass alias."""
+    """Mix Fixnum+Float, Float==nil, bit shifts, succ, <=>, empty?, frozen?, and singleton String."""
     n = rng.randint(85, 165)
     sh = rng.randint(1, 3)
     hit = rng.randint(70, n - 5)
@@ -765,17 +765,19 @@ def leaf_mixed_float_bits_alias(rng):
         ex = 0 if i % 4 == 0 else int(i + 0.5)
         f = int(i + 0.5)
         b = ((i & 15) << sh) + ((i >> 1) & 7) + (i + 1) + ((i > 10) - (i < 10))
-        d = 17 if (i % 5) == 3 else 0
-        s += ex + f + b + d + (99 if i == hit else 2)
+        em = 1 if (i % 5) == 0 else 0
+        s += ex + f + b + em + (99 if i == hit else 2)
     return checked(
         f"def mix(x, ex, h, txt); r = if ex == nil; 0; else; ex.to_i; end; "
         f"f = x + 0.5; b = ((x & 15) << {sh}) + ((x >> 1) & 7) + x.succ + (x <=> 10); "
-        "d = h.delete((x % 5).to_s); r + f.to_i + b + (d || 0) + txt.to_s.bytesize; end; "
+        "em = (h.empty? && 1 || 0) + (txt.frozen? && 8 || 0); "
+        "r + f.to_i + b + em + txt.to_s.bytesize; end; "
         "sub = 'xy'; def sub.bytesize; 99; end; "
         f"s = 0; i = 0; while i < {n}; "
         "ex = if i % 4 == 0; nil; else; i + 0.5; end; "
+        "hh = if i % 5 == 0; {}; else; {'3' => 17}; end; "
         f"tx = if i == {hit}; sub; else; 'ab'; end; "
-        "s = s + mix(i, ex, {'3' => 17}, tx); i = i + 1; end", s)
+        "s = s + mix(i, ex, hh, tx); i = i + 1; end", s)
 
 
 def leaf_early_return_nested(rng):
