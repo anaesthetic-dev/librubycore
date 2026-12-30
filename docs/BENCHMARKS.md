@@ -28,6 +28,54 @@ SIGPROF samples of each workload. It uses GNU `readelf` and `addr2line` to
 resolve sampled instruction pointers to source lines and inline frames.
 Compare candidate timings with the uninstrumented drivers.
 
+### Phase 4.8 keyword calls, fast builtins, subclass inline shapes and JIT overhead removal (GitHub Actions Linux x86-64)
+
+Two consecutive verified Release LTO optimization rounds on `phase-4-experimental` ran end-to-end on GitHub Actions `ubuntu-24.04` 4-vCPU runners (GCC 13.3.0 Release LTO, CRuby 4.1.0 with `+YJIT` and `+ZJIT`, LuaJIT 2.1.1703358377) via [`.github/workflows/jit-bench.yml`](../.github/workflows/jit-bench.yml):
+
+1. **Keyword calls, `super`, Enumerator leaves and minor GC shape tracing ([`2f16c19`](https://github.com/anaesthetic-dev/librubycore/actions/runs/52639061336), vs `06d4445` on AMD EPYC 9V45):** Added `RB_SIMPLE_KW_FLAG` / `rb_fast_push_kw`, inline `OP_KEY_DEFAULT`, zero-`rb_env` `OP_SUPER`, fast `rb_hash_copy`, `B_ENUM_NEXT`/`B_ENUM_FEED`/`B_STOP_RESULT` leaves, `RB_SHAPE_OLD_NAMES` + `shape_mark_epoch` minor GC tracing and refined `sf_feedback`. Across all seven real workloads (10 rounds), `direct` dropped **−14.1%** (`0.859×` `06d4445`, winning 10/10 on `middleware_stack` −26.9%, `json_tree` −21.9%, `model_hydrate` −21.7%, and `event_fiber` −21.5%), reaching `0.601×` CRuby 4.1.0, `0.753×` YJIT 4.1.0 (7/7 wins) and `0.860×` ZJIT 4.1.0 (`0.896×` on the six dynamic workloads excluding `records`). Local Debian GCC 14 stripped Release LTO `direct` CLI measured `592,784 B` (`617,088 B` on Ubuntu 24.04 GCC 13).
+2. **Fast builtin dispatch, inline Fiber trampoline, subclass inline shapes, `sf_call_ruby` tuning and short-string keys ([`e10a206`](https://github.com/anaesthetic-dev/librubycore/actions/runs/52652852066), vs `2f16c19` on AMD EPYC 9V74):** Added `push_builtin_fast`, out-of-line `vm_run_builtin` (eliminating `rb_run` round trips on Fiber switches and plain builtin returns), `B_FIBER_ALIVE` leaf, `RB_CODE_INITIAL_IVAR` for `super`/send constructors with adaptive `instance_bytes` growth and a 256-entry `shape_trans_cache` at the tail of `rb_state`, 256-entry `sf_edges` with `ctx->shape_writes` / `ctx->slow_flags`, inline rejected-body skip in `VM_NATIVE_BODY`, `LOOP_EXIT_COST` in `sf_feedback`, inline `RB_STR_HASHED` lookup and 1–4 byte `rb_eql_string_fast`, plus ISO C11 integer-ID dispatch in `src/rb_math.c` (bringing cross-platform [`Native CI`](https://github.com/anaesthetic-dev/librubycore/actions/runs/52652852082) to **8/8 green** including Windows MSVC `/MD`).
+
+#### CPU time and controls (`e10a206` vs `2f16c19`, CRuby 4.1.0)
+
+Ten rotating rounds on `ubuntu-24.04` (AMD EPYC 9V74, GCC 13.3.0 Release LTO), two warmups per process, two measured calls for `gc_churn` and `records`, three for the remaining five workloads. All runs passed checksum and VM-step parity checks. Note that Actions runners vary between EPYC generations across runs; compare ratios within each same-host rotation.
+
+| Run (Host) | Baseline | CPU / prev | CPU / idle | CPU / plain | CPU / CRuby | CPU / YJIT | CPU / ZJIT | Six / ZJIT | Wall / prev | Wall / ZJIT |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `2f16c19` (EPYC 9V45) | `06d4445` | 0.859× | 0.954× | 0.968× | 0.601× | 0.753× | 0.860× | 0.896× | 0.859× | 0.861× |
+| `e10a206` (EPYC 9V74) | `2f16c19` | 0.951× | 0.942× | 0.931× | 0.580× | 0.772× | 0.873× | 0.907× | 0.951× | 0.873× |
+
+Each row below gives median thread CPU milliseconds per invocation in the `e10a206` (`52652852066`) rotation, paired wins out of ten against `2f16c19` (`previous`), and sampled private RSS peaks (`KiB`).
+
+| Workload | `2f16c19` | Idle | Direct | Wins | CRuby 4.1 | YJIT 4.1 | ZJIT 4.1 | Direct / ZJIT | Native | Direct RSS | ZJIT RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `ast_eval` | 2.397 | 2.927 | 2.319 | 9/10 | 4.897 | 2.480 | 2.055 | 1.129× | 83.5% | 1,444 | 11,968 |
+| `middleware_stack` | 5.594 | 5.441 | 5.495 | 9/10 | 7.087 | 6.904 | 6.946 | 0.791× | 2.5% | 1,512 | 16,532 |
+| `model_hydrate` | 3.844 | 3.167 | 3.266 | 10/10 | 4.118 | 3.733 | 3.571 | 0.915× | 0.7% | 2,244 | 14,676 |
+| `json_tree` | 1.464 | 1.794 | 1.480 | 2/10 | 2.835 | 1.866 | 1.686 | 0.877× | 54.4% | 1,408 | 15,096 |
+| `event_fiber` | 8.962 | 7.528 | 7.784 | 10/10 | 9.350 | 7.918 | 7.358 | 1.058× | 12.3% | 1,336 | 24,480 |
+| `gc_churn` | 13.797 | 12.971 | 13.530 | 10/10 | 21.489 | 19.378 | 18.442 | 0.734× | 5.7% | 2,696 | 13,688 |
+| `records` | 12.823 | 14.488 | 12.994 | 1/10 | 46.782 | 28.135 | 18.718 | 0.694× | 50.6% | 1,428 | 13,420 |
+
+`e10a206` wins **7/7** workloads against CRuby 4.1.0 (`0.580×`), **7/7** against YJIT 4.1.0 (`0.772×`), and **5/7** against ZJIT 4.1.0 (`0.873×` overall; `0.907×` excluding `records`), while cutting `model_hydrate` by **−15.0%** (10/10 wins, private RSS down from `3,116` to `2,244 KiB`, `shape_transition` eliminated from SIGPROF), `event_fiber` by **−13.1%** (10/10 wins, `prepare_call` down from `11.9%` to `3.0%`), `ast_eval` by **−3.3%** (9/10 wins), `gc_churn` by **−1.9%** (10/10 wins) and `middleware_stack` by **−1.8%** (9/10 wins). Two minor regressions appeared vs `2f16c19`: `records` (+1.3%, 1/10 wins) and `json_tree` (+1.0%, 2/10 wins), both still far ahead of ZJIT (`0.694×` and `0.877×`). Median private peak RSS across the seven workloads was **1,444 KiB** for `direct` vs **14,676 KiB** for ZJIT 4.1.0 (**10.2× less RAM**), `14,156 KiB` for YJIT 4.1.0 and `13,180 KiB` for CRuby 4.1.0.
+
+#### LuaJIT 2.1 controls (`e10a206`, `52652852066`)
+
+| Suite | Workloads | Rounds | CPU / `2f16c19` | CPU / idle | CPU / LuaJIT `-joff` | CPU / LuaJIT `-jon` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Primary | 4 | 10 | 1.009× | 0.254× | 0.328× | 0.802× |
+| Objects | 15 | 10 | 1.003× | 0.177× | 0.157× | 0.879× |
+| Iterators | 5 | 10 | 1.005× | 0.144× | 0.227× | 0.666× |
+
+On primary, median CPU measured `3.019 ms` on `numeric_while` (`3.287 ms` `-jon`), `4.929 ms` on `numeric` (`15.077 ms`), `1.884 ms` on `calls` (`2.692 ms`) and `12.959 ms` on `records` (`6.596 ms`). On objects, `object_gc` measured `4.408 ms` vs `4.655 ms` `-jon` and `poly_8` `0.475 ms` vs `1.858 ms` `-jon`.
+
+#### Footprint and qualification (`e10a206`, `52652852066` & `52652852082`)
+
+On `ubuntu-24.04` (hardened GCC 13.3.0, which adds ~24–28 KiB over Debian GCC 14.2), stripped Release LTO CLIs measured `461,304 B` (`plain`) and `621,048 B` (`direct` and `dual`, `+3,960 B` vs `2f16c19`'s `617,088 B`). Published CRT boot heap measured `124,435 B` requested / `129,024 B` usable (`plain`) and `124,459 B` requested / `129,040 B` usable (`direct` and `dual`), closing with `0` live blocks across all three profiles.
+
+- **Tests:** `devboth` 4/4, `plain` 16/16, `direct` 19/19, `dual` 19/19, and cross-platform [`Native CI`](https://github.com/anaesthetic-dev/librubycore/actions/runs/52652852082) **8/8** (Linux x64/ARM64/wide/general/ASan, Windows x64 MSVC/GCC/Clang-ASan).
+- **Differential corpus:** **36,000 / 36,000** programs (`loops` 10k, `calls` 10k, `iterators` 5k, `real` 5k, `allocating` 2k, `decisions` 2k, `nested` 2k) passed with 0 mismatches on both `direct` and `dual`.
+- **Matrix & sanitizers:** 13/13 `-Wall -Wextra -Werror` compile configurations (including strict `-std=c11`, `NO_FAST_FIXNUM`, `NO_SHAPES`, `FORCE_WIDE` and call caches `0/1/2/4/8/16`), standalone Clang UBSan (`4/4` + 2,000 `nested` native corpus), and Clang ASan+UBSan (`detect_leaks=1`, `4/4`, `0` leaks).
+
 ### Phase 4.8 native-to-native calls, tail self-recursion and dynamic fast paths (Linux x86-64)
 
 The clearest gain is in `ast_eval`, which moves from **0.0%** to **83.8%** native steps (`8,362 B` of native code across three 4 KiB pages, 10 compiled bodies, `235,861` body hits and `14,615` inlined single-ivar getter calls) and cuts median thread CPU roughly in half (`10.301 → 5.177 ms` in the 4.1.0 rotation, `10.454 → 4.948 ms` in the 4.0.10 rotation; 10/10 wins in both). Both the [runtime specializations and native call/tail-recursion paths](ARCHITECTURE.md#native-to-native-calls-tail-self-recursion-and-runtime-fast-paths) contribute: `idle` alone improves from `10.301` to `5.945 ms` via guard-free `== nil`/`!= nil`, optional-default inline constructors and polymorphic `+`, and `direct` cuts a further 12.9% via `SF_OP_CALL_RUBY`, `SF_OP_TAIL_SELF` and `SF_OP_HASH_CACHED`.
