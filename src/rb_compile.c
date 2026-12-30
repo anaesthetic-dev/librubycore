@@ -1759,6 +1759,16 @@ static uint32_t protected_body(compiler *c) {
 }
 /* A suffix introduces a parent after parsing its children. Only loop wrappers
  * claim free break/next/redo; an exception wrapper leaves their target alone. */
+static int claim_loop_control(compiler *c,uint32_t *w,uint32_t first) {
+    uint32_t op=w[0];
+    if (op!=OP_BREAK && op!=OP_NEXT && !(op==OP_LOOP_CONTROL && w[2]==c->loop)) return 0;
+    if (op!=OP_LOOP_CONTROL) {
+        w[0]=OP_LOOP_CONTROL;
+        w[3]=op==OP_BREAK ? RB_X_LOOP_BREAK : RB_X_LOOP_NEXT;
+    }
+    w[2]=first;
+    return 1;
+}
 static void enclose(compiler *c,uint32_t first,uint32_t last,uint32_t start,uint32_t cut) {
     rb_code *b=c->code; rb_handler h=b->handlers[last]; uint32_t pc,i;
     memmove(b->handlers+first+1,b->handlers+first,(last-first)*sizeof(h));
@@ -1768,10 +1778,8 @@ static void enclose(compiler *c,uint32_t first,uint32_t last,uint32_t start,uint
     }
     for (pc=start;pc<cut;pc+=4) {
         uint32_t *w=b->words+pc,op=w[0];
-        if (h.kind==RB_H_LOOP && (op==OP_BREAK || op==OP_NEXT || (op==OP_LOOP_CONTROL && w[2]==c->loop))) {
-            if (op!=OP_LOOP_CONTROL) { w[0]=OP_LOOP_CONTROL; w[3]=op==OP_BREAK ? RB_X_LOOP_BREAK : RB_X_LOOP_NEXT; }
-            w[2]=first;
-        } else if (op==OP_LOOP_CONTROL || op==OP_CAUGHT) { if (w[2]!=RB_NO_INDEX && w[2]>=first) ++w[2]; }
+        if (h.kind==RB_H_LOOP && claim_loop_control(c,w,first)) continue;
+        if (op==OP_LOOP_CONTROL || op==OP_CAUGHT) { if (w[2]!=RB_NO_INDEX && w[2]>=first) ++w[2]; }
         else if (op==OP_ENTER || op==OP_LEAVE || op==OP_END_ENSURE || op==OP_RESCUE_ELSE ||
                  op==OP_RESCUE_BODY || op==OP_RERAISE || op==OP_RETRY || op==OP_LOOP_ENTER || op==OP_LOOP_LEAVE) {
             if (w[1]>=first) ++w[1];
@@ -1838,17 +1846,40 @@ static uint32_t guarded(compiler *c,uint32_t start,uint32_t first,uint32_t body)
 }
 static uint32_t modifier(compiler *c,uint32_t start,uint32_t first,int body_first) {
     rb_code *b=c->code; uint32_t cut=b->word_count,parent=c->handler,outer=c->loop;
-    uint32_t last=region(c,RB_H_LOOP),test,split; int invert=word(c->p,"until");
+    uint32_t middle,test,split,leave; int invert=word(c->p,"until");
+    int reuse=body_first && !b->handlers[first].kind && b->handlers[first].start_pc==start;
     rb_handler h;
-    if (last==RB_NO_INDEX) return 0;
-    enclose(c,first,last,start,cut); h=b->handlers[first]; c->loop=first; c->free_redo=0; c->effects&=~FREE_EFFECT;
-    emit(c,OP_LOOP_ENTER,first,(uint32_t)body_first,0); next(c->p); newlines(c->p);
+    if (reuse) {
+        /* A bare begin has no rescue or ensure to run. Its ENTER and LEAVE
+         * become the loop entry and backedge. Nested handler IDs stay put. */
+        assert(b->words[start]==OP_ENTER && b->words[cut-4]==OP_LEAVE);
+        for (uint32_t pc=start+4;pc<cut-4;pc+=4) claim_loop_control(c,b->words+pc,first);
+        c->handler=first;
+        b->handlers[first].kind=RB_H_LOOP;
+        b->words[start]=OP_LOOP_ENTER;
+        b->words[start+2]=1;
+    } else {
+        uint32_t last=region(c,RB_H_LOOP);
+        if (last==RB_NO_INDEX) return 0;
+        enclose(c,first,last,start,cut);
+        emit(c,OP_LOOP_ENTER,first,(uint32_t)body_first,0);
+    }
+    h=b->handlers[first]; middle=b->handler_count;
+    c->loop=first; c->free_redo=0; c->effects&=~FREE_EFFECT;
+    next(c->p); newlines(c->p);
     test=expression(c,0); emit(c,invert ? OP_BRANCH_TRUE : OP_BRANCH_FALSE,test,0,0); split=b->word_count;
     c->handler=parent; c->loop=outer; c->void_value=0;
     if (c->p->status!=RB_OK) return 0;
-    test_first(b,start,cut,first+1,last+1,split+4); /* normal exit, after the backedge */
-    h.start_pc=start+4; h.end_pc=start+(split-cut); h.entry_pc=split+4; h.resume_pc=split+8;
-    b->handlers[first]=h; emit(c,OP_JUMP,0,h.start_pc,0); emit(c,OP_LOOP_LEAVE,first,0,0);
+    uint32_t body=start+(reuse ? 4u : 0u);
+    leave=reuse ? split : split+4;
+    test_first(b,body,cut,first+1,middle,leave);
+    h.start_pc=start+4; h.end_pc=body+(split-cut); h.entry_pc=leave; h.resume_pc=leave+4;
+    b->handlers[first]=h;
+    if (reuse) {
+        uint32_t *jump=b->words+leave-4;
+        jump[0]=OP_JUMP; jump[1]=0; jump[2]=h.start_pc; jump[3]=0;
+    } else emit(c,OP_JUMP,0,h.start_pc,0);
+    emit(c,OP_LOOP_LEAVE,first,0,0);
     return h.value_slot;
 }
 /* The scalar prefix is already evaluated. Resolve its MOVE chain to a single

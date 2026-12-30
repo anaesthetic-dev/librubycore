@@ -2255,6 +2255,13 @@ static void symbol_sends(void) {
         {"class D; def plus(x); x+1; end; def minus(x); x-1; end; end; "
          "o=D.new; n=0; t=0; rows=[[:plus,42],[:minus,42]]; "
          "while n<500; t+=o.send(*rows[n&1]); n+=1; end; t", 21000},
+        /* A plain post-test loop can stay native across a seeded return.
+         * Check returns of both the receiver and an immediate. */
+        {"class D; def me; self; end; def value; 3; end; end; o=D.new; "
+         "n=0; t=0; begin; t+=o.send(:me).value; n+=1; end until n==500; t", 1500},
+        {"class D; def value; 7; end; end; o=D.new; n=0; t=0; "
+         "begin; t+=o.value; n+=1; eval('class D; def value; 2; end; end') if n==300; "
+         "end while n<500; t", 2500},
         /* Each callee changes the selector for the next iteration. */
         {"class D; def ping(a); a[0]=:pong; 41; end; def pong(a); a[0]=:ping; 43; end; end; "
          "row=[:ping]; row<<row; o=D.new; n=0; t=0; "
@@ -2289,6 +2296,9 @@ static void symbol_sends(void) {
         if (!i && RB_CALL_CACHE_SIZE>=256) {
             const rb_jit_cache *cache=(const rb_jit_cache *)b->jit;
             CHECK(cache && cache->iterations>300 && cache->body_hits>300);
+        } else if (i==1 && RB_CALL_CACHE_SIZE>=256 && RB_JIT_LEAF_OPS) {
+            const rb_jit_cache *cache=(const rb_jit_cache *)b->jit;
+            CHECK(cache && cache->iterations>300 && cache->inlined>600);
         }
         rb_close(b);
         rb_close(a);

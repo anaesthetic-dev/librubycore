@@ -1072,12 +1072,13 @@ static RB_JIT_COMPILER int analyze_loop(rb_state *s, rb_jit_region *body, rb_jit
         }
         case OP_SEND: {
 #if RB_JIT_LEAF_OPS && RB_CALL_CACHE_SIZE
-            /* A warm non-quickening leaf (such as a C gem leaf or Math.*) will
-             * never quicken; hand the loop to the safepoint compiler directly. */
+            /* Symbol sends and native leaves with no quick opcode need
+             * safepoints. Waiting for arithmetic quickening here would
+             * keep a warm literal send in the interpreter indefinitely. */
             if (s->jit_mode == RB_JIT_DIRECT && right < code->metadata_bytes / sizeof(rb_site)) {
                 const rb_site *sp = &((const rb_site *)code->metadata)[right];
                 uint32_t send_pc = (start + i) << 2;
-                uint32_t lflags = (sp->flags & ~(RB_ARGS_TEXT | RB_TEXT_CHAIN)) | RB_CACHE_SITE;
+                uint32_t lflags = (sp->flags & ~(RB_ARGS_TEXT | RB_TEXT_CHAIN | RB_ARGS_PACKED)) | RB_CACHE_SITE;
                 uint32_t base_idx = (code->site_base + right) & (RB_CALL_CACHE_SIZE - 1);
                 for (uint32_t ci = 0; ci < RB_CALL_CACHE_SIZE; ++ci) {
                     const rb_call_cache *cc = &s->call_cache[(base_idx + ci) & (RB_CALL_CACHE_SIZE - 1)];
@@ -1085,8 +1086,9 @@ static RB_JIT_COMPILER int analyze_loop(rb_state *s, rb_jit_region *body, rb_jit
                     if (cc->epoch == s->lookup_epoch && cc->code == code && cc->pc == send_pc &&
                         cc->call_flags == lflags && cc->cref == code->cref &&
                         cc->body && !cc->body->code &&
-                        rb_leaf_meta(s, cc->body->builtin_id, sp->argc, sp->flags, &eff, &ret) &&
-                        !(eff & RB_LEAF_HAS_QUICKEN))
+                        (cc->body->builtin_id == B_SEND || cc->body->builtin_id == B_PUBLIC_SEND ||
+                         (rb_leaf_meta(s, cc->body->builtin_id, sp->argc, sp->flags, &eff, &ret) &&
+                          !(eff & RB_LEAF_HAS_QUICKEN))))
                         return ANALYZE_UNSUPPORTED;
                 }
             }
@@ -3388,6 +3390,21 @@ static RB_NOINLINE int sf_call_slow(rb_jit_sf_ctx *ctx, rb_value recv, uint32_t 
                     nslot + 4u > f->value_capacity - f->value_count))
         return 0;
 
+    /* Seeding can leave only FINISH. Read the same initialized temporary
+     * as a fresh simple frame, never an argument or a captured local. */
+    if (!is_new && !kw_target && target->init_regs &&
+        target->word_count == (uint32_t)target->seed_pc + 4u &&
+        (target->flags & C_WORD_MASK) == C_COMPACT && (target->h.flags & RB_CODE_SEALED)) {
+        uint32_t word = target->words[target->seed_pc >> 2], slot = word >> 8;
+        if ((word & 255u) == OP_FINISH && slot >= target->local_count && slot < nslot) {
+            ++ctx->identities;
+            ++ctx->call_steps;
+            ++ctx->nested_inlined;
+            if (RB_UNLIKELY(s->jit_enabled)) rb_jit_record(s, target, RB_JIT_ENTRY);
+            *dst = slot + 1u == target->seed_self ? recv : target->init_regs[slot];
+            return 2;
+        }
+    }
     /* Fast paths for 2-word plain methods: 1-ivar getter and constant return (e.g. singleton bonus). */
     if (!is_new && !kw_target && target->word_count == (uint32_t)target->seed_pc + 8u &&
         (target->flags & C_WORD_MASK) == C_COMPACT && (target->h.flags & RB_CODE_SEALED)) {

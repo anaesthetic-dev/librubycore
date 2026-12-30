@@ -2,6 +2,8 @@
 PT(false_first, "t=[]; r=(begin; t<<1; end while false); [r,t]", "[nil,[1]]")
 PT(true_first, "t=[]; r=(begin; t<<1; end until 0); [r,t]", "[nil,[1]]")
 PT(empty_body, "c=0; r=(begin; end until (c=c+1)>=3); [r,c]", "[nil,3]")
+PT(nested_posttest, "i=0; t=[]; begin; i+=1; j=0; begin; j+=1; next if j==1; t<<i; break if j==3; end until j>8; end while i<2; t", "[1,1,2,2]")
+PT(inner_ensure, "i=0; t=[]; v=(begin; i+=1; begin; next if i==1; break 9; ensure; t<<i; end; end while i<3); [v,t]", "[9,[1,2]]")
 PT(test_order, "i=0; t=[]; r=(begin; i=i+1; t<<i; end while begin; t<<0; i<2; end); [r,t]", "[nil,[1,0,2,0]]")
 PT(body_break, "c=0; r=(begin; break ['done']; end while (c=c+1)<2); [r,c]", "[['done'],0]")
 PT(body_bare_break, "a=[]; r=(begin; break; end until (a<<8).empty?); [r,a]", "[nil,[]]")
