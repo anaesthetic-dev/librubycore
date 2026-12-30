@@ -2668,6 +2668,19 @@ static RB_NOINLINE int vm_run_builtin(rb_state *s, uint32_t limit, rb_step *out)
         if (!(r->flags & RB_F_BUILTIN)) return 1;
         ++s->instructions;
         if (RB_UNLIKELY(vm_poll_slow(s) != RB_OK)) { *out = raised(s); return 0; }
+        /* A completed send has no work besides forwarding the result. Keep
+         * its normal poll and return boundary without constructing a transfer. */
+        r=&f->frames[f->frame_count-1];
+        if (f->frame_count>limit+1 && r->flags==RB_F_BUILTIN &&
+            (r->method->builtin_id==B_SEND || r->method->builtin_id==B_PUBLIC_SEND) &&
+            f->continuations[r->continuation].stage==3) {
+            rb_value rv=f->values[r->base+r->argc];
+            f->value_count=r->base;
+            f->cont_count=r->unwind_base;
+            --f->frame_count;
+            if (r->destination!=RB_NO_INDEX) rb_call_store(s,f,r->destination,rv);
+            continue;
+        }
         bstep = rb_builtin_step(s, f->frame_count - 1);
         if (bstep == RB_STEP_DISPATCH && s->current == f && f->frame_count > limit)
             continue;
@@ -4634,6 +4647,15 @@ L_op_constant:
 L_abc_arg_convert: {
     uint32_t qa = (h >> 8) & 255u, qb = (h >> 16) & 255u, qc = h >> 24;
     RB_PROFILE(RB_PROF_OPCODE, OP_ARG_CONVERT);
+    if (!qc && cd>=8 && *pc==h+(OP_ARG_CHECK-OP_ARG_CONVERT) &&
+        rb_type(regs[qb],RB_T_ARRAY) && !rb_gc_observed && s->gc.phase==RB_GC_IDLE &&
+        s->gc.debt<s->gc.threshold && !(s->flags&RB_STRESS)) {
+        ++pc;
+        cd-=4;
+        RB_PROFILE(RB_PROF_OPCODE, OP_ARG_CHECK);
+        regs[qa]=regs[qb];
+        VM_NEXT();
+    }
     if (RB_LIKELY(qc == 1 && !(s->flags & RB_STRESS) &&
         *pc == h + (OP_ARG_CHECK - OP_ARG_CONVERT) &&
         (VM_DIRECT() || qb >= code->local_count))) {

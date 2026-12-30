@@ -853,7 +853,8 @@ static uint32_t invocation(compiler *c, uint32_t receiver, uint32_t selector, ui
     /* Evaluated temporaries already in argument order form a stable window.
      * defined? uses the MOVEs to discover dependencies. Packed and keyword
      * packets keep their own scratch space. */
-    bool direct=argc && !c->query && (!(flags & ~(3u|RB_CALL_LITERAL)) || flags==RB_META_YIELD) &&
+    bool direct=argc && !c->query && (!(flags & ~(3u|RB_CALL_LITERAL)) || flags==RB_META_YIELD ||
+        (argc==1 && (flags&~1u)==RB_ARGS_PACKED)) &&
         (args[0]&TEMP);
     for (i=1;direct && i<argc;++i) direct=args[i]==args[0]+i;
     base=direct ? args[0] : temporaries(c,argc); result=temp(c);
@@ -1055,7 +1056,12 @@ static uint32_t arguments(compiler *c, uint32_t recv, uint32_t selector, uint32_
                 value=converted_argument(c,hidden_argument(c,"**"),2); merge_keywords(c,&keywords,&key_init,value);
                 block_arg=converted_argument(c,hidden_argument(c,"&"),1); flags|=2u; newlines(p); break;
             }
-            if (splat) pack_arguments(c,args,&count,&vector,&flags);
+            /* A sole positional splat can lend its converted Array to SEND.
+             * Further operands (including a setter RHS) can run Ruby and
+             * mutate it, so those still take a snapshot before evaluation. */
+            int borrow=splat && !end && !count && !keywords && !pairs.first &&
+                !(flags&~1u) && !c->query;
+            if (splat && !borrow) pack_arguments(c,args,&count,&vector,&flags);
             /* Reserve the final argument before compiling &expr. Retain the
              * original operand separately across a suspending to_proc. */
             if (block) block_arg=temp(c);
@@ -1069,6 +1075,12 @@ static uint32_t arguments(compiler *c, uint32_t recv, uint32_t selector, uint32_
             if (!block && (key || splat || p->token!=T_ARROW)) query_add(c,&pairs.deps,value);
             if (block) { convert_into(c,block_arg,value,1); flags|=2u; if (!command) newlines(p); break; }
             if (key || splat) value=converted_argument(c,value,key ? 2u : 0u);
+            if (borrow && (p->token==close || (command && p->token!=',' && p->token!=T_ARROW))) {
+                args[count++]=value;
+                flags|=RB_ARGS_PACKED;
+                goto next_argument;
+            }
+            if (borrow) pack_arguments(c,args,&count,&vector,&flags);
             if (key) merge_keywords(c,&keywords,&key_init,value);
             else if (take(p,T_ARROW)) {
                 if (p->status==RB_OK) freeze_text(c,c->code->word_count,value);

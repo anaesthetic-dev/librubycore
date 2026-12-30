@@ -89,7 +89,7 @@ if(CMAKE_C_COMPILER_ID STREQUAL "MSVC" OR CMAKE_C_COMPILER_FRONTEND_VARIANT STRE
 else()
   set(rb_cold -Os)
 endif()
-set_source_files_properties(src/rb_compile.c src/rb_code.c src/rb_image.c src/rb_mixins.c src/rb_api.c src/rb_gems.c src/rb_load.c src/rb_number.c src/rb_float.c src/rb_thread.c PROPERTIES COMPILE_OPTIONS "${rb_cold}")
+set_source_files_properties(src/rb_compile.c src/rb_code.c src/rb_image.c src/rb_mixins.c src/rb_api.c src/rb_gems.c src/rb_load.c src/rb_number.c src/rb_float.c src/rb_thread.c src/rb_args.c PROPERTIES COMPILE_OPTIONS "${rb_cold}")
 # Optimize the machine-code writer for size. The generated instructions
 # and the hot runtime helpers in rb_jit.c retain their own optimizations.
 set_source_files_properties(src/rb_jit_x64.c PROPERTIES COMPILE_OPTIONS "$<$<CONFIG:Release>:${rb_cold}>")

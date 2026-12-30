@@ -363,6 +363,24 @@ rb_method *rb_call_lookup(rb_state *s, rb_class *klass, const rb_request *reques
 rb_method *rb_call_lookup_site(rb_state *s, rb_class *klass, const rb_request *request,
                               rb_method **entry, rb_ancestor **origin, const rb_frame *caller);
 #if RB_CALL_CACHE_SIZE
+static inline uint32_t rb_selector_index(rb_class *klass, rb_value selector, uint32_t flags) {
+    uint32_t hash=rb_symbol_index(selector)*31u + klass->cache_id*17u + flags;
+    return (hash^(hash>>16)) & (RB_CALL_CACHE_SIZE-1);
+}
+/* The second lookup of send/public_send runs from a builtin (no cref).
+ * Probe the existing two-way selector cache without allocating a PIC per
+ * site. The caller must have guarded the builtin itself and excluded sweep. */
+static inline const rb_call_cache *rb_send_target(const rb_state *s, rb_class *klass,
+        rb_value selector, uint32_t flags) {
+    uint32_t index=rb_selector_index(klass,selector,flags);
+    for (uint32_t way=0;way<=RB_CACHE_OTHER;++way) {
+        const rb_call_cache *c=&s->call_cache[index^way];
+        if (c->epoch==s->lookup_epoch && c->klass==klass && c->selector==selector &&
+            c->call_flags==flags && !c->cref && !c->super_origin && c->body &&
+            (flags!=RB_CALL_PUBLIC || !c->entry->visibility)) return c;
+    }
+    return NULL;
+}
 static inline uint32_t rb_site_index(const rb_code *code, uint32_t offset) {
     return (code->site_base+offset/sizeof(rb_site)) & (RB_CALL_CACHE_SIZE-1);
 }

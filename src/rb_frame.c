@@ -1702,7 +1702,7 @@ void rb_quicken_cold_send(rb_state *s, const rb_frame *caller, rb_class *klass,
 }
 #endif
 static RB_NOINLINE int push_builtin_fast(rb_state *s, rb_fiber *f, rb_method *body, rb_ancestor *origin,
-                                         rb_value receiver, uint32_t flags, uint32_t args, uint32_t argc,
+                                         rb_value receiver, uint32_t flags, const rb_value *argv, uint32_t argc,
                                          rb_value kw_val, uint32_t destination) {
     unsigned id=body->builtin_id;
     uint32_t base, slots, i;
@@ -1744,7 +1744,7 @@ static RB_NOINLINE int push_builtin_fast(rb_state *s, rb_fiber *f, rb_method *bo
     c=&f->continuations[f->cont_count];
     memset(c,0,sizeof(*c));
     c->pending.value=RB_NIL;
-    for (i=0;i<argc;++i) f->values[base+i]=f->values[args+i];
+    for (i=0;i<argc;++i) f->values[base+i]=argv[i];
     for (;i<slots;++i) f->values[base+i]=RB_NIL;
     ++f->cont_count; ++f->frame_count; f->value_count+=slots;
     RB_PROFILE(RB_PROF_BUILTIN,id);
@@ -1758,6 +1758,44 @@ static RB_NOINLINE int push_builtin_fast(rb_state *s, rb_fiber *f, rb_method *bo
             if (rb_is_heap(v) || rb_is_symbol(v)) rb_gc_shade_value(s,v);
         }
     }
+    return 1;
+}
+
+/* Keep the actual builtin frame for backtraces, suspension and unwinding.
+ * With both cache hits we can enter its stage-3 continuation directly.
+ * No stack growth or safepoint while argv or a weak target is borrowed. */
+static RB_NOINLINE int push_symbol_send(rb_state *s, const rb_call_cache *outer,
+        rb_value receiver, rb_site site, uint32_t args, uint32_t destination) {
+    rb_fiber *f=s->current;
+    const rb_value *argv=f->values+args;
+    uint32_t argc=site.argc, flags=outer->body->builtin_id==B_SEND ? 4u : RB_CALL_PUBLIC;
+    if (site.flags & RB_ARGS_PACKED) {
+        if (argc!=1 || !rb_type(*argv,RB_T_ARRAY)) return 0;
+        const rb_array *v=(const rb_array *)rb_header_of(*argv);
+        argc=v->length;
+        argv=v->items;
+    }
+    if (!argc || argc>5 || !rb_is_symbol(*argv) || s->next_identity>=UINT64_MAX-1 ||
+        s->gc.phase!=RB_GC_IDLE || s->gc.debt>=s->gc.threshold || rb_gc_observed ||
+        (s->flags & (RB_STRESS|RB_BOOT)) || rb_thread_has_interrupt(s) ||
+        s->heap_limit!=SIZE_MAX || !s->fast_alloc) return 0;
+    const rb_call_cache *hit=rb_send_target(s,outer->klass,*argv,flags);
+    rb_code *code;
+    if (!hit || !(code=hit->body->code) || !(code->h.flags&RB_CODE_SIMPLE_PARAMETERS) ||
+        simple_arity(code)!=argc-1 || !code->init_regs ||
+        f->frame_capacity-f->frame_count<2 ||
+        (uint64_t)code->register_count+argc+11u>f->value_capacity-f->value_count) return 0;
+    if (!push_builtin_fast(s,f,outer->body,outer->origin,receiver,site.flags&1u,
+                           argv,argc,RB_UNDEF,destination)) return 0;
+    rb_frame *send=&f->frames[f->frame_count-1];
+    rb_site target={0,1,argc-1,flags};
+    rb_site_ic ic={{{outer->klass,hit->body,hit->origin,code}}};
+    if (rb_quick_push_ruby_plain(s,send,&ic,&target,receiver,argc)) {
+        f->continuations[send->continuation].stage=3;
+        ++s->instructions;
+        RB_CACHE_EVENT(s,RB_CACHE_HIT);
+    }
+    RB_CACHE_EVENT(s,RB_CACHE_HIT);
     return 1;
 }
 
@@ -1796,10 +1834,11 @@ int rb_fast_send_site(rb_state *s, const rb_frame *caller, uint32_t ordinal,
         return fast;
     }
 #endif
-    if (s->gc.phase==RB_GC_SWEEP || (flags & ~(3u|RB_CALL_LITERAL|RB_ARGS_TEXT|RB_TEXT_CHAIN|RB_ARGS_KEYWORDS))) return 0;
+    if (s->gc.phase==RB_GC_SWEEP || (flags & ~(3u|RB_CALL_LITERAL|RB_ARGS_TEXT|RB_TEXT_CHAIN|RB_ARGS_KEYWORDS|RB_ARGS_PACKED))) return 0;
+    if ((flags & RB_ARGS_PACKED) && (flags & ~(1u|RB_ARGS_PACKED))) return 0;
     if ((flags & RB_ARGS_KEYWORDS) && (flags & (2u|RB_ARGS_TEXT|RB_TEXT_CHAIN))) return 0;
     klass=rb_fast_lookup_class(s,receiver);
-    lookup_flags=(flags & ~(RB_ARGS_TEXT|RB_TEXT_CHAIN|RB_ARGS_KEYWORDS)) | RB_CACHE_SITE;
+    lookup_flags=(flags & ~(RB_ARGS_TEXT|RB_TEXT_CHAIN|RB_ARGS_KEYWORDS|RB_ARGS_PACKED)) | RB_CACHE_SITE;
     pc=caller->pc-4;
     index=rb_receiver_index(s,ccode,pc,ordinal,klass);
     cache=&s->call_cache[index];
@@ -1827,6 +1866,10 @@ int rb_fast_send_site(rb_state *s, const rb_frame *caller, uint32_t ordinal,
     body=cache->body;
     if (body && body->builtin_id==B_BOUND_CALL) return 0;
     if (!body || (cache->entry->visibility && !(cache->entry->visibility==1 && (flags&1u)))) return 0;
+    if (!body->code && (body->builtin_id==B_SEND || body->builtin_id==B_PUBLIC_SEND) &&
+        !(flags & ~(1u|RB_ARGS_PACKED)) &&
+        push_symbol_send(s,cache,receiver,site,args,destination)) return 1;
+    if (flags & RB_ARGS_PACKED) return 0;
     if ((flags&RB_TEXT_CHAIN) && body->builtin_id!=B_STRING_ADD) {
         /* A replacement may retain its receiver. Drop private ownership
          * through the common fallback before exposing the String to Ruby. */
@@ -1851,7 +1894,7 @@ int rb_fast_send_site(rb_state *s, const rb_frame *caller, uint32_t ordinal,
 #endif
         } else {
             kw=push_builtin_fast(s,f,body,cache->origin,receiver,
-                                 flags & ~RB_ARGS_KEYWORDS,args,pos,kw_val,destination);
+                                 flags & ~RB_ARGS_KEYWORDS,f->values+args,pos,kw_val,destination);
         }
         if (kw>0) RB_CACHE_EVENT(s,RB_CACHE_HIT);
         return kw;
@@ -1887,7 +1930,7 @@ int rb_fast_send_site(rb_state *s, const rb_frame *caller, uint32_t ordinal,
         if (fast<0) return fast;
 #endif
         if (body->builtin_id!=B_NEW && !(flags & (2u|RB_ARGS_TEXT|RB_TEXT_CHAIN)) &&
-            push_builtin_fast(s,f,body,cache->origin,receiver,flags,args,site.argc,RB_UNDEF,destination)) {
+            push_builtin_fast(s,f,body,cache->origin,receiver,flags,f->values+args,site.argc,RB_UNDEF,destination)) {
             RB_CACHE_EVENT(s,RB_CACHE_HIT);
             return 1;
         }

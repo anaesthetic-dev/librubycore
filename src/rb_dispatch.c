@@ -90,8 +90,7 @@ static rb_method *call_lookup(rb_state *s, rb_class *klass, const rb_request *q,
             index=rb_receiver_index(s,caller->code,pc,rb_code_word(caller->code,pc+3)/sizeof(rb_site),klass);
         } else {
             /* The full lexical context and super origin remain key guards. */
-            uint32_t hash=rb_symbol_index(q->selector)*31u + klass->cache_id*17u + flags;
-            index=(hash^(hash>>16)) & (RB_CALL_CACHE_SIZE-1);
+            index=rb_selector_index(klass,q->selector,flags);
         }
         for (way=0;way<=RB_CACHE_OTHER;++way) {
             rb_call_cache *c=&s->call_cache[index^way];

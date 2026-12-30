@@ -643,3 +643,30 @@ FAST_CASE("class A; def v(x); x; end; end; class B; def v(x); x+1; end; end; "
           "a=A.new; b=B.new; c=C.new; 3.times {read(a,1); read(b,1); read(c,1)}; "
           "class B; private(:v); end; err=begin; read(b,1); false; rescue NoMethodError; true; end; "
           "class C; def v(x,y=40); x+y; end; end; gc; err && read(c,2)==42 && read(a,3)==3")
+FAST_CASE("class Route; def first(x); x+1; end; def second(x); x+2; end; end; "
+          "def route(o,a); o.send(*a); end; o=Route.new; row=[:first,40]; "
+          "3.times {route(o,row)}; a=route(o,row); row[0]=:second; b=route(o,row); "
+          "class Route; def second(x); x+3; end; end; c=route(o,row); gc; "
+          "class Route; def send(name,x); x+4; end; end; [a,b,c,route(o,row)]==[41,42,43,44]")
+FAST_CASE("class Gate; def n(x); x+2; end; end; def visit(o,k); o.public_send(k,40); end; "
+          "o=Gate.new; 4.times {visit(o,:n)}; class Gate; private(:n); end; "
+          "err=begin; visit(o,:n); false; rescue NoMethodError; true; end; "
+          "err && o.send(:n,40)==42 && o.send('n',4)==6")
+FAST_CASE("class SBase; def f(x); x+1; end; end; class SChild<SBase; def f(x); super(x)+1; end; "
+          "alias_method(:g,:f); def method_missing(name,x); [name,x]; end; end; "
+          "def dispatch(o,name,x); o.send(name,x); end; o=SChild.new; 3.times {dispatch(o,:g,40)}; "
+          "a=dispatch(o,:g,40); class SChild; undef_method(:g); end; a==42 && dispatch(o,:g,3)==[:g,3]")
+FAST_CASE("def sum_args(*a); a; end; a=[1,2]; b=sum_args(*a); b[0]=5; "
+          "c=sum_args(*a,(a[1]=7)); d=sum_args(*a,*a); "
+          "a==[1,7] && b==[5,2] && c==[1,2,7] && d==[1,7,1,7] && sum_args(*nil)==[]")
+FAST_CASE("class Payload; def to_a(); Fiber.yield(1); [:plus,40]; end; end; "
+          "def plus(x); x+2; end; def call_packet(a); send(*a); end; 3.times {call_packet([:plus,7])}; "
+          "f=Fiber.new {call_packet(Payload.new)}; a=f.resume; gc; a==1 && f.resume==42")
+FAST_CASE("def pause(x); Fiber.yield(x); binding; end; def notify(k,v); send(k,v); end; "
+          "f=Fiber.new {notify(:pause,10); notify(:pause,20); notify(:pause,42)}; "
+          "a=f.resume; b=f.resume; c=f.resume; gc; [a,b,c,f.resume.eval('x')]==[10,20,42,42]")
+FAST_CASE("def explode; raise('err'); end; def trigger(n); send(n); end; "
+          "def trace_send; begin; trigger(:explode); rescue RuntimeError => e; e.backtrace; end; end; "
+          "a=trace_send(); b=trace_send(); a==b && b.length>=4")
+FAST_CASE("def passthrough(x,k:); yield(x+k); end; a=[:passthrough,1]; "
+          "send(*a,k:40){|v| v+1}==42 && (begin; send(*[]); false; rescue ArgumentError; true; end)")
