@@ -252,11 +252,20 @@ the job. The Core-only API report is informational.
 
 For an A/B run, pass `--baseline build/previous --baseline-std build/previous-std`
 with matching Core and Standard Release builds. Actions builds revision
-`9918513` on the same runner and reverses engine order on alternate rounds.
+`44c605f` on the same runner and reverses engine order on alternate rounds.
 The change is the median of the per-round candidate/baseline ratios minus one.
 A win means a shorter elapsed time for the full NES or less thread CPU time
-for the isolated CPU. VM step equality is checked within each revision because
-bytecode generation can change between revisions.
+for the isolated CPU. The isolated CPU check requires equal VM steps in
+idle and direct within each revision. The full NES checks pixels and RAM.
+
+Actions uses `--phase-probe` for two separate diagnostics. The Standard
+direct preflight records native VM steps, helper calls, exits and committed
+pages under `nes_jit`. The percentage includes work delegated to helpers.
+After timing, a second driver measures loading, construction and reset, all
+60 frames, then checksum and disposal with the monotonic clock inside Ruby.
+Each engine runs up to three times and must reproduce the full checksum.
+The artifact stores these samples in `nes_phases_ms`. Their medians exclude
+process startup and shutdown. Use `nes_wall_ms` for end-to-end comparisons.
 
 On Linux x86-64, setting `RB_STEADY_SAMPLE_US=500` adds a separate Standard
 idle run after all timings. It checks the same 60-frame checksum, resolves
@@ -288,7 +297,7 @@ nice -n 10 cmake -S . -B build/nes-std -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DRB_ENABLE_JIT=ON -DRB_JIT_TEMPLATES=OFF -DRB_GEM_PROFILE=standard -DRB_BUILD_TESTS=OFF -DRB_BUILD_TOOLS=ON
 nice -n 10 cmake --build build/nes-std --target ruby-std ruby-std-sample -j2
 nice -n 10 python3 -B benchmarks/optcarrot.py --source build/optcarrot \
-  --build build/nes --std-build build/nes-std --require-full --dispatch-probe --out build/optcarrot.json
+  --build build/nes --std-build build/nes-std --require-full --phase-probe --out build/optcarrot.json
 ```
 
 ## Compare speed on GitHub Actions

@@ -60,6 +60,98 @@ Compare candidate timings with the uninstrumented drivers.
 
 ### Optcarrot compatibility and CPU baseline
 
+#### Full NES startup and rendering
+
+The [driver](../benchmarks/README.md#optcarrot-on-github-actions) uses
+the pinned Optcarrot library in headless mode and a generated NROM
+cartridge. The full run includes process start, library loading,
+construction, reset, 60 frames, verification, disposal and process exit.
+Frames/s divides 60 by the median elapsed seconds for all of that work.
+The isolated CPU fixture uses thread CPU time after two warmups.
+
+Each comparison builds `44c605f` again on the candidate's runner. Engine
+order reverses on alternate rounds. The tables report median times and
+the median of the five paired time ratios minus one. Use the pairs within
+each run to account for differences between hosted runners.
+
+[Actions run 52846849396](https://github.com/anaesthetic-dev/librubycore/actions/runs/52846849396)
+compared `d688126` with `44c605f` on Ubuntu 24.04 x86-64. All nine Standard
+API checks passed. All engines reproduced the 60-frame pixel and CPU RAM
+checksum `738376415` and the isolated CPU checksum `47235604`.
+
+| Workload | Mode | 44c605f ms | d688126 ms | Paired change | Wins |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Full NES, 60 frames | Standard idle | 3,563.59 | 2,363.67 | −33.66% | 5/5 |
+| Full NES, 60 frames | Standard direct | 3,827.34 | 2,468.46 | −35.34% | 5/5 |
+| Isolated CPU, eight slices | Core idle | 30.78 | 30.73 | −0.45% | 4/5 |
+| Isolated CPU, eight slices | Core direct | 22.71 | 20.16 | −11.38% | 5/5 |
+
+| Engine on the same runner | Full NES wall ms | Frames/s | Isolated CPU ms |
+| --- | ---: | ---: | ---: |
+| CRuby 4.1.0 interpreter | 1,644.21 | 36.49 | 30.45 |
+| CRuby 4.1.0 YJIT | 707.66 | 84.79 | 15.41 |
+| CRuby 4.1.0 ZJIT | 691.02 | 86.83 | 20.69 |
+| librubycore idle | 2,363.67 | 25.38 | 30.73 |
+| librubycore direct | 2,468.46 | 24.31 | 20.16 |
+
+The isolated CPU in direct mode took 3.26% less CPU time than ZJIT in
+the median pair and won all five pairs. It ran 99.52% of VM steps
+natively and matched idle at 5,061,726 timed steps. The full NES took
+4.45% longer in direct than idle and 51.45% longer than the CRuby
+interpreter by paired wall time.
+
+The separate `--phase-probe` ran three times per engine after the timed
+runs. Each column shows a median in milliseconds measured inside Ruby.
+Each phase excludes process launch and exit. The separate medians need
+not add up to the end-to-end measurement.
+
+| Engine | Require | Construct/reset | 60 frames | Checksum/dispose |
+| --- | ---: | ---: | ---: | ---: |
+| 44c605f idle | 1,366.43 | 383.31 | 1,722.32 | 1.71 |
+| d688126 idle | 376.80 | 299.91 | 1,585.69 | 1.71 |
+| 44c605f direct | 1,366.04 | 385.12 | 1,951.22 | 1.86 |
+| d688126 direct | 377.42 | 301.30 | 1,702.41 | 1.87 |
+| CRuby interpreter | 254.80 | 150.48 | 1,217.71 | 2.63 |
+| YJIT | 192.08 | 127.08 | 370.81 | 2.32 |
+| ZJIT | 193.16 | 120.30 | 359.70 | 3.12 |
+
+The paired frame phase improved by 7.9% in idle and 12.9% in direct.
+Rendering and emulation now take most of the time. In the full idle
+profile, 2,378 SIGPROF samples put 50.6% in `vm_run_loop`, 8.7% in
+`rb_quick_push_ruby_plain` and 4.6% in `rb_fast_send_site`.
+
+The direct preflight attributed 36.23% of 379,370,427 VM steps to native
+regions, including work inside helpers. It recorded 12,788,649 helper
+calls, 54,665 B of generated code and 61,440 B of committed pages,
+excluding metadata. The preceding build `868e0b9` recorded 12.61%,
+20,415,387 calls and 40,960 B of pages. Guarded native reads now handle
+the PPU's large instance variable table. The paired wall time captures
+the cost of entering native code and calling helpers. Full-process step
+counts can vary between launches. The deterministic differential tests
+check step counts separately.
+
+[Native CI](https://github.com/anaesthetic-dev/librubycore/actions/runs/52846849407)
+passed all 12 active jobs. [JIT qualification](https://github.com/anaesthetic-dev/librubycore/actions/runs/52846849408)
+passed the active GC poll checks, all Release tests (15 plain, 18 direct,
+18 dual), the 13-mode compiler matrix, sanitizers and the 42,000-program
+differential corpus on both JIT builds.
+The [Debian GCC 14 size checks](https://github.com/anaesthetic-dev/librubycore/actions/runs/52846849408/job/163594943663)
+measured stripped Core binaries of 445,320 B (plain), 592,808 B (direct)
+and 596,904 B (dual). Standard measured 662,728 B (plain) and 810,224 B
+(direct). The executable sizes exclude the pages generated at runtime.
+
+**Intermediate measurements.**
+The [first pass](https://github.com/anaesthetic-dev/librubycore/actions/runs/52844105179)
+sealed generated readers and specialized integer bit access. Full wall time
+fell by 13.45% in idle and 14.37% in direct. With frame reuse for range
+mapping, the [second pass](https://github.com/anaesthetic-dev/librubycore/actions/runs/52844959948)
+reduced those times by 33.09% and 33.64% against the same baseline.
+Loading accounted for most of the savings. A
+[further experiment](https://github.com/anaesthetic-dev/librubycore/actions/runs/52846072481)
+extended the cache of rejected call sites and fused instance variable
+reads with forward branches. The isolated idle CPU lost all five pairs
+(+4.37%), so the next build kept the cache and removed the fusion.
+
 #### Paired Optcarrot qualification
 
 [Actions run 52841365293](https://github.com/anaesthetic-dev/librubycore/actions/runs/52841365293)

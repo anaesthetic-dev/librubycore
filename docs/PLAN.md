@@ -279,7 +279,9 @@ The shared gem header propagates statuses without changing the embedding ABI. Ex
 
 The [Optcarrot workflow](../.github/workflows/optcarrot.yml) exercises the pinned, unmodified Ruby library in Standard. Loading uses parallel assignment, splatted arrays and word lists. Dispatch uses captured Method descriptors and generated accessors. The emulated PPU uses matrix transposition, slice replacement and in-place rotation. See the [compatibility boundaries](COMPATIBILITY.md) and [measurement protocol](../benchmarks/README.md#optcarrot-on-github-actions).
 
-The interpreter and JIT now share guarded Symbol dispatch and verified slot hints for objects that outgrow inline shapes. The compiler avoids copying a lone splat and removes the unused exception wrapper from simple post-test loops. The remaining performance work includes reducing helper calls in long native regions and identifying the dominant costs in the full machine independently of the isolated CPU.
+The interpreter and JIT share guarded Symbol dispatch and verified slot hints for objects that outgrow inline shapes. The compiler avoids copying a lone splat and removes the unused exception wrapper from simple post-test loops. Standard seals generated attribute readers and handles immediate integer bit access directly. Integer range mapping can reuse its two block frames when building video lookup tables.
+
+Measure the [full NES phases](BENCHMARKS.md#full-nes-startup-and-rendering) alongside the isolated CPU. Separate cold table construction from the PPU frame loop. Track native entry costs in short Ruby methods and calls that can suspend a Fiber. Use paired wall times and the full pixel and RAM checksum to judge a change. Keep native step coverage as a diagnostic.
 
 ### Remaining compatibility work
 
