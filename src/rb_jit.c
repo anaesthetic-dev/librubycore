@@ -964,7 +964,7 @@ static int analyze_object(rb_state *s, const rb_frame *r, const rb_value *regs,
  * a Fixnum or leave before the write. Materialized boolean slots are disjoint
  * from arithmetic operands. The intersection at each forward join determines
  * which operands still need an entry tag guard. */
-static int analyze_loop(rb_state *s, rb_jit_region *body, rb_jit_slots *incoming,
+static RB_JIT_COMPILER int analyze_loop(rb_state *s, rb_jit_region *body, rb_jit_slots *incoming,
                         const rb_frame *r, const rb_value *regs, uint32_t pc,
                         const rb_jit_loop *loop, const rb_jit_paths *seen) {
     const rb_code *code = r->code;
@@ -1418,7 +1418,7 @@ static void dead_stores(rb_jit_call_ir *g, const rb_jit_call_node *fn) {
     }
 }
 
-static int call_analyze(rb_state *s, rb_jit_call_ir *g, unsigned node) {
+static RB_JIT_COMPILER int call_analyze(rb_state *s, rb_jit_call_ir *g, unsigned node) {
     rb_jit_call_node *fn = &g->nodes[node];
     const rb_code *code = fn->code;
     const uint32_t *words = code->words + (code->seed_pc >> 2);
@@ -4746,7 +4746,7 @@ static int sf_op_can_guard(const rb_jit_sf_op *ins) {
  * ending at OP_FINISH (directly or via OP_JUMP) without side effects. Tracks
  * register copies (e.g. OP_ARRAY tmp; OP_SET tmp, 0, local) and materializes
  * one shared Array into all live alias slots if a guard/overflow exits early. */
-static void sf_scalar_replace_arrays(rb_state *s, rb_jit_sf_ir *ir, const rb_code *code) {
+static RB_JIT_COMPILER void sf_scalar_replace_arrays(rb_state *s, rb_jit_sf_ir *ir, const rb_code *code) {
     if (ir->is_loop || ir->has_tail || s->heap_limit != SIZE_MAX || rb_gc_observed) return;
     for (uint32_t ai = 0; ai < ir->length; ) {
         rb_jit_sf_op *a_ins = &ir->ops[ai];
@@ -5137,7 +5137,7 @@ static int sf_probe_leaf(const rb_state *s, const rb_code *code, const rb_jit_sf
 }
 #endif
 
-static int analyze_safepoint(rb_state *s, rb_jit_sf_ir *ir, const rb_frame *r,
+static RB_JIT_COMPILER int analyze_safepoint(rb_state *s, rb_jit_sf_ir *ir, const rb_frame *r,
                              uint32_t start_ip, uint32_t end_ip, int mode) {
     int is_loop = mode == 1, callee_mode = mode == 2;
     const rb_code *code = r->code;
