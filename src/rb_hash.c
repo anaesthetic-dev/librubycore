@@ -235,7 +235,9 @@ static RB_ALWAYS_INLINE int hash_fast_key(rb_state *s, rb_value key, uint64_t *c
         const rb_string *str=(const rb_string *)rb_header_of(key);
         if (str->h.klass==(rb_class *)rb_header_of(s->core[RB_CORE_STRING]) &&
             str->length<=256 && (rb_fast_flags(s) & RB_FAST_STR_KEY)) {
-            *code=(str->flags & RB_STR_INTERNED) ? ((const rb_fstring *)str)->hash : rb_hash_string_code(str);
+            *code=(str->flags & RB_STR_INTERNED) ? ((const rb_fstring *)str)->hash :
+                  (str->flags & RB_STR_HASHED) ? rb_string_hash_from32(str->cached_hash) :
+                  rb_hash_string_code(str);
             *kind=2; return 1;
         }
         return 0;

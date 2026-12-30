@@ -48,13 +48,10 @@ static inline uint32_t string_hash32(uint64_t raw) {
     uint64_t f = rb_hash_finalize(raw);
     return (uint32_t)(f ^ (f >> 32));
 }
-static inline uint64_t string_hash_from32(uint32_t h32) {
-    return rb_hash_finalize((uint64_t)h32 * UINT64_C(0x9e3779b97f4a7c15));
-}
 uint64_t rb_hash_string_code(const rb_string *a) {
     uint64_t hash; unsigned high=0; uint32_t h32;
     if (a->flags & RB_STR_INTERNED) return ((const rb_fstring *)a)->hash;
-    if (a->flags & RB_STR_HASHED) return string_hash_from32(a->cached_hash);
+    if (a->flags & RB_STR_HASHED) return rb_string_hash_from32(a->cached_hash);
     hash=mix(13,a->length);
     hash=hash_bytes_chunk(hash,a->bytes,a->length,&high);
     hash=mix(hash,high ? a->encoding : 0);
@@ -63,7 +60,7 @@ uint64_t rb_hash_string_code(const rb_string *a) {
         ((rb_string *)a)->cached_hash=h32;
         ((rb_string *)a)->flags|=RB_STR_HASHED;
     }
-    return string_hash_from32(h32);
+    return rb_string_hash_from32(h32);
 }
 static void link_fstring(rb_fstring **buckets, uint32_t capacity, rb_fstring *v) {
     v->prev=&buckets[v->hash & (capacity-1)];
@@ -140,7 +137,7 @@ rb_value rb_string_key_step(rb_state *s, const rb_string *source, rb_cont *c, rb
     if (end<source->length) return RB_NIL;
     if (!plain) return *slot;
     c->cursor=mix(c->cursor,c->child_destination);
-    return intern_key(s,copy,string_hash_from32(string_hash32(c->cursor)),(rb_fstring *)copy);
+    return intern_key(s,copy,rb_string_hash_from32(string_hash32(c->cursor)),(rb_fstring *)copy);
 }
 int rb_eql_string(const rb_string *a, const rb_string *b) {
     unsigned high=0; uint32_t i;
@@ -343,7 +340,7 @@ rb_step rb_key_step(rb_state *s, rb_index frame, unsigned id) {
             if (a->flags & RB_STR_INTERNED)
                 return rb_builtin_return(s,rb_fixnum((int64_t)((const rb_fstring *)a)->hash));
             if (a->flags & RB_STR_HASHED)
-                return rb_builtin_return(s,rb_fixnum((int64_t)string_hash_from32(a->cached_hash)));
+                return rb_builtin_return(s,rb_fixnum((int64_t)rb_string_hash_from32(a->cached_hash)));
         }
         if (!hashing) {
             if (!rb_type(other,RB_T_STRING)) return rb_builtin_return(s,RB_FALSE);
@@ -367,7 +364,7 @@ rb_step rb_key_step(rb_state *s, rb_index frame, unsigned id) {
         if (hashing) {
             uint32_t h32=string_hash32(mix(c->limit,c->flags ? a->encoding : 0));
             if (!(a->flags & RB_STR_STATIC_BYTES)) { a->cached_hash=h32; a->flags|=RB_STR_HASHED; }
-            return rb_builtin_return(s,rb_fixnum((int64_t)string_hash_from32(h32)));
+            return rb_builtin_return(s,rb_fixnum((int64_t)rb_string_hash_from32(h32)));
         }
         return rb_builtin_return(s,!c->flags || a->encoding==b->encoding ? RB_TRUE : RB_FALSE);
     }

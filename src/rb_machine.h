@@ -519,7 +519,6 @@ struct rb_state {
     void *pools[8];
     struct rb_slab *slabs;
     uint16_t shape_chunk_count, root_shape_hint;
-    uint16_t shape_trans_cache[256]; /* Weak (parent, name) -> shape id transition cache. */
     uint8_t fast_alloc;
 #if RB_ENABLE_JIT
     uint8_t jit_enabled, jit_mode;
@@ -527,6 +526,7 @@ struct rb_state {
     struct rb_jit_profile *jit;
     struct rb_jit_site *jit_trace; /* Weak site in the current native cache. */
 #endif
+    uint16_t shape_trans_cache[256]; /* Weak (parent, name) -> shape id transition cache. */
 };
 
 /* Must never allocate, collect, execute Ruby, or invoke an allocator callback. */

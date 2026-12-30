@@ -2602,6 +2602,42 @@ static RB_NOINLINE int vm_fast_primitive(rb_state *s, const rb_frame *r, const r
     }
 }
 
+/* Execute consecutive builtin frames, fiber switches (at top-level limit 0),
+ * and simple builtin returns out-of-line so vm_run_loop keeps its hot register budget. */
+static RB_NOINLINE int vm_run_builtin(rb_state *s, uint32_t limit, rb_step *out) {
+    for (;;) {
+        rb_fiber *f = s->current;
+        rb_frame *r = &f->frames[f->frame_count - 1];
+        rb_step bstep;
+        if (!(r->flags & RB_F_BUILTIN)) return 1;
+        rb_gc_poll(s); ++s->instructions;
+        bstep = rb_builtin_step(s, f->frame_count - 1);
+        if (bstep == RB_STEP_DISPATCH && s->current == f && f->frame_count > limit)
+            continue;
+        if (bstep == RB_STEP_SWITCH && limit == 0 && !s->api_depth &&
+            s->current->transfer.kind == RB_X_NONE && s->current->frame_count > 0)
+            continue;
+        if (bstep == RB_STEP_TRANSFER && s->current == f && f->frame_count > limit + 1) {
+            rb_frame br = f->frames[f->frame_count - 1];
+            if (f->transfer.kind == RB_X_RETURN &&
+                f->transfer.target.fiber == f->identity &&
+                f->transfer.target.invocation == br.invocation &&
+                (br.flags & (RB_F_BUILTIN | RB_F_CONSTRUCT | RB_F_HASH_ITERATION)) == RB_F_BUILTIN &&
+                br.handler == RB_NO_INDEX) {
+                rb_value rv = f->transfer.value;
+                f->value_count = br.base;
+                f->cont_count = br.unwind_base;
+                --f->frame_count;
+                if (br.destination != RB_NO_INDEX) rb_call_store(s, f, br.destination, rv);
+                clear_transfer(f);
+                continue;
+            }
+        }
+        *out = bstep;
+        return 0;
+    }
+}
+
 /* Direct-threaded sealed bytecode loop (GCC/Clang). Keeps exactly six hot
  * values live across dispatch (s, pc, regs, code, r, cd=(countdown<<2)|quick|direct)
  * so x86-64/ARM64 keep the entire VM hot state in callee-saved registers. */
@@ -2795,7 +2831,7 @@ static rb_step vm_run_loop(rb_state *s, uint32_t limit) {
     } \
 } while (0)
 #define VM_NATIVE_BODY() do { \
-    if (RB_UNLIKELY(s->jit_mode == RB_JIT_DIRECT) && VM_DIRECT() && \
+    if (RB_UNLIKELY(s->jit_mode == RB_JIT_DIRECT) && code->jit_slot < RB_JIT_REJECTED_CALLEE && VM_DIRECT() && \
         pc == code->words + (code->seed_pc >> 2) && \
         ((code->word_count - code->seed_pc) >= 4u * (RB_JIT_SF_MIN_WORK + 1u) || \
          code->jit_slot == RB_JIT_WANT_CALLEE) && \
@@ -2869,29 +2905,7 @@ reload_frame: {
     r = &f->frames[f->frame_count - 1];
     if (RB_UNLIKELY(r->flags & RB_F_BUILTIN)) {
         rb_step bstep;
-        rb_gc_poll(s); ++s->instructions;
-        bstep = rb_builtin_step(s, f->frame_count - 1);
-        if (bstep == RB_STEP_DISPATCH && s->current == f && f->frame_count > limit)
-            goto reload_frame;
-        if (bstep == RB_STEP_SWITCH && limit == 0 && !s->api_depth &&
-            s->current->transfer.kind == RB_X_NONE && s->current->frame_count > 0)
-            goto reload_frame;
-        if (bstep == RB_STEP_TRANSFER && s->current == f && f->frame_count > limit + 1) {
-            rb_frame br = f->frames[f->frame_count - 1];
-            if (f->transfer.kind == RB_X_RETURN &&
-                f->transfer.target.fiber == f->identity &&
-                f->transfer.target.invocation == br.invocation &&
-                (br.flags & (RB_F_BUILTIN | RB_F_CONSTRUCT | RB_F_HASH_ITERATION)) == RB_F_BUILTIN &&
-                br.handler == RB_NO_INDEX) {
-                rb_value rv = f->transfer.value;
-                f->value_count = br.base;
-                f->cont_count = br.unwind_base;
-                --f->frame_count;
-                if (br.destination != RB_NO_INDEX) rb_call_store(s, f, br.destination, rv);
-                clear_transfer(f);
-                goto reload_frame;
-            }
-        }
+        if (vm_run_builtin(s, limit, &bstep)) goto reload_frame;
         return bstep;
     }
     code = r->code;

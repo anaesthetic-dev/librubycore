@@ -4724,7 +4724,8 @@ static RB_NOINLINE void jit_compile_safepoint(rb_state *s, const rb_frame *r, rb
  * backedge amortizes entry across iterations. */
 static void sf_feedback(rb_jit_cache *cache, rb_jit_site *site, rb_jit_loop *loop,
                         unsigned reason, unsigned trips, unsigned steps, unsigned helpers) {
-    enum { WINDOW = 16, TARGET = WINDOW * RB_JIT_SF_MIN_WORK, MAX_SHIFT = 3, HELPER_COST = 3 };
+    enum { WINDOW = 16, TARGET = WINDOW * RB_JIT_SF_MIN_WORK, MAX_SHIFT = 3,
+           HELPER_COST = 3, LOOP_EXIT_COST = 8 };
     _Static_assert(TARGET <= UINT8_MAX, "safepoint work fits its counter");
     loop->retry = 0;
     if (reason == RB_JIT_POLL) return;
@@ -4737,7 +4738,9 @@ static void sf_feedback(rb_jit_cache *cache, rb_jit_site *site, rb_jit_loop *loo
         return;
     }
     loop->misses = 0;
-    unsigned work = steps > helpers * HELPER_COST ? steps - helpers * HELPER_COST : 0;
+    unsigned cost = helpers * HELPER_COST +
+        (loop->kind == RB_JIT_K_SF_LOOP && !trips && reason == RB_JIT_SIDE ? LOOP_EXIT_COST : 0u);
+    unsigned work = steps > cost ? steps - cost : 0;
     unsigned min_done = helpers ? RB_JIT_SF_MIN_WORK : 4u;
     if (trips || (reason == RB_JIT_DONE && work >= min_done)) {
         if (trips >= WINDOW && loop->sf_penalty) {

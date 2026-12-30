@@ -14,9 +14,9 @@ _Static_assert(RB_JIT_HOT <= UINT8_MAX, "body warmup fits jit_hits");
 enum { RB_JIT_OFF, RB_JIT_DIRECT, RB_JIT_COPY };
 enum { RB_JIT_PAGE = 4096, RB_JIT_MAX_PAGES = 256, RB_JIT_LIMIT = RB_JIT_MAX_PAGES * RB_JIT_PAGE };
 enum { RB_JIT_INSNS = 96, RB_JIT_SF_INSNS = 128, RB_JIT_RECORD = 16, RB_JIT_VERSIONS = 2 };
-enum { RB_JIT_SF_MIN_WORK = 10, RB_JIT_REJECTED_CALLEE = 2045,
-       RB_JIT_WANT_CALLEE = 2046, RB_JIT_REJECTED_BODY = 2047, RB_JIT_SEND_HINTS = 12 };
-_Static_assert(RB_JIT_CAPACITY < (int)RB_JIT_REJECTED_CALLEE, "one-based slot plus sentinels");
+enum { RB_JIT_SF_MIN_WORK = 10, RB_JIT_WANT_CALLEE = 2045,
+       RB_JIT_REJECTED_CALLEE = 2046, RB_JIT_REJECTED_BODY = 2047, RB_JIT_SEND_HINTS = 12 };
+_Static_assert(RB_JIT_CAPACITY < (int)RB_JIT_WANT_CALLEE, "one-based slot plus sentinels");
 enum { RB_JIT_K_LOOP = 0, RB_JIT_K_CALL = 1, RB_JIT_K_SF_LOOP = 2,
        RB_JIT_K_SF_BODY = 3, RB_JIT_K_SF_CALLEE = 4 };
 
@@ -206,7 +206,7 @@ static inline int rb_jit_call_ready(const rb_code *code, unsigned ordinal) {
 
 static inline int rb_jit_body_ready(rb_state *s, const rb_code *code) {
     uint16_t slot = code->jit_slot;
-    if (slot == RB_JIT_REJECTED_BODY || slot == RB_JIT_REJECTED_CALLEE) return 0;
+    if (slot >= RB_JIT_REJECTED_CALLEE) return 0;
     if (RB_LIKELY(slot && slot <= RB_JIT_CAPACITY)) {
         rb_jit_cache *c = (rb_jit_cache *)s->jit;
         if (RB_LIKELY(c && c->profile.sites[slot - 1].code == code &&

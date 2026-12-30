@@ -183,9 +183,22 @@ static RB_ALWAYS_INLINE uint64_t rb_hash_fixnum_code(rb_value value) {
     return rb_hash_finalize(value ^ UINT64_C(0xbf58476d1ce4e5b9));
 }
 
+static RB_ALWAYS_INLINE uint64_t rb_string_hash_from32(uint32_t h32) {
+    return rb_hash_finalize((uint64_t)h32 * UINT64_C(0x9e3779b97f4a7c15));
+}
+
 static RB_ALWAYS_INLINE int rb_eql_string_fast(const rb_string *a, const rb_string *b) {
-    if (a->length != b->length) return 0;
-    if (a->encoding == b->encoding) return !a->length || memcmp(a->bytes, b->bytes, a->length) == 0;
+    uint32_t len = a->length;
+    if (len != b->length) return 0;
+    if (RB_LIKELY(a->encoding == b->encoding)) {
+        if (!len) return 1;
+        if (a->bytes[0] != b->bytes[0]) return 0;
+        if (len == 1) return 1;
+        if (len <= 4)
+            return a->bytes[len - 1] == b->bytes[len - 1] &&
+                (len <= 2 || (a->bytes[1] == b->bytes[1] && a->bytes[len - 2] == b->bytes[len - 2]));
+        return memcmp(a->bytes, b->bytes, len) == 0;
+    }
     return rb_eql_string(a, b);
 }
 #if RB_FAST_FIXNUM
