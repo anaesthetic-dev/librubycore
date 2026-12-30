@@ -58,6 +58,16 @@ jobs:
           file build/cross/ruby-core.exe | grep 'PE32+'
           test ! -e build/cross/generated/rb_prelude_data.c
           test -z "$(git status --porcelain --untracked-files=all)"
+      - if: matrix.runner == 'ubuntu-latest' && matrix.preset == 'standard-test'
+        name: Standard with direct JIT and Clang UBSan
+        run: |
+          nice -n 10 cmake -S . -B build/standard-ubsan -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_C_COMPILER=clang -DRB_GEM_PROFILE=standard -DRB_ENABLE_JIT=ON \
+            -DCMAKE_C_FLAGS="-fsanitize=undefined -fno-sanitize-recover=all -fno-omit-frame-pointer" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=undefined"
+          nice -n 10 cmake --build build/standard-ubsan -j2 --target stdlib-value-test stdlib-thread-test stdlib-io-test
+          UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
+            nice -n 10 ctest --test-dir build/standard-ubsan -j2 --output-on-failure -R '^stdlib-'
       - if: matrix.runner == 'ubuntu-latest' && matrix.preset == 'standard-asan'
         name: Clang ThreadSanitizer (Thread + IO)
         run: |

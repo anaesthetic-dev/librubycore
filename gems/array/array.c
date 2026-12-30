@@ -90,43 +90,30 @@ static rb_status arr_fill(rb_handle_scope *sc, rb_handle self, uint32_t argc,
         rb_type_tag rt;
         RB_TRY(rb_value_type(sc, args[arg_off], &rt));
         if (rem == 1 && rt == RB_TYPE_RANGE) {
-            rb_handle bh, eh; rb_type_tag bt, et; int excl = 0;
-            int64_t b = 0, e = (int64_t)len - 1;
-            RB_TRY(rb_range_parts(sc, args[arg_off], &bh, &eh, &excl));
-            RB_TRY(rb_value_type(sc, bh, &bt));
-            RB_TRY(rb_value_type(sc, eh, &et));
-            if (bt != RB_TYPE_NIL) {
-                RB_TRY(rb_to_integer(sc, bh, &b));
-                if (b < 0) { b += (int64_t)len; if (b < 0) return rb_gem_raise(sc, "RangeError", "range out of bounds"); }
+            rb_gem_range r;
+            RB_TRY(rb_gem_range_read(sc, args[arg_off], &r));
+            RB_TRY(rb_array_length(sc, self, &len));
+            if (r.begin < 0) r.begin += (int64_t)len;
+            if (r.begin < 0) return rb_gem_raise(sc, "RangeError", "range out of bounds");
+            start = (size_t)r.begin;
+            if (r.endless) count = start < len ? len - start : 0;
+            else {
+                if (r.end < 0) r.end += (int64_t)len;
+                if (r.end >= r.begin) count = (size_t)(r.end - r.begin) + (r.exclusive ? 0u : 1u);
             }
-            if (et != RB_TYPE_NIL) {
-                RB_TRY(rb_to_integer(sc, eh, &e));
-                if (e < 0) e += (int64_t)len;
-                if (excl) --e;
-            }
-            start = (size_t)b;
-            count = e < b ? 0 : (size_t)(e - b) + 1;
         } else {
-            int64_t s = 0, n = -1;
-            rb_type_tag st0;
-            RB_TRY(rb_value_type(sc, args[arg_off], &st0));
-            if (st0 != RB_TYPE_NIL) {
-                RB_TRY(rb_to_integer(sc, args[arg_off], &s));
-                if (s < 0) { s += (int64_t)len; if (s < 0) s = 0; }
-            }
-            start = (size_t)s;
+            int64_t offset = 0, n = 0;
+            rb_type_tag length_type = RB_TYPE_NIL;
+            if (rt != RB_TYPE_NIL) RB_TRY(rb_to_integer(sc, args[arg_off], &offset));
             if (rem == 2) {
-                rb_type_tag st1;
-                RB_TRY(rb_value_type(sc, args[arg_off + 1], &st1));
-                if (st1 != RB_TYPE_NIL) {
-                    RB_TRY(rb_to_integer(sc, args[arg_off + 1], &n));
-                    count = n < 0 ? 0 : (size_t)n;
-                } else {
-                    count = start < len ? len - start : 0;
-                }
-            } else {
-                count = start < len ? len - start : 0;
+                RB_TRY(rb_value_type(sc, args[arg_off + 1], &length_type));
+                if (length_type != RB_TYPE_NIL) RB_TRY(rb_to_integer(sc, args[arg_off + 1], &n));
             }
+            RB_TRY(rb_array_length(sc, self, &len));
+            if (offset < 0) offset += (int64_t)len;
+            start = offset < 0 ? 0 : (size_t)offset;
+            if (length_type == RB_TYPE_NIL) count = start < len ? len - start : 0;
+            else count = n < 0 ? 0 : (size_t)n;
         }
     }
     if (count > 0) {
@@ -135,15 +122,17 @@ static rb_status arr_fill(rb_handle_scope *sc, rb_handle self, uint32_t argc,
             RB_TRY(rb_array_fill_span(sc, self, start, count, val));
         } else {
             size_t end = start + count;
-            if (end > len) RB_TRY(rb_array_ensure(sc, self, end));
+            if (end > len) RB_TRY(rb_array_resize(sc, self, end));
             for (size_t i = start; i < end; ++i) {
                 rb_handle_scope inner; rb_handle idx, v = {0}; rb_status st;
                 RB_TRY(rb_scope_open(sc->state, &inner));
                 st = rb_make_integer(&inner, (int64_t)i, &idx);
                 if (st == RB_OK) st = rb_yield(&inner, 1, &idx, &v);
-                if (st == RB_OK) st = rb_array_set(&inner, self, i, v);
+                if (st == RB_OK) st = rb_array_length(&inner, self, &len);
+                if (st == RB_OK && i < len) st = rb_array_set(&inner, self, i, v);
                 rb_scope_close(&inner);
                 if (st != RB_OK) return st;
+                if (i >= len) break;
             }
         }
     }
@@ -151,7 +140,28 @@ static rb_status arr_fill(rb_handle_scope *sc, rb_handle self, uint32_t argc,
     return RB_OK;
 }
 
-static rb_status arr_join_impl(rb_handle_scope *sc, rb_handle self, const char *sep, size_t slen, rb_handle *out) {
+/* Track ancestors only. A shared subarray may occur in multiple siblings. */
+typedef struct array_path {
+    const struct array_path *parent;
+    rb_handle array;
+} array_path;
+
+static rb_status check_path(rb_handle_scope *sc, const array_path *path, rb_handle array,
+                            const char *message) {
+    unsigned depth = 0;
+    for (; path; path = path->parent) {
+        int same = 0;
+        RB_TRY(rb_equal_identity(sc, path->array, array, &same));
+        if (same) return rb_gem_raise(sc, "ArgumentError", message);
+        if (++depth >= 256) return RB_LIMIT;
+    }
+    return RB_OK;
+}
+
+static rb_status arr_join_impl(rb_handle_scope *sc, rb_handle self, const char *sep, size_t slen,
+                               rb_handle *out, const array_path *parent) {
+    array_path path = {parent, self};
+    RB_TRY(check_path(sc, parent, self, "recursive array join"));
     size_t len = 0;
     rb_handle acc;
     RB_TRY(rb_array_length(sc, self, &len));
@@ -166,7 +176,7 @@ static rb_status arr_join_impl(rb_handle_scope *sc, rb_handle self, const char *
             rb_type_tag et;
             st = rb_value_type(&inner, elem, &et);
             if (st == RB_OK && et == RB_TYPE_STRING) s = elem;
-            else if (st == RB_OK && et == RB_TYPE_ARRAY) st = arr_join_impl(&inner, elem, sep, slen, &s);
+            else if (st == RB_OK && et == RB_TYPE_ARRAY) st = arr_join_impl(&inner, elem, sep, slen, &s, &path);
             else if (st == RB_OK) st = rb_call(&inner, elem, "to_s", 0, NULL, &s);
         }
         if (st == RB_OK) st = rb_string_view(&inner, s, &ep, &elen);
@@ -194,12 +204,12 @@ static rb_status arr_join(rb_handle_scope *sc, rb_handle self, uint32_t argc,
             char *sbuf = slen ? malloc(slen) : NULL;
             if (slen && !sbuf) return RB_OOM;
             if (slen) memcpy(sbuf, sep, slen);
-            rb_status st = arr_join_impl(sc, self, sbuf ? sbuf : "", slen, out);
+            rb_status st = arr_join_impl(sc, self, sbuf ? sbuf : "", slen, out, NULL);
             free(sbuf);
             return st;
         }
     }
-    return arr_join_impl(sc, self, "", 0, out);
+    return arr_join_impl(sc, self, "", 0, out, NULL);
 }
 
 static rb_status arr_mul(rb_handle_scope *sc, rb_handle self, uint32_t argc,
@@ -660,7 +670,10 @@ static rb_status arr_count(rb_handle_scope *sc, rb_handle self, uint32_t argc,
     return rb_make_integer(sc, (int64_t)cnt, out);
 }
 
-static rb_status arr_flatten_rec(rb_handle_scope *sc, rb_handle src, rb_handle dst, int64_t depth) {
+static rb_status arr_flatten_rec(rb_handle_scope *sc, rb_handle src, rb_handle dst, int64_t depth,
+                                 const array_path *parent) {
+    array_path path = {parent, src};
+    RB_TRY(check_path(sc, parent, src, "tried to flatten recursive array"));
     size_t len = 0;
     RB_TRY(rb_array_length(sc, src, &len));
     for (size_t i = 0; i < len; ++i) {
@@ -670,7 +683,7 @@ static rb_status arr_flatten_rec(rb_handle_scope *sc, rb_handle src, rb_handle d
         if (st == RB_OK) st = rb_value_type(&inner, v, &tag);
         if (st == RB_OK) {
             if (tag == RB_TYPE_ARRAY && depth != 0)
-                st = arr_flatten_rec(&inner, v, dst, depth < 0 ? -1 : depth - 1);
+                st = arr_flatten_rec(&inner, v, dst, depth < 0 ? -1 : depth - 1, &path);
             else
                 st = rb_array_push(&inner, dst, v);
         }
@@ -688,7 +701,7 @@ static rb_status arr_flatten(rb_handle_scope *sc, rb_handle self, uint32_t argc,
     if (argc > 1) return rb_gem_arity_error(sc);
     if (argc == 1) RB_TRY(rb_to_integer(sc, args[0], &depth));
     RB_TRY(rb_make_array_cap(sc, 8, &res));
-    RB_TRY(arr_flatten_rec(sc, self, res, depth));
+    RB_TRY(arr_flatten_rec(sc, self, res, depth, NULL));
     *out = res;
     return RB_OK;
 }

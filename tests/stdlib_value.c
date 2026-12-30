@@ -102,6 +102,11 @@ static void run_suite(rb_handle_scope *sc) {
     expect_int(sc, "begin; [1].fill { |i| raise 'stop' }; 0; rescue RuntimeError; 1; end", 1);
     expect_int(sc, "[1,2].fill { |i| break 42 }", 42);
     expect_int(sc, "a = [[1]] * 5; a[0] << 4; a[4][1]", 4);
+    expect_int(sc, "a = [1,2]; a.fill { |i| a.clear; 7 }; a.length", 0);
+    expect_int(sc, "a = []; a.fill(1, 3) { |i| a.length }; a[1]", 4);
+    expect_int(sc, "a = []; a << a; begin; a.join; 0; rescue ArgumentError; 1; end", 1);
+    expect_int(sc, "a = []; b = [a]; a << b; begin; a.flatten; 0; rescue ArgumentError; 1; end", 1);
+    expect_int(sc, "a = [1]; [a,a].flatten == [1,1] && [a,a].join == '11' ? 1 : 0", 1);
     /* 1. Optcarrot value runtime probes (5/5) */
     expect_int(sc, "0x100[8]", 1);
     expect_int(sc, "\"NES\".bytes[1]", 69);
