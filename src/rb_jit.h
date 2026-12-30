@@ -26,6 +26,9 @@ enum { RB_JIT_K_LOOP = 0, RB_JIT_K_CALL = 1, RB_JIT_K_SF_LOOP = 2,
 #ifndef RB_JIT_LEAF_OPS
 #define RB_JIT_LEAF_OPS 1
 #endif
+#ifndef RB_JIT_ORM_OPS
+#define RB_JIT_ORM_OPS 1
+#endif
 #if defined(__linux__) && defined(__x86_64__) && RB_THREADED_DISPATCH && \
     RB_FAST_FIXNUM && RB_CALL_CACHE_SIZE && !RB_CODE_FORCE_WIDE && \
     !defined(RB_MEASURE_LOOKUP) && !defined(RB_PROFILE_VM)
@@ -84,13 +87,17 @@ typedef struct rb_jit_loop {
 typedef struct rb_jit_helpers rb_jit_helpers;
 
 enum { RB_JIT_SF_MAX_DEPTH = 32, RB_JIT_SF_MAX_TAIL = 16 };
+enum { SF_CALL_PLAIN = 0, SF_CALL_KW = 1, SF_CALL_SUPER = 2, SF_CALL_NEW = 3 };
+enum { SF_EDGE_PLAIN = 0, SF_EDGE_GETTER = 1, SF_EDGE_NEW_NATIVE = 2, SF_EDGE_NEW_EMPTY = 3 };
+enum { SF_KW_CALLER = 1u, SF_KW_TARGET = 2u, SF_KW_TAIL = 4u };
+
 typedef struct {
     rb_code *code;
     rb_method *body;
     rb_ancestor *origin;
-    rb_value self;
+    rb_value self, keywords;
     uint32_t base, pc, caller_dst;
-    uint16_t argc, call_flags;
+    uint16_t argc, call_flags, frame_flags, pad;
     uint64_t invocation;
 } rb_jit_sf_unwind;
 
@@ -109,6 +116,7 @@ typedef struct rb_jit_sf_ctx {
     rb_value *outer_regs;
     rb_table *self_ivars;
     rb_value self;
+    rb_value keywords;
     rb_value hash_cached_val;
     const rb_jit_helpers *fns;
     const rb_class *cls_array;
@@ -119,6 +127,8 @@ typedef struct rb_jit_sf_ctx {
     uint32_t reader_hits, builtin_sends;
     /* C-only runtime state and cold nested-call unwind stack. */
     rb_value *regs;
+    rb_method *cur_method;
+    rb_ancestor *cur_origin;
     rb_fiber *f;
     struct rb_jit_sf_edge *sf_edges;
     uint64_t identities;
@@ -133,7 +143,7 @@ typedef struct rb_jit_sf_ctx {
     rb_jit_sf_unwind unwind[RB_JIT_SF_MAX_DEPTH];
 } rb_jit_sf_ctx;
 
-enum { RB_JIT_SF_EDGES = 256 };
+enum { RB_JIT_SF_EDGES = 512 };
 typedef struct rb_jit_sf_edge {
     const rb_code *caller;
     const rb_class *klass;
@@ -141,12 +151,14 @@ typedef struct rb_jit_sf_edge {
     void *entry; /* Native entry pointer, or NULL for a shaped 1-ivar getter. */
     rb_code *target;
     const rb_value *init_regs;
+    rb_method *body;
+    rb_ancestor *origin;
+    const rb_ancestor *caller_origin;
     uint32_t packed;
-    uint16_t nslot, cstart;
-    uint8_t args_off, argc, seed_self, finish_reg, ivar_slot, call_flags;
-    uint16_t slot;
+    uint16_t nslot, slot;
+    uint8_t args_off, argc, seed_self, finish_reg, ivar_slot, call_flags, edge_kind, kw_mode;
 } rb_jit_sf_edge;
-_Static_assert(sizeof(rb_jit_sf_edge) == 64, "one cache line per call edge");
+_Static_assert(sizeof(rb_jit_sf_edge) <= 96, "compact call edge");
 
 typedef struct rb_jit_cache {
     rb_jit_profile profile; /* Prefix shared with the counters-only allocation. */

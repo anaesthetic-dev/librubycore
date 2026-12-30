@@ -55,6 +55,11 @@ REAL_WORKLOADS = [
     dict(name="gc_churn", source="real/gc_churn.rb", marker="# timed", count=2),
 ]
 
+EXTRA_WORKLOADS = {
+    "model_hydrate_hard": dict(name="model_hydrate_hard", source="real/model_hydrate_hard.rb",
+                               marker="# timed", count=2),
+}
+
 LONG_WORKLOADS = [
     dict(name="long_search", source="long/search.rb", checksum=412303),
     dict(name="long_sort", source="long/sort.rb", checksum=425495),
@@ -251,6 +256,10 @@ def main():
     selected = [dict(w) for w in REAL_WORKLOADS if not args.workloads or w["name"] in args.workloads]
     if args.workloads and "records" in args.workloads:
         selected.append(dict(name="records", count=2, **load_manifest()["workloads"]["records"]))
+    if args.workloads:
+        for name in args.workloads:
+            if name in EXTRA_WORKLOADS:
+                selected.append(dict(EXTRA_WORKLOADS[name]))
     if args.workloads:
         require(len(selected) == len(args.workloads), "unknown or duplicate workload")
     for entry in selected:

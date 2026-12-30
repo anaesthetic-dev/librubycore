@@ -1937,6 +1937,172 @@ static void leaf_and_return_ops(void) {
     }
 }
 
+/* Phase 4.8.8: polymorphic ORM JIT (Class#new, OP_SUPER, simple keywords,
+ * prefix-shape inline ivars, singleton constants, and RB_F_CONSTRUCT unwind). */
+static void orm_ops(void) {
+    if (RB_CALL_CACHE_SIZE < LOOP_SENDS) return;
+
+    /* 1. 20-class model_hydrate-style polymorphic Class#new, super, keywords,
+     * alias_method, prefix-shape inline ivars, and rare singleton bonus. */
+    {
+        const char *src =
+            "module V; def valid?(strict: false); @vc = @vc + 1; "
+            "if strict; @score > 0; else; @score >= 0; end; end; end; "
+            "class BM; include V; "
+            "def initialize(r); @id = r['id']; @score = r['score']; @tag = r['tag']; @vc = 0; end; "
+            "def summary(weight: 1); @id + @score * weight + @tag.bytesize; end; "
+            "alias_method(:metric, :summary); end; "
+            "class M1 < BM; def initialize(r); super(r); @a1 = r['a']; @b1 = r['b']; end; def summary(weight: 1); super(weight: weight) + @a1 + @b1; end; end; "
+            "class M2 < BM; def initialize(r); super(r); @a2 = r['a']; @b2 = r['b']; end; def summary(weight: 1); super(weight: weight) + @a2 + @b2; end; end; "
+            "class M3 < BM; def initialize(r); super(r); @a3 = r['a']; @b3 = r['b']; end; def summary(weight: 1); super(weight: weight) + @a3 + @b3; end; end; "
+            "class M4 < BM; def initialize(r); super(r); @a4 = r['a']; @b4 = r['b']; end; def summary(weight: 1); super(weight: weight) + @a4 + @b4; end; end; "
+            "class M5 < BM; def initialize(r); super(r); @a5 = r['a']; @b5 = r['b']; @c5 = r['c']; end; def summary(weight: 1); super(weight: weight) + @a5 + @b5 + @c5; end; end; "
+            "class M6 < BM; def initialize(r); super(r); @a6 = r['a']; @b6 = r['b']; @c6 = r['c']; end; def summary(weight: 1); super(weight: weight) + @a6 + @b6 + @c6; end; end; "
+            "class M7 < BM; def initialize(r); super(r); @a7 = r['a']; @b7 = r['b']; @c7 = r['c']; end; def summary(weight: 1); super(weight: weight) + @a7 + @b7 + @c7; end; end; "
+            "class M8 < BM; def initialize(r); super(r); @a8 = r['a']; @b8 = r['b']; @c8 = r['c']; end; def summary(weight: 1); super(weight: weight) + @a8 + @b8 + @c8; end; end; "
+            "MS = [M1, M2, M3, M4, M5, M6, M7, M8]; TS = ['red', 'blue', 'amber']; "
+            "items = []; i = 0; while i < 320; "
+            "row = {'id' => i, 'score' => (i * 13 + 7) % 101, 'tag' => TS[i % 3], 'a' => i % 11}; "
+            "row['b'] = (i * 3) % 17; row['c'] = (i * 5) % 19; "
+            "obj = MS[i % 8].new(row); if i % 53 == 0; def obj.bonus; 13; end; end; "
+            "items.push(obj); i = i + 1; end; "
+            "total = 0; items.each { |o| if o.valid?(strict: true); "
+            "v = o.metric(weight: 2); if o.respond_to?(:bonus); v = v + o.bonus; end; "
+            "total = total + v; end }; total";
+        rb_state *a = open_vm(0), *b = open_vm(RB_JIT_DIRECT);
+        int64_t expected = eval(a, src);
+        check_execution(a, b, src, expected);
+        const rb_jit_cache *c = (const rb_jit_cache *)b->jit;
+        if (RB_IVAR_SHAPES && RB_JIT_ORM_OPS)
+            CHECK(c && c->iterations > 100 && c->body_finishes > 400);
+        else
+            (void)c;
+        rb_close(b);
+        rb_close(a);
+    }
+
+    /* 2. 4-tier prepend + 2 includes + multi-keyword super + nested Meta +
+     * late dynamic ivars in mixed orders + rare singleton super override. */
+    {
+        const char *src =
+            "module Aud; def initialize(r, tenant: 0); @rev = tenant + 1; super(r, tenant: tenant); end; "
+            "def score_total(weight: 1, bias: 0); super(weight: weight, bias: bias) + @rev; end; end; "
+            "module Val; def valid?(strict: false, floor: 0); @vc = @vc + 1; "
+            "if strict; @score > floor; else; @score >= floor; end; end; end; "
+            "module Sco; def base_score(weight: 1, bias: 0); @id + @score * weight + @meta.w + bias; end; end; "
+            "class Meta; def initialize(t, w); @t = t; @w = w; end; def w; @w + @t; end; end; "
+            "class Base; prepend Aud; include Val; include Sco; "
+            "def initialize(r, tenant: 0); @id = r['id']; @score = r['score']; @vc = 0; @meta = Meta.new(tenant, r['w']); end; "
+            "def score_total(weight: 1, bias: 0); base_score(weight: weight, bias: bias); end; "
+            "alias_method(:metric, :score_total); "
+            "def attach(n, f, ord); if ord == 0; @n = n; @f = f; else; @f = f; @n = n; end; end; "
+            "def late; a = @n; b = @f; (if a == nil; 0; else; a.bytesize; end) + (if b == nil; 0; else; b; end); end; end; "
+            "class MidA < Base; def initialize(r, tenant: 0); super(r, tenant: tenant); @ma = r['x']; end; "
+            "def score_total(weight: 1, bias: 0); super(weight: weight, bias: bias) + @ma * 2; end; end; "
+            "class MidB < Base; def initialize(r, tenant: 0); super(r, tenant: tenant); @mb = r['x']; end; "
+            "def score_total(weight: 1, bias: 0); super(weight: weight, bias: bias) + @mb * 3; end; end; "
+            "class L1 < MidA; def initialize(r, tenant: 0); super(r, tenant: tenant); @l1 = r['a']; end; def score_total(weight: 1, bias: 0); super(weight: weight, bias: bias) + @l1; end; end; "
+            "class L2 < MidA; def initialize(r, tenant: 0); super(r, tenant: tenant); @l2 = r['a']; end; def score_total(weight: 1, bias: 0); super(weight: weight, bias: bias) + @l2; end; end; "
+            "class L3 < MidB; def initialize(r, tenant: 0); super(r, tenant: tenant); @l3 = r['a']; end; def score_total(weight: 1, bias: 0); super(weight: weight, bias: bias) + @l3; end; end; "
+            "class L4 < MidB; def initialize(r, tenant: 0); super(r, tenant: tenant); @l4 = r['a']; end; def score_total(weight: 1, bias: 0); super(weight: weight, bias: bias) + @l4; end; end; "
+            "LS = [L1, L2, L3, L4]; items = []; i = 0; while i < 240; "
+            "row = {'id' => i, 'score' => (i * 7 + 3) % 50, 'w' => (i % 5) + 1, 'x' => i % 9}; row['a'] = i % 11; "
+            "obj = LS[i % 4].new(row, tenant: i % 3); "
+            "if i % 4 == 0; obj.attach('ok', i % 7, i % 2); end; "
+            "if i % 71 == 0; def obj.score_total(weight: 1, bias: 0); super(weight: weight, bias: bias) + 7; end; end; "
+            "items.push(obj); i = i + 1; end; "
+            "idx = 0; s = 0; items.each { |o| idx = idx + 1; "
+            "if o.valid?(strict: idx % 3 != 0, floor: 3); "
+            "s = s + o.score_total(weight: 2, bias: idx % 4) + o.metric(weight: 1, bias: 0) + o.late; end }; s";
+        rb_state *a = open_vm(0), *b = open_vm(RB_JIT_DIRECT);
+        int64_t expected = eval(a, src);
+        check_execution(a, b, src, expected);
+        const rb_jit_cache *c = (const rb_jit_cache *)b->jit;
+        if (RB_IVAR_SHAPES && RB_JIT_ORM_OPS)
+            CHECK(c && c->iterations > 100 && c->body_finishes > 400);
+        else
+            (void)c;
+        rb_close(b);
+        rb_close(a);
+    }
+
+    /* 3. Adversarial ORM semantics: return inside initialize (including GC poll
+     * unwind!), overridden Sub.new, super forwarding implicit block, alias+super
+     * selector, missing/unknown keywords, 0-kw calls, false/nil explicit kw,
+     * empty default initialize, **keyrest fallback, and mid-run redefinition. */
+    {
+        const char *src =
+            "class Bare; end; "
+            "class EarlyInit; def initialize(x, flag: false); @x = x; "
+            "if flag; a = [x, x + 1]; @x = @x + a[0]; return 999; end; "
+            "@x = @x + 2; end; def val; @x; end; end; "
+            "class CustomNew; def self.new(x); super(x * 10); end; "
+            "def initialize(v); @v = v; end; def val; @v; end; end; "
+            "class BlkBase; def calc(x, k: 3); v = x + k; if defined?(yield); yield(v); else; v; end; end; "
+            "def req(x, must:); x + must; end; "
+            "def rest(x, **kw); x + kw.length; end; end; "
+            "class BlkSub < BlkBase; def calc(x, k: 3); super(x, k: k) + 1; end; "
+            "alias_method(:alt_calc, :calc); end; "
+            "sub = BlkSub.new; cs = [EarlyInit, CustomNew]; total = 0; i = 0; "
+            "while i < 180; "
+            "o = cs[i % 2].new(i); total = total + o.val; "
+            "e = EarlyInit.new(i, flag: i % 3 == 0); total = total + e.val; "
+            "b = Bare.new; total = total + (b == nil && 0 || 1); "
+            "total = total + sub.alt_calc(i) + sub.alt_calc(i, k: 5); "
+            "if i % 9 == 0; total = total + sub.calc(i, k: 2) { |v| v * 2 }; end; "
+            "total = total + sub.req(i, must: 4) + sub.rest(i, a: 1, b: 2); "
+            "if i == 100; total = total + (begin; sub.req(i); rescue ArgumentError; 17; end); "
+            "total = total + (begin; sub.calc(i, bogus: 1); rescue ArgumentError; 23; end); end; "
+            "i = i + 1; end; total";
+        rb_state *a = open_vm(0), *b = open_vm(RB_JIT_DIRECT);
+        int64_t expected = eval(a, src);
+        check_execution(a, b, src, expected);
+        rb_close(b);
+        rb_close(a);
+    }
+
+    /* 4. Mid-run superclass method redefinition invalidates sf_edges super cache. */
+    {
+        const char *setup =
+            "class P; def f(x, k: 1); x + k; end; end; "
+            "class C < P; def f(x, k: 1); super(x, k: k) * 2; end; end; "
+            "def drive(o, n); i = 0; s = 0; while i < n; s = s + o.f(i, k: 3); i = i + 1; end; s; end; 1";
+        rb_state *a = open_vm(0), *b = open_vm(RB_JIT_DIRECT);
+        CHECK(eval(a, setup) == 1);
+        check_execution(a, b, setup, 1);
+        const char *run = "drive(C.new, 120)";
+        int64_t r1 = eval(a, run);
+        check_execution(a, b, run, r1);
+        const char *redef = "class P; def f(x, k: 1); x + k + 10; end; end; 1";
+        CHECK(eval(a, redef) == 1);
+        check_execution(a, b, redef, 1);
+        int64_t r2 = eval(a, run);
+        check_execution(a, b, run, r2);
+        CHECK(r2 != r1);
+        rb_close(b);
+        rb_close(a);
+    }
+
+    /* 5. Tight heap_limit OOM during polymorphic keyword Class#new + nested super initialize. */
+    {
+        rb_state *lim = open_vm(RB_JIT_DIRECT);
+        CHECK(eval(lim,
+            "class B; def initialize(x, k: 1); @x = x + k; end; end; "
+            "class S1 < B; def initialize(x, k: 1); super(x, k: k); @a = [x, k]; end; end; "
+            "class S2 < B; def initialize(x, k: 1); super(x, k: k); @b = [x, k]; end; end; "
+            "KS = [S1, S2]; def build_many(n); out = []; i = 0; "
+            "while i < n; out.push(KS[i % 2].new(i, k: 2)); i = i + 1; end; out.length; end; "
+            "build_many(100)") == 100);
+        rb_collect(lim);
+        lim->heap_limit = lim->gc.allocated_bytes + 4096;
+        rb_handle_scope sc; rb_handle res;
+        OK(rb_scope_open(lim, &sc));
+        CHECK(rb_eval(&sc, "build_many(2000)", 16, NULL, &res) == RB_OOM);
+        OK(rb_scope_close(&sc));
+        rb_close(lim);
+    }
+}
+
 #endif /* RB_JIT_X64 */
 
 int main(int argc, char **argv) {
@@ -1962,6 +2128,7 @@ int main(int argc, char **argv) {
         nested_calls_and_tail();
         fast_keywords_super_enum();
         leaf_and_return_ops();
+        orm_ops();
         memory_plateau();
         competition(RB_JIT_DIRECT);
         boundaries(RB_JIT_DIRECT);

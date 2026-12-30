@@ -8,7 +8,7 @@ on:
       baseline:
         description: Baseline commit, branch, or tag for A/B comparison
         type: string
-        default: 'f6561b7'
+        default: '2bf7eac'
       candidate:
         description: Candidate commit, branch, or tag (blank uses workflow ref HEAD)
         type: string
@@ -36,7 +36,7 @@ concurrency:
 
 jobs:
   qualify-builds:
-    name: Release LTO (plain/direct/dual), Budgets & 40k Corpus
+    name: Release LTO (plain/direct/dual), Budgets & 42k Corpus
     if: github.event_name == 'push' || inputs.mode == 'full' || inputs.mode == 'qualify'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -91,11 +91,11 @@ jobs:
           test "$direct_sz" -le 640000
           test "$dual_sz" -le 640000
 
-      - name: Run 40,000-program differential corpus on direct and dual
+      - name: Run 42,000-program differential corpus on direct and dual
         run: |
           set -euo pipefail
           mkdir -p results/corpus
-          for suite in loops calls iterators real allocating decisions nested adaptive leaves; do
+          for suite in loops calls iterators real allocating decisions nested adaptive leaves orm; do
             python3 -B benchmarks/jit-corpus.py --suite "$suite" --out "results/corpus/$suite.txt"
             sha256sum "results/corpus/$suite.txt" >> results/corpus/sha256.txt
             for prof in direct dual; do
@@ -188,6 +188,8 @@ jobs:
             ctest --test-dir build/ubsan --output-on-failure -R '^(core-test|jit-test|jit-native-test|gc-pressure)$'
           python3 -B benchmarks/jit-corpus.py --suite nested | \
             UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 build/ubsan/jit-native-test --corpus
+          python3 -B benchmarks/jit-corpus.py --suite orm | \
+            UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 build/ubsan/jit-native-test --corpus
           rm -rf build/ubsan
 
       - name: Run ASan + UBSan with LeakSanitizer
@@ -210,7 +212,7 @@ jobs:
     timeout-minutes: 60
     env:
       MODE: ${{ inputs.mode || 'full' }}
-      BASELINE: ${{ inputs.baseline || 'f6561b7' }}
+      BASELINE: ${{ inputs.baseline || '2bf7eac' }}
       CANDIDATE: ${{ inputs.candidate || github.sha }}
       REQ_ROUNDS: ${{ inputs.rounds || '0' }}
     steps:
@@ -253,7 +255,7 @@ jobs:
 
           build_arm A "$BASELINE" "-DRB_ENABLE_JIT=ON -DRB_JIT_TEMPLATES=OFF" "ruby-core ruby-steady"
           build_arm B "$CANDIDATE" "-DRB_ENABLE_JIT=ON -DRB_JIT_TEMPLATES=OFF" "ruby-core ruby-steady ruby-steady-sample"
-          build_arm B0 "$CANDIDATE" "-DRB_ENABLE_JIT=ON -DRB_JIT_TEMPLATES=OFF -DCMAKE_C_FLAGS=-DRB_JIT_LEAF_OPS=0" "ruby-core ruby-steady"
+          build_arm B0 "$CANDIDATE" "-DRB_ENABLE_JIT=ON -DRB_JIT_TEMPLATES=OFF -DCMAKE_C_FLAGS=-DRB_JIT_ORM_OPS=0" "ruby-core ruby-steady"
           if [[ "$MODE" == "full" || "$MODE" == "real" ]]; then
             build_arm P "$CANDIDATE" "-DRB_ENABLE_JIT=OFF" "ruby-core ruby-steady"
           fi
@@ -324,7 +326,7 @@ jobs:
           PY
           cat results/size-report.txt
 
-      - name: Run same-commit Phase 4.8.7 leaf/return A/B (B vs B0)
+      - name: Run same-commit Phase 4.8.8 ORM A/B (B vs B0)
         run: |
           set -euo pipefail
           ROUNDS="$REQ_ROUNDS"
@@ -337,8 +339,14 @@ jobs:
             --rounds "$ROUNDS" \
             --workloads ast_eval middleware_stack model_hydrate json_tree event_fiber gc_churn records \
             --out results/policy-ab.json | tee results/policy-ab.log
+          python3 -B benchmarks/jit-real.py \
+            --candidate "$RUNNER_TEMP/build-B" \
+            --previous "$RUNNER_TEMP/build-B0" \
+            --rounds "$ROUNDS" \
+            --workloads model_hydrate model_hydrate_hard \
+            --out results/orm-ab.json | tee results/orm-ab.log
 
-      - name: Run 7 real workloads vs Baseline & CRuby (interpreter / YJIT / ZJIT)
+      - name: Run 7 real workloads & scaled ORM stress vs Baseline & CRuby (interpreter / YJIT / ZJIT)
         run: |
           set -euo pipefail
           ROUNDS="$REQ_ROUNDS"
@@ -367,6 +375,15 @@ jobs:
             --workloads ast_eval middleware_stack model_hydrate json_tree event_fiber gc_churn records \
             "${EXTRA_ARGS[@]}" \
             --out results/real.json | tee results/real.log
+          python3 -B benchmarks/jit-real.py \
+            --candidate "$RUNNER_TEMP/build-B" \
+            --previous "$RUNNER_TEMP/build-A" \
+            --cruby "$CRUBY_EXE" \
+            --cruby-modes "${CRUBY_MODES[@]}" \
+            --rounds "$ROUNDS" \
+            --workloads model_hydrate_hard \
+            "${EXTRA_ARGS[@]}" \
+            --out results/orm-hard.json | tee results/orm-hard.log
 
       - name: Capture high-sample SIGPROF profiles & per-site RB_JIT_DIAG report
         run: |
@@ -377,6 +394,8 @@ jobs:
 
           exe = Path(os.environ["RUNNER_TEMP"]) / "build-B" / "ruby-steady-sample"
           real = json.loads(Path("results/real.json").read_text())["workloads"]
+          if Path("results/orm-hard.json").exists():
+              real.update(json.loads(Path("results/orm-hard.json").read_text())["workloads"])
           nm_out = subprocess.check_output(["nm", "-n", "--defined-only", str(exe)], text=True)
           sym_addrs, sym_names = [], []
           for line in nm_out.splitlines():
@@ -390,6 +409,7 @@ jobs:
               ("ast_eval", "benchmarks/real/ast_eval.rb", "# timed", 1900),
               ("middleware_stack", "benchmarks/real/middleware_stack.rb", "# timed", 760),
               ("model_hydrate", "benchmarks/real/model_hydrate.rb", "# timed", 1320),
+              ("model_hydrate_hard", "benchmarks/real/model_hydrate_hard.rb", "# timed", 420),
               ("json_tree", "benchmarks/real/json_tree.rb", "# timed", 2700),
               ("event_fiber", "benchmarks/real/event_fiber.rb", "# timed", 600),
               ("gc_churn", "benchmarks/real/gc_churn.rb", "# timed", 320),
@@ -477,10 +497,13 @@ jobs:
 
           exe = Path(os.environ["RUNNER_TEMP"]) / "build-B" / "ruby-steady-sample"
           real = json.loads(Path("results/real.json").read_text())["workloads"]
+          if Path("results/orm-hard.json").exists():
+              real.update(json.loads(Path("results/orm-hard.json").read_text())["workloads"])
           workloads = [
               ("ast_eval", "benchmarks/real/ast_eval.rb", "# timed", 3),
               ("middleware_stack", "benchmarks/real/middleware_stack.rb", "# timed", 3),
               ("model_hydrate", "benchmarks/real/model_hydrate.rb", "# timed", 3),
+              ("model_hydrate_hard", "benchmarks/real/model_hydrate_hard.rb", "# timed", 3),
               ("json_tree", "benchmarks/real/json_tree.rb", "# timed", 3),
               ("event_fiber", "benchmarks/real/event_fiber.rb", "# timed", 3),
               ("gc_churn", "benchmarks/real/gc_churn.rb", "# timed", 2),
@@ -550,8 +573,16 @@ jobs:
                   print(line)
               print("```\n")
           if (res / "policy-ab.log").exists():
-              print("### Same-commit adaptive loop policy A/B (B vs B0)\n```")
+              print("### Same-commit Phase 4.8.8 ORM A/B (B vs B0)\n```")
               print((res / "policy-ab.log").read_text().strip())
+              print("```\n")
+          if (res / "orm-ab.log").exists():
+              print("### ORM pair A/B (`model_hydrate` + `model_hydrate_hard`, B vs B0)\n```")
+              print((res / "orm-ab.log").read_text().strip())
+              print("```\n")
+          if (res / "orm-hard.log").exists():
+              print("### Scaled ORM stress (`model_hydrate_hard` vs Baseline & CRuby)\n```")
+              print((res / "orm-hard.log").read_text().strip())
               print("```\n")
           if (res / "real.json").exists():
               data = json.loads((res / "real.json").read_text())

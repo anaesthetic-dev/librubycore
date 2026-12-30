@@ -804,6 +804,145 @@ def leaf_early_return_nested(rng):
         f"s = R.new({base}).run({n})", s)
 
 
+def orm_poly_new_super(rng):
+    """Polymorphic Class#new across 6-8 leaf subclasses, prepend, super chains, and return inside initialize."""
+    n = rng.randint(85, 165)
+    kcnt = rng.randint(6, 8)
+    padd = rng.randint(2, 11)
+    bias = rng.randint(1, 19)
+    rmod = rng.randint(3, 7)
+    s = 0
+    for i in range(n):
+        c = i % kcnt
+        a = i % 11
+        b = (i * 3) % 13
+        extra = (bias + c) if (i % rmod == 0) else (a + b + c)
+        s += (i % 29) + padd + extra
+    defs = []
+    names = []
+    for c in range(kcnt):
+        nm = f"K{c}"
+        names.append(nm)
+        defs.append(
+            f"class {nm} < Base; def initialize(r, flg: false); super(r, flg: flg); "
+            f"if flg; @x{c} = {bias + c}; return 777; end; @x{c} = r['a'] + r['b'] + {c}; end; "
+            f"def val; super + @x{c}; end; end"
+        )
+    return checked(
+        f"module Pre; def initialize(r, flg: false); @p = {padd}; super(r, flg: flg); end; "
+        "def val; super + @p; end; end; "
+        "class Base; prepend Pre; def initialize(r, flg: false); @id = r['id']; end; def val; @id; end; end; "
+        + "; ".join(defs) + "; "
+        f"KS = [{', '.join(names)}]; s = 0; i = 0; while i < {n}; "
+        "row = {'id' => i % 29, 'a' => i % 11, 'b' => (i * 3) % 13}; "
+        f"o = KS[i % {kcnt}].new(row, flg: i % {rmod} == 0); s = s + o.val; i = i + 1; end", s)
+
+
+def orm_keywords_and_defaults(rng):
+    """Multi-keyword sends, omitted defaults, 0-kw calls, false/nil explicit values, and forwarded super."""
+    n = rng.randint(85, 165)
+    da = rng.randint(2, 15)
+    db = rng.randint(3, 17)
+    dc = rng.randint(1, 11)
+    scale = rng.randint(2, 6)
+    s = 0
+    for i in range(n):
+        m = i % 4
+        if m == 0:
+            a, b, flag = da, db, False
+        elif m == 1:
+            a, b, flag = i % 9, db, True
+        elif m == 2:
+            a, b, flag = da, i % 7, False
+        else:
+            a, b, flag = i % 5, i % 11, True
+        v = a * scale + b + (dc if flag else 0) + (i % 13)
+        s += v + 1
+    return checked(
+        f"class KB; def calc(x, a: {da}, b: {db}, flag: false); "
+        f"a * {scale} + b + (if flag; {dc}; else; 0; end) + x; end; end; "
+        f"class KS < KB; def calc(x, a: {da}, b: {db}, flag: false); "
+        "super(x, a: a, b: b, flag: flag) + 1; end; end; "
+        f"o = KS.new; s = 0; i = 0; while i < {n}; m = i % 4; x = i % 13; "
+        "v = if m == 0; o.calc(x); else; if m == 1; o.calc(x, a: i % 9, flag: true); else; "
+        "if m == 2; o.calc(x, b: i % 7, flag: false); else; o.calc(x, a: i % 5, b: i % 11, flag: true); end; end; end; "
+        "s = s + v; i = i + 1; end", s)
+
+
+def orm_prepend_alias_singleton(rng):
+    """prepend + include + alias_method + super + singleton constants/super + late dynamic ivars."""
+    n = rng.randint(90, 170)
+    padd = rng.randint(1, 13)
+    madd = rng.randint(2, 17)
+    sconst = rng.randint(5, 29)
+    sadd = rng.randint(3, 19)
+    lmod = rng.randint(3, 7)
+    s = 0
+    for i in range(n):
+        sc = (i % 23) + (i % 7) * 2 + padd + madd
+        if i % 37 == 0:
+            sc += sadd
+        met = (i % 23) + (i % 7) + padd + madd
+        v = sc + met
+        if i % 29 == 0:
+            v += sconst
+        if i % lmod == 0:
+            v += 2 + (i % 5)
+        s += v
+    return checked(
+        f"module M1; def score(w: 1); super(w: w) + {padd}; end; end; "
+        f"module M2; def mix(w: 1); @id + @sc * w + {madd}; end; end; "
+        "class B; prepend M1; include M2; def initialize(id, sc); @id = id; @sc = sc; end; "
+        "def score(w: 1); mix(w: w); end; alias_method(:metric, :score); "
+        "def late(f, ord); if ord == 0; @la = 'ok'; @lb = f; else; @lb = f; @la = 'ok'; end; end; "
+        "def lval; a = @la; b = @lb; (if a == nil; 0; else; a.bytesize; end) + (if b == nil; 0; else; b; end); end; end; "
+        "class S1 < B; end; class S2 < B; end; "
+        f"items = []; i = 0; while i < {n}; "
+        "o = (if i % 2 == 0; S1; else; S2; end).new(i % 23, i % 7); "
+        f"if i % {lmod} == 0; o.late(i % 5, i % 2); end; "
+        f"if i % 29 == 0; def o.bonus; {sconst}; end; end; "
+        f"if i % 37 == 0; def o.score(w: 1); super(w: w) + {sadd}; end; end; "
+        "items.push(o); i = i + 1; end; "
+        "s = 0; items.each { |o| v = o.score(w: 2) + o.metric(w: 1) + o.lval; "
+        "if o.respond_to?(:bonus); v = v + o.bonus; end; s = s + v }", s)
+
+
+def orm_redef_and_errors(rng):
+    """Mid-run superclass redefinition, custom Sub.new, super with forwarded block, and keyword ArgumentError."""
+    n1 = rng.randint(70, 105)
+    n2 = rng.randint(25, 55)
+    v1 = rng.randint(1, 17)
+    v2 = rng.randint(18, 37)
+    badd = rng.randint(2, 13)
+    etag = rng.randint(3, 19)
+    s = 0
+    for i in range(n1):
+        v = (i % 11) + v1 + 1
+        if i % 8 == 0:
+            v = ((i % 11) + v1 + badd) + 1
+        s += v + (i % 7) * 5
+    s += etag + (etag + 1)
+    for i in range(n2):
+        v = (i % 11) + v2 + 1
+        if i % 8 == 0:
+            v = ((i % 11) + v2 + badd) + 1
+        s += v + (i % 7) * 5
+    return checked(
+        f"class P; def f(x, k: {v1}); r = x + k; if defined?(yield); yield(r); else; r; end; end; "
+        "def req(x, must:); x + must; end; end; "
+        f"class C < P; def f(x, k: {v1}); super(x, k: k) + 1; end; end; "
+        "class Alt; def self.new(x); super(x * 5); end; def initialize(v); @v = v; end; def v; @v; end; end; "
+        f"def step_loop(o, n); t = 0; i = 0; while i < n; "
+        f"v = if i % 8 == 0; o.f(i % 11) {{ |r| r + {badd} }}; else; o.f(i % 11); end; "
+        "t = t + v + Alt.new(i % 7).v; i = i + 1; end; t; end; "
+        f"c = C.new; s = step_loop(c, {n1}); "
+        f"s = s + (begin; c.req(1); rescue ArgumentError; {etag}; end); "
+        f"s = s + (begin; c.f(1, nope: 2); rescue ArgumentError; {etag + 1}; end); "
+        f"class P; def f(x, k: {v2}); r = x + k; if defined?(yield); yield(r); else; r; end; end; end; "
+        f"class C < P; def f(x, k: {v2}); super(x, k: k) + 1; end; end; "
+        f"s = s + step_loop(c, {n2})", s)
+
+
 def generate(seed, suite="loops"):
     rng = Random(seed)
     seen = set()
@@ -832,6 +971,9 @@ def generate(seed, suite="loops"):
     elif suite == "leaves":
         families = ((leaf_to_s_loop, 500), (leaf_respond_and_singletons, 500),
                     (leaf_mixed_float_bits_alias, 500), (leaf_early_return_nested, 500))
+    elif suite == "orm":
+        families = ((orm_poly_new_super, 500), (orm_keywords_and_defaults, 500),
+                    (orm_prepend_alias_singleton, 500), (orm_redef_and_errors, 500))
     for family, count in families:
         while count:
             program = family(rng)
@@ -844,7 +986,7 @@ def generate(seed, suite="loops"):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--seed", type=lambda value: int(value, 0), default=0x4444)
-    parser.add_argument("--suite", choices=["loops", "calls", "iterators", "real", "allocating", "decisions", "nested", "adaptive", "leaves"],
+    parser.add_argument("--suite", choices=["loops", "calls", "iterators", "real", "allocating", "decisions", "nested", "adaptive", "leaves", "orm"],
                         default="loops")
     parser.add_argument("--out", type=Path, help="write a new corpus file instead of standard output")
     args = parser.parse_args()

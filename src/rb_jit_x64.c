@@ -1458,8 +1458,7 @@ int rb_jit_arch_emit_safepoint(const rb_jit_sf_ir *ir, uint8_t *out_code, rb_jit
             /* Match rb_hash_symbol_get on the keyword packet. Values in
              * locals can already have been changed by earlier defaults. */
             _Static_assert(RB_HASH_SMALL == 2, "two inline keyword slots");
-            sf_ctx_mem(b, 0x8b, 2, offsetof(rb_jit_sf_ctx, r));
-            SF_PUT(b, 0x48, 0x8b, 0x52, offsetof(rb_frame, keywords)); /* rdx = kw */
+            sf_ctx_mem(b, 0x8b, 2, offsetof(rb_jit_sf_ctx, keywords)); /* rdx = kw */
             SF_PUT(b, 0xf6, 0xc2, 0x07); /* absent keywords are immediate */
             unsigned absent = sf_jcc8_begin(b, 0x75);
             SF_PUT(b, 0x48, 0x85, 0xd2);
@@ -2259,8 +2258,12 @@ int rb_jit_arch_emit_safepoint(const rb_jit_sf_ir *ir, uint8_t *out_code, rb_jit
         }
         /* fall through */
         case SF_OP_CALL_RUBY:
-            sf_reg_mem(b, 0x8b, 6, ins->b); /* rsi = recv */
-            sf_mov_imm32(b, 2, (uint32_t)ins->c | ((uint32_t)ins->literal << 8)); /* edx = packed */
+            if (ins->cond == SF_CALL_SUPER)
+                sf_ctx_mem(b, 0x8b, 6, offsetof(rb_jit_sf_ctx, self)); /* rsi = self */
+            else
+                sf_reg_mem(b, 0x8b, 6, ins->b); /* rsi = recv */
+            sf_mov_imm32(b, 2, (uint32_t)ins->c | (((uint32_t)ins->literal & 0xffffu) << 8) |
+                               (((uint32_t)ins->cond & 3u) << 24)); /* edx = packed */
             sf_reg_mem(b, 0x8d, 1, ins->dst); /* rcx = &regs[dst] */
             sf_call_helper(b, (unsigned)offsetof(rb_jit_helpers, call_ruby), i, pending, 1);
             ++pending;
@@ -2282,7 +2285,7 @@ int rb_jit_arch_emit_safepoint(const rb_jit_sf_ir *ir, uint8_t *out_code, rb_jit
             break;
         case RB_Q_CLASS_NEW:
             sf_reg_mem(b, 0x8b, 6, ins->b);   /* rsi = recv (class) */
-            sf_mov_imm32(b, 2, ins->c);       /* edx = ordinal */
+            sf_mov_imm32(b, 2, (uint32_t)ins->c | (((uint32_t)ins->literal & 0xffffu) << 8)); /* edx = ordinal | (ip << 8) */
             sf_reg_mem(b, 0x8d, 1, ins->dst); /* rcx = &regs[dst] */
             sf_call_helper(b, (unsigned)offsetof(rb_jit_helpers, class_new), i, pending, 1);
             ++pending;
