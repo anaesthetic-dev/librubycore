@@ -267,10 +267,18 @@ Measure the benefit of further optimization before expanding it. Add AArch64 ins
 
 ## Phase 5 — ecosystem and compatibility
 
-Package resolution, dynamic native libraries and optional extension discovery remain separate work. Keep installation at startup distinct from registration for demand loading.
+### 5.0–5.5 — built-in libraries and threads
 
-Implement a modular project-owned Regexp engine and compact encodings/Unicode with C-generated, versioned data. Expand prelude iteration, `String`/`Array`/`Hash`/`Range`/`Struct` and `Object`/`Kernel` helpers; complete `IO`/`File`, `Rational`/`Complex`, `Method`, freezing, refinements and pattern matching. Keep core storage, hashing, GC, numeric arithmetic, Fiber/native boundaries and hot iterator loops in C while authoring the broader standard library in `prelude/*.rb` (dogfooding the fast `RB_CODE_BLOCK_BORROW` + `OP_PRIMITIVE` Ruby path rather than writing C bindings for every method).
+CMake selects [C-first gems](GEMS.md) per build profile. Standard adds numeric and collection helpers, IO, File, StringIO and thread primitives. The VM maintains per-thread execution contexts, a FIFO global VM lock and a path for blocking native work outside the lock. Keep startup installation distinct from demand loading. The host C frontend compiles optional Ruby units.
+
+### 5.6 — Standard correctness and bulk operations
+
+The shared gem header propagates statuses without changing the embedding ABI. Explicit cleanup protects temporary resources and pending exceptions. Bulk Array and String operations preserve opaque handles and place barriers at the runtime boundary. Tests exercise callbacks, interrupted waits, self-aliasing, cycles and deterministic allocation failure. [Paired measurements](BENCHMARKS.md#standard-bulk-operations) compare Standard against `1b652dc`. Core and Standard have separate CLI and boot memory gates.
+
+### Remaining compatibility work
+
+`Method` and `UnboundMethod` remain a separate milestone. Continue the standard library through gems. Further work includes Regexp, encodings, Unicode, IO and File coverage, Struct, Rational, Complex, freezing, refinements and pattern matching. Package resolution, dynamic native libraries and optional extension discovery remain separate work.
 
 **Gems and native extensibility policy.** Provide direct compatibility with **pure-Ruby CRuby gems**: `$LOAD_PATH`, `$LOADED_FEATURES`, `require` / `require_relative`, standard `lib/` and `.gemspec` package layout, and an optional pure-Ruby RubyGems/Bundler loader layer. Explicitly **do not copy CRuby's `ruby.h` / `VALUE` C-extension ABI into the core**: CRuby C extensions assume raw `VALUE` layouts, conservative/non-moving C-stack assumptions, and MRI internal structs that conflict with `librubycore`'s opaque handle boundary, incremental GC, custom-allocator OOM recovery, and compact object representations. Keep `include/ruby_core.h` as the sole public native embedding/extension boundary, and evaluate an optional FFI (`ffi` / `fiddle`-compatible) layer for calling external C shared libraries from pure-Ruby gems without exposing VM internals.
 
-Track grammar/core language, standard library and extension ABI claims separately. Threads/Ractors, tracing, weak references and finalizers require explicit compatibility and ownership decisions. Gate on the Full-Interpreter budgets and covered MRI behavior.
+Track grammar/core language, standard library and extension ABI claims separately. Additional Thread behavior, Ractors, tracing, weak references and finalizers require explicit compatibility and ownership decisions. Gate on the Full-Interpreter budgets and covered MRI behavior.

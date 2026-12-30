@@ -1,5 +1,35 @@
 # Measurements and evidence boundaries
 
+## Standard bulk operations
+
+[Actions run 52753938460](https://github.com/anaesthetic-dev/librubycore/actions/runs/52753938460) compared Standard `1b652dc` and `4ba8b03` on one Ubuntu 24.04 x64 runner. Both Release builds included direct JIT support and ran with compilation disabled to isolate the gem and handle costs. [Reproduction and JSON format](../benchmarks/README.md#standard-bulk-operations).
+
+Each cell reports median thread CPU milliseconds for **200 calls** after two warmups. Five sequential pairs alternated execution order. Speedup is the median of the five baseline/candidate ratios. Each invocation checked the output length plus both endpoint values. Setup created an Array of 4,096 sevens and a 4,096-byte ASCII String outside the measured body.
+
+| Expression | Baseline ms | Candidate ms | Paired speedup | Allocator events, both | Peak heap bytes, both |
+|---|---:|---:|---:|---:|---:|
+| `Array.new(a)` | 25.518 | 2.467 | 10.36× | 400 | 511,712 |
+| `Array.new(4096, 7)` | 13.527 | 1.048 | 12.90× | 400 | 511,759 |
+| `a.fill(7)` | 11.154 | 0.693 | 16.14× | 0 | 216,461 |
+| `a + a` | 50.672 | 4.943 | 10.22× | 400 | 544,208 |
+| `a * 3` | 76.992 | 4.535 | 16.99× | 400 | 609,642 |
+| `a.slice(512, 3072)` | 19.397 | 1.914 | 10.17× | 400 | 511,753 |
+| `s.bytes` | 33.620 | 0.991 | 33.75× | 400 | 511,697 |
+
+Separate diagnostic runs recorded positive allocator events during the measured interval with `ruby-steady-profile` and the lifetime state heap peak with `RB_JIT_PROFILE=1` on `ruby-steady`. Both figures matched between revisions for every case. Allocator events include resizing and do not measure Ruby object count. The peak includes setup and excludes external process memory. These cases isolate large callback-free operations. They do not predict whole-application speedups or the cost of Ruby blocks.
+
+### Profile budgets
+
+Debian GCC 14 Release results from [the baseline](https://github.com/anaesthetic-dev/librubycore/actions/runs/52751137491/job/163268107469) and [the candidate](https://github.com/anaesthetic-dev/librubycore/actions/runs/52753938596/job/163277935883). Only Standard without JIT grew, by 4,096 bytes. Boot requests were unchanged. The CLI reports requested bytes, while the separate Windows boot test measures allocator-inclusive memory with limits of 192,000 bytes for Core and 256,000 bytes for Standard.
+
+| Profile | Baseline stripped B | Candidate stripped B | CLI limit B | Boot requested B |
+|---|---:|---:|---:|---:|
+| Core plain | 445,320 | 445,320 | 450,000 | 97,931 |
+| Core direct | 588,712 | 588,712 | 600,000 | 97,955 |
+| Core dual | 588,712 | 588,712 | 600,000 | 97,955 |
+| Standard plain | 642,216 | 646,312 | 1,000,000 | 175,428 |
+| Standard direct | 789,736 | 789,736 | 1,250,000 | 175,452 |
+
 ## Linux x64 measurements
 
 Build the Release CLI and the tools in separate directories. The Python runner

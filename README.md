@@ -2,8 +2,8 @@
 
 A small, embeddable Ruby interpreter written from scratch in C11, targeting
 Ruby 3.4 semantics on little-endian x86-64 and AArch64. The runtime includes
-its own lexer, compiler, bytecode interpreter, incremental collector, and a
-small core-library [prelude](prelude/) written in Ruby.
+its own lexer, compiler, bytecode interpreter, generational collector and
+[statically linked C gems](docs/GEMS.md).
 
 It runs real Ruby programs today, but implements a subset of Ruby 3.4.
 `eval`, `Binding`, open classes, method replacement, shared closure cells,
@@ -18,7 +18,7 @@ See the [compatibility matrix](docs/COMPATIBILITY.md) before choosing a workload
 
 Use a 64-bit C toolchain, CMake 3.22 or newer, and Ninja for the presets.
 No installed Ruby, Python, downloaded parser, or interpreter-generated tables
-are needed to build, regenerate the prelude, or run the ordinary tests.
+are needed to build, generate gem images, or run the ordinary tests.
 
 ```sh
 cmake --preset release
@@ -71,7 +71,7 @@ cc -std=c11 -O2 src/*.c tools/ruby_core.c -lm -o ruby-core
 
 On Windows, MinGW GCC also accepts `-o ruby-core.exe`. With GNU-driver Clang
 targeting the Microsoft CRT, add `-D_CRT_SECURE_NO_WARNINGS`. The command
-uses the checked-in prelude snapshot and does not run any generator.
+uses the empty built-in gem registry and skips generation.
 It intentionally uses a single optimization level for simplicity; use the
 release preset for comparable size and performance measurements.
 
@@ -111,6 +111,8 @@ use native [GitHub Actions jobs](.github/workflows/ci.yml).
 
 | CMake setting | Default | Meaning |
 |---|---:|---|
+| `RB_GEM_PROFILE` | `core` | Built-in gem set, also accepts `standard` and `none` |
+| `RB_GEMS` | unset | Explicit list of gems overriding profile selection |
 | `RB_CALL_CACHE_SIZE` | `256` | Weak cache shared by bytecode sites and general dispatch. Zero disables it, one uses a single entry, larger powers of two use paired entries |
 | `RB_FAST_FIXNUM` | `1` | Enable guarded small-integer operations, fast Hash keys and direct leaf builtins. Set to `0` to test their general paths |
 | `RB_CODE_FORCE_WIDE` | `OFF` | Exercise the full-width extension path on every target instruction |
@@ -126,7 +128,7 @@ use native [GitHub Actions jobs](.github/workflows/ci.yml).
 The target compiler is `CMAKE_C_COMPILER`, initialized from `CC` if supplied.
 The legacy mixed target profile is `-O2` hot and `-Os` for the frontend and
 image loader (`/O2` and `/O1` on MSVC). The host generator is independently
-compiled at `-O2`/`/O2`, without a prelude and with private compiler intrinsics.
+compiled at `-O2`/`/O2`, without built-in gems and with private compiler intrinsics.
 
 ### Experimental integer loops
 
@@ -155,33 +157,24 @@ the direct backend. The API ignores environment variables and returns
 Passing zero releases the cache. See the [measurement guide](benchmarks/README.md#native-loop-comparison-on-linux)
 for checked runs against both LuaJIT modes.
 
-### Prelude and cross compilation
+### Gem profiles and cross compilation
 
-Native CMake builds compile the Ruby sources in `prelude/` listed in `CMakeLists.txt` to a logical image in
-the **binary tree**. Neither ordinary builds nor CTest update tracked files.
-`prelude-check` compares the generator output with `src/rb_prelude_data.c`;
-`prelude-test` also runs compiler/image allocation-failure recovery sweeps. `prelude-units`
-executes a two-file fixture and checks that reversing the input order gives identical bytes.
-To deliberately update the snapshot after editing the prelude or generator:
+The default Core profile includes Math. The [Standard profile](docs/GEMS.md)
+adds numeric, String, Array, IO, File and thread functionality at startup.
+Load StringIO with `require "stringio"`. Use the `standard`, `standard-test`
+or `standard-asan` preset for these builds.
 
-```sh
-cmake --build build/test --target update-prelude
-ctest --test-dir build/test -R prelude --output-on-failure
-git diff -- src/rb_prelude_data.c
-```
-
-Use a CMake target toolchain file for cross compilation. Without an explicit
-host tool or host compiler, a cross-build links the snapshot without executing
-target binaries. To regenerate, supply `-DRB_PRELUDE_TOOL=<host-executable>`
-or `-DHOST_CC=<native-compiler>` (the separate host configuration uses Ninja).
-Native layout is never inferred by executing a host `sizeof` generator.
+C-only gems need no host image compiler. For gems with optional Ruby sources,
+cross builds require `-DRB_PRELUDE_TOOL=<host-executable>`, `-DHOST_CC=<native-compiler>`
+or a matching checked-in gem image. Native builds generate images in the build
+tree with the project's C frontend.
 
 ## Embed the interpreter
 
 Link the CMake `rubycore` target from `add_subdirectory` or `FetchContent`.
 Only the public `include/` directory is exported. The [standalone embedding
 fixture](cmake/embedding/) builds in a parent CMake project and executes an
-expression that uses both runtime compilation and the prelude.
+Ruby expression through the public API.
 
 ```c
 #include <ruby_core.h>
@@ -211,8 +204,8 @@ rules, and [architecture](docs/ARCHITECTURE.md) for their implementation. Use
 `rb_eval_named` to supply a filename and first line for exception backtraces.
 
 For a file entry point use `rb_eval_file`. Each call to `rb_add_load_path`
-appends a directory to that state's search path. The [Math extension](src/rb_math.c)
-and the [embedding test](tests/phase4.c) show how to register functions,
+appends a directory to that state's search path. The [Math extension](gems/math/math.c)
+and the [embedding test](tests/extension.c) show how to register functions,
 classes and GC-owned native payloads through `ruby_core.h`.
 
 ## Qualification and roadmap

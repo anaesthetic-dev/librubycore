@@ -417,3 +417,13 @@ effective build flags independently for both binaries. Repeat a candidate
 gain in a separate clean window; do not interpret a same-binary A/B as an
 optimization, a noisy A/A as an accepted baseline, or a single workload as
 overall performance.
+
+## Standard bulk operations
+
+[Standard bulk comparison](../.github/workflows/gem-bulk.yml) builds `1b652dc` and the candidate in separate checkouts on one runner. Both builds need `-DRB_GEM_PROFILE=standard -DRB_ENABLE_JIT=ON -DRB_BUILD_TOOLS=ON`, Release, and the `ruby-steady` and `ruby-steady-profile` targets.
+
+```sh
+nice -n 10 python3 -B benchmarks/gem-bulk.py build/baseline/build/bulk build/bulk --out gem-bulk.json
+```
+
+The JSON contains five paired CPU totals per case and separate allocation and heap observations. In each pair the baseline comes first in the saved arrays even when it ran second. See [measurements and limitations](../docs/BENCHMARKS.md#standard-bulk-operations).
