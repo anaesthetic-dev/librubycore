@@ -444,6 +444,25 @@ static rb_status mutex_unlock_impl(rb_state *s, rb_ruby_mutex *m) {
     return RB_OK;
 }
 
+/* Reserve the exception root before unlocking. A failed allocation must
+ * never leave a caller outside the critical section. Interrupts can arrive
+ * while competing to reacquire the mutex, too. */
+static rb_status mutex_reacquire(rb_state *s, rb_ruby_mutex *m, rb_handle saved, rb_status st) {
+    if (st == RB_EXCEPTION) rb_root_store(s, &s->roots[saved.index].value, s->pending_error);
+    while (m->owner_tid != 0u) {
+        ++m->waiting;
+        rb_status next = rb_thread_wait_cond(s, -1, NULL);
+        --m->waiting;
+        if (next != RB_OK && (st == RB_OK || s->active_thread->killed)) {
+            st = next;
+            if (st == RB_EXCEPTION) rb_root_store(s, &s->roots[saved.index].value, s->pending_error);
+        }
+    }
+    m->owner_tid = current_tid(s);
+    if (st == RB_EXCEPTION) rb_root_store(s, &s->pending_error, s->roots[saved.index].value);
+    return st;
+}
+
 static rb_status mutex_new(rb_handle_scope *sc, rb_handle self, uint32_t argc,
                            const rb_handle *args, rb_handle *out, void *ctx) {
     (void)args; (void)ctx;
@@ -471,8 +490,9 @@ static rb_status mutex_op(rb_handle_scope *sc, rb_handle self, uint32_t argc,
         return RB_OK;
     case 1:
         if (m->owner_tid != 0u) return rb_make_bool(sc, 0, out);
+        RB_TRY(rb_make_bool(sc, 1, out));
         m->owner_tid = current_tid(sc->state);
-        return rb_make_bool(sc, 1, out);
+        return RB_OK;
     case 2:
         RB_TRY(mutex_unlock_impl(sc->state, m));
         *out = self;
@@ -496,23 +516,11 @@ static rb_status mutex_op(rb_handle_scope *sc, rb_handle self, uint32_t argc,
     default: {
         int64_t duration_ns = -1, elapsed_ns = 0;
         if (argc == 1) RB_TRY(timeout_to_ns(sc, args[0], &duration_ns));
+        rb_handle saved;
+        RB_TRY(rb_make_nil(sc, &saved));
         RB_TRY(mutex_unlock_impl(sc->state, m));
         rb_status st = rb_thread_sleep_ns(sc->state, duration_ns, &elapsed_ns);
-        /* Re-acquire mutex before returning or propagating exception. */
-        rb_handle saved_err = {0};
-        if (st == RB_EXCEPTION) (void)rb_handle_push(sc, sc->state->pending_error, &saved_err);
-        while (m->owner_tid != 0u) {
-            ++m->waiting;
-            (void)rb_thread_wait_cond(sc->state, -1, NULL);
-            --m->waiting;
-        }
-        m->owner_tid = current_tid(sc->state);
-        if (st == RB_EXCEPTION && saved_err.state) {
-            rb_value ev;
-            if (rb_handle_get(sc, saved_err, &ev) == RB_OK)
-                rb_root_store(sc->state, &sc->state->pending_error, ev);
-        }
-        if (st != RB_OK) return st;
+        RB_TRY(mutex_reacquire(sc->state, m, saved, st));
         return rb_make_integer(sc, (elapsed_ns + INT64_C(500000000)) / INT64_C(1000000000), out);
     }
     }
@@ -557,6 +565,8 @@ static rb_status cv_wait(rb_handle_scope *sc, rb_handle self, uint32_t argc,
     if (argc == 2) RB_TRY(timeout_to_ns(sc, args[1], &timeout_ns));
     if (timeout_ns > 0) deadline = rb_monotonic_ns() + (uint64_t)timeout_ns;
 
+    rb_handle saved;
+    RB_TRY(rb_make_nil(sc, &saved));
     RB_TRY(mutex_unlock_impl(s, m));
     my_seq = cv->signal_seq;
     ++cv->waiters;
@@ -575,23 +585,7 @@ static rb_status cv_wait(rb_handle_scope *sc, rb_handle self, uint32_t argc,
     if (cv->signal_seq == my_seq && cv->wake_tickets > 0u) --cv->wake_tickets;
     --cv->waiters;
 
-    /* Re-acquire mutex before returning or propagating exception. */
-    {
-        rb_handle saved_err = {0};
-        if (st == RB_EXCEPTION) (void)rb_handle_push(sc, s->pending_error, &saved_err);
-        while (m->owner_tid != 0u) {
-            ++m->waiting;
-            (void)rb_thread_wait_cond(s, -1, NULL);
-            --m->waiting;
-        }
-        m->owner_tid = current_tid(s);
-        if (st == RB_EXCEPTION && saved_err.state) {
-            rb_value ev;
-            if (rb_handle_get(sc, saved_err, &ev) == RB_OK)
-                rb_root_store(s, &s->pending_error, ev);
-        }
-    }
-    if (st != RB_OK) return st;
+    RB_TRY(mutex_reacquire(s, m, saved, st));
     *out = self;
     return RB_OK;
 }

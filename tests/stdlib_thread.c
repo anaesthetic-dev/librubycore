@@ -169,6 +169,17 @@ static void test_mutex_and_cv(void) {
         "res"
     ) == 123);
 
+    /* On an asynchronous exception the rescue must still own the mutex. */
+    CHECK(eval_int(s,
+        "m = Mutex.new; cv = ConditionVariable.new; q = Queue.new; result = 0\n"
+        "w = Thread.new { m.synchronize do\n"
+        "  begin; q.push(1); cv.wait(m, 2); rescue RuntimeError => e\n"
+        "    result = 42 if m.owned? && e.message == 'interrupt'\n"
+        "  end\n"
+        "end }\n"
+        "q.pop; m.synchronize { w.raise(RuntimeError, 'interrupt'); Thread.pass }; w.join; result"
+    ) == 42);
+
     /* ConditionVariable broadcast wakes multiple waiters */
     CHECK(eval_int(s,
         "m = Mutex.new\n"

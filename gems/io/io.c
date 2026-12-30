@@ -509,7 +509,7 @@ static rb_status io_readpartial(rb_handle_scope *sc, rb_handle self, uint32_t ar
     return RB_OK;
 }
 
-static rb_status io_gets_impl(rb_handle_scope *sc, rb_io_data *io, const char *sep, size_t slen,
+static rb_status io_read_record(rb_handle_scope *sc, rb_io_data *io, const char *sep, size_t slen,
                               int has_sep, int64_t limit, rb_handle *out, int *got_eof) {
     rb_handle line;
     RB_TRY(rb_make_string(sc, "", 0, &line));
@@ -540,13 +540,38 @@ static rb_status io_gets_impl(rb_handle_scope *sc, rb_io_data *io, const char *s
         if (has_sep && slen > 1 && total >= slen) {
             const char *lp; size_t llen;
             RB_TRY(rb_string_view(sc, line, &lp, &llen));
-            if (llen >= slen && memcmp(lp + llen - slen, sep, slen) == 0) done = 1;
+            /* Only inspect matches ending in this chunk, including those
+             * that span refills. Leave bytes after the first match unread. */
+            size_t first = total - take >= slen ? total - take - slen + 1 : 0;
+            for (size_t i = first; i <= llen - slen; ++i) {
+                if (lp[i] != sep[0] || memcmp(lp + i, sep, slen) != 0) continue;
+                size_t extra = llen - i - slen;
+                if (extra) {
+                    RB_TRY(rb_string_resize(sc, line, i + slen, NULL));
+                    io->rpos -= extra;
+                }
+                done = 1;
+                break;
+            }
         }
         if (done || (limit >= 0 && total >= (size_t)limit)) break;
     }
     ++io->lineno;
     *out = line;
     return RB_OK;
+}
+
+/* io_fill_buf releases the GVL. Never carry borrowed Ruby bytes over it. */
+static rb_status io_gets_impl(rb_handle_scope *sc, rb_io_data *io, const char *sep, size_t slen,
+                              int has_sep, int64_t limit, rb_handle *out, int *got_eof) {
+    char small[64];
+    if (!has_sep) slen = 0;
+    char *copy = slen <= sizeof(small) ? small : malloc(slen);
+    if (!copy) return RB_OOM;
+    if (slen) memcpy(copy, sep, slen);
+    rb_status st = io_read_record(sc, io, copy, slen, has_sep, limit, out, got_eof);
+    if (copy != small) free(copy);
+    return st;
 }
 
 static rb_status io_gets(rb_handle_scope *sc, rb_handle self, uint32_t argc,
@@ -568,6 +593,7 @@ static rb_status io_gets(rb_handle_scope *sc, rb_handle self, uint32_t argc,
         if (t == RB_TYPE_NIL) has_sep = 0;
         else RB_TRY(rb_string_view(sc, args[0], &sep, &slen));
         RB_TRY(rb_to_integer(sc, args[1], &limit));
+        if (has_sep) RB_TRY(rb_string_view(sc, args[0], &sep, &slen));
     }
     int eof = 0;
     RB_TRY(io_gets_impl(sc, io, sep, slen, has_sep, limit, out, &eof));
@@ -600,8 +626,8 @@ static rb_status io_readlines(rb_handle_scope *sc, rb_handle self, uint32_t argc
     if (!each_mode) RB_TRY(rb_make_array_cap(sc, 8, &arr));
     for (;;) {
         rb_handle_scope inner; rb_handle line, res; int eof = 0; rb_status st;
+        if (argc == 1 && has_sep) RB_TRY(rb_string_view(sc, args[0], &sep, &slen));
         RB_TRY(rb_scope_open(sc->state, &inner));
-        if (argc == 1 && has_sep) (void)rb_string_view(&inner, args[0], &sep, &slen);
         st = io_gets_impl(&inner, io, sep, slen, has_sep, -1, &line, &eof);
         if (st == RB_OK && !eof)
             st = each_mode ? rb_yield(&inner, 1, &line, &res) : rb_array_push(&inner, arr, line);

@@ -107,6 +107,9 @@ int main(void) {
         "}; res",
         42);
 
+    expect_int(&sc, "IO.pipe { |r,w| w.write('aa::bb::cc'); w.close; "
+                    "r.gets('::') == 'aa::' && r.gets('::') == 'bb::' && r.read == 'cc' ? 1 : 0 }", 1);
+
     /* 6. Demand-loaded C gem: require 'stringio' */
     expect_int(&sc, "begin; StringIO; 0; rescue NameError; 1; end", 1);
     expect_int(&sc, "require('stringio') ? 1 : 0", 1);
@@ -119,6 +122,10 @@ int main(void) {
         "(a == 'he' && b == 'hello world' && sio.string == 'hello' && sio.size == 5) ? 42 : 0",
         42);
 
+    expect_int(&sc, "s = 'abc'; f = StringIO.new(s); f.pos = 1; n = f.write(s); "
+                    "n == 3 && s == 'aabc' ? 1 : 0", 1);
+    expect_int(&sc, "s = 'ab' * 64; f = StringIO.new(s); f.pos = 128; f.write(s); "
+                    "s == 'ab' * 128 ? 1 : 0", 1);
     OK(rb_scope_close(&sc));
     rb_close(s);
     return 0;

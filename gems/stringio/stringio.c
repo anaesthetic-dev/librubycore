@@ -94,17 +94,15 @@ static rb_status sio_write(rb_handle_scope *sc, rb_handle self, uint32_t argc,
         else RB_TRY(rb_call(sc, args[i], "to_s", 0, NULL, &s));
         RB_TRY(rb_string_view(sc, s, &dp, &dlen));
         RB_TRY(rb_string_view(sc, str, NULL, &cur_len));
+        if (sio->pos > UINT32_MAX - dlen) return RB_LIMIT;
         size_t end = sio->pos + dlen;
-        if (sio->pos == cur_len) {
-            RB_TRY(rb_string_append(sc, str, dp, dlen));
-        } else {
-            char *dst = NULL;
-            size_t new_len = end > cur_len ? end : cur_len;
-            RB_TRY(rb_string_resize(sc, str, new_len, &dst));
-            if (sio->pos > cur_len) memset(dst + cur_len, 0, sio->pos - cur_len);
-            RB_TRY(rb_string_view(sc, s, &dp, &dlen));
-            if (dlen) memcpy(dst + sio->pos, dp, dlen);
-        }
+        char *dst = NULL;
+        RB_TRY(rb_string_resize(sc, str, end > cur_len ? end : cur_len, &dst));
+        /* The input can be the backing String. Reacquire after resizing but
+         * preserve the original byte count even when the source has grown. */
+        RB_TRY(rb_string_view(sc, s, &dp, NULL));
+        if (sio->pos > cur_len) memset(dst + cur_len, 0, sio->pos - cur_len);
+        if (dlen) memmove(dst + sio->pos, dp, dlen);
         sio->pos = end;
         total += dlen;
     }
