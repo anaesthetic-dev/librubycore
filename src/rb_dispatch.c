@@ -122,7 +122,7 @@ static rb_method *call_lookup(rb_state *s, rb_class *klass, const rb_request *q,
     *entry=rb_lookup_chain(origin,q->selector);
     body=rb_method_body(*entry,origin);
 #if RB_CALL_CACHE_SIZE
-    if (cache) {
+    if (cache && !(klass->flags & RB_CLASS_SINGLETON_LEAF)) {
         klass->flags |= RB_CLASS_CACHED;
         cache->klass=klass; cache->selector=q->selector; cache->call_flags=flags;
         cache->cref=cref;

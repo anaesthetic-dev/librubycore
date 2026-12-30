@@ -206,7 +206,7 @@ rb_status rb_ivar_set(rb_state *s, rb_value receiver, rb_value name, rb_value va
          * or helper method), expand the constructor's inline budget for future instances. */
         if (owner==&table->h && rb_shape_count(table)<RB_INLINE_FIELDS && s->current) {
             rb_fiber *f=s->current;
-            uint32_t fi=f->frame_count, lim=fi>4u ? fi-4u : 0u;
+            uint32_t fi=f->frame_count, lim=fi>6u ? fi-6u : 0u;
             while (fi>lim) {
                 rb_frame *fr=&f->frames[--fi];
                 if ((fr->flags & RB_F_CONSTRUCT) && fr->self==receiver &&

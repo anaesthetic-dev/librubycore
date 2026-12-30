@@ -117,7 +117,7 @@ typedef struct rb_name_pair { rb_value key, value; } rb_name_pair;
 enum { RB_TABLE_HASH=0, RB_TABLE_PAIRS=4u, RB_TABLE_SHAPED=8u }; /* private table header flags */
 enum { RB_HASH_INLINE=2 }; /* First ordered entries and bucket tails live after rb_table. */
 enum {
-    RB_SHAPE_FIELDS = 4, RB_INLINE_FIELDS = 10,
+    RB_SHAPE_FIELDS = 4, RB_INLINE_FIELDS = 14,
     RB_SHAPE_CHUNK = 64, RB_SHAPE_CHUNKS = 64,
     RB_SHAPE_LIMIT = RB_SHAPE_CHUNK * RB_SHAPE_CHUNKS
 };

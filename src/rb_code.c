@@ -300,7 +300,7 @@ rb_status rb_code_seal(rb_state *s, rb_code *c, enum rb_code_origin origin) {
             case OP_IVAR_GET: case OP_IVAR_SET:
                 if (a>=c->register_count || b>=c->constant_count || !rb_ivar_name(s,c->constants[b]) ||
                     d>(uint32_t)(op==OP_IVAR_GET)) goto invalid;
-                if (simple_parameters && (c->flags&C_METHOD) && op==OP_IVAR_SET && field_count<RB_INLINE_FIELDS) {
+                if ((simple_parameters || simple_kw) && (c->flags&C_METHOD) && op==OP_IVAR_SET && field_count<RB_INLINE_FIELDS) {
                     for (i=0;i<field_count && fields[i]!=c->constants[b];++i) {}
                     if (i==field_count) fields[field_count++]=c->constants[b];
                 }
@@ -321,7 +321,7 @@ rb_status rb_code_seal(rb_state *s, rb_code *c, enum rb_code_origin origin) {
                 break;
             }
         }
-        initial_ivar = simple_parameters && (c->flags&C_METHOD) && (field_count>0 || has_super);
+        initial_ivar = (simple_parameters || simple_kw) && (c->flags&C_METHOD) && (field_count>0 || has_super);
         if (simple_parameters && (c->flags&C_METHOD))
             block_borrow=code_can_borrow_block(c,&params);
     }

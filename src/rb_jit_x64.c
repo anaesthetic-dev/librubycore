@@ -426,7 +426,7 @@ static void add_steps(x64_buffer *b, unsigned steps) {
     else { PUT(b, 0x81,0xc6); u32(b, steps); }
 }
 
-_Static_assert(offsetof(rb_table,shaped_values) + RB_INLINE_FIELDS * 8 <= 128, "disp8 fields");
+_Static_assert(offsetof(rb_table,shaped_values) + RB_INLINE_FIELDS * 8 <= 256, "inline field offset bound");
 
 /* r11 points at loop_inputs for the entire slice. Keep the receiver/table
  * in rdx and the current expression in rax. No caller slot changes until
@@ -460,7 +460,9 @@ static void emit_terms(x64_buffer *b, const rb_jit_region *body, unsigned i, uns
         else if (t->kind == RB_JIT_TERM_CONST) {
             PUT(b, 0x48,0xc7,0xc0 + reg); u32(b, (uint32_t)t->value);
         } else {
-            PUT(b, 0x48,0x8b,0x42 + 8 * reg,offsetof(rb_table,shaped_values) + 8 * t->slot);
+            unsigned off = (unsigned)offsetof(rb_table,shaped_values) + 8u * t->slot;
+            if (off < 128) PUT(b, 0x48,0x8b,0x42 + 8 * reg,(uint8_t)off);
+            else { PUT(b, 0x48,0x8b,0x82 + 8 * reg); u32(b, off); }
             if (m->n != 1 || !jit_slot_has(&body->opaque, ins->dst)) {
                 PUT(b, 0xf6,0xc0 + reg,1);
                 jump(b, JE, failure);
@@ -526,12 +528,14 @@ static void emit_object(x64_buffer *b, const rb_jit_region *body, unsigned i) {
         PUT(b, 0x49,0x8b,0x53,offsetof(loop_inputs,ivars));
         if (op == OP_IVAR_SET) {
             load_reg(b, body, 0, ins->left);
-            PUT(b, 0x48,0x89,0x42,off);
+            if (off < 128) PUT(b, 0x48,0x89,0x42,(uint8_t)off);
+            else { PUT(b, 0x48,0x89,0x82); u32(b, off); }
             b->reason[i] = 0;
             b->acc = ins->left;
             return;
         }
-        PUT(b, 0x48,0x8b,0x42,off);
+        if (off < 128) PUT(b, 0x48,0x8b,0x42,(uint8_t)off);
+        else { PUT(b, 0x48,0x8b,0x82); u32(b, off); }
     } else if (op == OP_GET) {
         PUT(b, 0x49,0x8b,0x43,offsetof(loop_inputs,capture));
     } else {
@@ -1126,7 +1130,9 @@ static void sf_emit_reader(sf_buffer *b, const rb_jit_inline_method *m,
             sf_u32(b, (uint32_t)t->value);
         } else {
             assert(t->kind == RB_JIT_TERM_FIELD);
-            SF_PUT(b, 0x48, 0x8b, 0x42 + 8 * reg, offsetof(rb_table, shaped_values) + 8 * t->slot);
+            unsigned off = (unsigned)offsetof(rb_table, shaped_values) + 8u * t->slot;
+            if (off < 128) SF_PUT(b, 0x48, 0x8b, 0x42 + 8 * reg, (uint8_t)off);
+            else { SF_PUT(b, 0x48, 0x8b, 0x82 + 8 * reg); sf_u32(b, off); }
             if (m->n > 1) {
                 SF_PUT(b, 0xf6, 0xc0 + reg, 1);
                 sf_jump(b, JE, fail);
@@ -1351,7 +1357,8 @@ int rb_jit_arch_emit_safepoint(const rb_jit_sf_ir *ir, uint8_t *out_code, rb_jit
                 sf_ctx_mem(b, 0x8b, 2, (unsigned)offsetof(rb_jit_sf_ctx, self_ivars));
                 SF_PUT(b, 0x48, 0x85, 0xd2); /* test rdx, rdx */
                 unsigned slow = sf_jcc8_begin(b, 0x74);
-                SF_PUT(b, 0x48, 0x8b, 0x42, (uint8_t)foff);
+                if (foff < 128) SF_PUT(b, 0x48, 0x8b, 0x42, (uint8_t)foff);
+                else { SF_PUT(b, 0x48, 0x8b, 0x82); sf_u32(b, foff); }
                 sf_reg_mem(b, 0x89, 0, ins->dst);
                 unsigned done = sf_jcc8_begin(b, 0xeb);
                 sf_jcc8_end(b, slow);

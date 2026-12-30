@@ -3311,11 +3311,12 @@ static RB_NOINLINE int sf_call_slow(rb_jit_sf_ctx *ctx, rb_value recv, uint32_t 
     }
 
     rb_code *target = body->code;
-    if (RB_UNLIKELY(!target || !(target->flags & C_METHOD) || (target->flags & C_ARGMAP)))
+    if (RB_UNLIKELY(!target || !(target->flags & C_METHOD)))
         return 0;
     int kw_target = 0;
     if (target->h.flags & RB_CODE_SIMPLE_PARAMETERS) {
-        if (has_kw || call_kind == SF_CALL_KW || target->simple_arity != pos_argc || pos_argc > 4u)
+        if ((target->flags & C_ARGMAP) || has_kw || call_kind == SF_CALL_KW ||
+            target->simple_arity != pos_argc || pos_argc > 4u)
             return 0;
     } else {
 #if RB_JIT_ORM_OPS
@@ -3402,12 +3403,18 @@ static RB_NOINLINE int sf_call_slow(rb_jit_sf_ctx *ctx, rb_value recv, uint32_t 
 #endif
     }
 
+    /* Never cache one-shot singleton classes in sf_edges: avoids evicting shared
+     * classes and preserves zero-invalidation RB_CLASS_SINGLETON_LEAF semantics. */
+    if (RB_UNLIKELY(klass->flags & RB_CLASS_SINGLETON_LEAF)) return 0;
+
     uint16_t slot = target->jit_slot;
     if (RB_UNLIKELY(slot == RB_JIT_REJECTED_CALLEE)) return 0;
     if (RB_UNLIKELY(slot == 0 || slot == RB_JIT_REJECTED_BODY)) {
         uint32_t words = (target->word_count >> 2) - (uint32_t)(target->seed_pc >> 2);
 #if RB_JIT_ORM_OPS
-        if (slot == 0 && words > RB_JIT_SF_MIN_WORK && target->jit_hits < 4u) return 0;
+        int orm_promote = is_new || call_kind == SF_CALL_SUPER || call_kind == SF_CALL_KW || kw_target;
+        if (slot == 0 && words > RB_JIT_SF_MIN_WORK && (!orm_promote || target->jit_hits < 4u))
+            return 0;
 #else
         if (slot == 0 && words > RB_JIT_SF_MIN_WORK) return 0;
 #endif
@@ -3416,7 +3423,7 @@ static RB_NOINLINE int sf_call_slow(rb_jit_sf_ctx *ctx, rb_value recv, uint32_t 
             nslot <= RB_JIT_MAX_SLOTS && words >= 2u && words <= RB_JIT_SF_INSNS) {
             target->jit_slot = RB_JIT_WANT_CALLEE;
 #if RB_JIT_ORM_OPS
-            if (target->jit_hits < RB_JIT_HOT) target->jit_hits = RB_JIT_HOT;
+            if (orm_promote && target->jit_hits < RB_JIT_HOT) target->jit_hits = RB_JIT_HOT;
 #endif
             ctx->promoting = 1;
         } else {
@@ -3441,7 +3448,12 @@ static RB_NOINLINE int sf_call_slow(rb_jit_sf_ctx *ctx, rb_value recv, uint32_t 
         return 0;
     }
     if (RB_UNLIKELY((cloop->kind != RB_JIT_K_SF_BODY && cloop->kind != RB_JIT_K_SF_CALLEE) ||
-                    (cloop->retry && (cloop->retry == UINT32_MAX || csite->hits < cloop->retry))))
+#if RB_JIT_ORM_OPS
+                    cloop->retry == UINT32_MAX
+#else
+                    (cloop->retry && (cloop->retry == UINT32_MAX || csite->hits < cloop->retry))
+#endif
+                    ))
         return 0;
     const rb_jit_sf_meta *cmeta = sf_info(cloop);
     if (RB_UNLIKELY((cmeta->flags & SF_META_OUTER) || cmeta->reader_shape || !target->init_regs))
@@ -3710,6 +3722,12 @@ static RB_NO_UBSAN_FN int sf_call_ruby(rb_jit_sf_ctx *ctx, rb_value recv, uint32
     uint32_t creason = (uint32_t)(res >> 16) & 0xffffu;
     if (RB_LIKELY(creason == RB_JIT_DONE && !ctx->unwind_len && !ctx->tail_depth)) {
         if (RB_UNLIKELY(is_new)) {
+            if (RB_UNLIKELY((target->h.flags & RB_CODE_INITIAL_IVAR) && s->shape_chunk_count &&
+                            (!rh->ivars || !(rh->ivars->h.flags & RB_TABLE_SHAPED)))) {
+                uint16_t full = (uint16_t)(sizeof(rb_inline_object) +
+                    (RB_INLINE_FIELDS - RB_SHAPE_FIELDS) * sizeof(rb_value));
+                if (target->instance_bytes < full) target->instance_bytes = full;
+            }
             *dst = recv;
         } else {
             uint32_t fin_reg = meta & 255u;

@@ -414,7 +414,7 @@ static void om_shape_active_conversion(unsigned embedded_fields) {
         object=om_value(&scope,om_eval(&scope,fields==RB_SHAPE_FIELDS ?
             "class InlineFields; def initialize(v); @a=v; @a=1; @b=v; @c=v; @d=v; end; end; "
             "def build(v); InlineFields.new(v); end; build(1); build(2); build(3)" :
-            "class InlineFields; def initialize(v); @a=v; @b=v; @c=v; @d=v; @e=v; @f=v; @g=v; @h=v; @i=v; @j=v; end; end; "
+            "class InlineFields; def initialize(v); @a=v; @b=v; @c=v; @d=v; @e=v; @f=v; @g=v; @h=v; @i=v; @j=v; @k=v; @l=v; @m=v; @n=v; end; end; "
             "def build(v); InlineFields.new(v); end; build(1); build(2); build(3)",NULL));
         owner=rb_header_of(object);
         OM(owner->type==RB_T_OBJECT && owner->ivars==(rb_table *)owner && owner->bytes==bytes);
