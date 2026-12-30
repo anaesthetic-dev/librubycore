@@ -2,7 +2,7 @@
 #include <ruby_core.h>
 #include <math.h>
 
-#define TRY(expr) do { rb_status st=(expr); if (st!=RB_OK) return st; } while (0)
+#include <ruby_gem.h>
 enum math_id {
     M_SQRT, M_SIN, M_COS, M_TAN, M_ASIN, M_ACOS, M_ATAN, M_ATAN2,
     M_EXP, M_LOG, M_LOG2, M_LOG10, M_HYPOT, M_CBRT, M_SINH, M_COSH, M_TANH
@@ -28,16 +28,16 @@ static rb_status math_call(rb_handle_scope *sc,rb_handle self,uint32_t argc,
     int base=op->id==M_LOG && argc==2;
     (void)self;
     if (argc!=(op->binary || base ? 2u : 1u)) {
-        TRY(rb_get_constant(sc,NULL,"ArgumentError",&error));
+        RB_TRY(rb_get_constant(sc,NULL,"ArgumentError",&error));
         return rb_raise(sc,error,"wrong number of arguments");
     }
-    TRY(rb_get_number(sc,args[0],&x));
-    if (argc==2) { TRY(rb_get_number(sc,args[1],&y)); }
+    RB_TRY(rb_get_number(sc,args[0],&x));
+    if (argc==2) { RB_TRY(rb_get_number(sc,args[1],&y)); }
     if ((op->id==M_SQRT && x<0) ||
         ((op->id==M_LOG || op->id==M_LOG2 || op->id==M_LOG10) && (x<0 || (base && y<0))) ||
         ((op->id==M_ASIN || op->id==M_ACOS) && fabs(x)>1)) {
-        TRY(rb_get_constant(sc,NULL,"Math",&math));
-        TRY(rb_get_constant(sc,&math,"DomainError",&error));
+        RB_TRY(rb_get_constant(sc,NULL,"Math",&math));
+        RB_TRY(rb_get_constant(sc,&math,"DomainError",&error));
         return rb_raise(sc,error,"Numerical argument is out of domain");
     }
     switch (op->id) {
@@ -63,17 +63,17 @@ static rb_status math_call(rb_handle_scope *sc,rb_handle self,uint32_t argc,
 }
 rb_status rb_gem_math_init(rb_handle_scope *sc) {
     rb_handle math,value,parent; size_t i;
-    TRY(rb_define_module(sc,NULL,"Math",&math));
-    TRY(rb_get_constant(sc,NULL,"StandardError",&parent));
-    TRY(rb_define_class(sc,&math,"DomainError",&parent,&value));
-    TRY(rb_make_float(sc,3.14159265358979323846,&value));
-    TRY(rb_define_constant(sc,&math,"PI",value));
-    TRY(rb_make_float(sc,2.71828182845904523536,&value));
-    TRY(rb_define_constant(sc,&math,"E",value));
+    RB_TRY(rb_define_module(sc,NULL,"Math",&math));
+    RB_TRY(rb_get_constant(sc,NULL,"StandardError",&parent));
+    RB_TRY(rb_define_class(sc,&math,"DomainError",&parent,&value));
+    RB_TRY(rb_make_float(sc,3.14159265358979323846,&value));
+    RB_TRY(rb_define_constant(sc,&math,"PI",value));
+    RB_TRY(rb_make_float(sc,2.71828182845904523536,&value));
+    RB_TRY(rb_define_constant(sc,&math,"E",value));
     for (i=0;i<sizeof(ops)/sizeof(*ops);++i) {
         uint8_t min_a = ops[i].binary ? 2u : 1u;
         uint8_t max_a = ops[i].id == M_LOG ? 2u : min_a;
-        TRY(rb_define_leaf_module_function(sc,math,ops[i].name,math_call,&ops[i],
+        RB_TRY(rb_define_leaf_module_function(sc,math,ops[i].name,math_call,&ops[i],
                                            min_a,max_a,RB_LEAF_MAY_ALLOC,RB_LEAF_RET_FLT_VAL));
     }
     return RB_OK;

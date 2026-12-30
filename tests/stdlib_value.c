@@ -37,6 +37,11 @@ static void run_suite(rb_handle_scope *sc) {
     expect_int(sc, "([0xff] * 8).length", 8);
     expect_int(sc, "a = [1, 2, 3]; r = a.slice!(1, 2); r[1] * 10 + a.length", 31);
 
+    expect_int(sc, "[1,2,3].slice(-2...3) == [2,3] && 'abc'.byteslice(3..4) == '' ? 1 : 0", 1);
+    expect_int(sc, "[1].slice(2..4).nil? && 'abc'.byteslice(-5..0).nil? ? 1 : 0", 1);
+    expect_int(sc, "begin; [1].slice('a'..'b'); 0; rescue TypeError; 1; end", 1);
+    expect_int(sc, "begin; 'x'.byteslice('a'..'b'); 0; rescue TypeError; 1; end", 1);
+
     /* 2. Numeric & Object */
     expect_int(sc, "0b10110[1, 3]", 3);
     expect_int(sc, "0b10110[1..3]", 3);
