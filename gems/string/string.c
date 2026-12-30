@@ -582,20 +582,7 @@ static rb_status str_bytes(rb_handle_scope *sc, rb_handle self, uint32_t argc,
         *out = self;
         return RB_OK;
     }
-    rb_handle arr;
-    RB_TRY(rb_make_array_cap(sc, len, &arr));
-    RB_TRY(rb_string_view(sc, self, &p, &len));
-    for (size_t i = 0; i < len; ++i) {
-        rb_handle_scope inner; rb_handle b; rb_status st;
-        RB_TRY(rb_scope_open(sc->state, &inner));
-        st = rb_make_integer(&inner, (unsigned char)p[i], &b);
-        if (st == RB_OK) st = rb_array_push(&inner, arr, b);
-        rb_scope_close(&inner);
-        if (st != RB_OK) return st;
-        RB_TRY(rb_string_view(sc, self, &p, &len));
-    }
-    *out = arr;
-    return RB_OK;
+    return rb_string_bytes_array(sc, self, out);
 }
 
 static rb_status str_chars(rb_handle_scope *sc, rb_handle self, uint32_t argc,

@@ -724,6 +724,72 @@ rb_status rb_array_push(rb_handle_scope *sc,rb_handle h,rb_handle val) {
     if (a->h.flags & RB_OBJ_FROZEN) return rb_fail(s,RB_CORE_FROZEN_ERROR,"can't modify frozen Array");
     return rb_array_append(s,a,vv);
 }
+static rb_status writable_array(rb_handle_scope *sc,rb_handle dest,rb_array **out) {
+    rb_value v;
+    TRY(api_scope(sc)); TRY(rb_handle_get(sc,dest,&v));
+    if (!rb_type(v,RB_T_ARRAY)) return rb_fail(sc->state,RB_CORE_TYPE_ERROR,"Array required");
+    if (rb_header_of(v)->flags & RB_OBJ_FROZEN)
+        return rb_fail(sc->state,RB_CORE_FROZEN_ERROR,"can't modify frozen Array");
+    *out=(rb_array *)rb_header_of(v);
+    return RB_OK;
+}
+
+rb_status rb_array_append_span(rb_handle_scope *sc,rb_handle dest,rb_handle source,
+                               size_t start,size_t count,size_t repetitions) {
+    rb_array *a=NULL,*src; rb_value v;
+    TRY(writable_array(sc,dest,&a)); TRY(rb_handle_get(sc,source,&v));
+    if (!rb_type(v,RB_T_ARRAY)) return rb_fail(sc->state,RB_CORE_TYPE_ERROR,"Array required");
+    src=(rb_array *)rb_header_of(v);
+    if (start>src->length || count>src->length-start) return RB_LIMIT;
+    if (!count || !repetitions) return RB_OK;
+    if (repetitions>(UINT32_MAX-a->length)/count) return RB_LIMIT;
+    uint32_t total=(uint32_t)(count*repetitions),base=a->length;
+    TRY(rb_array_reserve(sc->state,a,base+total));
+    /* Resolve items after reserve for self-concat. Only the first copy
+     * introduces new edges. Further copies repeat those same references. */
+    rb_value *dst=a->items+base;
+    memcpy(dst,src->items+start,count*sizeof(*dst));
+    for (size_t i=0;i<count;++i) rb_gc_barrier_value_fast(sc->state,&a->h,dst[i]);
+    for (size_t filled=count;filled<total;) {
+        size_t n=total-filled<filled ? total-filled : filled;
+        memcpy(dst+filled,dst,n*sizeof(*dst));
+        filled+=n;
+    }
+    a->length+=total; ++a->mutation;
+    return RB_OK;
+}
+
+rb_status rb_array_fill_span(rb_handle_scope *sc,rb_handle dest,size_t start,
+                             size_t count,rb_handle value) {
+    rb_array *a=NULL; rb_value v;
+    TRY(writable_array(sc,dest,&a)); TRY(rb_handle_get(sc,value,&v));
+    if (start>UINT32_MAX || count>UINT32_MAX-start) return RB_LIMIT;
+    if (!count) return RB_OK;
+    uint32_t end=(uint32_t)(start+count);
+    TRY(rb_array_reserve(sc->state,a,end));
+    while (a->length<start) a->items[a->length++]=RB_NIL;
+    rb_gc_barrier_value_fast(sc->state,&a->h,v);
+    for (uint32_t i=(uint32_t)start;i<end;++i) a->items[i]=v;
+    if (a->length<end) a->length=end;
+    ++a->mutation;
+    return RB_OK;
+}
+
+rb_status rb_string_bytes_array(rb_handle_scope *sc,rb_handle string,rb_handle *out) {
+    rb_value v,av; rb_string *str; rb_array *a; rb_handle result;
+    TRY(api_scope(sc)); TRY(rb_handle_get(sc,string,&v));
+    if (!out) return RB_BAD_HANDLE;
+    if (!rb_type(v,RB_T_STRING)) return rb_fail(sc->state,RB_CORE_TYPE_ERROR,"String required");
+    str=(rb_string *)rb_header_of(v);
+    TRY(rb_make_array_cap(sc,str->length,&result));
+    TRY(rb_handle_get(sc,result,&av));
+    a=(rb_array *)rb_header_of(av);
+    for (uint32_t i=0;i<str->length;++i) a->items[i]=rb_fixnum((unsigned char)str->bytes[i]);
+    a->length=str->length;
+    *out=result;
+    return RB_OK;
+}
+
 rb_status rb_array_ensure(rb_handle_scope *sc,rb_handle h,size_t capacity) {
     rb_value av; rb_array *a; rb_state *s;
     TRY(api_scope(sc)); TRY(rb_handle_get(sc,h,&av));

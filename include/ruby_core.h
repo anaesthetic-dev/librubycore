@@ -143,6 +143,15 @@ rb_status rb_array_push(rb_handle_scope *, rb_handle, rb_handle value);
 rb_status rb_array_ensure(rb_handle_scope *, rb_handle, size_t capacity);
 rb_status rb_array_resize(rb_handle_scope *, rb_handle, size_t new_length);
 
+/* Bulk operations validate once and never invoke Ruby. Append repeats the
+ * original source interval even if source and destination are identical.
+ * Fill extends with nil gaps. Invalid intervals and overflow return RB_LIMIT. */
+rb_status rb_array_append_span(rb_handle_scope *, rb_handle dest, rb_handle source,
+                               size_t start, size_t count, size_t repetitions);
+rb_status rb_array_fill_span(rb_handle_scope *, rb_handle dest, size_t start,
+                             size_t count, rb_handle value);
+rb_status rb_string_bytes_array(rb_handle_scope *, rb_handle string, rb_handle *out);
+
 rb_status rb_make_symbol(rb_handle_scope *, const char *name, size_t length, rb_handle *out);
 rb_status rb_symbol_view(rb_handle_scope *, rb_handle sym, const char **name, size_t *length);
 

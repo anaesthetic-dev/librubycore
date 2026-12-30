@@ -1,5 +1,5 @@
 /* Standard profile value gems test (numeric, string, array + JIT fast leaves). */
-#include <ruby_core.h>
+#include <ruby_gem.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -29,7 +29,79 @@ static void expect_int(rb_handle_scope *sc, const char *src, int64_t expected) {
     }
 }
 
+static void *test_alloc(void *ctx, void *ptr, size_t before, size_t after) {
+    if (!after) { free(ptr); return NULL; }
+    if (*(int *)ctx && after > before) return NULL;
+    return realloc(ptr, after);
+}
+
+static rb_status propagate(const rb_status *statuses, size_t *index) {
+    RB_TRY(statuses[(*index)++]);
+    return RB_OK;
+}
+
+static void test_bulk(void) {
+    int deny = 0;
+    rb_config cfg = {test_alloc, &deny, 32u * 1024u * 1024u};
+    rb_state *s;
+    rb_handle_scope sc;
+    rb_handle a, value, item, bytes;
+    int64_t n;
+    size_t length, index = 0;
+    const rb_status statuses[] = {RB_OK, RB_EXCEPTION, RB_TRANSFER, RB_OOM, RB_LIMIT, RB_BUSY, RB_BAD_HANDLE};
+    for (size_t i = 0; i < sizeof(statuses)/sizeof(*statuses); ++i) {
+        CHECK(propagate(statuses, &index) == statuses[i]);
+        CHECK(index == i + 1);
+    }
+    OK(rb_open(&cfg, &s));
+    OK(rb_scope_open(s, &sc));
+    OK(rb_make_integer(&sc, 42, &value));
+    OK(rb_make_array(&sc, 1, &value, &a));
+    CHECK(rb_array_append_span(&sc, a, a, 0, 1, SIZE_MAX) == RB_LIMIT);
+    CHECK(rb_array_fill_span(&sc, a, SIZE_MAX, 2, value) == RB_LIMIT);
+    deny = 1;
+    CHECK(rb_array_fill_span(&sc, a, 0, 4096, value) == RB_OOM);
+    CHECK(rb_array_append_span(&sc, a, a, 0, 1, 4096) == RB_OOM);
+    deny = 0;
+    OK(rb_array_length(&sc, a, &length));
+    CHECK(length == 1);
+    OK(rb_array_get(&sc, a, 0, &item));
+    OK(rb_get_integer(&sc, item, &n));
+    CHECK(n == 42);
+    OK(rb_make_string(&sc, "A\0\xff", 3, &bytes));
+    OK(rb_string_bytes_array(&sc, bytes, &bytes));
+    rb_collect(s);
+    OK(rb_array_get(&sc, bytes, 1, &item));
+    OK(rb_get_integer(&sc, item, &n));
+    CHECK(n == 0);
+    OK(rb_array_get(&sc, bytes, 2, &item));
+    OK(rb_get_integer(&sc, item, &n));
+    CHECK(n == 255);
+    rb_collect(s);
+    {
+        rb_handle_scope inner;
+        rb_handle young;
+        OK(rb_scope_open(s, &inner));
+        OK(rb_make_string(&inner, "test", 4, &young));
+        OK(rb_array_fill_span(&inner, a, 1, 8, young));
+        OK(rb_scope_close(&inner));
+    }
+    rb_collect(s);
+    OK(rb_array_get(&sc, a, 8, &item));
+    OK(rb_string_bytes_array(&sc, item, &bytes));
+    OK(rb_array_length(&sc, bytes, &length));
+    CHECK(length == 4);
+    OK(rb_scope_close(&sc));
+    rb_close(s);
+}
+
 static void run_suite(rb_handle_scope *sc) {
+    expect_int(sc, "a = [1,2,3,4]; a.concat(a); a == [1,2,3,4,1,2,3,4] ? 1 : 0", 1);
+    expect_int(sc, "a = []; a.fill([], 2, 3); a.concat(['abc']); a[2] << 7; a[0] == nil && a[4][0] == 7 && a[5] == 'abc' ? 1 : 0", 1);
+    expect_int(sc, "a = [1].freeze; begin; a.fill(2); 0; rescue FrozenError; a[0]; end", 1);
+    expect_int(sc, "begin; [1].fill { |i| raise 'stop' }; 0; rescue RuntimeError; 1; end", 1);
+    expect_int(sc, "[1,2].fill { |i| break 42 }", 42);
+    expect_int(sc, "a = [[1]] * 5; a[0] << 4; a[4][1]", 4);
     /* 1. Optcarrot value runtime probes (5/5) */
     expect_int(sc, "0x100[8]", 1);
     expect_int(sc, "\"NES\".bytes[1]", 69);
@@ -123,6 +195,7 @@ int main(void) {
     rb_state *s;
     rb_handle_scope sc;
 
+    test_bulk();
     OK(rb_open(NULL, &s));
     OK(rb_scope_open(s, &sc));
     run_suite(&sc);

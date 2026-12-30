@@ -28,14 +28,7 @@ static rb_status arr_new_impl(rb_handle_scope *sc, uint32_t argc,
         size_t len = 0; rb_handle res;
         RB_TRY(rb_array_length(sc, args[0], &len));
         RB_TRY(rb_make_array_cap(sc, len, &res));
-        for (size_t i = 0; i < len; ++i) {
-            rb_handle_scope inner; rb_handle v; rb_status st;
-            RB_TRY(rb_scope_open(sc->state, &inner));
-            st = rb_array_get(&inner, args[0], i, &v);
-            if (st == RB_OK) st = rb_array_push(&inner, res, v);
-            rb_scope_close(&inner);
-            if (st != RB_OK) return st;
-        }
+        RB_TRY(rb_array_append_span(sc, res, args[0], 0, len, 1));
         *out = res;
         return RB_OK;
     }
@@ -47,7 +40,7 @@ static rb_status arr_new_impl(rb_handle_scope *sc, uint32_t argc,
     if (!has_blk) {
         if (argc == 2) def = args[1];
         else RB_TRY(rb_make_nil(sc, &def));
-        for (int64_t i = 0; i < count; ++i) RB_TRY(rb_array_push(sc, res, def));
+        RB_TRY(rb_array_fill_span(sc, res, 0, (size_t)count, def));
     } else {
         for (int64_t i = 0; i < count; ++i) {
             rb_handle_scope inner; rb_handle idx, v = {0}; rb_status st;
@@ -112,7 +105,7 @@ static rb_status arr_fill(rb_handle_scope *sc, rb_handle self, uint32_t argc,
                 if (excl) --e;
             }
             start = (size_t)b;
-            count = e < b ? 0 : (size_t)(e - b + 1);
+            count = e < b ? 0 : (size_t)(e - b) + 1;
         } else {
             int64_t s = 0, n = -1;
             rb_type_tag st0;
@@ -137,13 +130,13 @@ static rb_status arr_fill(rb_handle_scope *sc, rb_handle self, uint32_t argc,
         }
     }
     if (count > 0) {
-        if (start > (size_t)UINT32_MAX - count) return RB_LIMIT;
-        size_t end = start + count;
-        if (end > len) RB_TRY(rb_array_ensure(sc, self, end));
-        for (size_t i = start; i < end; ++i) {
-            if (!has_blk) {
-                RB_TRY(rb_array_set(sc, self, i, val));
-            } else {
+        if (count > UINT32_MAX || start > UINT32_MAX - count) return RB_LIMIT;
+        if (!has_blk) {
+            RB_TRY(rb_array_fill_span(sc, self, start, count, val));
+        } else {
+            size_t end = start + count;
+            if (end > len) RB_TRY(rb_array_ensure(sc, self, end));
+            for (size_t i = start; i < end; ++i) {
                 rb_handle_scope inner; rb_handle idx, v = {0}; rb_status st;
                 RB_TRY(rb_scope_open(sc->state, &inner));
                 st = rb_make_integer(&inner, (int64_t)i, &idx);
@@ -226,16 +219,7 @@ static rb_status arr_mul(rb_handle_scope *sc, rb_handle self, uint32_t argc,
     size_t total = (size_t)times * len;
     rb_handle res;
     RB_TRY(rb_make_array_cap(sc, total, &res));
-    for (int64_t t = 0; t < times; ++t) {
-        for (size_t i = 0; i < len; ++i) {
-            rb_handle_scope inner; rb_handle v; rb_status st;
-            RB_TRY(rb_scope_open(sc->state, &inner));
-            st = rb_array_get(&inner, self, i, &v);
-            if (st == RB_OK) st = rb_array_push(&inner, res, v);
-            rb_scope_close(&inner);
-            if (st != RB_OK) return st;
-        }
-    }
+    RB_TRY(rb_array_append_span(sc, res, self, 0, len, (size_t)times));
     *out = res;
     return RB_OK;
 }
@@ -258,6 +242,7 @@ static rb_status arr_slice_common(rb_handle_scope *sc, rb_handle self, uint32_t 
         int64_t start = 0, cnt = 1;
         RB_TRY(rb_to_integer(sc, args[0], &start));
         if (argc == 2) RB_TRY(rb_to_integer(sc, args[1], &cnt));
+        RB_TRY(rb_array_length(sc, self, &len));
         if (start < 0) start += (int64_t)len;
         if (argc == 1) {
             if (start < 0 || (uint64_t)start >= len) return rb_make_nil(sc, out);
@@ -273,14 +258,7 @@ static rb_status arr_slice_common(rb_handle_scope *sc, rb_handle self, uint32_t 
     } else {
         rb_handle res;
         RB_TRY(rb_make_array_cap(sc, slen, &res));
-        for (size_t i = 0; i < slen; ++i) {
-            rb_handle_scope inner; rb_handle v; rb_status st;
-            RB_TRY(rb_scope_open(sc->state, &inner));
-            st = rb_array_get(&inner, self, s0 + i, &v);
-            if (st == RB_OK) st = rb_array_push(&inner, res, v);
-            rb_scope_close(&inner);
-            if (st != RB_OK) return st;
-        }
+        RB_TRY(rb_array_append_span(sc, res, self, s0, slen, 1));
         *out = res;
     }
     if (bang && slen > 0) {
@@ -315,18 +293,12 @@ static rb_status arr_first_last(rb_handle_scope *sc, rb_handle self, uint32_t ar
     int64_t n = 0;
     RB_TRY(rb_to_integer(sc, args[0], &n));
     if (n < 0) return rb_gem_raise(sc, "ArgumentError", "negative array size");
+    RB_TRY(rb_array_length(sc, self, &len));
     size_t take = (uint64_t)n > len ? len : (size_t)n;
     size_t start = is_last ? len - take : 0;
     rb_handle res;
     RB_TRY(rb_make_array_cap(sc, take, &res));
-    for (size_t i = 0; i < take; ++i) {
-        rb_handle_scope inner; rb_handle v; rb_status st;
-        RB_TRY(rb_scope_open(sc->state, &inner));
-        st = rb_array_get(&inner, self, start + i, &v);
-        if (st == RB_OK) st = rb_array_push(&inner, res, v);
-        rb_scope_close(&inner);
-        if (st != RB_OK) return st;
-    }
+    RB_TRY(rb_array_append_span(sc, res, self, start, take, 1));
     *out = res;
     return RB_OK;
 }
@@ -381,26 +353,15 @@ static rb_status arr_concat_plus(rb_handle_scope *sc, rb_handle self, uint32_t a
         size_t l0 = 0, l1 = 0;
         RB_TRY(rb_array_length(sc, self, &l0));
         RB_TRY(rb_array_length(sc, args[0], &l1));
+        if (l1 > UINT32_MAX - l0) return RB_LIMIT;
         RB_TRY(rb_make_array_cap(sc, l0 + l1, &dst));
-        for (size_t i = 0; i < l0; ++i) {
-            rb_handle_scope inner; rb_handle v; rb_status st;
-            RB_TRY(rb_scope_open(sc->state, &inner));
-            st = rb_array_get(&inner, self, i, &v);
-            if (st == RB_OK) st = rb_array_push(&inner, dst, v);
-            rb_scope_close(&inner);
-            if (st != RB_OK) return st;
-        }
-    }
-    for (uint32_t a = 0; a < argc; ++a) {
-        size_t alen = 0;
-        RB_TRY(rb_array_length(sc, args[a], &alen));
-        for (size_t i = 0; i < alen; ++i) {
-            rb_handle_scope inner; rb_handle v; rb_status st;
-            RB_TRY(rb_scope_open(sc->state, &inner));
-            st = rb_array_get(&inner, args[a], i, &v);
-            if (st == RB_OK) st = rb_array_push(&inner, dst, v);
-            rb_scope_close(&inner);
-            if (st != RB_OK) return st;
+        RB_TRY(rb_array_append_span(sc, dst, self, 0, l0, 1));
+        RB_TRY(rb_array_append_span(sc, dst, args[0], 0, l1, 1));
+    } else {
+        for (uint32_t a = 0; a < argc; ++a) {
+            size_t alen = 0;
+            RB_TRY(rb_array_length(sc, args[a], &alen));
+            RB_TRY(rb_array_append_span(sc, dst, args[a], 0, alen, 1));
         }
     }
     *out = dst;
