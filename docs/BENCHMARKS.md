@@ -28,6 +28,60 @@ SIGPROF samples of each workload. It uses GNU `readelf` and `addr2line` to
 resolve sampled instruction pointers to source lines and inline frames.
 Compare candidate timings with the uninstrumented drivers.
 
+### Phase 4.8.7 generic `SF_OP_LEAF` with effect contract and early `OP_RETURN` (GitHub Actions Linux x86-64)
+
+Commit [`2bf7eac`](https://github.com/anaesthetic-dev/librubycore/actions/runs/52687789460) adds `rb_leaf_meta()` compact effect/return contracts (`READ_ONLY`, `MAY_ALLOC`, `MUTATES`, `INVALIDATE`, `HAS_QUICKEN`) across the registered leaf builtins in `src/rb_leaf.inc`, generic `SF_OP_LEAF` safepoint dispatch (`RB_JIT_LEAF_OPS=1`) through `sf_leaf_call -> rb_leaf_call` with serial-parity guarding and automatic v2 upgrade when a mixed site later quickens, `Float == nil` leaf handling, early `OP_RETURN` in safepoint bodies and nested `SF_OP_CALL_RUBY`, and a 2,000-program `leaves` differential corpus (total **40,000** programs).
+
+#### Same-commit `SF_OP_LEAF` A/B (`B` vs `B0`, `2bf7eac` on AMD EPYC 7763, 10 rounds)
+
+Two Release LTO binaries built from the same commit (`B`: `RB_JIT_LEAF_OPS=1`, `625,144 B`; `B0`: `RB_JIT_LEAF_OPS=0`, `616,952 B`) rotated across 10 rounds:
+
+| Workload | Idle (ms) | `B0` (ms) | `B` (ms) | Delta (`B` vs `B0`) | Wins | `B / idle` | Native (`B0 → B`) | Code bytes (`B0 → B`) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `ast_eval` | 3.816 | 2.936 | 2.894 | −1.43% | 5/10 | 0.758× | 85.5% → 85.5% | 8,408 → 8,450 |
+| `middleware_stack` | 7.688 | 7.886 | 7.758 | **−1.62%** | 10/10 | 1.009× | 2.5% → **8.5%** | 884 → 2,538 |
+| `model_hydrate` | 4.213 | 4.378 | 4.346 | −0.73% | 7/10 | 1.032× | 0.7% → 0.7% | 4,851 → 4,851 |
+| `json_tree` | 2.480 | 2.135 | 1.962 | **−8.11%** | 10/10 | 0.791× | 54.4% → **61.7%** | 6,748 → 11,085 |
+| `event_fiber` | 9.472 | 9.601 | 9.507 | −0.98% | 6/10 | 1.004× | 0.6% → **33.0%** | 4,741 → 6,262 |
+| `gc_churn` | 18.520 | 19.853 | 16.954 | **−14.60%** | 10/10 | **0.915×** | 5.7% → **74.5%** | 7,841 → 8,397 |
+| `records` | 20.304 | 19.441 | 19.238 | −1.04% | 7/10 | 0.947× | 50.6% → 50.6% | 6,936 → 6,936 |
+
+Same-commit geometric mean: **`B / B0 = 0.958×` (`−4.2%`)** across all seven workloads, improving **`B / idle`** to **`0.917×` (`−8.3%`)**. On `gc_churn`, `gc_churn.rb:108` now executes **93,855** completed native backedges with **0 side exits** and **0 pauses** (beating `idle` for the first time, `−8.46%` below interpretation). On `json_tree`, `build_doc` compiles natively (`3,680 B`), `json_tree.rb:69` drops to `0` side exits, and `transform_node` side exits fall from `8,357` to `2,985`. On `event_fiber`, `EventSource#stream` runs `60` steps/entry up to `OP_YIELD` and `h2` (`Float == nil`) compiles natively (`1,122 B`). On `middleware_stack`, early `OP_RETURN` compiles `AuthMiddleware#call` (`1,654 B`, `3,937` entries).
+
+#### Real dynamic Ruby workloads (`2bf7eac` vs `f6561b7` & CRuby 4.1.0, AMD EPYC 7763, 10 rounds)
+
+| Workload | `f6561b7` | Idle | Direct | Delta / Wins | CRuby 4.1 | YJIT 4.1 | ZJIT 4.1 | Direct / ZJIT | Native | Direct RSS | ZJIT RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `ast_eval` | 2.914 | 3.794 | 2.907 | −0.25% (6/10) | 5.549 | 3.195 | 2.567 | 1.133× | 85.5% | 1,452 | 13,200 |
+| `middleware_stack` | 7.904 | 7.697 | 7.767 | −1.73% (9/10) | 9.633 | 9.002 | 8.980 | 0.865× | 8.5% | 1,516 | 16,536 |
+| `model_hydrate` | 4.403 | 4.225 | 4.355 | −1.10% (9/10) | 5.170 | 4.670 | 4.434 | 0.982× | 0.7% | 2,292 | 14,696 |
+| `json_tree` | 2.142 | 2.482 | 1.971 | **−8.00%** (10/10) | 3.355 | 2.244 | 1.951 | 1.010× | 61.7% | 1,428 | 15,152 |
+| `event_fiber` | 9.854 | 9.427 | 9.526 | **−3.33%** (10/10) | 11.049 | 9.646 | 8.665 | 1.099× | 33.0% | 1,336 | 24,476 |
+| `gc_churn` | 19.901 | 18.405 | 17.043 | **−14.36%** (10/10) | 26.693 | 25.166 | 23.971 | 0.711× | 74.5% | 2,696 | 13,772 |
+| `records` | 19.229 | 20.320 | 19.425 | +1.02% (2/10) | 61.851 | 39.577 | 26.129 | 0.743× | 50.6% | 1,428 | 13,436 |
+
+Geometric means across all seven workloads (`six-dynamic` excludes `records`):
+- `direct / f6561b7`: **0.959×** (`0.951×` six-dynamic)
+- `direct / idle`: **0.922×** (`0.916×` six-dynamic); `direct / plain`: **0.909×** (`0.903×` six-dynamic)
+- `direct / CRuby 4.1.0`: **0.622×** (**7/7** wins; `0.697×` six-dynamic)
+- `direct / YJIT 4.1.0`: **0.801×** (**7/7** wins; `0.869×` six-dynamic)
+- `direct / ZJIT 4.1.0`: **0.922×** (4/7 wins + `1.010×` tie on `json_tree`; `0.955×` six-dynamic)
+- Median private peak RSS: **1,452 KiB** (`direct`) vs **14,696 KiB** (`ZJIT 4.1.0`, **10.1× less RAM**), `14,264 KiB` (`YJIT 4.1.0`) and `13,068 KiB` (`CRuby 4.1.0`).
+- LuaJIT 2.1 controls on the same EPYC 7763 host: primary **0.967×** `-jon` (beating `-jon` on `numeric_while`, `numeric`, `calls`), objects **0.980×** `-jon` (`0.171×` `-joff`, `0.999×` `f6561b7`), iterators **0.745×** `-jon` (`0.252×` `-joff`, `1.000×` `f6561b7`).
+
+#### High-sample SIGPROF (`5,523–6,170` samples/workload), ELF size and qualification (`2bf7eac`)
+
+- **Binary budget (Ubuntu 24.04 GCC 13.3.0 Release LTO):** stripped `direct`/`dual` **`625,144 B`** (`+4,096 B` ELF page boundary over `f6561b7` `621,048 B`; `.text` `515,286 B` `+2,704 B`, `.rodata` `33,770 B` `−650 B`, net `+2,054 B`, inside the `640,000 B` Ubuntu Actions ceiling), `plain` `461,304 B`, CRT boot heap `129,040 B` usable (`0` live blocks). Unstripped `.text`/`.rodata` subsystem groups: `core_other` `216,660 B`, `jit` `107,076 B`, `vm` `89,671 B`, `dispatch_frame` `35,810 B`, `hash_keys` `35,463 B`, `gc_alloc` `31,275 B`, `compiler` `9,592 B`.
+- **Updated SIGPROF hotspots (`5,523–6,170` samples/workload) guiding Phase 4.8.8:**
+  - `gc_churn` (`5,523` samples): `vm_run_loop` dropped from `32.3%` to **13.5%**; `gc_minor` is now #1 (**17.1%**), followed by `rb_string_alloc` 8.2%, `[JIT RX]` 7.8%, `sf_class_new` 6.4%, `sf_leaf_call` 3.7%, `sf_call_ruby` 3.0%.
+  - `ast_eval` (`5,675` samples): `sf_call_ruby` **31.8%**, `[JIT RX]` 13.7%, `rb_hash_probe_quick` 8.3%, `sf_class_new` 6.7%, `vm_run_loop` 3.6%.
+  - `records` (`6,053` samples): `vm_run_loop` **30.9%**, `[JIT RX]` 12.9%, `execute_safepoint` 8.8%, `rb_quick_push_ruby_blk` 8.0%, `rb_fast_push_sblock` 4.7%, `rb_jit_body`+`rb_jit_body_ready` 7.8% (`OP_YIELD` exits at `records.rb:5`).
+  - `json_tree` (`5,791` samples): `vm_run_loop` 20.9%, `execute_safepoint` 7.0%, `gc_minor` 6.6%, `[JIT RX]` 6.5%, `rb_string_alloc` 6.4%, `rb_string_add_quick` 5.2%.
+  - `event_fiber` (`5,978` samples): `vm_run_loop` dropped from `26.0%` to **19.4%**, `[libc]` 5.0%, `rb_fast_send_site` 4.2%, `push_builtin_fast` 4.2%, `[JIT RX]` 2.5%.
+  - `model_hydrate` (`5,654` samples): `vm_run_loop` **31.9%**, `rb_fast_send_site` 5.6%, `gc_minor` 4.9% (blocked by `OP_SUPER` and polymorphic `RB_Q_CLASS_NEW` at `model_hydrate.rb:66`).
+  - `middleware_stack` (`6,170` samples): `vm_run_loop` 20.7%, `[libc]` 7.3%, `gc_minor` 6.4%, `rb_fast_push_kw` 4.2%, `rb_hash_new` 4.2% (exits on `OP_ARG_CONVERT` at line 53 and keyword/rest middleware dispatch).
+- **Qualification (`52687789460` & `52687789458`):** **8/8** Native CI (Linux x64/ARM64/wide/general/ASan + Windows MSVC/GCC/Clang-ASan), **40,000/40,000** differential corpus on both `direct` and `dual` (`leaves` sha256 `f6033d69ff64edf42e754506da4850e86d20c3da911236e5a157b7fcd639eab6`), 12-mode `-Werror` matrix, standalone Clang UBSan, and Clang ASan+UBSan+LSan (`0` leaks) all green.
+
 ### Phase 4.8.6 diagnostic telemetry, zero-trip loop profitability and multi-send rebuild (GitHub Actions Linux x86-64)
 
 Commit [`f6561b7`](https://github.com/anaesthetic-dev/librubycore/actions/runs/52662351092) adds diagnostic-only per-site JIT telemetry (`RB_JIT_DIAG=1` on `ruby-steady-sample`, 0 B in Release), adaptive pausing for short zero-trip loop side-exit prefixes (`RB_JIT_LOOP_FEEDBACK=1`, `< 32` steps, `trips == 0`, `nested == 0`), multi-send cold-branch rebuild (`RB_JIT_RETRY_MULTI = 255` in `rb_jit_sf_meta.retry_send`) with resume accounting (`sf_resumes`), high-sample SIGPROF attribution separating `[JIT RX]` anonymous executable pages from `[libc]`, ELF section/`nm` subsystem reporting, and a 2,000-program `adaptive` differential corpus (total **38,000** programs).
