@@ -45,6 +45,7 @@ static rb_status evaluate(int from_file,rb_handle_scope *scope,const char *sourc
     uint32_t boundary, base;
     if (status != RB_OK) return status;
     s = scope->state;
+    if (s->flags & RB_IN_LEAF) return RB_BUSY;
     if ((!source && length) || !result) return RB_BAD_HANDLE;
     if (length>RB_SOURCE_LIMIT) return RB_LIMIT;
     if (binding) {
@@ -114,6 +115,7 @@ rb_status rb_call(rb_handle_scope *scope, rb_handle receiver, const char *method
     uint32_t i, base, boundary;
     if (status != RB_OK) return status;
     s = scope->state;
+    if (s->flags & RB_IN_LEAF) return RB_BUSY;
     if (!method || !result || (argc && !arguments)) return RB_BAD_HANDLE;
     status = rb_handle_get(scope, receiver, &recv); if (status != RB_OK) return status;
     base = s->current->value_count; boundary = s->current->frame_count;
@@ -208,13 +210,14 @@ rb_status rb_error(rb_handle_scope *scope, rb_handle *out) {
     if (status != RB_OK) return status;
     return rb_handle_push(scope, scope->state->pending_error, out);
 }
-static rb_status add_native(rb_state *s, rb_class *owner, const char *name, rb_native_function function,
-                            void *context, int private_method) {
+static rb_status add_native_ext(rb_state *s, rb_class *owner, const char *name, rb_native_function function,
+                                void *context, int private_method, uint8_t min_argc, uint8_t max_argc,
+                                uint8_t leaf_flags, uint8_t leaf_ret, uint8_t native_flags) {
     rb_value symbol;
     uint32_t index;
     rb_status status;
     if (!s || !name || !function) return RB_BAD_HANDLE;
-    if (s->flags & RB_IN_ALLOCATOR) return RB_BUSY;
+    if (s->flags & (RB_IN_ALLOCATOR | RB_IN_LEAF)) return RB_BUSY;
     if (s->current->transfer.kind != RB_X_NONE) return RB_TRANSFER;
     index = s->native_count;
     if (index > UINT32_MAX-B_NATIVE) return RB_LIMIT;
@@ -233,8 +236,12 @@ static rb_status add_native(rb_state *s, rb_class *owner, const char *name, rb_n
     status=private_method ? rb_define_private(s,owner,symbol,B_NATIVE+index) :
                             rb_define(s,owner,symbol,NULL,B_NATIVE+index);
     if (status!=RB_OK) return status;
-    s->natives[index].function=function; s->natives[index].context=context;
+    s->natives[index]=(rb_native_entry){function,context,min_argc,max_argc,leaf_flags,leaf_ret,native_flags};
     ++s->native_count; return RB_OK;
+}
+static rb_status add_native(rb_state *s, rb_class *owner, const char *name, rb_native_function function,
+                            void *context, int private_method) {
+    return add_native_ext(s,owner,name,function,context,private_method,0,0,0,0,0);
 }
 rb_status rb_api_drive(rb_state *s, rb_handle *result) {
     rb_handle_scope scope, roots, saved;
@@ -364,6 +371,12 @@ rb_status rb_define_method(rb_handle_scope *sc,rb_handle owner,const char *name,
     if (klass->h.flags&RB_OBJ_FROZEN) return rb_fail(sc->state,RB_CORE_FROZEN_ERROR,"frozen namespace");
     return add_native(sc->state,klass,name,fn,ctx,0);
 }
+rb_status rb_define_private_method(rb_handle_scope *sc,rb_handle owner,const char *name,rb_native_function fn,void *ctx) {
+    rb_class *klass;
+    TRY(api_owner(sc,&owner,&klass));
+    if (klass->h.flags&RB_OBJ_FROZEN) return rb_fail(sc->state,RB_CORE_FROZEN_ERROR,"frozen namespace");
+    return add_native(sc->state,klass,name,fn,ctx,1);
+}
 rb_status rb_define_singleton_method(rb_handle_scope *sc,rb_handle recv,const char *name,rb_native_function fn,void *ctx) {
     rb_class *klass; rb_value v;
     TRY(api_scope(sc)); TRY(rb_handle_get(sc,recv,&v));
@@ -378,6 +391,91 @@ rb_status rb_define_module_function(rb_handle_scope *sc,rb_handle owner,const ch
     if (klass->h.type!=RB_T_MODULE) return rb_fail(sc->state,RB_CORE_TYPE_ERROR,"Module required");
     TRY(rb_define_singleton_method(sc,owner,name,fn,ctx));
     return add_native(sc->state,klass,name,fn,ctx,1);
+}
+rb_status rb_define_kw_method(rb_handle_scope *sc,rb_handle owner,const char *name,rb_native_function fn,void *ctx) {
+    rb_class *klass;
+    TRY(api_owner(sc,&owner,&klass));
+    if (klass->h.flags&RB_OBJ_FROZEN) return rb_fail(sc->state,RB_CORE_FROZEN_ERROR,"frozen namespace");
+    return add_native_ext(sc->state,klass,name,fn,ctx,0,0,0,0,0,RB_NATIVE_KW);
+}
+rb_status rb_define_singleton_kw_method(rb_handle_scope *sc,rb_handle recv,const char *name,rb_native_function fn,void *ctx) {
+    rb_class *klass; rb_value v;
+    TRY(api_scope(sc)); TRY(rb_handle_get(sc,recv,&v));
+    if (rb_is_heap(v) && (rb_header_of(v)->flags&RB_OBJ_FROZEN))
+        return rb_fail(sc->state,RB_CORE_FROZEN_ERROR,"frozen receiver");
+    TRY(rb_singleton_class(sc->state,v,&klass));
+    return add_native_ext(sc->state,klass,name,fn,ctx,0,0,0,0,0,RB_NATIVE_KW);
+}
+static uint8_t normalize_leaf_flags(uint32_t leaf_flags) {
+    uint8_t f = (uint8_t)(leaf_flags & (RB_LEAF_READ_ONLY|RB_LEAF_MAY_ALLOC|RB_LEAF_MUTATES_SELF|RB_LEAF_INVALIDATES));
+    return f ? f : (uint8_t)RB_LEAF_READ_ONLY;
+}
+rb_status rb_define_leaf_method(rb_handle_scope *sc,rb_handle owner,const char *name,rb_native_function fn,void *ctx,
+                                uint8_t min_argc,uint8_t max_argc,uint32_t leaf_flags,uint8_t ret_hint) {
+    rb_class *klass;
+    TRY(api_owner(sc,&owner,&klass));
+    if (min_argc>max_argc || max_argc>3) return RB_BAD_HANDLE;
+    if (klass->h.flags&RB_OBJ_FROZEN) return rb_fail(sc->state,RB_CORE_FROZEN_ERROR,"frozen namespace");
+    return add_native_ext(sc->state,klass,name,fn,ctx,0,min_argc,max_argc,normalize_leaf_flags(leaf_flags),ret_hint,0);
+}
+rb_status rb_define_leaf_singleton_method(rb_handle_scope *sc,rb_handle recv,const char *name,rb_native_function fn,void *ctx,
+                                          uint8_t min_argc,uint8_t max_argc,uint32_t leaf_flags,uint8_t ret_hint) {
+    rb_class *klass; rb_value v;
+    TRY(api_scope(sc)); TRY(rb_handle_get(sc,recv,&v));
+    if (min_argc>max_argc || max_argc>3) return RB_BAD_HANDLE;
+    if (rb_is_heap(v) && (rb_header_of(v)->flags&RB_OBJ_FROZEN))
+        return rb_fail(sc->state,RB_CORE_FROZEN_ERROR,"frozen receiver");
+    TRY(rb_singleton_class(sc->state,v,&klass));
+    return add_native_ext(sc->state,klass,name,fn,ctx,0,min_argc,max_argc,normalize_leaf_flags(leaf_flags),ret_hint,0);
+}
+rb_status rb_define_leaf_module_function(rb_handle_scope *sc,rb_handle owner,const char *name,rb_native_function fn,void *ctx,
+                                         uint8_t min_argc,uint8_t max_argc,uint32_t leaf_flags,uint8_t ret_hint) {
+    rb_class *klass;
+    TRY(api_owner(sc,&owner,&klass));
+    if (klass->h.type!=RB_T_MODULE) return rb_fail(sc->state,RB_CORE_TYPE_ERROR,"Module required");
+    if (min_argc>max_argc || max_argc>3) return RB_BAD_HANDLE;
+    TRY(rb_define_leaf_singleton_method(sc,owner,name,fn,ctx,min_argc,max_argc,leaf_flags,ret_hint));
+    return add_native_ext(sc->state,klass,name,fn,ctx,1,min_argc,max_argc,normalize_leaf_flags(leaf_flags),ret_hint,0);
+}
+rb_status rb_define_alias(rb_handle_scope *sc,rb_handle owner,const char *new_name,const char *old_name) {
+    rb_handle args[2], out;
+    if (!new_name || !old_name) return RB_BAD_HANDLE;
+    TRY(api_scope(sc));
+    if (sc->state->flags & RB_IN_LEAF) return RB_BUSY;
+    TRY(rb_make_symbol(sc,new_name,strlen(new_name),&args[0]));
+    TRY(rb_make_symbol(sc,old_name,strlen(old_name),&args[1]));
+    return rb_call(sc,owner,"alias_method",2,args,&out);
+}
+rb_status rb_include_module(rb_handle_scope *sc,rb_handle owner,rb_handle module) {
+    rb_handle out;
+    TRY(api_scope(sc));
+    if (sc->state->flags & RB_IN_LEAF) return RB_BUSY;
+    return rb_call(sc,owner,"include",1,&module,&out);
+}
+rb_status rb_define_global(rb_handle_scope *sc,const char *name,rb_handle value) {
+    rb_state *s; rb_value sym, v;
+    rb_table *globals;
+    TRY(api_scope(sc));
+    if (!name || name[0]!='$' || !name[1]) return RB_BAD_HANDLE;
+    TRY(rb_handle_get(sc,value,&v));
+    s=sc->state;
+    if (s->flags & RB_IN_LEAF) return RB_BUSY;
+    sym=rb_intern(s,name,strlen(name));
+    if (sym==RB_UNDEF) return RB_OOM;
+    globals=(rb_table *)rb_header_of(s->core[RB_CORE_GLOBALS]);
+    return rb_table_set(s,globals,sym,v);
+}
+rb_status rb_get_global(rb_handle_scope *sc,const char *name,rb_handle *out) {
+    rb_state *s; rb_value sym, v;
+    rb_table *globals;
+    TRY(api_scope(sc));
+    if (!name || name[0]!='$' || !name[1] || !out) return RB_BAD_HANDLE;
+    s=sc->state;
+    sym=rb_intern(s,name,strlen(name));
+    if (sym==RB_UNDEF) return RB_OOM;
+    globals=(rb_table *)rb_header_of(s->core[RB_CORE_GLOBALS]);
+    v=rb_table_get(globals,sym);
+    return rb_handle_push(sc,v==RB_UNDEF ? RB_NIL : v,out);
 }
 rb_status rb_raise(rb_handle_scope *sc,rb_handle exception,const char *message) {
     rb_class *klass; rb_state *s; rb_status status;
@@ -437,17 +535,453 @@ rb_status rb_make_array(rb_handle_scope *sc,uint32_t count,const rb_handle *item
 rb_status rb_make_hash(rb_handle_scope *sc,rb_handle *out) {
     TRY(api_scope(sc)); return api_value(sc,rb_hash_new(sc->state),out);
 }
+rb_status rb_value_type(rb_handle_scope *sc,rb_handle h,rb_type_tag *out) {
+    rb_value v;
+    TRY(api_scope(sc)); TRY(rb_handle_get(sc,h,&v));
+    if (!out) return RB_BAD_HANDLE;
+    if (v==RB_NIL) { *out=RB_TYPE_NIL; return RB_OK; }
+    if (v==RB_FALSE) { *out=RB_TYPE_FALSE; return RB_OK; }
+    if (v==RB_TRUE) { *out=RB_TYPE_TRUE; return RB_OK; }
+    if (rb_is_fixnum(v)) { *out=RB_TYPE_INTEGER; return RB_OK; }
+    if (rb_is_flonum(v)) { *out=RB_TYPE_FLOAT; return RB_OK; }
+    if (rb_is_symbol(v)) { *out=RB_TYPE_SYMBOL; return RB_OK; }
+    switch (rb_header_of(v)->type) {
+    case RB_T_BIGINT: *out=RB_TYPE_INTEGER; break;
+    case RB_T_FLOAT: *out=RB_TYPE_FLOAT; break;
+    case RB_T_STRING: *out=RB_TYPE_STRING; break;
+    case RB_T_ARRAY: *out=RB_TYPE_ARRAY; break;
+    case RB_T_HASH: *out=RB_TYPE_HASH; break;
+    case RB_T_RANGE: *out=RB_TYPE_RANGE; break;
+    case RB_T_PROC: *out=RB_TYPE_PROC; break;
+    case RB_T_CLASS: *out=RB_TYPE_CLASS; break;
+    case RB_T_MODULE: *out=RB_TYPE_MODULE; break;
+    case RB_T_EXCEPTION: *out=RB_TYPE_EXCEPTION; break;
+    case RB_T_DATA: *out=RB_TYPE_DATA; break;
+    default: *out=RB_TYPE_OBJECT; break;
+    }
+    return RB_OK;
+}
+rb_status rb_is_truthy(rb_handle_scope *sc,rb_handle h,int *out) {
+    rb_value v;
+    TRY(api_scope(sc)); TRY(rb_handle_get(sc,h,&v));
+    if (!out) return RB_BAD_HANDLE;
+    *out=rb_truthy(v) ? 1 : 0;
+    return RB_OK;
+}
+rb_status rb_is_frozen(rb_handle_scope *sc,rb_handle h,int *out) {
+    rb_value v;
+    TRY(api_scope(sc)); TRY(rb_handle_get(sc,h,&v));
+    if (!out) return RB_BAD_HANDLE;
+    *out=(!rb_is_heap(v) || (rb_header_of(v)->flags & RB_OBJ_FROZEN)) ? 1 : 0;
+    return RB_OK;
+}
+rb_status rb_freeze(rb_handle_scope *sc,rb_handle h) {
+    rb_value v;
+    TRY(api_scope(sc)); TRY(rb_handle_get(sc,h,&v));
+    if (rb_is_heap(v)) rb_header_of(v)->flags|=RB_OBJ_FROZEN;
+    return RB_OK;
+}
+rb_status rb_equal_identity(rb_handle_scope *sc,rb_handle a,rb_handle b,int *out) {
+    rb_value va,vb;
+    TRY(api_scope(sc)); TRY(rb_handle_get(sc,a,&va)); TRY(rb_handle_get(sc,b,&vb));
+    if (!out) return RB_BAD_HANDLE;
+    *out=(va==vb) ? 1 : 0;
+    return RB_OK;
+}
+rb_status rb_make_string_uninit(rb_handle_scope *sc,size_t length,char **bytes_out,rb_handle *out) {
+    rb_string *str;
+    TRY(api_scope(sc));
+    if (!out || (!bytes_out && length)) return RB_BAD_HANDLE;
+    if (length>UINT32_MAX) return RB_LIMIT;
+    str=rb_string_alloc(sc->state,(uint32_t)length);
+    if (!str) return RB_OOM;
+    str->length=(uint32_t)length;
+    if (bytes_out) *bytes_out=(char *)str->bytes;
+    return rb_handle_push(sc,rb_heap_value(str),out);
+}
+rb_status rb_string_view(rb_handle_scope *sc,rb_handle h,const char **bytes,size_t *length) {
+    rb_value v; rb_string *str;
+    TRY(api_scope(sc)); TRY(rb_handle_get(sc,h,&v));
+    if (!bytes && !length) return RB_BAD_HANDLE;
+    if (rb_type(v,RB_T_EXCEPTION)) v=((rb_exception *)rb_header_of(v))->message;
+    if (!rb_type(v,RB_T_STRING)) return rb_fail(sc->state,RB_CORE_TYPE_ERROR,"String required");
+    str=(rb_string *)rb_header_of(v);
+    if (bytes) *bytes=(const char *)(str->bytes ? str->bytes : (const unsigned char *)"");
+    if (length) *length=str->length;
+    return RB_OK;
+}
+static rb_status string_ensure_mut(rb_state *s,rb_string *str,size_t need) {
+    if (str->h.flags & RB_OBJ_FROZEN) return rb_fail(s,RB_CORE_FROZEN_ERROR,"can't modify frozen String");
+    if (need>UINT32_MAX) return RB_LIMIT;
+    if (need>str->capacity || (str->flags & RB_STR_STATIC_BYTES)) {
+        uint32_t cap=str->capacity ? str->capacity : 16u;
+        unsigned char *buf;
+        while (cap<need) {
+            if (cap>UINT32_MAX/2u) { cap=(uint32_t)need; break; }
+            cap*=2u;
+        }
+        if (str->flags & (RB_STR_EMBEDDED|RB_STR_STATIC_BYTES)) {
+            buf=rb_mem(s,NULL,0,cap);
+            if (!buf) return RB_OOM;
+            if (str->length) memcpy(buf,str->bytes,str->length);
+            str->flags&=(uint16_t)~(RB_STR_EMBEDDED|RB_STR_STATIC_BYTES);
+            str->h.flags&=(uint8_t)~RB_GC_FAST_FREE;
+        } else {
+            buf=rb_mem(s,str->bytes,str->capacity,cap);
+            if (!buf) return RB_OOM;
+            str->h.flags&=(uint8_t)~RB_GC_FAST_FREE;
+        }
+        str->bytes=buf;
+        str->capacity=cap;
+    }
+    str->flags&=(uint16_t)~(RB_STR_HASHED|RB_STR_VALID|RB_STR_INVALID|RB_STR_TEMPORARY);
+    return RB_OK;
+}
+rb_status rb_string_append(rb_handle_scope *sc,rb_handle target,const char *bytes,size_t length) {
+    rb_value v; rb_string *str;
+    TRY(api_scope(sc)); TRY(rb_handle_get(sc,target,&v));
+    if (!bytes && length) return RB_BAD_HANDLE;
+    if (!rb_type(v,RB_T_STRING)) return rb_fail(sc->state,RB_CORE_TYPE_ERROR,"String required");
+    str=(rb_string *)rb_header_of(v);
+    if (length>UINT32_MAX-str->length) return RB_LIMIT;
+    TRY(string_ensure_mut(sc->state,str,(size_t)str->length+length));
+    if (length) {
+        memcpy(str->bytes+str->length,bytes,length);
+        str->length+=(uint32_t)length;
+    }
+    return RB_OK;
+}
+rb_status rb_string_set_byte(rb_handle_scope *sc,rb_handle target,size_t index,unsigned char byte) {
+    rb_value v; rb_string *str;
+    TRY(api_scope(sc)); TRY(rb_handle_get(sc,target,&v));
+    if (!rb_type(v,RB_T_STRING)) return rb_fail(sc->state,RB_CORE_TYPE_ERROR,"String required");
+    str=(rb_string *)rb_header_of(v);
+    if (index>=str->length) return rb_fail(sc->state,RB_CORE_INDEX_ERROR,"index out of string");
+    TRY(string_ensure_mut(sc->state,str,str->length));
+    str->bytes[index]=byte;
+    return RB_OK;
+}
+rb_status rb_string_resize(rb_handle_scope *sc,rb_handle target,size_t length,char **bytes_out) {
+    rb_value v; rb_string *str;
+    TRY(api_scope(sc)); TRY(rb_handle_get(sc,target,&v));
+    if (!rb_type(v,RB_T_STRING)) return rb_fail(sc->state,RB_CORE_TYPE_ERROR,"String required");
+    str=(rb_string *)rb_header_of(v);
+    TRY(string_ensure_mut(sc->state,str,length));
+    str->length=(uint32_t)length;
+    if (bytes_out) *bytes_out=(char *)(str->bytes ? str->bytes : (unsigned char *)"");
+    return RB_OK;
+}
+rb_status rb_make_array_cap(rb_handle_scope *sc,size_t capacity,rb_handle *out) {
+    rb_array *a; rb_state *s;
+    TRY(api_scope(sc));
+    if (!out) return RB_BAD_HANDLE;
+    if (capacity>UINT32_MAX) return RB_LIMIT;
+    s=sc->state;
+    a=(rb_array *)rb_object_new(s,RB_T_ARRAY,sizeof(*a),RB_CORE_ARRAY);
+    if (!a) return RB_OOM;
+    if (capacity) { TRY(rb_array_reserve(s,a,(uint32_t)capacity)); }
+    return rb_handle_push(sc,rb_heap_value(a),out);
+}
+rb_status rb_array_length(rb_handle_scope *sc,rb_handle h,size_t *out) {
+    rb_value v;
+    TRY(api_scope(sc)); TRY(rb_handle_get(sc,h,&v));
+    if (!out) return RB_BAD_HANDLE;
+    if (!rb_type(v,RB_T_ARRAY)) return rb_fail(sc->state,RB_CORE_TYPE_ERROR,"Array required");
+    *out=((rb_array *)rb_header_of(v))->length;
+    return RB_OK;
+}
+rb_status rb_array_get(rb_handle_scope *sc,rb_handle h,size_t index,rb_handle *out) {
+    rb_value v; rb_array *a;
+    TRY(api_scope(sc)); TRY(rb_handle_get(sc,h,&v));
+    if (!out) return RB_BAD_HANDLE;
+    if (!rb_type(v,RB_T_ARRAY)) return rb_fail(sc->state,RB_CORE_TYPE_ERROR,"Array required");
+    a=(rb_array *)rb_header_of(v);
+    return rb_handle_push(sc,index<a->length ? a->items[index] : RB_NIL,out);
+}
+rb_status rb_array_set(rb_handle_scope *sc,rb_handle h,size_t index,rb_handle val) {
+    rb_value av, vv; rb_array *a; rb_state *s;
+    TRY(api_scope(sc)); TRY(rb_handle_get(sc,h,&av)); TRY(rb_handle_get(sc,val,&vv));
+    s=sc->state;
+    if (!rb_type(av,RB_T_ARRAY)) return rb_fail(s,RB_CORE_TYPE_ERROR,"Array required");
+    a=(rb_array *)rb_header_of(av);
+    if (a->h.flags & RB_OBJ_FROZEN) return rb_fail(s,RB_CORE_FROZEN_ERROR,"can't modify frozen Array");
+    if (index>=UINT32_MAX) return RB_LIMIT;
+    if (index>=a->length) {
+        uint32_t need=(uint32_t)(index+1);
+        TRY(rb_array_reserve(s,a,need));
+        while (a->length<need) a->items[a->length++]=RB_NIL;
+    }
+    rb_gc_store(s,&a->h,&a->items[index],vv);
+    ++a->mutation;
+    return RB_OK;
+}
+rb_status rb_array_push(rb_handle_scope *sc,rb_handle h,rb_handle val) {
+    rb_value av, vv; rb_array *a; rb_state *s;
+    TRY(api_scope(sc)); TRY(rb_handle_get(sc,h,&av)); TRY(rb_handle_get(sc,val,&vv));
+    s=sc->state;
+    if (!rb_type(av,RB_T_ARRAY)) return rb_fail(s,RB_CORE_TYPE_ERROR,"Array required");
+    a=(rb_array *)rb_header_of(av);
+    if (a->h.flags & RB_OBJ_FROZEN) return rb_fail(s,RB_CORE_FROZEN_ERROR,"can't modify frozen Array");
+    return rb_array_append(s,a,vv);
+}
+rb_status rb_array_ensure(rb_handle_scope *sc,rb_handle h,size_t capacity) {
+    rb_value av; rb_array *a; rb_state *s;
+    TRY(api_scope(sc)); TRY(rb_handle_get(sc,h,&av));
+    s=sc->state;
+    if (!rb_type(av,RB_T_ARRAY)) return rb_fail(s,RB_CORE_TYPE_ERROR,"Array required");
+    a=(rb_array *)rb_header_of(av);
+    if (capacity>UINT32_MAX) return RB_LIMIT;
+    return rb_array_reserve(s,a,(uint32_t)capacity);
+}
+rb_status rb_array_resize(rb_handle_scope *sc,rb_handle h,size_t new_length) {
+    rb_value av; rb_array *a; rb_state *s;
+    TRY(api_scope(sc)); TRY(rb_handle_get(sc,h,&av));
+    s=sc->state;
+    if (!rb_type(av,RB_T_ARRAY)) return rb_fail(s,RB_CORE_TYPE_ERROR,"Array required");
+    a=(rb_array *)rb_header_of(av);
+    if (a->h.flags & RB_OBJ_FROZEN) return rb_fail(s,RB_CORE_FROZEN_ERROR,"can't modify frozen Array");
+    if (new_length>UINT32_MAX) return RB_LIMIT;
+    if (new_length>a->length) {
+        TRY(rb_array_reserve(s,a,(uint32_t)new_length));
+        while (a->length<(uint32_t)new_length) a->items[a->length++]=RB_NIL;
+    } else {
+        a->length=(uint32_t)new_length;
+    }
+    ++a->mutation;
+    return RB_OK;
+}
+rb_status rb_make_symbol(rb_handle_scope *sc,const char *name,size_t length,rb_handle *out) {
+    rb_value sym;
+    TRY(api_scope(sc));
+    if (!out || (!name && length)) return RB_BAD_HANDLE;
+    sym=rb_intern(sc->state,name,length);
+    return api_value(sc,sym,out);
+}
+rb_status rb_symbol_view(rb_handle_scope *sc,rb_handle h,const char **name,size_t *length) {
+    rb_value v; rb_name *nm;
+    TRY(api_scope(sc)); TRY(rb_handle_get(sc,h,&v));
+    if (!rb_is_symbol(v)) return rb_fail(sc->state,RB_CORE_TYPE_ERROR,"Symbol required");
+    nm=(rb_name *)sc->state->symbols[rb_symbol_index(v)].name;
+    if (name) *name=(const char *)nm->bytes;
+    if (length) *length=nm->length;
+    return RB_OK;
+}
+rb_status rb_hash_get(rb_handle_scope *sc,rb_handle hash,rb_handle key,rb_handle *out,int *found) {
+    rb_value hv,kv; rb_state *s;
+    TRY(api_scope(sc)); TRY(rb_handle_get(sc,hash,&hv)); TRY(rb_handle_get(sc,key,&kv));
+    if (!out) return RB_BAD_HANDLE;
+    s=sc->state;
+    if (!rb_type(hv,RB_T_HASH)) return rb_fail(s,RB_CORE_TYPE_ERROR,"Hash required");
+#if RB_FAST_FIXNUM
+    {
+        rb_value val=RB_NIL;
+        int hit=rb_hash_probe_quick(s,(rb_hash *)rb_header_of(hv),kv,&val);
+        if (hit>=0) {
+            if (found) *found=hit;
+            return rb_handle_push(sc,hit ? val : RB_NIL,out);
+        }
+    }
+#endif
+    if (s->flags & RB_IN_LEAF) return RB_BUSY;
+    {
+        rb_handle has_h; int has=0;
+        TRY(rb_call(sc,hash,"key?",1,&key,&has_h));
+        TRY(rb_is_truthy(sc,has_h,&has));
+        if (found) *found=has;
+        if (!has) return rb_make_nil(sc,out);
+        return rb_call(sc,hash,"[]",1,&key,out);
+    }
+}
+rb_status rb_hash_set(rb_handle_scope *sc,rb_handle hash,rb_handle key,rb_handle val) {
+    rb_value hv,kv,vv; rb_state *s;
+    TRY(api_scope(sc)); TRY(rb_handle_get(sc,hash,&hv));
+    TRY(rb_handle_get(sc,key,&kv)); TRY(rb_handle_get(sc,val,&vv));
+    s=sc->state;
+    if (!rb_type(hv,RB_T_HASH)) return rb_fail(s,RB_CORE_TYPE_ERROR,"Hash required");
+    if (rb_header_of(hv)->flags & RB_OBJ_FROZEN) return rb_fail(s,RB_CORE_FROZEN_ERROR,"can't modify frozen Hash");
+#if RB_FAST_FIXNUM
+    {
+        int r=rb_hash_set_quick(s,(rb_hash *)rb_header_of(hv),kv,vv);
+        if (r>0) return RB_OK;
+        if (r<0) return RB_OOM;
+    }
+#endif
+    if (s->flags & RB_IN_LEAF) return RB_BUSY;
+    {
+        rb_handle args[2]={key,val}, out;
+        return rb_call(sc,hash,"[]=",2,args,&out);
+    }
+}
+rb_status rb_make_range(rb_handle_scope *sc,rb_handle begin,rb_handle end,int exclusive,rb_handle *out) {
+    rb_value bv,ev; rb_range *rg; rb_state *s;
+    TRY(api_scope(sc)); TRY(rb_handle_get(sc,begin,&bv)); TRY(rb_handle_get(sc,end,&ev));
+    if (!out) return RB_BAD_HANDLE;
+    s=sc->state;
+    rg=(rb_range *)rb_object_new(s,RB_T_RANGE,sizeof(*rg),RB_CORE_RANGE);
+    if (!rg) return RB_OOM;
+    rb_gc_store(s,&rg->h,&rg->first,bv);
+    rb_gc_store(s,&rg->h,&rg->last,ev);
+    rg->exclusive=exclusive ? 1u : 0u;
+    rg->initialized=1u;
+    return rb_handle_push(sc,rb_heap_value(rg),out);
+}
+rb_status rb_range_parts(rb_handle_scope *sc,rb_handle h,rb_handle *begin_out,rb_handle *end_out,int *exclusive_out) {
+    rb_value v; rb_range *rg;
+    TRY(api_scope(sc)); TRY(rb_handle_get(sc,h,&v));
+    if (!rb_type(v,RB_T_RANGE)) return rb_fail(sc->state,RB_CORE_TYPE_ERROR,"Range required");
+    rg=(rb_range *)rb_header_of(v);
+    if (begin_out) { TRY(rb_handle_push(sc,rg->first,begin_out)); }
+    if (end_out) { TRY(rb_handle_push(sc,rg->last,end_out)); }
+    if (exclusive_out) *exclusive_out=rg->exclusive ? 1 : 0;
+    return RB_OK;
+}
+rb_status rb_to_integer(rb_handle_scope *sc,rb_handle value,int64_t *out) {
+    rb_value v; rb_state *s;
+    TRY(api_scope(sc)); TRY(rb_handle_get(sc,value,&v));
+    if (!out) return RB_BAD_HANDLE;
+    if (rb_is_fixnum(v) || rb_type(v,RB_T_BIGINT)) return rb_get_integer(sc,value,out);
+    s=sc->state;
+    if (s->flags & RB_IN_LEAF) return rb_fail(s,RB_CORE_TYPE_ERROR,"no implicit conversion into Integer");
+    {
+        rb_handle conv, has_h, sym; int has=0;
+        TRY(rb_make_symbol(sc,"to_int",6,&sym));
+        TRY(rb_call(sc,value,"respond_to?",1,&sym,&has_h));
+        TRY(rb_is_truthy(sc,has_h,&has));
+        if (!has) return rb_fail(s,RB_CORE_TYPE_ERROR,"no implicit conversion into Integer");
+        TRY(rb_call(sc,value,"to_int",0,NULL,&conv));
+        return rb_get_integer(sc,conv,out);
+    }
+}
+rb_status rb_to_string(rb_handle_scope *sc,rb_handle value,rb_handle *out) {
+    rb_value v; rb_state *s;
+    TRY(api_scope(sc)); TRY(rb_handle_get(sc,value,&v));
+    if (!out) return RB_BAD_HANDLE;
+    if (rb_type(v,RB_T_STRING)) return rb_handle_push(sc,v,out);
+    s=sc->state;
+    if (s->flags & RB_IN_LEAF) return rb_fail(s,RB_CORE_TYPE_ERROR,"no implicit conversion into String");
+    {
+        rb_handle conv, has_h, sym; int has=0;
+        TRY(rb_make_symbol(sc,"to_str",6,&sym));
+        TRY(rb_call(sc,value,"respond_to?",1,&sym,&has_h));
+        TRY(rb_is_truthy(sc,has_h,&has));
+        if (!has) return rb_fail(s,RB_CORE_TYPE_ERROR,"no implicit conversion into String");
+        TRY(rb_call(sc,value,"to_str",0,NULL,&conv));
+        TRY(rb_handle_get(sc,conv,&v));
+        if (!rb_type(v,RB_T_STRING)) return rb_fail(s,RB_CORE_TYPE_ERROR,"to_str did not return String");
+        *out=conv;
+        return RB_OK;
+    }
+}
+static rb_frame *active_native_frame(rb_state *s) {
+    rb_fiber *f=s->current;
+    if (!f || !f->frame_count || (s->flags & RB_IN_LEAF)) return NULL;
+    rb_frame *r=&f->frames[f->frame_count-1];
+    if (!(r->flags & RB_F_BUILTIN) || !r->method || r->method->builtin_id<B_NATIVE) return NULL;
+    return r;
+}
+rb_status rb_block_given(rb_handle_scope *sc,int *out) {
+    rb_frame *r;
+    TRY(api_scope(sc));
+    if (!out) return RB_BAD_HANDLE;
+    r=active_native_frame(sc->state);
+    *out=(r && rb_type(r->block,RB_T_PROC)) ? 1 : 0;
+    return RB_OK;
+}
+rb_status rb_get_block(rb_handle_scope *sc,rb_handle *out) {
+    rb_frame *r;
+    TRY(api_scope(sc));
+    if (!out) return RB_BAD_HANDLE;
+    r=active_native_frame(sc->state);
+    return rb_handle_push(sc,(r && rb_type(r->block,RB_T_PROC)) ? r->block : RB_NIL,out);
+}
+rb_status rb_yield(rb_handle_scope *sc,uint32_t argc,const rb_handle *arguments,rb_handle *result) {
+    rb_state *s; rb_fiber *f; rb_frame *nf;
+    rb_handle_scope roots, saved;
+    rb_handle slot;
+    rb_value blk, out=RB_NIL;
+    rb_status status=api_scope(sc);
+    uint32_t i, base, boundary;
+    if (status!=RB_OK) return status;
+    s=sc->state;
+    if (s->flags & RB_IN_LEAF) return RB_BUSY;
+    if (!result || (argc && !arguments)) return RB_BAD_HANDLE;
+    if (s->current->transfer.kind!=RB_X_NONE) return RB_TRANSFER;
+    nf=active_native_frame(s);
+    blk=(nf && rb_type(nf->block,RB_T_PROC)) ? nf->block : RB_NIL;
+    if (blk==RB_NIL) return rb_fail(s,RB_CORE_LOCAL_JUMP_ERROR,"no block given (yield)");
+    f=s->current;
+    base=f->value_count; boundary=f->frame_count;
+    if (argc>UINT32_MAX-base) return RB_LIMIT;
+    for (i=0;i<argc;++i) {
+        rb_value v;
+        status=rb_handle_get(sc,arguments[i],&v);
+        if (status!=RB_OK) return status;
+    }
+    status=rb_handle_push(sc,RB_NIL,&slot);
+    if (status!=RB_OK) return status;
+    saved=*sc; saved.base=s->root_count;
+    s->pending_error=RB_NIL;
+    status=rb_scope_open(s,&roots);
+    if (status==RB_OK) status=rb_stack_reserve(s,base+argc,boundary,f->cont_count);
+    for (i=0; status==RB_OK && i<argc; ++i) {
+        rb_value v=s->roots[arguments[i].index].value;
+        rb_root_store(s,&f->values[base+i],v);
+        ++f->value_count;
+    }
+    if (status==RB_OK)
+        status=rb_push_proc(s,(rb_proc *)rb_header_of(blk),argc,base,RB_NO_INDEX);
+    if (status==RB_OK) {
+        f->frames[boundary].flags|=RB_F_API_BOUNDARY;
+        status=rb_run(s,boundary,&out);
+    }
+    s->current->value_count=base;
+    rb_request_clear(s);
+    return api_result(&saved,slot,status,out,result);
+}
+rb_status rb_has_keywords(rb_handle_scope *sc,int *out) {
+    rb_frame *r;
+    TRY(api_scope(sc));
+    if (!out) return RB_BAD_HANDLE;
+    r=active_native_frame(sc->state);
+    *out=(r && rb_keyword_count(r->keywords)>0) ? 1 : 0;
+    return RB_OK;
+}
+rb_status rb_keyword_get(rb_handle_scope *sc,const char *name,rb_handle *out,int *found) {
+    rb_frame *r; rb_value sym, val;
+    TRY(api_scope(sc));
+    if (!name || !out) return RB_BAD_HANDLE;
+    r=active_native_frame(sc->state);
+    if (!r || !rb_type(r->keywords,RB_T_HASH)) {
+        if (found) *found=0;
+        return rb_handle_push(sc,RB_NIL,out);
+    }
+    sym=rb_intern(sc->state,name,strlen(name));
+    if (sym==RB_UNDEF) return RB_OOM;
+    val=rb_hash_symbol_get((const rb_hash *)rb_header_of(r->keywords),sym);
+    if (val==RB_UNDEF) {
+        if (found) *found=0;
+        return rb_handle_push(sc,RB_NIL,out);
+    }
+    if (found) *found=1;
+    return rb_handle_push(sc,val,out);
+}
 rb_status rb_wrap_data(rb_handle_scope *sc,rb_handle owner,const rb_data_type *type,void *payload,
                        const rb_handle *reference,rb_handle *out) {
-    rb_data *data; rb_class *klass; rb_value v=RB_NIL;
+    rb_data *data; rb_class *klass, *obj_class, *walk; rb_value v=RB_NIL;
     TRY(api_owner(sc,&owner,&klass));
     if (!type || !out) return RB_BAD_HANDLE;
-    if (klass->h.type!=RB_T_CLASS || klass->attached!=RB_NIL ||
-        klass->superclass!=(rb_class *)rb_header_of(sc->state->core[RB_CORE_OBJECT]))
+    obj_class=(rb_class *)rb_header_of(sc->state->core[RB_CORE_OBJECT]);
+    if (klass->h.type!=RB_T_CLASS || klass->attached!=RB_NIL || klass==obj_class)
         return rb_fail(sc->state,RB_CORE_TYPE_ERROR,"ordinary Object subclass required");
-    for (unsigned i=0;i<RB_CORE_TOP_SELF;++i)
-        if (rb_heap_value(klass)==sc->state->core[i])
-            return rb_fail(sc->state,RB_CORE_TYPE_ERROR,"cannot wrap a built-in class");
+    /* Allow subclasses of Object or user/data classes (e.g., File < IO),
+     * while rejecting built-in non-Object core classes and their subclasses. */
+    for (walk=klass; walk && walk!=obj_class; walk=walk->superclass) {
+        for (unsigned i=0;i<RB_CORE_TOP_SELF;++i)
+            if (rb_heap_value(walk)==sc->state->core[i])
+                return rb_fail(sc->state,RB_CORE_TYPE_ERROR,"cannot wrap a built-in class");
+    }
+    if (walk!=obj_class)
+        return rb_fail(sc->state,RB_CORE_TYPE_ERROR,"ordinary Object subclass required");
     if (reference) { TRY(rb_handle_get(sc,*reference,&v)); }
     data=(rb_data *)rb_object_new(sc->state,RB_T_DATA,sizeof(*data),RB_CORE_COUNT);
     if (!data) return RB_OOM;
@@ -458,12 +992,13 @@ rb_status rb_wrap_data(rb_handle_scope *sc,rb_handle owner,const rb_data_type *t
     return RB_OK;
 }
 rb_status rb_get_data(rb_handle_scope *sc,rb_handle h,const rb_data_type *type,void **payload,rb_handle *reference) {
-    rb_value v; rb_data *data;
+    rb_value v; rb_data *data; const rb_data_type *dt;
     TRY(api_scope(sc)); TRY(rb_handle_get(sc,h,&v));
     if (!payload || !type) return RB_BAD_HANDLE;
-    if (!rb_type(v,RB_T_DATA) || ((rb_data *)rb_header_of(v))->type!=type)
-        return rb_fail(sc->state,RB_CORE_TYPE_ERROR,"wrong native data type");
+    if (!rb_type(v,RB_T_DATA)) return rb_fail(sc->state,RB_CORE_TYPE_ERROR,"wrong native data type");
     data=(rb_data *)rb_header_of(v);
+    for (dt=data->type; dt && dt!=type; dt=dt->parent) {}
+    if (!dt) return rb_fail(sc->state,RB_CORE_TYPE_ERROR,"wrong native data type");
     if (reference) { TRY(rb_handle_push(sc,data->reference,reference)); }
     *payload=data->payload;
     return RB_OK;

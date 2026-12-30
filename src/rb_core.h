@@ -52,7 +52,7 @@ enum {
     RB_LEAF_RET_STRING = 3u,
     RB_LEAF_RET_FLOAT  = 4u
 };
-int rb_leaf_meta(unsigned id, uint32_t argc, uint32_t flags, uint8_t *effects, uint8_t *ret_kind);
+int rb_leaf_meta(const rb_state *s, unsigned id, uint32_t argc, uint32_t flags, uint8_t *effects, uint8_t *ret_kind);
 int rb_leaf_call(rb_state *s, unsigned id, rb_value self, uint32_t args,
                  rb_leaf_args call, rb_value *out, uint32_t *effects);
 rb_step rb_core_step(rb_state *s, rb_index frame, unsigned id);

@@ -71,7 +71,10 @@ rb_status rb_gem_math_init(rb_handle_scope *sc) {
     TRY(rb_make_float(sc,2.71828182845904523536,&value));
     TRY(rb_define_constant(sc,&math,"E",value));
     for (i=0;i<sizeof(ops)/sizeof(*ops);++i) {
-        TRY(rb_define_module_function(sc,math,ops[i].name,math_call,&ops[i]));
+        uint8_t min_a = ops[i].binary ? 2u : 1u;
+        uint8_t max_a = ops[i].id == M_LOG ? 2u : min_a;
+        TRY(rb_define_leaf_module_function(sc,math,ops[i].name,math_call,&ops[i],
+                                           min_a,max_a,RB_LEAF_MAY_ALLOC,RB_LEAF_RET_FLT_VAL));
     }
     return RB_OK;
 }

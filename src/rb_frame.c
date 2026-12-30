@@ -1714,7 +1714,8 @@ static RB_NOINLINE int push_builtin_fast(rb_state *s, rb_fiber *f, rb_method *bo
         return 0;
     if (kw_val!=RB_UNDEF) {
         int transport=id==B_CALL || id==B_NEW || id==B_EXCEPTION_BUILD || id==B_FIBER_RESUME ||
-            id==B_TO_ENUM || id==B_SEND || id==B_PUBLIC_SEND || id==B_MISSING_DRIVER || id==B_PROC_PARAMETERS;
+            id==B_TO_ENUM || id==B_SEND || id==B_PUBLIC_SEND || id==B_MISSING_DRIVER || id==B_PROC_PARAMETERS ||
+            (id>=B_NATIVE && (s->natives[id-B_NATIVE].native_flags & RB_NATIVE_KW));
         if (kw_val!=RB_NIL && !rb_type(kw_val,RB_T_HASH)) return 0;
         if (!transport && rb_keyword_count(kw_val)) return 0;
     }

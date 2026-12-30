@@ -1071,8 +1071,29 @@ static int analyze_loop(rb_state *s, rb_jit_region *body, rb_jit_slots *incoming
             op = RB_Q_FIX_MOD_K;
             break;
         }
-        case OP_SEND:
+        case OP_SEND: {
+#if RB_JIT_LEAF_OPS && RB_CALL_CACHE_SIZE
+            /* A warm non-quickening leaf (such as a C gem leaf or Math.*) will
+             * never quicken; hand the loop to the safepoint compiler directly. */
+            if (s->jit_mode == RB_JIT_DIRECT && right < code->metadata_bytes / sizeof(rb_site)) {
+                const rb_site *sp = &((const rb_site *)code->metadata)[right];
+                uint32_t send_pc = (start + i) << 2;
+                uint32_t lflags = (sp->flags & ~(RB_ARGS_TEXT | RB_TEXT_CHAIN)) | RB_CACHE_SITE;
+                uint32_t base_idx = (code->site_base + right) & (RB_CALL_CACHE_SIZE - 1);
+                for (uint32_t ci = 0; ci < RB_CALL_CACHE_SIZE; ++ci) {
+                    const rb_call_cache *cc = &s->call_cache[(base_idx + ci) & (RB_CALL_CACHE_SIZE - 1)];
+                    uint8_t eff = 0, ret = 0;
+                    if (cc->epoch == s->lookup_epoch && cc->code == code && cc->pc == send_pc &&
+                        cc->call_flags == lflags && cc->cref == code->cref &&
+                        cc->body && !cc->body->code &&
+                        rb_leaf_meta(s, cc->body->builtin_id, sp->argc, sp->flags, &eff, &ret) &&
+                        !(eff & RB_LEAF_HAS_QUICKEN))
+                        return ANALYZE_UNSUPPORTED;
+                }
+            }
+#endif
             return ANALYZE_RETRY; /* A cold arm can gain a specialization later. */
+        }
         default:
             return ANALYZE_UNSUPPORTED;
         }
@@ -3838,7 +3859,7 @@ static int sf_leaf_call(rb_jit_sf_ctx *ctx, rb_value recv, uint32_t packed, rb_v
         flags &= ~RB_TEXT_CHAIN;
     }
     uint8_t beff = 0, bret = 0;
-    if (RB_UNLIKELY(!rb_leaf_meta(body->builtin_id, sp->argc, flags, &beff, &bret))) return 0;
+    if (RB_UNLIKELY(!rb_leaf_meta(s, body->builtin_id, sp->argc, flags, &beff, &bret))) return 0;
     /* Never intercept a quickenable op whose VM quickening would skip serial
      * counting; allow only the non-quickening Float== and Fixnum<op>Float cases. */
     if (RB_UNLIKELY((beff & RB_LEAF_HAS_QUICKEN) &&
@@ -4937,7 +4958,7 @@ static int sf_probe_leaf(const rb_state *s, const rb_code *code, const rb_jit_sf
         if (!body || body->code ||
             (entry->visibility && !(entry->visibility == 1 && (sp->flags & 1u))))
             continue;
-        if (!rb_leaf_meta(body->builtin_id, sp->argc, sp->flags, &eff, &ret)) continue;
+        if (!rb_leaf_meta(s, body->builtin_id, sp->argc, sp->flags, &eff, &ret)) continue;
         eff_union |= (uint8_t)(eff & 7u);
         if (!ret_set) { ret_common = ret; ret_set = 1; }
         else if (ret_common != ret) ret_common = RB_LEAF_RET_ANY;
@@ -4975,6 +4996,24 @@ static int sf_probe_leaf(const rb_state *s, const rb_code *code, const rb_jit_sf
             if (ok_mixed && float_rhs == 1) admitted = 1;
 #endif
         }
+    }
+    if (!admitted) {
+#if RB_CALL_CACHE_SIZE
+        uint32_t base_idx = (code->site_base + ordinal) & (RB_CALL_CACHE_SIZE - 1);
+        for (uint32_t ci = 0; ci < RB_CALL_CACHE_SIZE; ++ci) {
+            const rb_call_cache *cc = &s->call_cache[(base_idx + ci) & (RB_CALL_CACHE_SIZE - 1)];
+            if (cc->epoch != s->lookup_epoch || cc->code != code || cc->pc != send_pc ||
+                cc->call_flags != lookup_flags || cc->cref != code->cref ||
+                !cc->body || cc->body->code || cc->body->builtin_id < B_NATIVE)
+                continue;
+            uint8_t eff = 0, ret = RB_LEAF_RET_ANY;
+            if (!rb_leaf_meta(s, cc->body->builtin_id, sp->argc, sp->flags, &eff, &ret)) continue;
+            eff_union |= (uint8_t)(eff & 7u);
+            if (!ret_set) { ret_common = ret; ret_set = 1; }
+            else if (ret_common != ret) ret_common = RB_LEAF_RET_ANY;
+            admitted = 1;
+        }
+#endif
     }
     if (!admitted) return 0;
     *out_eff = eff_union;

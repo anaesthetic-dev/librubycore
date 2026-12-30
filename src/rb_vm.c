@@ -691,7 +691,8 @@ static rb_status prepare_call(rb_state *s, int site, const rb_call_cache *resolv
     } else {
         unsigned id=m->builtin_id;
         int transport=id==B_CALL || id==B_NEW || id==B_EXCEPTION_BUILD || id==B_FIBER_RESUME || id==B_TO_ENUM ||
-            id==B_SEND || id==B_PUBLIC_SEND || id==B_MISSING_DRIVER || id==B_PROC_PARAMETERS;
+            id==B_SEND || id==B_PUBLIC_SEND || id==B_MISSING_DRIVER || id==B_PROC_PARAMETERS ||
+            (id>=B_NATIVE && (s->natives[id-B_NATIVE].native_flags & RB_NATIVE_KW));
         if (!transport && rb_keyword_count(q.keywords)) { if (count==UINT32_MAX) return RB_LIMIT; ++count; }
         slots=count+8;
         if (slots < q.argc || slots > UINT32_MAX - f->value_count || s->next_identity == UINT64_MAX ||

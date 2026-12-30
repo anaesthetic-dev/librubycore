@@ -49,7 +49,7 @@ void rb_profile_vm(unsigned event,unsigned detail);
 #endif
 
 enum { RB_BOOT = 1u, RB_STRESS = 2u, RB_IN_ALLOCATOR = 4u, RB_COMPILE_PRELUDE = 8u, RB_COMPILE_RBC = 16u,
-       RB_STATE_CUSTOM_EQ = 32u };
+       RB_STATE_CUSTOM_EQ = 32u, RB_IN_LEAF = 64u };
 #define RB_PORTABLE_CODE (RB_COMPILE_PRELUDE|RB_COMPILE_RBC)
 enum { RB_GLOBAL_READ, RB_GLOBAL_WRITE, RB_CONSTANT_WRITE };
 #define RB_SOURCE_LIMIT (8u * 1024u * 1024u)
@@ -167,7 +167,13 @@ static inline int rb_accepts_keywords(const rb_parameters *p) {
     return p->keyreq || p->key || p->keyrest!=RB_NO_INDEX || p->nokey;
 }
 _Static_assert(sizeof(rb_site)==16 && sizeof(rb_class_site)==16,"metadata record width");
-typedef struct rb_native_entry { rb_native_function function; void *context; } rb_native_entry;
+enum { RB_NATIVE_KW = 1u };
+typedef struct rb_native_entry {
+    rb_native_function function;
+    void *context;
+    uint8_t min_argc, max_argc, leaf_flags, leaf_ret;
+    uint8_t native_flags;
+} rb_native_entry;
 #include "rb_core.h"
 
 static RB_ALWAYS_INLINE uint64_t rb_hash_finalize(uint64_t x) {

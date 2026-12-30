@@ -327,8 +327,20 @@ int rb_string_add_quick(rb_state *s, rb_value self, rb_value other, uint32_t fla
     }
 }
 
-int rb_leaf_meta(unsigned id, uint32_t argc, uint32_t flags, uint8_t *effects, uint8_t *ret_kind) {
+int rb_leaf_meta(const rb_state *s, unsigned id, uint32_t argc, uint32_t flags, uint8_t *effects, uint8_t *ret_kind) {
     uint8_t eff = RB_LEAF_EFF_READ_ONLY, ret = RB_LEAF_RET_ANY;
+    if (id >= B_NATIVE) {
+        uint32_t idx = id - B_NATIVE;
+        if (!s || idx >= s->native_count || argc > 3 || (flags & RB_ARGS_TEXT)) return 0;
+        const rb_native_entry *ne = &s->natives[idx];
+        if (!ne->leaf_flags || argc < ne->min_argc || argc > ne->max_argc) return 0;
+        if (ne->leaf_flags & RB_LEAF_MAY_ALLOC) eff |= RB_LEAF_EFF_MAY_ALLOC;
+        if (ne->leaf_flags & RB_LEAF_MUTATES_SELF) eff |= RB_LEAF_EFF_MUTATES;
+        if (ne->leaf_flags & RB_LEAF_INVALIDATES) eff |= RB_LEAF_EFF_INVALIDATE;
+        if (effects) *effects = eff;
+        if (ret_kind) *ret_kind = ne->leaf_ret <= RB_LEAF_RET_FLOAT ? ne->leaf_ret : RB_LEAF_RET_ANY;
+        return 1;
+    }
     if (id == B_FIBER_ALIVE) {
         if (argc || (flags & RB_ARGS_TEXT)) return 0;
         if (effects) *effects = RB_LEAF_EFF_READ_ONLY;
@@ -406,6 +418,44 @@ int rb_leaf_meta(unsigned id, uint32_t argc, uint32_t flags, uint8_t *effects, u
 int rb_leaf_call(rb_state *s, unsigned id, rb_value self, uint32_t args,
                  rb_leaf_args call, rb_value *out, uint32_t *effects) {
     const rb_value *argv; uint32_t argc=call.argc; uint8_t arities;
+    if (id>=B_NATIVE) {
+        uint32_t idx=id-B_NATIVE, i, cap0;
+        rb_native_entry native;
+        rb_handle_scope roots;
+        rb_handle receiver, hargs[3], output={0};
+        rb_value saved_err, result=RB_NIL;
+        rb_status status;
+        if (idx>=s->native_count || (s->flags & (RB_STRESS|RB_IN_LEAF|RB_IN_ALLOCATOR)) ||
+            s->api_depth>=32 || argc>3 || (call.flags & RB_ARGS_TEXT))
+            return 0;
+        native=s->natives[idx];
+        if (!native.leaf_flags || argc<native.min_argc || argc>native.max_argc) return 0;
+        saved_err=s->pending_error;
+        cap0=s->root_capacity;
+        status=rb_scope_open(s,&roots);
+        if (status!=RB_OK) return status==RB_OOM ? -1 : 0;
+        status=rb_handle_push(&roots,self,&receiver);
+        for (i=0; status==RB_OK && i<argc; ++i)
+            status=rb_handle_push(&roots,s->current->values[args+i],&hargs[i]);
+        if (status==RB_OK) {
+            s->flags|=RB_IN_LEAF;
+            ++s->api_depth;
+            status=native.function(&roots,receiver,argc,hargs,&output,native.context);
+            --s->api_depth;
+            s->flags&=~RB_IN_LEAF;
+        }
+        if (status==RB_OK && s->current->transfer.kind==RB_X_NONE)
+            status=rb_handle_get(&roots,output,&result);
+        s->root_count=roots.base; s->scope_token=roots.previous_token; s->scope_depth=roots.depth-1;
+        if (status==RB_OK && s->current->transfer.kind==RB_X_NONE) {
+            *out=result;
+            *effects=((native.leaf_flags & RB_LEAF_MAY_ALLOC) || s->root_capacity!=cap0) ? RB_E_ALLOCATE : 0u;
+            return 1;
+        }
+        if (status==RB_OOM) return -1;
+        s->pending_error=saved_err;
+        return 0;
+    }
     if (id==B_FIBER_ALIVE && !argc && !(call.flags & RB_ARGS_TEXT) && rb_type(self,RB_T_FIBER)) {
         *effects=0;
         *out=((const rb_fiber *)rb_header_of(self))->status==RB_FIBER_DEAD ? RB_FALSE : RB_TRUE;

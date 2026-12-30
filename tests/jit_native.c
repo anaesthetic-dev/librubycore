@@ -2222,6 +2222,68 @@ static void orm_ops(void) {
     }
 }
 
+static rb_status jit_test_getbyte(rb_handle_scope *sc, rb_handle self, uint32_t argc,
+                                  const rb_handle *args, rb_handle *out, void *ctx) {
+    const char *bytes; size_t len; int64_t idx;
+    (void)ctx;
+    if (argc != 1) {
+        rb_handle err;
+        rb_status st = rb_get_constant(sc, NULL, "ArgumentError", &err);
+        return st == RB_OK ? rb_raise(sc, err, "wrong number of arguments") : st;
+    }
+    if (rb_string_view(sc, self, &bytes, &len) != RB_OK) return RB_EXCEPTION;
+    if (rb_get_integer(sc, args[0], &idx) != RB_OK) return RB_EXCEPTION;
+    if (idx < 0) idx += (int64_t)len;
+    if (idx < 0 || (uint64_t)idx >= len) return rb_make_nil(sc, out);
+    return rb_make_integer(sc, (unsigned char)bytes[idx], out);
+}
+
+static rb_status jit_test_gem_init(rb_handle_scope *sc) {
+    rb_handle str;
+    rb_status st = rb_get_constant(sc, NULL, "String", &str);
+    if (st != RB_OK) return st;
+    return rb_define_leaf_method(sc, str, "jit_getbyte", jit_test_getbyte, NULL,
+                                 1, 1, RB_LEAF_READ_ONLY, RB_LEAF_RET_ANY_VAL);
+}
+
+static void native_leaf_ops(void) {
+    /* 1. Built-in Math.sqrt fast leaf compiles into SF_OP_LEAF natively,
+     * preserving exact vm_steps and DomainError fallback. */
+    {
+        const char *src =
+            "i = 1; total = 0; "
+            "while i <= 250; total = total + Math.sqrt(i * i).to_i; i = i + 1; end; "
+            "err = begin; Math.sqrt(-1); 0; rescue Math::DomainError; 1; end; "
+            "total + err";
+        rb_state *a = open_vm(0), *b = open_vm(RB_JIT_DIRECT);
+        int64_t expected = eval(a, src);
+        check_execution(a, b, src, expected);
+        const rb_jit_cache *c = (const rb_jit_cache *)b->jit;
+        CHECK(c && c->iterations > 150 && !c->retired);
+        rb_close(b);
+        rb_close(a);
+    }
+
+    /* 2. Custom C gem fast leaf registered via rb_define_leaf_method on String
+     * executes natively inside SF_OP_LEAF with exact parity and TypeError fallback. */
+    {
+        const char *src =
+            "s = 'ABCDEFGH'; i = 0; total = 0; "
+            "while i < 300; total = total + s.jit_getbyte(i % 8); i = i + 1; end; "
+            "err = begin; s.jit_getbyte('x'); 0; rescue TypeError; 1; end; "
+            "total + err";
+        rb_state *a = open_vm(0), *b = open_vm(RB_JIT_DIRECT);
+        OK(rb_install_builtin(a, jit_test_gem_init));
+        OK(rb_install_builtin(b, jit_test_gem_init));
+        int64_t expected = eval(a, src);
+        check_execution(a, b, src, expected);
+        const rb_jit_cache *c = (const rb_jit_cache *)b->jit;
+        CHECK(c && c->iterations > 200 && !c->retired);
+        rb_close(b);
+        rb_close(a);
+    }
+}
+
 #endif /* RB_JIT_X64 */
 
 int main(int argc, char **argv) {
@@ -2250,6 +2312,7 @@ int main(int argc, char **argv) {
         nested_calls_and_tail();
         fast_keywords_super_enum();
         leaf_and_return_ops();
+        native_leaf_ops();
         memory_plateau();
         competition(RB_JIT_DIRECT);
         boundaries(RB_JIT_DIRECT);
