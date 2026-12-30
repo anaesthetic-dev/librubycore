@@ -2250,6 +2250,21 @@ static rb_status jit_test_gem_init(rb_handle_scope *sc) {
                                  1, 1, RB_LEAF_READ_ONLY, RB_LEAF_RET_ANY_VAL);
 }
 
+static void range_map_frames(void) {
+    static const char src[] =
+        "r=(-20...220).map {|i| x=i*2; x+3}; r.length + r[0] + r[239]";
+    rb_state *a=open_vm(0), *b=open_vm(RB_JIT_DIRECT);
+    /* A finite limit keeps the allocating path as the reference. Isolate
+     * serial accounting from collections caused by those extra allocations. */
+    a->heap_limit=SIZE_MAX-1;
+    a->gc.threshold=b->gc.threshold=SIZE_MAX;
+    CHECK(eval(a,src)==644);
+    check_execution(a,b,src,644);
+    CHECK(a->next_identity==b->next_identity);
+    rb_close(b);
+    rb_close(a);
+}
+
 static void symbol_sends(void) {
     static const struct { const char *src; int64_t result; } cases[] = {
         {"class D; def plus(x); x+1; end; def minus(x); x-1; end; end; "
@@ -2382,6 +2397,7 @@ int main(int argc, char **argv) {
         safepoint_regions();
         nested_calls_and_tail();
         fast_keywords_super_enum();
+        range_map_frames();
         symbol_sends();
         leaf_and_return_ops();
         native_leaf_ops();

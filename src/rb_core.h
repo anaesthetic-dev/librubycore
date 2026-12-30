@@ -44,6 +44,7 @@ rb_step rb_range_step(rb_state *s, rb_index frame, unsigned id);
 rb_step rb_range_each_general(rb_state *s, rb_index frame);
 rb_step rb_enumerable_step(rb_state *s, rb_index frame, unsigned id);
 rb_step rb_enum_yield_step(rb_state *s, rb_index frame, int *done);
+int rb_enum_map_advance(rb_state *s, rb_fiber *f, rb_frame *block, rb_value value);
 rb_value rb_object_text(rb_state *s,rb_value object);
 enum { RB_INDEX_PROBE, RB_INDEX_RESPONDED, RB_INDEX_CLAIMED, RB_INDEX_RESULT,
        RB_INDEX_SPECULATIVE, RB_STORE_FILL };

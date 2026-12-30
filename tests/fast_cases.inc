@@ -1,3 +1,15 @@
+FAST_CASE("a=(-8...15).map {|x| tmp=x if x==0; [x,tmp]}; gc; "
+          "a.length==23 && a[8]==[0,0] && a[9]==[1,nil] && a[-1]==[14,nil] && (5..3).map {|n| n}==[]")
+FAST_CASE("a=(1..25).collect {|i| next 9 if i==12; 'x'+i.to_s}; gc; "
+          "b=(1..40).map {|i| break 42 if i==19; i}; a[11]==9 && a[12]=='x13' && b==42")
+FAST_CASE("v=[]; f=Fiber.new { (1..33).map {|i| v.push(binding) if i==8 || i==15; "
+          "Fiber.yield(i) if i==11; i+1} }; a=f.resume; gc; b=f.resume; "
+          "a==11 && b[10]==12 && b[-1]==34 && v[0].eval('i')==8 && v[1].eval('i')==15")
+FAST_CASE("a=(1..12).map {|i| (1..i).map {|j| i+j} }; "
+          "class Range; def each; yield 8; yield 2; end; end; "
+          "a[11][10]==23 && (1..10).map {|n| n*2}==[16,4]")
+FAST_CASE("n=0; begin; (1..25).map {|i| n+=1; raise 'stop' if i==17; i}; "
+          "rescue RuntimeError => e; n+=100 if e.backtrace.length>=3; ensure; n+=1; end; n==118")
 REENTRY_CASE("def grab(a,b,c); [a,b,c]; end; "
              "grab(20+1,fast_replace(),7+11)==[21,2,31]")
 FAST_CASE("def grab(a,b,c); [a,b,c]; end; x='old'; env=binding; "

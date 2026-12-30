@@ -564,6 +564,45 @@ static rb_status pack_yield_args(rb_state *s, rb_fiber *f, uint32_t base, uint32
     }
 }
 
+/* Range#each has already resolved and entered the private Enumerable#map
+ * sink. Keep both frames visible to exceptions and suspended Fibers. Only
+ * recycle an ordinary one-argument block that still has no escaped locals.
+ * All exits, polls and growing appends use the original continuation. */
+RB_NOINLINE int rb_enum_map_advance(rb_state *s, rb_fiber *f, rb_frame *block, rb_value value) {
+    rb_frame *sink=block-1, *each=sink-1;
+    const rb_code *code=block->code;
+    if (each->flags!=RB_F_BUILTIN || !each->method || each->method->builtin_id!=B_RANGE_EACH ||
+        sink->argc!=1 || !rb_type(sink->self,RB_T_ARRAY) ||
+        (block->flags & (RB_F_LAZY_ENV|RB_F_LAMBDA|RB_F_LIVE_OUTER))!=RB_F_LAZY_ENV ||
+        (code->flags & (C_BLOCK|C_DECOMPOSE|C_ARGMAP))!=C_BLOCK ||
+        !(code->h.flags & RB_CODE_SIMPLE_PARAMETERS) || code->simple_arity!=1 ||
+        block->argc!=1 || block->destination!=sink->base+1 ||
+        !s->fast_alloc || s->heap_limit!=SIZE_MAX || s->next_identity>=UINT64_MAX-1 ||
+        rb_gc_observed || s->gc.phase!=RB_GC_IDLE || s->gc.debt>=s->gc.threshold ||
+        (s->flags & RB_STRESS) || rb_thread_has_interrupt(s)) return 0;
+    rb_cont *c=&f->continuations[each->continuation];
+    rb_array *st=(rb_array *)rb_header_of(sink->self);
+    if (c->stage!=1 || c->flags>1 || st->items[0]!=rb_fixnum(SINK_MAP) ||
+        f->values[sink->base+2]!=rb_fixnum(1)) return 0;
+    int64_t next=(int64_t)c->cursor+1, end=(int64_t)c->limit;
+    if (c->flags ? next>=end : next>end) return 0;
+    rb_array *res=(rb_array *)rb_header_of(st->items[2]);
+    if (res->length>=res->capacity) return 0;
+    rb_gc_store(s,&res->h,&res->items[res->length],value);
+    ++res->length;
+    ++res->mutation;
+    c->cursor=(uint64_t)next;
+    sink->invocation=++s->next_identity;
+    block->invocation=++s->next_identity;
+    block->pc=0;
+    f->values[each->base]=f->values[sink->base]=f->values[block->base]=rb_fixnum(next);
+    for (uint32_t i=1;i<block->nslot;++i) f->values[block->base+i]=RB_NIL;
+    /* Finish the sink (ENUM_YIELD, FINISH), resume each and enter the next
+     * ENUM_YIELD. The literal block starts at zero, just like push_proc. */
+    s->instructions+=4;
+    return 1;
+}
+
 /* Unified C sink handler for OP_ENUM_YIELD when r->self is a 4-element sink
  * state array [kind, user_block, result_or_obj, pattern_or_found].
  * Uses frame scratch slots [slot+0..slot+3] (slot = base + argc):

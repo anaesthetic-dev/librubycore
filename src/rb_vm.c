@@ -4348,6 +4348,11 @@ L_abc_finish: {
             cd = (cd & ~3) | (RB_LIKELY(code->quick_epoch == s->active_quick_epoch) ? 3 : 1);
             VM_NEXT();
         }
+        if (RB_UNLIKELY(caller->code==(rb_code *)rb_header_of(s->core[RB_CORE_ENUM_SINK])) &&
+            f->frame_count>limit+2 && rb_enum_map_advance(s,f,r,value)) {
+            VM_FLUSH_STEPS();
+            goto enter_simple;
+        }
         if (RB_UNLIKELY((caller->flags & RB_F_BUILTIN) &&
             (rb_is_sblock(caller->block) || rb_type(caller->block, RB_T_PROC)) &&
             !(s->flags & RB_STRESS))) {
