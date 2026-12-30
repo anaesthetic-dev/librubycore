@@ -158,8 +158,8 @@ jobs:
           path: results/
           retention-days: 14
 
-  matrix-sanitizers:
-    name: 13-Mode -Werror Matrix, UBSan & ASan+UBSan
+  compile-matrix:
+    name: 13-Mode -Werror Matrix
     if: github.event_name == 'push' || inputs.mode == 'full' || inputs.mode == 'qualify'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -209,12 +209,23 @@ jobs:
           run_mode cache8 1 -DRB_ENABLE_JIT=ON -DRB_CALL_CACHE_SIZE=8
           run_mode cache16 1 -DRB_ENABLE_JIT=ON -DRB_CALL_CACHE_SIZE=16
 
+  sanitizers:
+    name: Clang UBSan & ASan+UBSan
+    if: github.event_name == 'push' || inputs.mode == 'full' || inputs.mode == 'qualify'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.candidate || github.sha }}
+          persist-credentials: false
+
       - name: Run standalone UBSan with native JIT active
         run: |
           set -euo pipefail
           cmake -S . -B build/ubsan -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
             -DCMAKE_C_COMPILER=clang \
-            -DCMAKE_C_FLAGS="-fsanitize=undefined -fno-sanitize-recover=all -fno-omit-frame-pointer" \
+            -DCMAKE_C_FLAGS="-DRB_JIT_DIAG=1 -fsanitize=undefined -fno-sanitize-recover=all -fno-omit-frame-pointer" \
             -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=undefined" \
             -DRB_ENABLE_JIT=ON -DRB_JIT_TEMPLATES=ON -DRB_BUILD_TOOLS=ON
           cmake --build build/ubsan --target core-test jit-test jit-native-test ruby-measure --parallel 4

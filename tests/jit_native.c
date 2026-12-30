@@ -1963,20 +1963,23 @@ static void check_orm_regions(const char *src) {
                 for (unsigned i = 0; diag && i < RB_JIT_CAPACITY; ++i) {
                     const rb_jit_site *site = &c->profile.sites[i];
                     const rb_jit_diag_site *d = &diag->sites[i];
-                    if (!site->code || (site->pc & 3u)) continue;
-                    fprintf(stderr, "loop pc=%u hits=%u retry=%u versions=%u entries=%" PRIu64
+                    if (!site->code || ((site->pc & 3u) && site->pc != RB_JIT_BODY)) continue;
+                    const rb_code *code = site->code;
+                    int body = site->pc == RB_JIT_BODY;
+                    if (body && d->finishes && !d->reject_reason && !d->guard_exits && !d->side_exits) continue;
+                    fprintf(stderr, "%s pc=%u hits=%u retry=%u versions=%u entries=%" PRIu64
                             " guards=%" PRIu64 " sides=%" PRIu64 " unwinds=%" PRIu64
                             " polls=%" PRIu64 " last=%s@%u rejected=%s:%s@%u\n",
-                            site->pc, site->hits, c->loops[i].retry, c->loops[i].versions,
+                            body ? "body" : "loop", d->start_pc, site->hits, c->loops[i].retry, c->loops[i].versions,
                             d->entries, d->guard_exits, d->side_exits, d->unwind_exits, d->poll_exits,
                             d->last_exit_op ? rb_jit_opcode_name(d->last_exit_op - 1u) : "-", d->last_exit_pc,
                             rb_jit_reject_name(d->reject_reason),
                             d->reject_op ? rb_jit_opcode_name(d->reject_op - 1u) : "-", d->reject_pc);
-                    const rb_code *code = site->code;
-                    for (uint32_t pc = site->pc; pc < code->word_count; pc += 4u) {
+                    for (uint32_t pc = d->start_pc; pc < code->word_count; pc += 4u) {
                         uint32_t word = code->words[pc >> 2];
                         if ((word & 255u) == OP_LOOP_LEAVE) break;
-                        if ((word & 255u) != OP_SEND) continue;
+                        if (code->orig_words && pc == d->last_exit_pc) word = code->orig_words[pc >> 2];
+                        if ((word & 255u) != OP_SEND || word >> 24 >= code->metadata_bytes / sizeof(rb_site)) continue;
                         const rb_site *sp = &((const rb_site *)code->metadata)[word >> 24];
                         rb_value sel = code->constants[sp->selector];
                         if (!rb_is_symbol(sel)) continue;
