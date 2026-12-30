@@ -10,9 +10,7 @@
 #ifndef RB_JIT_LOOP_FEEDBACK
 #define RB_JIT_LOOP_FEEDBACK 1
 #endif
-#ifndef RB_JIT_LEAF_OPS
-#define RB_JIT_LEAF_OPS 1
-#endif
+/* Generic SF_OP_LEAF -> rb_leaf_call helper (default on via RB_JIT_LEAF_OPS in rb_jit.h). */
 #endif
 
 /* Clang 18+ UBSan enables -fsanitize=function, which reads 8 bytes before an

@@ -23,6 +23,9 @@ enum { RB_JIT_K_LOOP = 0, RB_JIT_K_CALL = 1, RB_JIT_K_SF_LOOP = 2,
 #ifndef RB_JIT_TEMPLATES
 #define RB_JIT_TEMPLATES 0
 #endif
+#ifndef RB_JIT_LEAF_OPS
+#define RB_JIT_LEAF_OPS 1
+#endif
 #if defined(__linux__) && defined(__x86_64__) && RB_THREADED_DISPATCH && \
     RB_FAST_FIXNUM && RB_CALL_CACHE_SIZE && !RB_CODE_FORCE_WIDE && \
     !defined(RB_MEASURE_LOOKUP) && !defined(RB_PROFILE_VM)
