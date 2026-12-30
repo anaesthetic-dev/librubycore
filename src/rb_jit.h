@@ -88,7 +88,7 @@ typedef struct rb_jit_helpers rb_jit_helpers;
 
 enum { RB_JIT_SF_MAX_DEPTH = 32, RB_JIT_SF_MAX_TAIL = 16 };
 enum { SF_CALL_PLAIN = 0, SF_CALL_KW = 1, SF_CALL_SUPER = 2, SF_CALL_NEW = 3, SF_CALL_SEND = 4 };
-enum { SF_EDGE_PLAIN = 0, SF_EDGE_GETTER = 1, SF_EDGE_NEW_NATIVE = 2, SF_EDGE_NEW_EMPTY = 3 };
+enum { SF_EDGE_PLAIN = 0, SF_EDGE_GETTER = 1, SF_EDGE_NEW_NATIVE = 2, SF_EDGE_NEW_EMPTY = 3, SF_EDGE_SEED = 4 };
 enum { SF_KW_CALLER = 1u, SF_KW_TARGET = 2u, SF_KW_TAIL = 4u };
 
 typedef struct {
@@ -148,7 +148,7 @@ typedef struct rb_jit_sf_edge {
     const rb_code *caller;
     const rb_class *klass;
     const rb_shape *shape;
-    void *entry; /* Native entry pointer, or NULL for a shaped 1-ivar getter. */
+    void *entry; /* NULL for inline readers and empty constructors. */
     rb_code *target;
     const rb_value *init_regs;
     rb_method *body;
@@ -156,7 +156,7 @@ typedef struct rb_jit_sf_edge {
     const rb_ancestor *caller_origin;
     uint32_t packed;
     uint16_t nslot, slot;
-    uint8_t args_off, argc, seed_self, finish_reg, ivar_slot, call_flags, edge_kind, kw_mode;
+    uint8_t args_off, argc, seed_self, finish_reg, reader_slot, call_flags, edge_kind, kw_mode;
 } rb_jit_sf_edge;
 _Static_assert(sizeof(rb_jit_sf_edge) <= 96, "compact call edge");
 

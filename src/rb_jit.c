@@ -2550,7 +2550,7 @@ static int sf_ivar_get(rb_jit_sf_ctx *ctx, uint32_t kidx, uint32_t check, rb_val
                 } else value = RB_UNDEF;
             }
         } else value = RB_UNDEF;
-    } else value = rb_pair_get(s, table, name);
+    } else value = rb_ivar_pair_get(s, table, name);
     *dst = check ? (value == RB_UNDEF ? RB_FALSE : RB_TRUE) : (value == RB_UNDEF ? RB_NIL : value);
     return 1;
 }
@@ -2568,6 +2568,14 @@ static int sf_ivar_set(rb_jit_sf_ctx *ctx, uint32_t kidx, rb_value val) {
                     owner->type == RB_T_BIGINT || owner->type == RB_T_FLOAT))
         return 0;
     rb_table *table = owner->ivars;
+    if (table && (table->h.flags & RB_TABLE_PAIRS)) {
+        rb_value *slot = rb_ivar_pair_hit(s, table, name);
+        if (slot) {
+            rb_gc_store_fast(s, &table->h, slot, val);
+            ++table->mutation;
+            return 1;
+        }
+    }
 #if RB_IVAR_SHAPES
     if (RB_LIKELY(table && (table->h.flags & RB_TABLE_SHAPED))) {
         rb_shape *cur = table->shape;
@@ -3211,6 +3219,12 @@ static RB_NOINLINE int sf_edges_alloc(rb_state *s, rb_jit_cache *cache) {
     return 1;
 }
 
+static uint32_t sf_edge_pick(rb_jit_cache *cache, uint32_t set) {
+    if (!cache->sf_edges[set].caller) return set;
+    if (!cache->sf_edges[set + 1u].caller) return set + 1u;
+    return set + ((++cache->clock) & 1u);
+}
+
 /* Cold edge-cache fill, polymorphic lookup (plain, keywords, super, Class#new),
  * 1-ivar/constant fast getters, and callee promotion. Returns 0 on decline,
  * 1 when an sf_edges slot was populated, or 2 when completed inline. */
@@ -3281,9 +3295,7 @@ static RB_NOINLINE int sf_call_slow(rb_jit_sf_ctx *ctx, rb_value recv, uint32_t 
         if (!body->code) {
             if (body->builtin_id != B_INITIALIZE || sp->argc || has_kw) return 0;
             if (RB_UNLIKELY(!cache->sf_edges && !sf_edges_alloc(s, cache))) return 0;
-            uint32_t eidx = !cache->sf_edges[eset].caller ? eset :
-                            (!cache->sf_edges[eset + 1u].caller ? eset + 1u :
-                             eset + ((++cache->clock) & 1u));
+            uint32_t eidx = sf_edge_pick(cache, eset);
             rb_jit_sf_edge *e = &cache->sf_edges[eidx];
             *out_idx = eidx;
             *e = (rb_jit_sf_edge){0};
@@ -3390,6 +3402,8 @@ static RB_NOINLINE int sf_call_slow(rb_jit_sf_ctx *ctx, rb_value recv, uint32_t 
                     nslot + 4u > f->value_capacity - f->value_count))
         return 0;
 
+    const rb_shape *reader_shape = NULL;
+    uint8_t reader_slot = 0;
     /* Seeding can leave only FINISH. Read the same initialized temporary
      * as a fresh simple frame, never an argument or a captured local. */
     if (!is_new && !kw_target && target->init_regs &&
@@ -3397,12 +3411,9 @@ static RB_NOINLINE int sf_call_slow(rb_jit_sf_ctx *ctx, rb_value recv, uint32_t 
         (target->flags & C_WORD_MASK) == C_COMPACT && (target->h.flags & RB_CODE_SEALED)) {
         uint32_t word = target->words[target->seed_pc >> 2], slot = word >> 8;
         if ((word & 255u) == OP_FINISH && slot >= target->local_count && slot < nslot) {
-            ++ctx->identities;
-            ++ctx->call_steps;
-            ++ctx->nested_inlined;
-            if (RB_UNLIKELY(s->jit_enabled)) rb_jit_record(s, target, RB_JIT_ENTRY);
+            reader_slot = (uint8_t)slot;
+            edge_kind = SF_EDGE_SEED;
             *dst = slot + 1u == target->seed_self ? recv : target->init_regs[slot];
-            return 2;
         }
     }
     /* Fast paths for 2-word plain methods: 1-ivar getter and constant return (e.g. singleton bonus). */
@@ -3421,36 +3432,10 @@ static RB_NOINLINE int sf_call_slow(rb_jit_sf_ctx *ctx, rb_value recv, uint32_t 
                 const rb_shape *cur = shape;
                 while (cur && cur->name != name) cur = cur->parent;
                 if (cur && cur->slot < RB_INLINE_FIELDS) {
-                    ++ctx->identities;
-                    ctx->call_steps += 2u;
-                    ++ctx->nested_inlined;
-                    if (RB_UNLIKELY(s->jit_enabled)) rb_jit_record(s, target, RB_JIT_ENTRY);
+                    reader_slot = (uint8_t)cur->slot;
+                    reader_shape = shape;
+                    edge_kind = SF_EDGE_GETTER;
                     *dst = *rb_shape_slot(tab, cur->slot);
-                    if (klass->attached != RB_NIL) return 2;
-                    if (RB_UNLIKELY(!cache->sf_edges && !sf_edges_alloc(s, cache))) return 2;
-                    uint32_t eidx = !cache->sf_edges[eset].caller ? eset :
-                                    (!cache->sf_edges[eset + 1u].caller ? eset + 1u :
-                                     eset + ((++cache->clock) & 1u));
-                    rb_jit_sf_edge *e = &cache->sf_edges[eidx];
-                    *out_idx = eidx;
-                    *e = (rb_jit_sf_edge){0};
-                    e->caller = ccode;
-                    e->klass = klass;
-                    e->shape = shape;
-                    e->target = target;
-                    e->body = body;
-                    e->origin = origin;
-                    e->caller_origin = caller_origin;
-                    e->packed = packed;
-                    e->nslot = (uint16_t)nslot;
-                    e->args_off = (uint8_t)sp->args;
-                    e->argc = (uint8_t)sp->argc;
-                    e->ivar_slot = (uint8_t)cur->slot;
-                    e->call_flags = unwind_flags;
-                    e->edge_kind = SF_EDGE_GETTER;
-                    cache->sf_edges_used = 1;
-                    mark_shape_used(s, shape->id);
-                    return 2;
                 }
             }
         }
@@ -3471,6 +3456,32 @@ static RB_NOINLINE int sf_call_slow(rb_jit_sf_ctx *ctx, rb_value recv, uint32_t 
             }
         }
 #endif
+    }
+
+    if (edge_kind == SF_EDGE_GETTER || edge_kind == SF_EDGE_SEED) {
+        ++ctx->identities;
+        ctx->call_steps += edge_kind == SF_EDGE_SEED ? 1u : 2u;
+        ++ctx->nested_inlined;
+        if (RB_UNLIKELY(s->jit_enabled)) rb_jit_record(s, target, RB_JIT_ENTRY);
+        /* A seeded return alone must not allocate a full edge cache. */
+        if (klass->attached != RB_NIL ||
+            (!cache->sf_edges && (!reader_shape || !sf_edges_alloc(s, cache)))) return 2;
+        uint32_t eidx = sf_edge_pick(cache, eset);
+        rb_jit_sf_edge *e = &cache->sf_edges[eidx];
+        *e = (rb_jit_sf_edge){0};
+        e->caller = ccode;
+        e->klass = klass;
+        e->shape = reader_shape;
+        e->target = target;
+        e->body = body;
+        e->origin = origin;
+        e->caller_origin = caller_origin;
+        e->packed = packed;
+        e->reader_slot = reader_slot;
+        e->edge_kind = edge_kind;
+        cache->sf_edges_used = 1;
+        if (reader_shape) mark_shape_used(s, reader_shape->id);
+        return 2;
     }
 
     /* Never cache one-shot singleton classes in sf_edges: avoids evicting shared
@@ -3547,9 +3558,7 @@ static RB_NOINLINE int sf_call_slow(rb_jit_sf_ctx *ctx, rb_value recv, uint32_t 
     }
     if (freg < 0) freg = 255;
     if (RB_UNLIKELY(!cache->sf_edges && !sf_edges_alloc(s, cache))) return 0;
-    uint32_t eidx = !cache->sf_edges[eset].caller ? eset :
-                    (!cache->sf_edges[eset + 1u].caller ? eset + 1u :
-                     eset + ((++cache->clock) & 1u));
+    uint32_t eidx = sf_edge_pick(cache, eset);
     const rb_shape *shape = NULL;
     if (!is_new && cmeta->self_shape) {
         const rb_shape *need = rb_shape_by_id(s, cmeta->self_shape);
@@ -3583,7 +3592,7 @@ static RB_NOINLINE int sf_call_slow(rb_jit_sf_ctx *ctx, rb_value recv, uint32_t 
     e->argc = (uint8_t)(pos_argc + (uint32_t)has_kw);
     e->seed_self = target->seed_self;
     e->finish_reg = (uint8_t)freg;
-    e->ivar_slot = 0;
+    e->reader_slot = 0;
     e->call_flags = unwind_flags;
     e->edge_kind = edge_kind;
     e->kw_mode = (uint8_t)((has_kw ? SF_KW_CALLER : 0u) | (kw_target ? SF_KW_TARGET : 0u) |
@@ -3639,7 +3648,7 @@ static RB_NO_UBSAN_FN int sf_call_ruby(rb_jit_sf_ctx *ctx, rb_value recv, uint32
         uint32_t eidx = eset;
         int slow = sf_call_slow(ctx, recv, packed, dst, eset, &eidx, NULL);
         if (!slow) return 0;
-        if (slow == 2) return 1; /* Completed inline without caching (singleton / constant). */
+        if (slow == 2) return 1; /* Completed inline. */
         e = &ctx->sf_edges[eidx];
     }
 #ifdef RB_JIT_DIAG
@@ -3654,18 +3663,24 @@ static RB_NO_UBSAN_FN int sf_enter_edge(rb_jit_sf_ctx *ctx, rb_value recv, const
     rb_header *rh = rb_header_of(recv);
     const rb_class *klass = e->klass;
     uint8_t ekind = e->edge_kind;
-    if (ekind == SF_EDGE_GETTER) {
-        rb_table *tab = rh->ivars;
-        if (RB_UNLIKELY(!tab || !(tab->h.flags & RB_TABLE_SHAPED) || tab->shape != e->shape))
-            return 0;
+    if (ekind == SF_EDGE_GETTER || ekind == SF_EDGE_SEED) {
+        if (ekind == SF_EDGE_SEED) {
+            unsigned slot = e->reader_slot;
+            *dst = slot + 1u == e->target->seed_self ? recv : e->target->init_regs[slot];
+            ++ctx->call_steps;
+        } else {
+            rb_table *tab = rh->ivars;
+            if (RB_UNLIKELY(!tab || !(tab->h.flags & RB_TABLE_SHAPED) || tab->shape != e->shape))
+                return 0;
+            *dst = *rb_shape_slot(tab, e->reader_slot);
+            ctx->call_steps += 2u;
+        }
         ++ctx->identities;
-        ctx->call_steps += 2u;
         ++ctx->nested_inlined;
 #ifdef RB_JIT_DIAG
         if (((rb_jit_cache *)s->jit)->diag) ++((rb_jit_cache *)s->jit)->diag->edge_inlined;
 #endif
         if (RB_UNLIKELY(ctx->slow_flags & SF_SLOW_PROFILE)) rb_jit_record(s, e->target, RB_JIT_ENTRY);
-        *dst = *rb_shape_slot(tab, e->ivar_slot);
         return 1;
     }
     if (RB_UNLIKELY(ekind == SF_EDGE_NEW_EMPTY)) {
@@ -3904,6 +3919,12 @@ static int sf_symbol_send(rb_jit_sf_ctx *ctx, rb_value recv, uint32_t packed, rb
             return 1;
         }
         edge = &ctx->sf_edges[slot];
+    }
+    if (edge->edge_kind == SF_EDGE_SEED || edge->edge_kind == SF_EDGE_GETTER) {
+        if (!sf_enter_edge(ctx, recv, NULL, dst, edge)) return 0;
+        ++ctx->identities;
+        ctx->call_steps += 2u;
+        return 1;
     }
     /* The target can mutate or reallocate the splatted Array. Keep the
      * original arguments, including the selector, in the reserved window. */

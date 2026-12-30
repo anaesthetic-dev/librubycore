@@ -2262,6 +2262,18 @@ static void symbol_sends(void) {
         {"class D; def value; 7; end; end; o=D.new; n=0; t=0; "
          "begin; t+=o.value; n+=1; eval('class D; def value; 2; end; end') if n==300; "
          "end while n<500; t", 2500},
+        /* The reader creates the edge cache. A seeded return of self must
+         * use the current receiver, even after a change of receiver. */
+        {"class D; def initialize(x); @x=x; end; def x; @x; end; "
+         "def me; self; end; def offset; 3; end; end; a=[D.new(1),D.new(3)]; n=0; t=0; "
+         "begin; o=a[n&1]; t+=o.send(:me).x+o.offset; n+=1; end while n<500; t", 2500},
+        /* Identical class and selector, but the ivar slot differs. */
+        {"class D; def initialize(first); if first; @x=0; end; "
+         "@a=1; @b=2; @c=3; @d=4; @e=5; @f=6; @g=7; @h=8; "
+         "@i=9; @j=10; @k=11; @l=12; @m=13; @n=14; @o=15; @p=16; "
+         "if first; @x=1; else; @x=2; end; end; def tick; @x+=1; @x; end; end; "
+         "a=[D.new(true),D.new(false)]; row=[:tick]; n=0; t=0; "
+         "begin; t+=a[n&1].send(*row); n+=1; end while n<500; t", 63500},
         /* Each callee changes the selector for the next iteration. */
         {"class D; def ping(a); a[0]=:pong; 41; end; def pong(a); a[0]=:ping; 43; end; end; "
          "row=[:ping]; row<<row; o=D.new; n=0; t=0; "

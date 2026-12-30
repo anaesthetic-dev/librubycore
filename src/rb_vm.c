@@ -4560,7 +4560,7 @@ L_op_ivar_get: {
                 } else value = RB_UNDEF;
             }
         } else value = RB_UNDEF;
-    } else value = rb_pair_get(s, table, name);
+    } else value = rb_ivar_pair_get(s, table, name);
     value = c ? (value == RB_UNDEF ? RB_FALSE : RB_TRUE) : (value == RB_UNDEF ? RB_NIL : value);
     VM_STORE_NEXT(a, value);
 }
@@ -4573,37 +4573,43 @@ L_abc_ivar_set:
 L_op_ivar_set: {
     int res;
     RB_PROFILE(RB_PROF_OPCODE, OP_IVAR_SET);
+    if (RB_LIKELY(rb_is_heap(r->self))) {
+        rb_header *owner = rb_header_of(r->self);
+        rb_table *table = owner->ivars;
+        rb_value name = code->constants[b], *slot;
+        if (RB_UNLIKELY(!table || (owner->flags & RB_OBJ_FROZEN) ||
+                        owner->type == RB_T_BIGINT || owner->type == RB_T_FLOAT))
+            goto L_ivar_set_slow;
 #if RB_IVAR_SHAPES
-    {
-        rb_value self = r->self;
-        if (RB_LIKELY(rb_is_heap(self))) {
-            rb_header *owner = rb_header_of(self);
-            rb_table *table = owner->ivars;
-            if (RB_LIKELY(!(owner->flags & RB_OBJ_FROZEN) && owner->type != RB_T_BIGINT && owner->type != RB_T_FLOAT &&
-                table && (table->h.flags & RB_TABLE_SHAPED))) {
-                rb_shape *cur = table->shape;
-                rb_value name = code->constants[b];
-                rb_ivar_set_cache *ic = &s->ivar_set_cache[(code->site_base + b) & (RB_IVAR_CACHE_SIZE - 1)];
-                if (RB_LIKELY(ic->epoch == s->shape_epoch && ic->old_shape == cur && ic->name == name)) {
-                    rb_value val = RB_LIKELY(VM_DIRECT() || a >= code->local_count) ? regs[a] : rb_local_get(s, s->current->frame_count - 1, a);
-                    rb_shape *ns = ic->new_shape;
-                    assert(ns);
-                    if (RB_UNLIKELY(ns != cur)) {
-                        /* The same transition may target a smaller receiver. */
-                        if (RB_UNLIKELY(!rb_shape_fits(table, ic->slot))) goto L_ivar_set_slow;
-                        ++ns->references;
-                        if (cur) --cur->references;
-                        table->shape = ns;
-                        rb_gc_barrier_value_fast(s, &table->h, name);
-                    }
-                    rb_gc_store_fast(s, &table->h, rb_shape_slot(table, ic->slot), val);
-                    VM_NEXT();
-                }
+        if (RB_LIKELY(table->h.flags & RB_TABLE_SHAPED)) {
+            rb_shape *cur = table->shape;
+            rb_ivar_set_cache *ic = &s->ivar_set_cache[(code->site_base + b) & (RB_IVAR_CACHE_SIZE - 1)];
+            if (RB_UNLIKELY(ic->epoch != s->shape_epoch || ic->old_shape != cur || ic->name != name))
+                goto L_ivar_set_slow;
+            rb_shape *ns = ic->new_shape;
+            assert(ns);
+            if (RB_UNLIKELY(ns != cur)) {
+                /* The same transition may target a smaller receiver. */
+                if (RB_UNLIKELY(!rb_shape_fits(table, ic->slot))) goto L_ivar_set_slow;
+                ++ns->references;
+                if (cur) --cur->references;
+                table->shape = ns;
+                rb_gc_barrier_value_fast(s, &table->h, name);
             }
+            slot = rb_shape_slot(table, ic->slot);
+        } else
+#endif
+        {
+            slot = rb_ivar_pair_hit(s, table, name);
+            if (!slot) goto L_ivar_set_slow;
+            ++table->mutation;
         }
+        rb_value val = RB_LIKELY(VM_DIRECT() || a >= code->local_count) ?
+            regs[a] : rb_local_get(s, s->current->frame_count - 1, a);
+        rb_gc_store_fast(s, &table->h, slot, val);
+        VM_NEXT();
     }
 L_ivar_set_slow:
-#endif
     r->pc = VM_PC_LOGICAL();
     res = vm_ivar_set_step(s, s->current, r, code, a, b);
     if (RB_UNLIKELY(res <= 0)) { VM_FLUSH_STEPS(); return failed(s, (rb_status)(-res)); }
@@ -5316,7 +5322,7 @@ dispatch:
                         } else value = RB_UNDEF;
                     }
                 } else value = RB_UNDEF;
-            } else value = rb_pair_get(s, table, name);
+            } else value = rb_ivar_pair_get(s, table, name);
             value = c ? (value == RB_UNDEF ? RB_FALSE : RB_TRUE) : (value == RB_UNDEF ? RB_NIL : value);
             goto store;
         }

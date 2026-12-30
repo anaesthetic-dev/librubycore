@@ -278,7 +278,20 @@ static inline size_t rb_hash_buffer_bytes(uint32_t capacity) {
 }
 rb_status rb_pairs_reserve(rb_state *s, rb_table *table, uint32_t need);
 rb_value rb_table_get(rb_table *t, rb_value key);
-rb_value rb_pair_get(rb_state *s, rb_table *t, rb_value key);
+/* The bytecode verifier checks the ivar Symbol, and the executing code
+ * roots it. Only the numeric position is speculative across receivers. */
+static RB_ALWAYS_INLINE rb_value *rb_ivar_pair_hit(rb_state *s, rb_table *t, rb_value name) {
+    assert(t && (t->h.flags & RB_TABLE_PAIRS));
+    assert(rb_is_symbol(name) && rb_symbol_index(name)<s->symbol_count);
+    uint32_t i=s->symbols[rb_symbol_index(name)].pair_slot;
+    return i<t->used && t->pairs[i].key==name ? &t->pairs[i].value : NULL;
+}
+rb_value rb_ivar_pair_miss(rb_state *s, rb_table *t, rb_value name);
+static RB_ALWAYS_INLINE rb_value rb_ivar_pair_get(rb_state *s, rb_table *t, rb_value name) {
+    if (!t) return RB_UNDEF;
+    rb_value *slot=rb_ivar_pair_hit(s,t,name);
+    return RB_LIKELY(slot) ? *slot : rb_ivar_pair_miss(s,t,name);
+}
 static inline rb_value rb_hash_symbol_get(const rb_hash *h, rb_value key) {
     if (!h) return RB_UNDEF;
     if (h->table) return rb_table_get(h->table, key);

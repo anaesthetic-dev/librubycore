@@ -184,15 +184,9 @@ static inline rb_symbol_entry *pair_symbol(rb_state *s, rb_value key) {
 }
 /* Wide objects leave the shape tree, but repeated names usually retain
  * their positions. The hint is independent of owner, capacity and epoch. */
-rb_value rb_pair_get(rb_state *s, rb_table *t, rb_value key) {
-    if (!t) return RB_UNDEF;
-    assert(t->h.flags & RB_TABLE_PAIRS);
-    rb_symbol_entry *e=pair_symbol(s,key);
-    if (!e) return rb_table_get(t,key);
-    uint32_t i=e->pair_slot;
-    if (i<t->used && t->pairs[i].key==key) return t->pairs[i].value;
-    for (i=0;i<t->used;++i) if (t->pairs[i].key==key) {
-        e->pair_slot=i;
+rb_value rb_ivar_pair_miss(rb_state *s, rb_table *t, rb_value key) {
+    for (uint32_t i=0;i<t->used;++i) if (t->pairs[i].key==key) {
+        s->symbols[rb_symbol_index(key)].pair_slot=i;
         return t->pairs[i].value;
     }
     return RB_UNDEF;

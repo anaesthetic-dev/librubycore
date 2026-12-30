@@ -397,10 +397,10 @@ static void om_shape_limits(void) {
         OM(rb_ivar_set(s,object,extra,RB_TRUE)==RB_OK);
         OM((owner->ivars->h.flags & RB_TABLE_PAIRS) && rb_ivar_get(object,extra)==RB_TRUE);
         OM(owner->ivars->h.bytes==sizeof(rb_table));
-        OM(rb_pair_get(s,owner->ivars,extra)==RB_TRUE);
+        OM(rb_ivar_pair_get(s,owner->ivars,extra)==RB_TRUE);
         owner->flags|=RB_OBJ_FROZEN;
         OM(rb_ivar_set(s,object,extra,RB_FALSE)==RB_EXCEPTION);
-        OM(rb_pair_get(s,owner->ivars,extra)==RB_TRUE);
+        OM(rb_ivar_pair_get(s,owner->ivars,extra)==RB_TRUE);
         rb_root_store(s,&s->pending_error,RB_NIL);
     }
     om_collect(s,&t); OM(rb_ivar_get(object,name)==RB_TRUE);
