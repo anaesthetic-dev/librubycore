@@ -1,10 +1,15 @@
 /* Phase 5.4 / 5.5 Thread, GVL, rb_nogvl, Mutex, CV, Queue, and concurrency tests. */
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include <ruby_core.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
 #include <windows.h>
 static double now_sec(void) {
     LARGE_INTEGER f, t;
@@ -13,7 +18,6 @@ static double now_sec(void) {
     return (double)t.QuadPart / (double)f.QuadPart;
 }
 #else
-#define _POSIX_C_SOURCE 200809L
 #include <time.h>
 static double now_sec(void) {
     struct timespec ts;

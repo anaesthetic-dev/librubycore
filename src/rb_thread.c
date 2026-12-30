@@ -435,7 +435,7 @@ rb_status rb_thread_pass(rb_state *s) {
     gvl_release_locked(g, s);
     os_mutex_unlock(&g->mu);
 #ifdef _WIN32
-    SwitchToThread();
+    (void)SwitchToThread();
 #else
     sched_yield();
 #endif
@@ -517,7 +517,7 @@ static rb_status thread_wait_impl(rb_state *s, int64_t timeout_ns, int *timed_ou
     if (rb_atomic_load_u32(&t->pending_intr)) {
         uint32_t intr = rb_atomic_load_u32(&t->pending_intr);
         if (!(intr & (RB_INTR_KILL | RB_INTR_RAISE))) {
-            rb_atomic_and_u32(&t->pending_intr, ~RB_INTR_WAKE);
+            rb_atomic_and_u32(&t->pending_intr, ~(uint32_t)RB_INTR_WAKE);
             rb_atomic_store_u32(&s->vm_interrupt, compute_vm_intr_locked(g, t));
             wk = 1;
         }

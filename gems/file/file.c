@@ -12,6 +12,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <direct.h>
+#include <fcntl.h>
 #include <io.h>
 #include <sys/stat.h>
 #define RB_STAT_T struct _stat64
@@ -483,7 +484,7 @@ static rb_status dir_chdir(rb_handle_scope *sc, rb_handle self, uint32_t argc,
         rb_handle arg;
         TRY(rb_make_string(sc, target, strlen(target), &arg));
         rb_status st = rb_yield(sc, 1, &arg, out);
-        (void)RB_CHDIR(prev);
+        if (RB_CHDIR(prev) != 0) { /* ignore restore error */ }
         return st;
     }
     return rb_make_integer(sc, 0, out);
