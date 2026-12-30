@@ -3462,8 +3462,11 @@ static int sf_leaf_call(rb_jit_sf_ctx *ctx, rb_value recv, uint32_t packed, rb_v
     const rb_site *sp = &((const rb_site *)ccode->metadata)[ordinal];
     uint32_t flags = sp->flags;
     ++ctx->helper_calls;
-    if (RB_UNLIKELY((ccode->words[send_ip] & 255u) != OP_SEND ||
-                    s->next_identity + ctx->identities + ctx->reader_hits + ctx->builtin_sends >= UINT64_MAX))
+    if (RB_UNLIKELY((ccode->words[send_ip] & 255u) != OP_SEND)) {
+        if (!ctx->depth) ctx->promoting = 2;
+        return 0;
+    }
+    if (RB_UNLIKELY(s->next_identity + ctx->identities + ctx->reader_hits + ctx->builtin_sends >= UINT64_MAX))
         return 0;
     rb_class *klass = rb_fast_lookup_class(s, recv);
     rb_method *entry = NULL, *body = NULL;
@@ -5613,6 +5616,13 @@ static RB_NO_UBSAN_FN uint64_t execute_safepoint(rb_state *s, const rb_frame *r,
                 loop->retry = sf_retry(site, 1);
             }
         }
+    } else if (loop->entry && reason == RB_JIT_GUARD && ctx->promoting == 2 &&
+               loop->versions < RB_JIT_VERSIONS) {
+        /* An SF_OP_LEAF site was quickened since compilation; upgrade to the
+         * quickened opcode instead of repeatedly bailing for serial parity. */
+        ((rb_jit_sf_meta *)loop->meta)->retry_send = (uint8_t)(relative + 1u);
+        loop->misses = REBUILD;
+        loop->retry = sf_retry(site, 1);
     }
     return ((uint64_t)steps << 32) | ret_flags | (start_ip + relative);
 }

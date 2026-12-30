@@ -1836,7 +1836,7 @@ static void leaf_and_return_ops(void) {
             "r + f.to_i + b + e + fr + k.bytesize; end; "
             "o1 = M1.new(4); o2 = M2.new(5); def o2.bonus; 13; end; o3 = M3.new(6); "
             "objs = [o1, o2, o3, M2.new(7)]; ss = 'abc'; def ss.bytesize; 77; end; "
-            "i = 0; t = 0; while i < 200; "
+            "i = 0; t = 0; while i < 240; "
             "h = {'0' => 11, '3' => 17}; "
             "ex = if i >= 100 && i % 4 == 0; nil; else; i + 0.5; end; "
             "tx = if i == 150; ss; else; 'hi'; end; "
