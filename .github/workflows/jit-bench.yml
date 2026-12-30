@@ -8,7 +8,7 @@ on:
       baseline:
         description: Baseline commit, branch, or tag for A/B comparison
         type: string
-        default: '2f16c19'
+        default: 'e10a206'
       candidate:
         description: Candidate commit, branch, or tag (blank uses workflow ref HEAD)
         type: string
@@ -91,11 +91,11 @@ jobs:
           test "$direct_sz" -le 640000
           test "$dual_sz" -le 640000
 
-      - name: Run 36,000-program differential corpus on direct and dual
+      - name: Run 38,000-program differential corpus on direct and dual
         run: |
           set -euo pipefail
           mkdir -p results/corpus
-          for suite in loops calls iterators real allocating decisions nested; do
+          for suite in loops calls iterators real allocating decisions nested adaptive; do
             python3 -B benchmarks/jit-corpus.py --suite "$suite" --out "results/corpus/$suite.txt"
             sha256sum "results/corpus/$suite.txt" >> results/corpus/sha256.txt
             for prof in direct dual; do
@@ -210,7 +210,7 @@ jobs:
     timeout-minutes: 60
     env:
       MODE: ${{ inputs.mode || 'full' }}
-      BASELINE: ${{ inputs.baseline || '2f16c19' }}
+      BASELINE: ${{ inputs.baseline || 'e10a206' }}
       CANDIDATE: ${{ inputs.candidate || github.sha }}
       REQ_ROUNDS: ${{ inputs.rounds || '0' }}
     steps:
@@ -253,6 +253,7 @@ jobs:
 
           build_arm A "$BASELINE" "-DRB_ENABLE_JIT=ON -DRB_JIT_TEMPLATES=OFF" "ruby-core ruby-steady"
           build_arm B "$CANDIDATE" "-DRB_ENABLE_JIT=ON -DRB_JIT_TEMPLATES=OFF" "ruby-core ruby-steady ruby-steady-sample"
+          build_arm B0 "$CANDIDATE" "-DRB_ENABLE_JIT=ON -DRB_JIT_TEMPLATES=OFF -DCMAKE_C_FLAGS=-DRB_JIT_LOOP_FEEDBACK=0" "ruby-core ruby-steady"
           if [[ "$MODE" == "full" || "$MODE" == "real" ]]; then
             build_arm P "$CANDIDATE" "-DRB_ENABLE_JIT=OFF" "ruby-core ruby-steady"
           fi
@@ -260,6 +261,82 @@ jobs:
           b_sz=$(wc -c < "$RUNNER_TEMP/build-B/ruby-core.stripped")
           echo "delta (B - A): $((b_sz - a_sz)) B" | tee -a results/sizes.txt
           test "$b_sz" -le 640000
+
+      - name: Analyze binary section sizes and largest symbols
+        run: |
+          set -euo pipefail
+          python3 -B - << 'PY' > results/size-report.txt
+          import collections, os, subprocess
+          from pathlib import Path
+
+          tmp = Path(os.environ["RUNNER_TEMP"])
+          def sec_sizes(path):
+              out = subprocess.check_output(["readelf", "-SW", str(path)], text=True)
+              res = {}
+              for line in out.splitlines():
+                  parts = line.split()
+                  for idx, tok in enumerate(parts):
+                      if tok in (".text", ".rodata", ".data", ".bss") and idx + 4 < len(parts):
+                          res[tok] = int(parts[idx + 4], 16)
+                          break
+              return res
+
+          sa = sec_sizes(tmp / "build-A" / "ruby-core.stripped")
+          sb = sec_sizes(tmp / "build-B" / "ruby-core.stripped")
+          print("=== Stripped ELF sections (A baseline vs B candidate) ===")
+          for k in (".text", ".rodata", ".data", ".bss"):
+              va, vb = sa.get(k, 0), sb.get(k, 0)
+              print(f"  {k:8s}: A={va:7d} B  B={vb:7d} B  delta={vb - va:+d} B")
+
+          nm_out = subprocess.check_output(
+              ["nm", "-S", "--size-sort", "--defined-only", str(tmp / "build-B" / "ruby-core")],
+              text=True)
+          syms = []
+          groups = collections.Counter()
+          for line in nm_out.splitlines():
+              parts = line.split()
+              if len(parts) >= 4 and parts[2] in ("T", "t", "W", "w", "R", "r"):
+                  sz = int(parts[1], 16)
+                  name = parts[3]
+                  syms.append((sz, parts[2], name))
+                  if any(k in name for k in ("jit", "sf_", "emit", "x64")):
+                      groups["jit"] += sz
+                  elif name.startswith(("vm_", "L_", "rb_run", "rb_vm")):
+                      groups["vm"] += sz
+                  elif any(k in name for k in ("gc_", "rb_gc", "pool_", "rb_mem", "rb_object", "sweep", "minor_")):
+                      groups["gc_alloc"] += sz
+                  elif any(k in name for k in ("hash", "rb_table", "rb_fstring", "rb_intern", "rb_key")):
+                      groups["hash_keys"] += sz
+                  elif any(k in name for k in ("compile", "parse", "emit_", "lex", "rb_code")):
+                      groups["compiler"] += sz
+                  elif any(k in name for k in ("frame", "push_", "fast_send", "fast_construct", "leaf", "arg")):
+                      groups["dispatch_frame"] += sz
+                  else:
+                      groups["core_other"] += sz
+
+          print("\n=== Unstripped text/rodata grouped by subsystem (B) ===")
+          for g, sz in groups.most_common():
+              print(f"  {g:16s}: {sz:7d} B")
+
+          print("\n=== Top 35 largest symbols in build-B/ruby-core ===")
+          for sz, kind, name in reversed(syms[-35:]):
+              print(f"  {sz:7d} B  [{kind}] {name}")
+          PY
+          cat results/size-report.txt
+
+      - name: Run same-commit adaptive loop policy A/B (B vs B0)
+        run: |
+          set -euo pipefail
+          ROUNDS="$REQ_ROUNDS"
+          if [[ "$ROUNDS" == "0" || -z "$ROUNDS" ]]; then
+            if [[ "$MODE" == "quick" ]]; then ROUNDS=5; else ROUNDS=10; fi
+          fi
+          python3 -B benchmarks/jit-real.py \
+            --candidate "$RUNNER_TEMP/build-B" \
+            --previous "$RUNNER_TEMP/build-B0" \
+            --rounds "$ROUNDS" \
+            --workloads ast_eval middleware_stack model_hydrate json_tree event_fiber gc_churn records \
+            --out results/policy-ab.json | tee results/policy-ab.log
 
       - name: Run 7 real workloads vs Baseline & CRuby (interpreter / YJIT / ZJIT)
         run: |
@@ -291,7 +368,7 @@ jobs:
             "${EXTRA_ARGS[@]}" \
             --out results/real.json | tee results/real.log
 
-      - name: Capture SIGPROF CPU profiles on all 7 real workloads
+      - name: Capture high-sample SIGPROF profiles & per-site RB_JIT_DIAG report
         run: |
           set -euo pipefail
           python3 -B - << 'PY' > results/profiles.txt
@@ -308,16 +385,17 @@ jobs:
                   sym_addrs.append(int(parts[0], 16))
                   sym_names.append(parts[2])
 
+          # Tuned for >= 3,000 samples per workload at 200 us (5 kHz) on EPYC runners.
           workloads = [
-              ("ast_eval", "benchmarks/real/ast_eval.rb", "# timed", 60),
-              ("middleware_stack", "benchmarks/real/middleware_stack.rb", "# timed", 30),
-              ("model_hydrate", "benchmarks/real/model_hydrate.rb", "# timed", 50),
-              ("json_tree", "benchmarks/real/json_tree.rb", "# timed", 100),
-              ("event_fiber", "benchmarks/real/event_fiber.rb", "# timed", 25),
-              ("gc_churn", "benchmarks/real/gc_churn.rb", "# timed", 12),
-              ("records", "benchmarks/lua_compare/records.rb", "checksum = 0", 16),
+              ("ast_eval", "benchmarks/real/ast_eval.rb", "# timed", 350),
+              ("middleware_stack", "benchmarks/real/middleware_stack.rb", "# timed", 160),
+              ("model_hydrate", "benchmarks/real/model_hydrate.rb", "# timed", 260),
+              ("json_tree", "benchmarks/real/json_tree.rb", "# timed", 550),
+              ("event_fiber", "benchmarks/real/event_fiber.rb", "# timed", 120),
+              ("gc_churn", "benchmarks/real/gc_churn.rb", "# timed", 70),
+              ("records", "benchmarks/lua_compare/records.rb", "checksum = 0", 75),
           ]
-          env = dict(os.environ, RB_JIT="direct", RB_STEADY_SAMPLE_US="1000")
+          env = dict(os.environ, RB_JIT="direct", RB_STEADY_SAMPLE_US="200")
           for name, path, marker, count in workloads:
               checksum = str(real[name]["checksum"])
               p = subprocess.run([str(exe), path, marker, checksum, str(count)], env=env,
@@ -326,6 +404,9 @@ jobs:
                   print(f"=== {name} FAILED rc={p.returncode}: {p.stderr[:240]} ===")
                   continue
               base = None
+              exe_ranges = []
+              jit_ranges = []
+              lib_ranges = []
               maps_mode = False
               rips = []
               exe_name = exe.name
@@ -337,28 +418,95 @@ jobs:
                       maps_mode = False
                       continue
                   if maps_mode:
-                      if exe_name in line and base is None:
-                          parts = line.split()
-                          start = int(parts[0].split("-")[0], 16)
-                          off = int(parts[2], 16)
-                          base = start - off
+                      parts = line.split(None, 5)
+                      if len(parts) < 5:
+                          continue
+                      lo, hi = (int(x, 16) for x in parts[0].split("-"))
+                      perms = parts[1]
+                      off = int(parts[2], 16)
+                      mpath = parts[5].strip() if len(parts) == 6 else ""
+                      if exe_name in mpath:
+                          if base is None:
+                              base = lo - off
+                          if "x" in perms:
+                              exe_ranges.append((lo, hi))
+                      elif "x" in perms:
+                          if not mpath:
+                              jit_ranges.append((lo, hi))
+                          else:
+                              tag = Path(mpath).name
+                              if "libc" in tag:
+                                  tag = "[libc]"
+                              elif "libm" in tag:
+                                  tag = "[libm]"
+                              elif "ld-linux" in tag:
+                                  tag = "[ld]"
+                              else:
+                                  tag = f"[{tag}]"
+                              lib_ranges.append((lo, hi, tag))
                   elif line.startswith("rip="):
                       rips.append(int(line[4:], 16))
               counts = collections.Counter()
               for rip in rips:
-                  if base is not None and rip >= base:
+                  in_exe = any(lo <= rip < hi for lo, hi in exe_ranges)
+                  if in_exe and base is not None and rip >= base:
                       rel = rip - base
                       idx = bisect.bisect_right(sym_addrs, rel) - 1
                       if idx >= 0 and rel - sym_addrs[idx] < 0x100000:
                           counts[sym_names[idx]] += 1
                           continue
-                  counts["[JIT/libc]"] += 1
+                  if any(lo <= rip < hi for lo, hi in jit_ranges):
+                      counts["[JIT RX]"] += 1
+                      continue
+                  matched_lib = None
+                  for lo, hi, tag in lib_ranges:
+                      if lo <= rip < hi:
+                          matched_lib = tag
+                          break
+                  counts[matched_lib or "[other/unmapped]"] += 1
               total = len(rips)
               print(f"=== {name} ({total} samples) ===")
-              for fn, n in counts.most_common(14):
-                  print(f"  {100.0 * n / total:5.1f}% ({n:4d}) {fn}")
+              for fn, n in counts.most_common(16):
+                  print(f"  {100.0 * n / total:5.1f}% ({n:5d}) {fn}")
           PY
           cat results/profiles.txt
+
+          python3 -B - << 'PY' > results/jit-diag.txt
+          import json, os, subprocess
+          from pathlib import Path
+
+          exe = Path(os.environ["RUNNER_TEMP"]) / "build-B" / "ruby-steady-sample"
+          real = json.loads(Path("results/real.json").read_text())["workloads"]
+          workloads = [
+              ("ast_eval", "benchmarks/real/ast_eval.rb", "# timed", 3),
+              ("middleware_stack", "benchmarks/real/middleware_stack.rb", "# timed", 3),
+              ("model_hydrate", "benchmarks/real/model_hydrate.rb", "# timed", 3),
+              ("json_tree", "benchmarks/real/json_tree.rb", "# timed", 3),
+              ("event_fiber", "benchmarks/real/event_fiber.rb", "# timed", 3),
+              ("gc_churn", "benchmarks/real/gc_churn.rb", "# timed", 2),
+              ("records", "benchmarks/lua_compare/records.rb", "checksum = 0", 2),
+          ]
+          env = dict(os.environ, RB_JIT="direct", RB_JIT_PROFILE="1", RB_STEADY_SAMPLE_US="999999")
+          for name, path, marker, count in workloads:
+              checksum = str(real[name]["checksum"])
+              p = subprocess.run([str(exe), path, marker, checksum, str(count)], env=env,
+                                 capture_output=True, text=True, timeout=180)
+              print(f"=== {name} ===")
+              if p.returncode != 0:
+                  print(f"  FAILED rc={p.returncode}: {p.stderr[:240]}")
+                  continue
+              diag_lines = []
+              for line in p.stderr.splitlines():
+                  if line.startswith(("jit_diag_summary ", "jit_native ")):
+                      print(" ", line)
+                  elif line.startswith("jit_diag "):
+                      kv = dict(tok.split("=", 1) for tok in line.split()[1:] if "=" in tok)
+                      score = int(kv.get("side", 0)) + int(kv.get("guard", 0)) + int(kv.get("entries", 0)) + int(kv.get("hits", 0))
+                      diag_lines.append((score, line))
+              for _, line in sorted(diag_lines, reverse=True)[:12]:
+                  print(" ", line)
+          PY
+          cat results/jit-diag.txt
 
       - name: Run LuaJIT primary, objects, and iterators suites
         if: ${{ env.MODE == 'full' }}
@@ -395,6 +543,15 @@ jobs:
           if (res / "sizes.txt").exists():
               print("### Binary sizes (stripped Release LTO)\n```")
               print((res / "sizes.txt").read_text().strip())
+              print("```\n")
+          if (res / "size-report.txt").exists():
+              print("### ELF sections & subsystem breakdown\n```")
+              for line in (res / "size-report.txt").read_text().splitlines()[:26]:
+                  print(line)
+              print("```\n")
+          if (res / "policy-ab.log").exists():
+              print("### Same-commit adaptive loop policy A/B (B vs B0)\n```")
+              print((res / "policy-ab.log").read_text().strip())
               print("```\n")
           if (res / "real.json").exists():
               data = json.loads((res / "real.json").read_text())

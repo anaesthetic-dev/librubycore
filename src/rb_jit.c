@@ -7,6 +7,9 @@
 #if RB_ENABLE_JIT
 #if RB_JIT_X64
 #include <time.h>
+#ifndef RB_JIT_LOOP_FEEDBACK
+#define RB_JIT_LOOP_FEEDBACK 1
+#endif
 #endif
 
 /* Clang 18+ UBSan enables -fsanitize=function, which reads 8 bytes before an
@@ -38,9 +41,139 @@ static RB_NOINLINE rb_jit_profile *profile_new(rb_state *s) {
     }
     s->gc.debt = debt; /* Fixed storage, not garbage the next cycle can reclaim. */
     memset(profile, 0, bytes);
+#if RB_JIT_X64 && defined(RB_JIT_DIAG)
+    if (s->jit_mode) ((rb_jit_cache *)profile)->diag = (rb_jit_diag *)calloc(1, sizeof(rb_jit_diag));
+#endif
     s->jit = profile;
     return profile;
 }
+
+#if RB_JIT_X64 && defined(RB_JIT_DIAG)
+const rb_jit_diag *rb_jit_diagnostics(const rb_state *s) {
+    if (!s || !s->jit || !s->jit_mode) return NULL;
+    return ((const rb_jit_cache *)s->jit)->diag;
+}
+
+const char *rb_jit_reject_name(uint32_t reason) {
+    switch (reason) {
+    case RB_JIT_REJ_NONE: return "none";
+    case RB_JIT_REJ_TOO_SHORT: return "too_short";
+    case RB_JIT_REJ_TOO_LONG: return "too_long";
+    case RB_JIT_REJ_WIDE: return "wide";
+    case RB_JIT_REJ_HANDLERS: return "handlers";
+    case RB_JIT_REJ_UNSUPPORTED: return "unsupported";
+    case RB_JIT_REJ_RETRY_SEND: return "retry_send";
+    case RB_JIT_REJ_NO_FINISH: return "no_finish";
+    case RB_JIT_REJ_LOW_WORK: return "low_work";
+    case RB_JIT_REJ_NO_PROGRESS: return "no_progress";
+    case RB_JIT_REJ_EMIT: return "emit";
+    case RB_JIT_REJ_DENIED: return "denied";
+    default: return "unknown";
+    }
+}
+
+const char *rb_jit_opcode_name(uint32_t raw_op) {
+    if (raw_op >= RB_I_AD && raw_op < RB_I_PAIR) raw_op -= RB_I_AD;
+    switch (raw_op) {
+    case OP_CONST: return "CONST";
+    case OP_MOVE: return "MOVE";
+    case OP_GET: return "GET";
+    case OP_SET: return "SET";
+    case OP_CELL_GET: return "CELL_GET";
+    case OP_CELL_SET: return "CELL_SET";
+    case OP_SEND: return "SEND";
+    case OP_PROC: return "PROC";
+    case OP_NAMED: return "NAMED";
+    case OP_ARRAY: return "ARRAY";
+    case OP_RETURN: return "RETURN";
+    case OP_FINISH: return "FINISH";
+    case OP_ENTER: return "ENTER";
+    case OP_LEAVE: return "LEAVE";
+    case OP_END_ENSURE: return "END_ENSURE";
+    case OP_DEF: return "DEF";
+    case OP_CLASS: return "CLASS";
+    case OP_SELF: return "SELF";
+    case OP_CONSTANT: return "CONSTANT";
+    case OP_CLASS_EXT: return "CLASS_EXT";
+    case OP_BREAK: return "BREAK";
+    case OP_NEXT: return "NEXT";
+    case OP_YIELD: return "YIELD";
+    case OP_JUMP: return "JUMP";
+    case OP_BRANCH_FALSE: return "BRANCH_FALSE";
+    case OP_BRANCH_TRUE: return "BRANCH_TRUE";
+    case OP_HASH: return "HASH";
+    case OP_SUPER: return "SUPER";
+    case OP_DEFAULT: return "DEFAULT";
+    case OP_ARG_CONVERT: return "ARG_CONVERT";
+    case OP_ARG_CHECK: return "ARG_CHECK";
+    case OP_ARG_APPEND: return "ARG_APPEND";
+    case OP_FORWARD: return "FORWARD";
+    case OP_KEY_DEFAULT: return "KEY_DEFAULT";
+    case OP_KEY_MERGE: return "KEY_MERGE";
+    case OP_KEY_FORWARD: return "KEY_FORWARD";
+    case OP_KEY_INIT: return "KEY_INIT";
+    case OP_PRIMITIVE: return "PRIMITIVE";
+    case OP_LOOP_ENTER: return "LOOP_ENTER";
+    case OP_LOOP_LEAVE: return "LOOP_LEAVE";
+    case OP_LOOP_CONTROL: return "LOOP_CONTROL";
+    case OP_STRINGIFY: return "STRINGIFY";
+    case OP_TEXT_JOIN: return "TEXT_JOIN";
+    case OP_INTERN_TEXT: return "INTERN_TEXT";
+    case OP_RANGE: return "RANGE";
+    case OP_IVAR_GET: return "IVAR_GET";
+    case OP_IVAR_SET: return "IVAR_SET";
+    case RB_Q_FIX_ADD: return "Q_FIX_ADD";
+    case RB_Q_FIX_SUB: return "Q_FIX_SUB";
+    case RB_Q_FIX_MUL: return "Q_FIX_MUL";
+    case RB_Q_FIX_DIV: return "Q_FIX_DIV";
+    case RB_Q_FIX_MOD: return "Q_FIX_MOD";
+    case RB_Q_FIX_AND: return "Q_FIX_AND";
+    case RB_Q_FIX_OR: return "Q_FIX_OR";
+    case RB_Q_FIX_XOR: return "Q_FIX_XOR";
+    case RB_Q_FIX_EQ: return "Q_FIX_EQ";
+    case RB_Q_FIX_LT: return "Q_FIX_LT";
+    case RB_Q_FIX_LE: return "Q_FIX_LE";
+    case RB_Q_FIX_GT: return "Q_FIX_GT";
+    case RB_Q_FIX_GE: return "Q_FIX_GE";
+    case RB_Q_SEND_RUBY: return "Q_SEND_RUBY";
+    case RB_Q_SEND_PROC: return "Q_SEND_PROC";
+    case RB_Q_ARR_AT: return "Q_ARR_AT";
+    case RB_Q_ARR_SET: return "Q_ARR_SET";
+    case RB_Q_ARR_LEN: return "Q_ARR_LEN";
+    case RB_Q_ARR_EMPTY: return "Q_ARR_EMPTY";
+    case RB_Q_ARR_POP: return "Q_ARR_POP";
+    case RB_Q_ARR_PUSH: return "Q_ARR_PUSH";
+    case RB_Q_STR_BYTESIZE: return "Q_STR_BYTESIZE";
+    case RB_Q_STR_EQ: return "Q_STR_EQ";
+    case RB_Q_STR_ADD: return "Q_STR_ADD";
+    case RB_Q_RNG_BEGIN: return "Q_RNG_BEGIN";
+    case RB_Q_RNG_END: return "Q_RNG_END";
+    case RB_Q_RNG_EXCL: return "Q_RNG_EXCL";
+    case RB_Q_HASH_LEN: return "Q_HASH_LEN";
+    case RB_Q_HASH_KEY: return "Q_HASH_KEY";
+    case RB_Q_HASH_GET: return "Q_HASH_GET";
+    case RB_Q_HASH_SET: return "Q_HASH_SET";
+    case RB_Q_INT_TOF: return "Q_INT_TOF";
+    case RB_Q_FLT_ADD: return "Q_FLT_ADD";
+    case RB_Q_FLT_SUB: return "Q_FLT_SUB";
+    case RB_Q_FLT_MUL: return "Q_FLT_MUL";
+    case RB_Q_FLT_ABS: return "Q_FLT_ABS";
+    case RB_Q_FLT_TOI: return "Q_FLT_TOI";
+    case RB_Q_OBJ_EQ: return "Q_OBJ_EQ";
+    case RB_Q_OBJ_NEQ: return "Q_OBJ_NEQ";
+    case RB_Q_CLASS_NEW: return "Q_CLASS_NEW";
+    case RB_Q_HASH_DELETE: return "Q_HASH_DELETE";
+    case RB_Q_FIX_LT_BF: return "Q_FIX_LT_BF";
+    case RB_Q_FIX_GT_BF: return "Q_FIX_GT_BF";
+    case RB_Q_FIX_MOD_POW2: return "Q_FIX_MOD_POW2";
+    case RB_Q_FIX_DIV_POW2: return "Q_FIX_DIV_POW2";
+    case RB_Q_FIX_MOD_K: return "Q_FIX_MOD_K";
+    case RB_I_WIDE16: return "WIDE16";
+    case RB_I_WIDE32: return "WIDE32";
+    default: return raw_op >= RB_I_PAIR && raw_op < RB_Q_FIX_ADD ? "PAIR" : "OTHER";
+    }
+}
+#endif
 
 #if RB_JIT_X64
 static inline void sf_edges_clear(rb_jit_cache *cache) {
@@ -133,7 +266,13 @@ static void retire(rb_state *s, unsigned i) {
 
 void rb_jit_invalidate(rb_state *s) {
 #if RB_JIT_X64
-    if (s->jit_mode) sf_edges_clear((rb_jit_cache *)s->jit);
+    if (s->jit_mode) {
+        rb_jit_cache *cache = (rb_jit_cache *)s->jit;
+        sf_edges_clear(cache);
+#ifdef RB_JIT_DIAG
+        if (cache->diag) ++cache->diag->invalidations;
+#endif
+    }
 #endif
     for (unsigned i = 0; i < RB_JIT_CAPACITY; ++i) {
         rb_jit_site *site = &s->jit->sites[i];
@@ -164,6 +303,12 @@ void rb_jit_release(rb_state *s) {
             cache->sf_edges = NULL;
             cache->meta_bytes -= (uint32_t)ebytes;
         }
+#ifdef RB_JIT_DIAG
+        if (cache->diag) {
+            free(cache->diag);
+            cache->diag = NULL;
+        }
+#endif
 #endif
     }
     size_t bytes = rb_jit_bytes(s);
@@ -251,8 +396,20 @@ static inline rb_jit_site *probe(rb_state *s, const rb_code *code, uint32_t pc, 
         if (!site->code && !empty) empty = site;
     }
     if (!count) return NULL;
-    if (empty) *empty = (rb_jit_site){code, pc, 1};
-    else if (profile->dropped != UINT64_MAX) ++profile->dropped;
+    if (empty) {
+        *empty = (rb_jit_site){code, pc, 1};
+#if RB_JIT_X64 && defined(RB_JIT_DIAG)
+        if (s->jit_mode) {
+            rb_jit_cache *cache = (rb_jit_cache *)profile;
+            if (cache->diag) {
+                rb_jit_diag_site *ds = &cache->diag->sites[empty - profile->sites];
+                memset(ds, 0, sizeof(*ds));
+                ds->start_pc = pc == RB_JIT_BODY ? code->seed_pc :
+                    (pc == RB_JIT_ENTRY || pc == RB_JIT_ITER || pc == RB_JIT_YIELDED ? 0u : (pc & ~3u));
+            }
+        }
+#endif
+    } else if (profile->dropped != UINT64_MAX) ++profile->dropped;
     return empty;
 }
 
@@ -2198,6 +2355,26 @@ RB_NOINLINE RB_NO_UBSAN_FN uint64_t rb_jit_run(rb_state *s, const rb_frame *r, u
     if (trips || reason == RB_JIT_DONE) loop->misses = 0;
     if (reason == RB_JIT_MISMATCH) ++cache->mismatches;
     if (reason == RB_JIT_SIDE) ++cache->side_exits;
+#ifdef RB_JIT_DIAG
+    if (cache->diag) {
+        rb_jit_diag_site *ds = &cache->diag->sites[site - cache->profile.sites];
+        ds->start_pc = header;
+        ds->entries += slices;
+        ds->trips += trips;
+        ds->steps += steps;
+        if (reason == RB_JIT_DONE) ++ds->finishes;
+        else if (reason == RB_JIT_SIDE) { ++ds->side_exits; if (!trips) ++ds->zero_trip_exits; }
+        else if (reason == RB_JIT_GUARD || reason == RB_JIT_MISMATCH || reason == RB_JIT_OVERFLOW) {
+            ++ds->guard_exits;
+            if (!trips) ++ds->zero_trip_exits;
+        } else if (reason == RB_JIT_POLL) ++ds->poll_exits;
+        if (reason != RB_JIT_DONE && reason != RB_JIT_POLL) {
+            uint32_t eip = (header >> 2) + relative;
+            ds->last_exit_pc = eip << 2;
+            ds->last_exit_op = eip < (code->word_count >> 2) ? ((code->words[eip] & 255u) + 1u) : (OP_COUNT + 1u);
+        }
+    }
+#endif
     if (reason != RB_JIT_DONE && reason != RB_JIT_POLL) {
         /* Isolated cold arms need no delay. Re-record a changed path once.
          * Persistent side exits or type misses stay in the interpreter for
@@ -3131,11 +3308,17 @@ static RB_NO_UBSAN_FN int sf_call_ruby(rb_jit_sf_ctx *ctx, rb_value recv, uint32
         else if (e0[1].caller == ccode && e0[1].klass == klass && e0[1].packed == packed) e = &e0[1];
     }
     if (RB_UNLIKELY(!e)) {
+#ifdef RB_JIT_DIAG
+        if (((rb_jit_cache *)s->jit)->diag) ++((rb_jit_cache *)s->jit)->diag->edge_misses;
+#endif
         uint32_t eidx = eset;
         if (!sf_call_slow(ctx, recv, packed, dst, eset, &eidx)) return 0;
         e = &ctx->sf_edges[eidx];
         if (!e->entry) return 1; /* 1-ivar getter already completed in slow path. */
     }
+#ifdef RB_JIT_DIAG
+    else if (((rb_jit_cache *)s->jit)->diag) ++((rb_jit_cache *)s->jit)->diag->edge_hits;
+#endif
     if (!e->entry) {
         rb_table *tab = rh->ivars;
         if (RB_UNLIKELY(!tab || !(tab->h.flags & RB_TABLE_SHAPED) || tab->shape != e->shape))
@@ -3143,6 +3326,9 @@ static RB_NO_UBSAN_FN int sf_call_ruby(rb_jit_sf_ctx *ctx, rb_value recv, uint32
         ++ctx->identities;
         ctx->call_steps += 2u;
         ++ctx->nested_inlined;
+#ifdef RB_JIT_DIAG
+        if (((rb_jit_cache *)s->jit)->diag) ++((rb_jit_cache *)s->jit)->diag->edge_inlined;
+#endif
         if (RB_UNLIKELY(ctx->slow_flags & SF_SLOW_PROFILE)) rb_jit_record(s, e->target, RB_JIT_ENTRY);
         *dst = *rb_shape_slot(tab, e->ivar_slot);
         return 1;
@@ -3150,6 +3336,12 @@ static RB_NO_UBSAN_FN int sf_call_ruby(rb_jit_sf_ctx *ctx, rb_value recv, uint32
 
     rb_fiber *f = ctx->f;
     uint32_t nslot = e->nslot;
+#ifdef RB_JIT_DIAG
+    if (((rb_jit_cache *)s->jit)->diag) {
+        ++((rb_jit_cache *)s->jit)->diag->call_entries;
+        ((rb_jit_cache *)s->jit)->diag->call_regs_copied += nslot;
+    }
+#endif
     uint32_t callee_base = f->value_count;
     if (RB_UNLIKELY(f->frame_count + ctx->depth + 1u >= f->frame_capacity ||
                     nslot + 4u > f->value_capacity - callee_base))
@@ -4519,6 +4711,14 @@ static int analyze_safepoint(rb_state *s, rb_jit_sf_ir *ir, const rb_frame *r,
         default:
             break;
         }
+        if (reach[i] && ins->op == SF_OP_EXIT) {
+#ifdef RB_JIT_DIAG
+            if (!ir->diag_reject_op) {
+                ir->diag_reject_pc = (start_ip + i) << 2;
+                ir->diag_reject_op = raw_op + 1u;
+            }
+#endif
+        }
         if (reach[i] && ins->op != SF_OP_EXIT && ins->op != OP_FINISH) {
             useful += 1u + (ins->op == SF_OP_CALL_RUBY);
             if (ins->op != OP_MOVE && ins->op != OP_SELF &&
@@ -4555,15 +4755,30 @@ static int analyze_safepoint(rb_state *s, rb_jit_sf_ir *ir, const rb_frame *r,
         i += ins->width;
     }
     if (is_loop) {
-        if (useful < 4u)
+        if (useful < 4u) {
+#ifdef RB_JIT_DIAG
+            ir->diag_reject_reason = saw_unquickened ? RB_JIT_REJ_RETRY_SEND :
+                (ir->diag_reject_op ? RB_JIT_REJ_UNSUPPORTED : RB_JIT_REJ_LOW_WORK);
+#endif
             return saw_unquickened ? ANALYZE_RETRY : ANALYZE_UNSUPPORTED;
+        }
         ir->flags |= SF_META_LOOP;
     } else if (callee_mode) {
-        if (!has_finish_path || useful < 1u)
+        if (!has_finish_path || useful < 1u) {
+#ifdef RB_JIT_DIAG
+            ir->diag_reject_reason = saw_unquickened ? RB_JIT_REJ_RETRY_SEND :
+                (!has_finish_path ? RB_JIT_REJ_NO_FINISH : RB_JIT_REJ_LOW_WORK);
+#endif
             return saw_unquickened ? ANALYZE_RETRY : ANALYZE_UNSUPPORTED;
+        }
     } else {
-        if (!has_finish_path || useful < RB_JIT_SF_MIN_WORK || real_work < 3u || inline_ops < 5u)
+        if (!has_finish_path || useful < RB_JIT_SF_MIN_WORK || real_work < 3u || inline_ops < 5u) {
+#ifdef RB_JIT_DIAG
+            ir->diag_reject_reason = saw_unquickened ? RB_JIT_REJ_RETRY_SEND :
+                (!has_finish_path ? RB_JIT_REJ_NO_FINISH : RB_JIT_REJ_LOW_WORK);
+#endif
             return saw_unquickened ? ANALYZE_RETRY : ANALYZE_UNSUPPORTED;
+        }
     }
     /* Detect a single self-recursive tail call (argc <= 2) with immutable seed
      * constants so x86-64 can loop in place while recording frames for exact unwind. */
@@ -4666,6 +4881,11 @@ static RB_NOINLINE void jit_compile_safepoint(rb_state *s, const rb_frame *r, rb
             const rb_jit_sf_op *op = &ir.ops[i];
             if (op->op == SF_OP_EXIT || !op->width) {
                 status = ANALYZE_UNSUPPORTED;
+#ifdef RB_JIT_DIAG
+                ir.diag_reject_reason = RB_JIT_REJ_NO_PROGRESS;
+                ir.diag_reject_pc = (start_ip + i) << 2;
+                ir.diag_reject_op = (code->words[start_ip + i] & 255u) + 1u;
+#endif
                 break;
             }
             if (op->op == OP_FINISH || op->op == OP_JUMP || op->op == OP_KEY_DEFAULT || op->op == OP_BRANCH_TRUE ||
@@ -4683,6 +4903,12 @@ static RB_NOINLINE void jit_compile_safepoint(rb_state *s, const rb_frame *r, rb
         if (!make_room(s, loop, stats.size, site->hits) ||
             !publish(s, loop, page_code, stats.size, is_loop ? r->handler : 0u, &meta, sizeof(meta))) {
             ++cache->denied;
+#ifdef RB_JIT_DIAG
+            if (cache->diag) {
+                rb_jit_diag_site *ds = &cache->diag->sites[site - cache->profile.sites];
+                ds->reject_reason = RB_JIT_REJ_DENIED;
+            }
+#endif
         } else {
             loop->kind = (uint8_t)(is_loop ? RB_JIT_K_SF_LOOP :
                                    (mode == 2 && ir.length <= RB_JIT_SF_MIN_WORK)
@@ -4701,16 +4927,51 @@ static RB_NOINLINE void jit_compile_safepoint(rb_state *s, const rb_frame *r, rb
             loop->misses = 0;
             loop->retry = 0;
             cache->guard_tests += stats.guard_tests;
+#ifdef RB_JIT_DIAG
+            if (cache->diag) {
+                rb_jit_diag_site *ds = &cache->diag->sites[site - cache->profile.sites];
+                ds->start_pc = start_ip << 2;
+                ds->reject_reason = RB_JIT_REJ_NONE;
+            }
+#endif
         }
     } else if (loop->entry) {
         /* The longer path did not fit. Keep the old prefix and do not
          * spend more compilation time on this exit in the current epoch. */
         loop->versions = RB_JIT_VERSIONS;
         loop->retry = 0;
+#ifdef RB_JIT_DIAG
+        if (cache->diag) {
+            rb_jit_diag_site *ds = &cache->diag->sites[site - cache->profile.sites];
+            ds->reject_reason = ir.diag_reject_reason ? ir.diag_reject_reason : RB_JIT_REJ_EMIT;
+            ds->reject_pc = ir.diag_reject_pc;
+            ds->reject_op = ir.diag_reject_op;
+        }
+#endif
     } else if (status == ANALYZE_RETRY) {
         if (!is_loop) loop->retry_send = ir.retry_send;
         loop->retry = sf_retry_analysis(site);
+#ifdef RB_JIT_DIAG
+        if (cache->diag) {
+            rb_jit_diag_site *ds = &cache->diag->sites[site - cache->profile.sites];
+            ds->start_pc = start_ip << 2;
+            ds->reject_reason = RB_JIT_REJ_RETRY_SEND;
+            ds->reject_pc = ir.diag_reject_pc;
+            ds->reject_op = ir.diag_reject_op;
+        }
+#endif
     }
+#ifdef RB_JIT_DIAG
+    else if (cache->diag) {
+        rb_jit_diag_site *ds = &cache->diag->sites[site - cache->profile.sites];
+        ds->start_pc = start_ip << 2;
+        ds->reject_reason = ir.diag_reject_reason ? ir.diag_reject_reason :
+            (status == ANALYZE_READY ? RB_JIT_REJ_EMIT :
+             (code->handler_count && !is_loop ? RB_JIT_REJ_HANDLERS : RB_JIT_REJ_UNSUPPORTED));
+        ds->reject_pc = ir.diag_reject_pc;
+        ds->reject_op = ir.diag_reject_op;
+    }
+#endif
     uint64_t finish = cpu_ns();
     if (finish >= begin && begin) {
         uint64_t ns = finish - begin;
@@ -4723,12 +4984,13 @@ static RB_NOINLINE void jit_compile_safepoint(rb_state *s, const rb_frame *r, rb
  * call boundary. Score bodies even on normal return. A loop completing a
  * backedge amortizes entry across iterations. */
 static void sf_feedback(rb_jit_cache *cache, rb_jit_site *site, rb_jit_loop *loop,
-                        unsigned reason, unsigned trips, unsigned steps, unsigned helpers) {
+                        unsigned reason, unsigned trips, unsigned steps, unsigned helpers,
+                        unsigned nested) {
     enum { WINDOW = 16, TARGET = WINDOW * RB_JIT_SF_MIN_WORK, MAX_SHIFT = 3,
-           HELPER_COST = 3, LOOP_EXIT_COST = 8 };
+           HELPER_COST = 3, LOOP_EXIT_COST = 8, SHORT_LOOP_PREFIX = 32 };
     _Static_assert(TARGET <= UINT8_MAX, "safepoint work fits its counter");
     loop->retry = 0;
-    if (reason == RB_JIT_POLL) return;
+    if (reason == RB_JIT_POLL || reason == RB_JIT_OOM) return;
     if (reason == RB_JIT_GUARD && !trips) {
         if (loop->misses < MISS_LIMIT + MAX_SHIFT) ++loop->misses;
         unsigned shift = loop->misses > MISS_LIMIT ? loop->misses - MISS_LIMIT : 0;
@@ -4741,11 +5003,24 @@ static void sf_feedback(rb_jit_cache *cache, rb_jit_site *site, rb_jit_loop *loo
     unsigned cost = helpers * HELPER_COST +
         (loop->kind == RB_JIT_K_SF_LOOP && !trips && reason == RB_JIT_SIDE ? LOOP_EXIT_COST : 0u);
     unsigned work = steps > cost ? steps - cost : 0;
+#if RB_JIT_LOOP_FEEDBACK
+    /* Entering a safepoint loop and side-exiting on a short prefix without
+     * completing a backedge or productive nested calls pays probe + entry
+     * overhead on every iteration. Pause and re-probe progressively. */
+    if (loop->kind == RB_JIT_K_SF_LOOP && !trips && reason == RB_JIT_SIDE &&
+        !nested && steps < SHORT_LOOP_PREFIX)
+        work = 0;
+#else
+    (void)nested;
+#endif
     unsigned min_done = helpers ? RB_JIT_SF_MIN_WORK : 4u;
     if (trips || (reason == RB_JIT_DONE && work >= min_done)) {
         if (trips >= WINDOW && loop->sf_penalty) {
             loop->sf_samples = loop->sf_work = loop->sf_penalty = 0;
             ++cache->sf_resumes;
+#ifdef RB_JIT_DIAG
+            if (cache->diag) ++cache->diag->sites[site - cache->profile.sites].resumes;
+#endif
             return;
         }
         if (!loop->sf_samples && !loop->sf_penalty) return;
@@ -4761,9 +5036,15 @@ static void sf_feedback(rb_jit_cache *cache, rb_jit_site *site, rb_jit_loop *loo
         if (loop->sf_penalty < MAX_SHIFT) ++loop->sf_penalty;
         ++cache->sf_pauses;
         ++cache->backoffs;
+#ifdef RB_JIT_DIAG
+        if (cache->diag) ++cache->diag->sites[site - cache->profile.sites].pauses;
+#endif
     } else if (loop->sf_penalty) {
         loop->sf_penalty = 0;
         ++cache->sf_resumes;
+#ifdef RB_JIT_DIAG
+        if (cache->diag) ++cache->diag->sites[site - cache->profile.sites].resumes;
+#endif
     }
 }
 
@@ -4950,8 +5231,29 @@ static RB_NO_UBSAN_FN uint64_t execute_safepoint(rb_state *s, const rb_frame *r,
             uint64_t nested = ctx->nested_hits + ctx->nested_inlined;
             unsigned nbonus = nested > 64u ? 256u : (unsigned)(nested * 4u);
             sf_feedback(cache, site, loop, ureason == RB_JIT_POLL ? RB_JIT_POLL : RB_JIT_SIDE,
-                        trips, steps + ctx->call_steps + ctx->builtin_sends + nbonus, ctx->helper_calls);
+                        trips, steps + ctx->call_steps + ctx->builtin_sends + nbonus,
+                        ctx->helper_calls, (unsigned)(nested > 255u ? 255u : nested));
         }
+#ifdef RB_JIT_DIAG
+        if (cache->diag) {
+            rb_jit_diag_site *ds = &cache->diag->sites[site - cache->profile.sites];
+            ds->start_pc = start_ip << 2;
+            ds->entries += is_loop ? slices : 1u;
+            ds->trips += trips;
+            ds->steps += total_steps;
+            ds->helpers += ctx->helper_calls;
+            ds->nested_hits += ctx->nested_hits;
+            ds->nested_inlined += ctx->nested_inlined;
+            ++ds->unwind_exits;
+            if (ureason == RB_JIT_POLL) ++ds->poll_exits;
+            else if (ureason == RB_JIT_OOM) ++ds->oom_exits;
+            else if (ureason == RB_JIT_GUARD) { ++ds->guard_exits; if (is_loop && !trips) ++ds->zero_trip_exits; }
+            else { ++ds->side_exits; if (is_loop && !trips) ++ds->zero_trip_exits; }
+            uint32_t eip = start_ip + relative;
+            ds->last_exit_pc = eip << 2;
+            ds->last_exit_op = eip < (code->word_count >> 2) ? ((code->words[eip] & 255u) + 1u) : (OP_COUNT + 1u);
+        }
+#endif
         uint32_t uflags = RB_JIT_RET_UNWOUND;
         if (ureason == RB_JIT_OOM) uflags |= RB_JIT_RET_OOM;
         else if (ureason == RB_JIT_POLL) uflags |= RB_JIT_RET_POLL;
@@ -4989,6 +5291,28 @@ static RB_NO_UBSAN_FN uint64_t execute_safepoint(rb_state *s, const rb_frame *r,
     }
     if (reason == RB_JIT_GUARD) ++cache->guards;
     if (reason == RB_JIT_SIDE) ++cache->side_exits;
+#ifdef RB_JIT_DIAG
+    if (cache->diag) {
+        rb_jit_diag_site *ds = &cache->diag->sites[site - cache->profile.sites];
+        ds->start_pc = start_ip << 2;
+        ds->entries += is_loop ? slices : 1u;
+        ds->trips += trips;
+        ds->steps += steps;
+        ds->helpers += ctx->helper_calls;
+        ds->nested_hits += ctx->nested_hits;
+        ds->nested_inlined += ctx->nested_inlined;
+        if (reason == RB_JIT_DONE) ++ds->finishes;
+        else if (reason == RB_JIT_SIDE) { ++ds->side_exits; if (is_loop && !trips) ++ds->zero_trip_exits; }
+        else if (reason == RB_JIT_GUARD) { ++ds->guard_exits; if (is_loop && !trips) ++ds->zero_trip_exits; }
+        else if (reason == RB_JIT_POLL) ++ds->poll_exits;
+        else if (reason == RB_JIT_OOM) ++ds->oom_exits;
+        if (reason != RB_JIT_DONE && reason != RB_JIT_POLL) {
+            uint32_t eip = start_ip + relative;
+            ds->last_exit_pc = eip << 2;
+            ds->last_exit_op = eip < (code->word_count >> 2) ? ((code->words[eip] & 255u) + 1u) : (OP_COUNT + 1u);
+        }
+    }
+#endif
     if (reason == RB_JIT_OOM) return ((uint64_t)steps << 32) | RB_JIT_RET_OOM | (start_ip + relative);
     uint32_t ret_flags = (reason == RB_JIT_POLL) ? RB_JIT_RET_POLL : 0u;
 
@@ -5000,7 +5324,8 @@ static RB_NO_UBSAN_FN uint64_t execute_safepoint(rb_state *s, const rb_frame *r,
         uint64_t nested = ctx->nested_hits + ctx->nested_inlined;
         unsigned nbonus = nested > 64u ? 256u : (unsigned)(nested * 4u);
         sf_feedback(cache, site, loop, reason, trips,
-                    steps - ctx->extra_steps + ctx->builtin_sends + nbonus, ctx->helper_calls);
+                    steps - ctx->extra_steps + ctx->builtin_sends + nbonus,
+                    ctx->helper_calls, (unsigned)(nested > 255u ? 255u : nested));
         /* A growing collection can delay quickening past the first
          * compilation. Only rebuild on evidence from the actual exit. */
         if (reason == RB_JIT_SIDE && loop->versions < RB_JIT_VERSIONS &&
@@ -5052,6 +5377,9 @@ RB_NOINLINE uint64_t rb_jit_body(rb_state *s, const rb_frame *r) {
             (code->words[start_ip + loop->retry_send - 1] & 255u) == OP_SEND) {
             loop->retry = sf_retry_analysis(site);
             ++cache->sf_waits;
+#ifdef RB_JIT_DIAG
+            if (cache->diag) ++cache->diag->sites[site - cache->profile.sites].waits;
+#endif
             return 0;
         }
         /* The initial warmup of a new lookup epoch is a fresh analysis. */

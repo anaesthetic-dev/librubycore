@@ -91,6 +91,56 @@ static void jit_profile_report(const rb_state *s) {
                 cache->committed, cache->peak, s->jit_limit,
                 sizeof(*cache) - sizeof(*profile) + cache->meta_bytes,
                 rb_jit_scratch_bytes(), rb_jit_template_bytes());
+#ifdef RB_JIT_DIAG
+        const rb_jit_diag *diag = rb_jit_diagnostics(s);
+        if (diag) {
+            fprintf(stderr, "jit_diag_summary edge_hits=%" PRIu64 " edge_misses=%" PRIu64
+                    " edge_inlined=%" PRIu64 " call_entries=%" PRIu64 " call_regs_copied=%" PRIu64
+                    " invalidations=%" PRIu64 "\n",
+                    diag->edge_hits, diag->edge_misses, diag->edge_inlined,
+                    diag->call_entries, diag->call_regs_copied, diag->invalidations);
+            for (unsigned i = 0; i < RB_JIT_CAPACITY; ++i) {
+                const rb_jit_site *site = &profile->sites[i];
+                const rb_jit_loop *lp = &cache->loops[i];
+                const rb_jit_diag_site *ds = &diag->sites[i];
+                if (!site->code || site->pc == RB_JIT_ENTRY) continue;
+                if (!ds->entries && !ds->reject_reason && !lp->entry && site->hits < RB_JIT_HOT) continue;
+                const char *path = "<unknown>";
+                size_t length = 9;
+                uint32_t loc = ds->start_pc;
+                if ((site->pc == RB_JIT_BODY || site->pc == RB_JIT_ITER || site->pc == RB_JIT_YIELDED) &&
+                    site->code->linemap_offset) {
+                    rb_site first;
+                    memcpy(&first, site->code->metadata + (site->code->linemap_offset - 1), sizeof(first));
+                    loc = first.selector;
+                }
+                int64_t line = rb_code_location(site->code, loc, &path, &length);
+                const char *epath = "";
+                size_t elen = 0;
+                int64_t eline = ds->last_exit_op ? rb_code_location(site->code, ds->last_exit_pc, &epath, &elen) : 0;
+                int64_t rline = ds->reject_op ? rb_code_location(site->code, ds->reject_pc, &epath, &elen) : 0;
+                const char *skind = site->pc == RB_JIT_BODY ? "body" :
+                    (site->pc == RB_JIT_ITER || site->pc == RB_JIT_YIELDED) ? "iterator" :
+                    (site->pc & RB_JIT_CALL) ? "call" : "loop";
+                fprintf(stderr, "jit_diag kind=%s lk=%u source=%.*s:%" PRId64 " start_pc=%u hits=%u"
+                        " code=%u ver=%u entries=%" PRIu64 " trips=%" PRIu64 " zero_trip=%" PRIu64
+                        " steps=%" PRIu64 " fin=%" PRIu64 " side=%" PRIu64 " guard=%" PRIu64
+                        " poll=%" PRIu64 " unwind=%" PRIu64 " helpers=%" PRIu64
+                        " nested=%" PRIu64 " pauses=%" PRIu64 " resumes=%" PRIu64 " waits=%" PRIu64
+                        " exit_pc=%u exit_line=%" PRId64 " exit_op=%s"
+                        " reject=%s reject_pc=%u reject_line=%" PRId64 " reject_op=%s\n",
+                        skind, (unsigned)lp->kind, (int)length, path, line, ds->start_pc, site->hits,
+                        (unsigned)lp->size, (unsigned)lp->versions, ds->entries, ds->trips,
+                        ds->zero_trip_exits, ds->steps, ds->finishes, ds->side_exits,
+                        ds->guard_exits, ds->poll_exits, ds->unwind_exits, ds->helpers,
+                        ds->nested_hits + ds->nested_inlined, ds->pauses, ds->resumes, ds->waits,
+                        ds->last_exit_pc, eline,
+                        ds->last_exit_op ? rb_jit_opcode_name(ds->last_exit_op - 1u) : "NONE",
+                        rb_jit_reject_name(ds->reject_reason), ds->reject_pc, rline,
+                        ds->reject_op ? rb_jit_opcode_name(ds->reject_op - 1u) : "NONE");
+            }
+        }
+#endif
     }
 #endif
     fprintf(stderr, "jit_profile enabled=%u bytes=%zu capacity=%u used=%u hot=%u threshold=%u"

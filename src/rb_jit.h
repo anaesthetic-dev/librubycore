@@ -169,6 +169,9 @@ typedef struct rb_jit_cache {
     rb_jit_paths paths;
     uint8_t trace_fuel, block_hints;
     uint8_t in_jit, deferred_release, deferred_unmap, sf_edges_used;
+#if RB_JIT_X64 && defined(RB_JIT_DIAG)
+    struct rb_jit_diag *diag;
+#endif
 } rb_jit_cache;
 
 static inline size_t rb_jit_bytes(const rb_state *s) {
@@ -192,6 +195,38 @@ uint32_t rb_jit_iter(rb_state *s, rb_frame *r, rb_cont *cont);
 void rb_jit_forget_shape(rb_state *s, const rb_shape *shape);
 size_t rb_jit_scratch_bytes(void);
 size_t rb_jit_template_bytes(void);
+#ifdef RB_JIT_DIAG
+enum {
+    RB_JIT_REJ_NONE = 0,
+    RB_JIT_REJ_TOO_SHORT,
+    RB_JIT_REJ_TOO_LONG,
+    RB_JIT_REJ_WIDE,
+    RB_JIT_REJ_HANDLERS,
+    RB_JIT_REJ_UNSUPPORTED,
+    RB_JIT_REJ_RETRY_SEND,
+    RB_JIT_REJ_NO_FINISH,
+    RB_JIT_REJ_LOW_WORK,
+    RB_JIT_REJ_NO_PROGRESS,
+    RB_JIT_REJ_EMIT,
+    RB_JIT_REJ_DENIED
+};
+typedef struct rb_jit_diag_site {
+    uint64_t entries, steps, trips, zero_trip_exits;
+    uint64_t finishes, side_exits, guard_exits, poll_exits, oom_exits, unwind_exits;
+    uint64_t helpers, pauses, resumes, waits;
+    uint64_t nested_hits, nested_inlined;
+    uint32_t start_pc, last_exit_pc, last_exit_op;
+    uint32_t reject_reason, reject_pc, reject_op;
+} rb_jit_diag_site;
+typedef struct rb_jit_diag {
+    rb_jit_diag_site sites[RB_JIT_CAPACITY];
+    uint64_t edge_hits, edge_misses, edge_inlined;
+    uint64_t call_entries, call_regs_copied, invalidations;
+} rb_jit_diag;
+const rb_jit_diag *rb_jit_diagnostics(const rb_state *s);
+const char *rb_jit_opcode_name(uint32_t op);
+const char *rb_jit_reject_name(uint32_t reason);
+#endif
 enum { RB_JIT_DONE, RB_JIT_GUARD, RB_JIT_OVERFLOW, RB_JIT_POLL, RB_JIT_SIDE, RB_JIT_MISMATCH, RB_JIT_OOM };
 #define RB_JIT_RET_OOM     UINT32_C(0x80000000)
 #define RB_JIT_RET_POLL    UINT32_C(0x40000000)
@@ -469,6 +504,9 @@ typedef struct {
     uint8_t varr_count, varr_ip, varr_end, varr_nalias;
     uint8_t varr_alias[SF_VARR_ALIASES];
     uint8_t has_tail, tail_argc, tail_args, tail_seed_self, tail_locals, tail_fin_steps;
+#ifdef RB_JIT_DIAG
+    uint32_t diag_reject_reason, diag_reject_pc, diag_reject_op;
+#endif
 } rb_jit_sf_ir;
 
 _Static_assert(RB_JIT_CAPACITY <= UINT16_MAX && RB_SHAPE_LIMIT <= UINT16_MAX, "call guard indices");

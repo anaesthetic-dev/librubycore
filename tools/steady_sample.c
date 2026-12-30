@@ -11,7 +11,7 @@
 
 #define CHECK(c) do { if (!(c)) { fprintf(stderr,"steady sample: %s\n",#c); exit(1); } } while (0)
 
-enum { SAMPLE_CAPACITY=16384 };
+enum { SAMPLE_CAPACITY=32768 };
 static _Atomic uintptr_t samples[SAMPLE_CAPACITY];
 static _Atomic unsigned sample_count;
 
@@ -37,7 +37,7 @@ void rb_sample_begin(void) {
     CHECK(interval && *interval);
     errno=0;
     microseconds=strtol(interval,&end,10);
-    CHECK(!errno && !*end && microseconds>=1000 && microseconds<=999999);
+    CHECK(!errno && !*end && microseconds>=100 && microseconds<=999999);
     CHECK(atomic_is_lock_free(&sample_count) && atomic_is_lock_free(&samples[0]));
     for (unsigned i=0;i<SAMPLE_CAPACITY;++i)
         atomic_store_explicit(&samples[i],0,memory_order_relaxed);

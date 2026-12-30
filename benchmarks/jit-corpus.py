@@ -666,6 +666,48 @@ def nested_opt_ctor(rng):
         "s = s + r.total; i = i + 1; end", s)
 
 
+def adaptive_zero_trip_loop(rng):
+    """Short loop prefixes exiting at to_s without completing backedges, then shifting."""
+    n1 = rng.randint(150, 420)
+    n2 = rng.randint(120, 320)
+    k = rng.randint(2, 9)
+    bias = rng.randint(1, 19)
+    s1 = sum(len(f"k{((i * k + bias) % 53) % 7}") + ((i * k + bias) % 53) for i in range(n1))
+    s2 = sum(((i * k + bias) % 53) + (i % 4) * 3 for i in range(n2))
+    return checked(
+        f"def loop_step(n, fast); i = 0; t = 0; while i < n; "
+        f"m = i % 4; v = (i * {k} + {bias}) % 53; "
+        "if fast; t = t + v + m * 3; "
+        "else; s = 'k' + (v % 7).to_s; t = t + s.bytesize + v; end; "
+        "i = i + 1; end; t; end; "
+        f"s = loop_step({n1}, false) + loop_step({n2}, true)",
+        s1 + s2)
+
+
+def adaptive_aba_loop(rng):
+    """A -> B -> A loop transitions with pauses, resumes, and optional redefinition."""
+    na = rng.randint(140, 280)
+    nb = rng.randint(260, 520)
+    nc = rng.randint(200, 420)
+    m = rng.randint(3, 13)
+    d = rng.randint(1, 11)
+    redef = rng.choice([False, True])
+    d2 = d + rng.randint(1, 7) if redef else d
+    sa = sum((i * m + d) % 97 for i in range(na))
+    sb = sum(len(str((i * m) % 31)) + (i % 5) for i in range(nb))
+    sc = sum((i * m + d2) % 97 for i in range(nc))
+    mid = f"def bump(x); x + {d2}; end; " if redef else ""
+    return checked(
+        f"def bump(x); x + {d}; end; "
+        f"def drive(n, mode); i = 0; t = 0; while i < n; "
+        f"x = i * {m}; "
+        "if mode == 0; t = t + (bump(x) % 97); "
+        "else; t = t + (x % 31).to_s.bytesize + (i % 5); end; "
+        "i = i + 1; end; t; end; "
+        f"a = drive({na}, 0); b = drive({nb}, 1); {mid}c = drive({nc}, 0); s = a + b + c",
+        sa + sb + sc)
+
+
 def generate(seed, suite="loops"):
     rng = Random(seed)
     seen = set()
@@ -689,6 +731,8 @@ def generate(seed, suite="loops"):
         families = ((nested_ast_poly, 500), (nested_tail_chain, 500),
                     (nested_hash_key_get, 400), (nested_poly_plus_nil, 300),
                     (nested_opt_ctor, 300))
+    elif suite == "adaptive":
+        families = ((adaptive_zero_trip_loop, 1000), (adaptive_aba_loop, 1000))
     for family, count in families:
         while count:
             program = family(rng)
@@ -701,7 +745,7 @@ def generate(seed, suite="loops"):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--seed", type=lambda value: int(value, 0), default=0x4444)
-    parser.add_argument("--suite", choices=["loops", "calls", "iterators", "real", "allocating", "decisions", "nested"],
+    parser.add_argument("--suite", choices=["loops", "calls", "iterators", "real", "allocating", "decisions", "nested", "adaptive"],
                         default="loops")
     parser.add_argument("--out", type=Path, help="write a new corpus file instead of standard output")
     args = parser.parse_args()

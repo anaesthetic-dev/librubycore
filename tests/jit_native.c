@@ -1025,6 +1025,33 @@ static void adaptive_safepoints(void) {
     CHECK(c->sf_pauses && c->side_exits && c->entries < 400 && c->safepoint_calls);
     rb_close(b);
 
+    /* A ~22-step loop prefix ending at Integer#to_s with zero completed trips
+     * must pause promptly instead of exiting on every iteration, then recover
+     * in the first window once behavior shifts to complete backedges (A->B->A). */
+    {
+        const char *setup_src =
+            "def run_stream(n, mode); i = 0; t = 0; while i < n; "
+            "k = (i + 3) % 4; a = i * 7 + k; b = a % 53; c = b + k * 2; "
+            "if mode == 0; s = 'k' + (c % 6).to_s; t = t + s.bytesize + b; "
+            "else; t = t + b + c; end; i = i + 1; end; t; end; 1";
+        a = open_vm(0); b = open_vm(RB_JIT_DIRECT);
+        CHECK(eval(a, setup_src) == 1);
+        check_execution(a, b, setup_src, 1);
+        int64_t r1 = eval(a, "run_stream(2000, 0)");
+        check_execution(a, b, "run_stream(2000, 0)", r1);
+        c = (rb_jit_cache *)b->jit;
+        CHECK(c && c->sf_pauses >= 2 && c->side_exits && c->entries < 350 && c->iterations == 0);
+        int64_t r2 = eval(a, "run_stream(1600, 1)");
+        check_execution(a, b, "run_stream(1600, 1)", r2);
+        CHECK(c->sf_resumes >= 1 && c->iterations > 500);
+        /* Returning to the zero-trip arm re-pauses without losing exact parity. */
+        int64_t r3 = eval(a, "run_stream(1200, 0)");
+        check_execution(a, b, "run_stream(1200, 0)", r3);
+        CHECK(c->sf_pauses >= 3);
+        rb_close(b);
+        rb_close(a);
+    }
+
     /* Count initialize for exact VM steps, but do not credit its helper
      * replay as inline work when an unsupported send ends each iteration. */
     if (RB_IVAR_SHAPES) {
