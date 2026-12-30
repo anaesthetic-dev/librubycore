@@ -8,7 +8,7 @@ on:
       baseline:
         description: Baseline commit, branch, or tag for A/B comparison
         type: string
-        default: 'e10a206'
+        default: 'f6561b7'
       candidate:
         description: Candidate commit, branch, or tag (blank uses workflow ref HEAD)
         type: string
@@ -36,7 +36,7 @@ concurrency:
 
 jobs:
   qualify-builds:
-    name: Release LTO (plain/direct/dual), Budgets & 38k Corpus
+    name: Release LTO (plain/direct/dual), Budgets & 40k Corpus
     if: github.event_name == 'push' || inputs.mode == 'full' || inputs.mode == 'qualify'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -91,11 +91,11 @@ jobs:
           test "$direct_sz" -le 640000
           test "$dual_sz" -le 640000
 
-      - name: Run 38,000-program differential corpus on direct and dual
+      - name: Run 40,000-program differential corpus on direct and dual
         run: |
           set -euo pipefail
           mkdir -p results/corpus
-          for suite in loops calls iterators real allocating decisions nested adaptive; do
+          for suite in loops calls iterators real allocating decisions nested adaptive leaves; do
             python3 -B benchmarks/jit-corpus.py --suite "$suite" --out "results/corpus/$suite.txt"
             sha256sum "results/corpus/$suite.txt" >> results/corpus/sha256.txt
             for prof in direct dual; do
@@ -210,7 +210,7 @@ jobs:
     timeout-minutes: 60
     env:
       MODE: ${{ inputs.mode || 'full' }}
-      BASELINE: ${{ inputs.baseline || 'e10a206' }}
+      BASELINE: ${{ inputs.baseline || 'f6561b7' }}
       CANDIDATE: ${{ inputs.candidate || github.sha }}
       REQ_ROUNDS: ${{ inputs.rounds || '0' }}
     steps:
@@ -253,7 +253,7 @@ jobs:
 
           build_arm A "$BASELINE" "-DRB_ENABLE_JIT=ON -DRB_JIT_TEMPLATES=OFF" "ruby-core ruby-steady"
           build_arm B "$CANDIDATE" "-DRB_ENABLE_JIT=ON -DRB_JIT_TEMPLATES=OFF" "ruby-core ruby-steady ruby-steady-sample"
-          build_arm B0 "$CANDIDATE" "-DRB_ENABLE_JIT=ON -DRB_JIT_TEMPLATES=OFF -DCMAKE_C_FLAGS=-DRB_JIT_LOOP_FEEDBACK=0" "ruby-core ruby-steady"
+          build_arm B0 "$CANDIDATE" "-DRB_ENABLE_JIT=ON -DRB_JIT_TEMPLATES=OFF -DCMAKE_C_FLAGS=-DRB_JIT_LEAF_OPS=0" "ruby-core ruby-steady"
           if [[ "$MODE" == "full" || "$MODE" == "real" ]]; then
             build_arm P "$CANDIDATE" "-DRB_ENABLE_JIT=OFF" "ruby-core ruby-steady"
           fi
@@ -324,7 +324,7 @@ jobs:
           PY
           cat results/size-report.txt
 
-      - name: Run same-commit adaptive loop policy A/B (B vs B0)
+      - name: Run same-commit Phase 4.8.7 leaf/return A/B (B vs B0)
         run: |
           set -euo pipefail
           ROUNDS="$REQ_ROUNDS"
@@ -387,13 +387,13 @@ jobs:
 
           # Tuned for >= 3,000 samples per workload at ~1 kHz Linux ITIMER_PROF.
           workloads = [
-              ("ast_eval", "benchmarks/real/ast_eval.rb", "# timed", 1850),
-              ("middleware_stack", "benchmarks/real/middleware_stack.rb", "# timed", 680),
-              ("model_hydrate", "benchmarks/real/model_hydrate.rb", "# timed", 1200),
-              ("json_tree", "benchmarks/real/json_tree.rb", "# timed", 2500),
-              ("event_fiber", "benchmarks/real/event_fiber.rb", "# timed", 580),
-              ("gc_churn", "benchmarks/real/gc_churn.rb", "# timed", 260),
-              ("records", "benchmarks/lua_compare/records.rb", "checksum = 0", 285),
+              ("ast_eval", "benchmarks/real/ast_eval.rb", "# timed", 1900),
+              ("middleware_stack", "benchmarks/real/middleware_stack.rb", "# timed", 760),
+              ("model_hydrate", "benchmarks/real/model_hydrate.rb", "# timed", 1320),
+              ("json_tree", "benchmarks/real/json_tree.rb", "# timed", 2700),
+              ("event_fiber", "benchmarks/real/event_fiber.rb", "# timed", 600),
+              ("gc_churn", "benchmarks/real/gc_churn.rb", "# timed", 320),
+              ("records", "benchmarks/lua_compare/records.rb", "checksum = 0", 300),
           ]
           env = dict(os.environ, RB_JIT="direct", RB_STEADY_SAMPLE_US="200")
           for name, path, marker, count in workloads:

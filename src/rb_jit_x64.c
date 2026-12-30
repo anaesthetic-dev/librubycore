@@ -1252,6 +1252,7 @@ int rb_jit_arch_emit_safepoint(const rb_jit_sf_ir *ir, uint8_t *out_code, rb_jit
         }
         switch (op) {
         case OP_FINISH:
+        case OP_RETURN:
         case SF_OP_EXIT:
             /* The VM still executes and charges the return at this PC. */
             sf_add_steps(b, pending);
@@ -1263,7 +1264,7 @@ int rb_jit_arch_emit_safepoint(const rb_jit_sf_ir *ir, uint8_t *out_code, rb_jit
                 SF_PUT(b, 0x41, 0x01, 0xc6); /* add r14d, eax */
                 SF_PUT(b, 0x41, 0xc7, 0x85); sf_u32(b, (uint32_t)offsetof(rb_jit_sf_ctx, tail_depth)); sf_u32(b, 0);
             }
-            sf_leave(b, i, op == OP_FINISH ? RB_JIT_DONE : RB_JIT_SIDE);
+            sf_leave(b, i, (op == OP_FINISH || op == OP_RETURN) ? RB_JIT_DONE : RB_JIT_SIDE);
             break;
         case OP_MOVE:
             sf_reg_mem(b, 0x8b, 0, ins->b);
@@ -2262,6 +2263,14 @@ int rb_jit_arch_emit_safepoint(const rb_jit_sf_ir *ir, uint8_t *out_code, rb_jit
             sf_mov_imm32(b, 2, (uint32_t)ins->c | ((uint32_t)ins->literal << 8)); /* edx = packed */
             sf_reg_mem(b, 0x8d, 1, ins->dst); /* rcx = &regs[dst] */
             sf_call_helper(b, (unsigned)offsetof(rb_jit_helpers, call_ruby), i, pending, 1);
+            ++pending;
+            break;
+        case SF_OP_LEAF:
+            sf_reg_mem(b, 0x8b, 6, ins->b); /* rsi = recv */
+            sf_mov_imm32(b, 2, (uint32_t)ins->c | (((uint32_t)ins->literal & 0xffffu) << 8) |
+                               (((uint32_t)ins->cond & 7u) << 24) | (((uint32_t)ins->target & 7u) << 27));
+            sf_reg_mem(b, 0x8d, 1, ins->dst); /* rcx = &regs[dst] */
+            sf_call_helper(b, (unsigned)offsetof(rb_jit_helpers, leaf_call), i, pending, 1);
             ++pending;
             break;
         case RB_Q_SEND_RUBY:

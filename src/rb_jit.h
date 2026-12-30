@@ -478,11 +478,12 @@ struct rb_jit_helpers {
     int (*key_given)(rb_jit_sf_ctx *ctx, uint32_t local);
     const rb_class *(*case_class)(rb_jit_sf_ctx *ctx, rb_value value);
     int (*call_ruby)(rb_jit_sf_ctx *ctx, rb_value recv, uint32_t packed, rb_value *dst);
+    int (*leaf_call)(rb_jit_sf_ctx *ctx, rb_value recv, uint32_t packed, rb_value *dst);
 };
 
 enum { SF_OP_EXIT = 256, SF_OP_CONST_IMM, SF_OP_CONST_TBL, SF_OP_CONST_STR,
        SF_OP_VARRAY, SF_OP_VLOAD, SF_OP_VNOP, SF_OP_CORE, SF_OP_CLASS_MATCH,
-       SF_OP_HASH_CACHED, SF_OP_CALL_RUBY, SF_OP_TAIL_SELF };
+       SF_OP_HASH_CACHED, SF_OP_CALL_RUBY, SF_OP_TAIL_SELF, SF_OP_LEAF };
 typedef struct {
     uint16_t op;
     uint8_t width, dst, a, cond, target;

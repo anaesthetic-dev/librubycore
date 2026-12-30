@@ -211,7 +211,8 @@ LEAF(compare) {
         }
         return 0;
     }
-    if (id==B_INTEGER_EQUAL && rb_is_fixnum(self) && other==RB_NIL) {
+    if (id==B_INTEGER_EQUAL && other==RB_NIL &&
+        (rb_is_fixnum(self) || rb_is_flonum(self) || rb_type(self,RB_T_FLOAT))) {
         if (!(rb_fast_flags(s)&RB_FAST_NIL_EQ)) return 0;
         *out=RB_FALSE; return 1;
     }
@@ -324,6 +325,85 @@ int rb_string_add_quick(rb_state *s, rb_value self, rb_value other, uint32_t fla
         *out = rb_heap_value(result);
         return 2;
     }
+}
+
+int rb_leaf_meta(unsigned id, uint32_t argc, uint32_t flags, uint8_t *effects, uint8_t *ret_kind) {
+    uint8_t eff = RB_LEAF_EFF_READ_ONLY, ret = RB_LEAF_RET_ANY;
+    if (id == B_FIBER_ALIVE) {
+        if (argc || (flags & RB_ARGS_TEXT)) return 0;
+        if (effects) *effects = RB_LEAF_EFF_READ_ONLY;
+        if (ret_kind) *ret_kind = RB_LEAF_RET_BOOL;
+        return 1;
+    }
+    if (id >= B_CORE_LAST || argc > 3) return 0;
+    {
+        uint8_t arities = leaves[id].arities;
+        if (!(arities & (1u << argc)) || ((flags & RB_ARGS_TEXT) && !(arities & LEAF_TEXT)))
+            return 0;
+    }
+    switch (id) {
+    case B_FROZEN: case B_MODULE_MATCH: case B_RESPOND_TO: case B_PROC_LAMBDA_P:
+    case B_RANGE_EXCLUSIVE: case B_STRING_EMPTY: case B_HASH_EMPTY: case B_CASE_EQUAL:
+    case B_FLOAT_ZERO: case B_FLOAT_NAN: case B_FLOAT_FINITE: case B_FLOAT_INFINITE:
+    case B_FLOAT_POSITIVE: case B_FLOAT_NEGATIVE:
+        ret = RB_LEAF_RET_BOOL;
+        break;
+    case B_IDENTITY: case B_NOT_EQUAL: case B_INTEGER_EQUAL:
+    case B_LESS: case B_LESS_EQUAL: case B_GREATER: case B_GREATER_EQUAL:
+    case B_STRING_EQUAL: case B_ARRAY_EMPTY: case B_HASH_KEY:
+        eff = RB_LEAF_HAS_QUICKEN;
+        ret = RB_LEAF_RET_BOOL;
+        break;
+    case B_NEG: case B_INTEGER_SUCC: case B_LSHIFT: case B_RSHIFT:
+        ret = RB_LEAF_RET_FIXNUM;
+        break;
+    case B_BIT_AND: case B_BIT_OR: case B_BIT_XOR:
+    case B_BYTESIZE: case B_ARRAY_SIZE: case B_HASH_SIZE: case B_TO_INTEGER:
+        eff = RB_LEAF_HAS_QUICKEN;
+        ret = RB_LEAF_RET_FIXNUM;
+        break;
+    case B_CMP: case B_CLASS_OF: case B_RANGE_BEGIN: case B_RANGE_END:
+    case B_STOP_RESULT: case B_PROC_TO_PROC: case B_UNARY_PLUS:
+        break;
+    case B_ARRAY_AT: case B_HASH_GET:
+        eff = RB_LEAF_HAS_QUICKEN;
+        break;
+    case B_TO_TEXT:
+        eff = RB_LEAF_EFF_MAY_ALLOC;
+        ret = RB_LEAF_RET_STRING;
+        break;
+    case B_FLOAT_DIV: case B_FLOAT_NEG:
+        eff = RB_LEAF_EFF_MAY_ALLOC;
+        ret = RB_LEAF_RET_FLOAT;
+        break;
+    case B_ADD: case B_SUB: case B_INTEGER_MUL: case B_INTEGER_DIVIDE:
+    case B_FLOAT_ADD: case B_FLOAT_SUB: case B_FLOAT_MUL: case B_FLOAT_ABS: case B_TO_FLOAT:
+        eff = RB_LEAF_EFF_MAY_ALLOC | RB_LEAF_HAS_QUICKEN;
+        ret = RB_LEAF_RET_FLOAT;
+        break;
+    case B_ENUM_NEXT: case B_ENUM_FEED:
+        eff = RB_LEAF_EFF_MUTATES;
+        break;
+    case B_ARRAY_STORE: case B_ARRAY_POP:
+        eff = RB_LEAF_EFF_MUTATES | RB_LEAF_HAS_QUICKEN;
+        break;
+    case B_HASH_DELETE:
+        eff = RB_LEAF_EFF_MUTATES;
+        break;
+    case B_STRING_ADD:
+        eff = RB_LEAF_EFF_MAY_ALLOC | RB_LEAF_EFF_MUTATES | RB_LEAF_HAS_QUICKEN;
+        ret = RB_LEAF_RET_STRING;
+        break;
+    case B_ARRAY_PUSH: case B_ARRAY_APPEND: case B_HASH_SET:
+        eff = RB_LEAF_EFF_MAY_ALLOC | RB_LEAF_EFF_MUTATES | RB_LEAF_HAS_QUICKEN;
+        break;
+    default:
+        eff = RB_LEAF_EFF_MAY_ALLOC | RB_LEAF_EFF_MUTATES | RB_LEAF_EFF_INVALIDATE;
+        break;
+    }
+    if (effects) *effects = eff;
+    if (ret_kind) *ret_kind = ret;
+    return 1;
 }
 
 int rb_leaf_call(rb_state *s, unsigned id, rb_value self, uint32_t args,

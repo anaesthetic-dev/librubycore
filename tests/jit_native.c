@@ -1016,23 +1016,25 @@ static void adaptive_safepoints(void) {
     rb_close(b);
     rb_close(a);
 
-    /* A short loop prefix ends at Integer#to_s, after allocating a String.
-     * Both backedges and new loop entries must honor a pause. */
+    /* A short loop prefix ends at an unsupported varargs send, after allocating
+     * a String. Both backedges and new loop entries must honor a pause. */
     b = open_vm(RB_JIT_DIRECT);
-    check_result(b, "def render; i=0; t=0; while i<4; t=t+('x'+(i%5).to_s).bytesize; "
-                    "i=i+1; end; t; end; total=0; 1000.times { total=total+render }; total", 8000);
+    check_result(b, "def slow_tag(*r); 'z'; end; def render; i=0; t=0; while i<4; "
+                    "t=t+('x'+slow_tag(i%5)).bytesize; i=i+1; end; t; end; "
+                    "total=0; 1000.times { total=total+render }; total", 8000);
     c = (rb_jit_cache *)b->jit;
     CHECK(c->sf_pauses && c->side_exits && c->entries < 400 && c->safepoint_calls);
     rb_close(b);
 
-    /* A ~22-step loop prefix ending at Integer#to_s with zero completed trips
-     * must pause promptly instead of exiting on every iteration, then recover
-     * in the first window once behavior shifts to complete backedges (A->B->A). */
+    /* A ~22-step loop prefix ending at an unsupported varargs send with zero
+     * completed trips must pause promptly instead of exiting on every iteration,
+     * then recover once behavior shifts to complete backedges (A->B->A). */
     {
         const char *setup_src =
+            "def slow_tag(*r); 'z'; end; "
             "def run_stream(n, mode); i = 0; t = 0; while i < n; "
             "k = (i + 3) % 4; a = i * 7 + k; b = a % 53; c = b + k * 2; "
-            "if mode == 0; s = 'k' + (c % 6).to_s; t = t + s.bytesize + b; "
+            "if mode == 0; s = 'k' + slow_tag(c % 6); t = t + s.bytesize + b; "
             "else; t = t + b + c; end; i = i + 1; end; t; end; 1";
         a = open_vm(0); b = open_vm(RB_JIT_DIRECT);
         CHECK(eval(a, setup_src) == 1);
@@ -1790,6 +1792,140 @@ static void fast_keywords_super_enum(void) {
     rb_close(lim);
 }
 
+/* Phase 4.8.7: generic SF_OP_LEAF (rb_leaf_call with explicit effect/type
+ * contract) and early OP_RETURN in safepoint bodies and nested calls. */
+static void leaf_and_return_ops(void) {
+    /* 1. gc_churn-style inner loop with Integer#to_s + Ephemeral.new + fold
+     * now completes native backedges with zero side exits. */
+    {
+        const char *src =
+            "class Eph; def initialize(a, b, tag); @a = a; @b = b; @tag = tag; end; "
+            "def fold; @a * 3 + @b + @tag.bytesize; end; end; "
+            "def run_ephemeral(n); total = 0; i = 0; while i < n; j = 0; s = 0; "
+            "while j < 4; tag = 'e' + ((i + j) % 19).to_s + ':' + j.to_s; "
+            "tmp = Eph.new(i % 97, j * 5, tag); h = {'k' => tag, 'v' => tmp.fold}; "
+            "arr = [h['v'], tag.bytesize, i % 13]; s = s + arr[0] + arr[1] + arr[2]; "
+            "j = j + 1; end; total = total + s; i = i + 1; end; total; end; run_ephemeral(120)";
+        rb_state *a = open_vm(0), *b = open_vm(RB_JIT_DIRECT);
+        int64_t expected = eval(a, src);
+        check_execution(a, b, src, expected);
+        const rb_jit_cache *c = (const rb_jit_cache *)b->jit;
+        CHECK(c && c->iterations > 200 && !c->side_exits && c->safepoint_calls);
+        rb_close(b);
+        rb_close(a);
+    }
+
+    /* 2. Polymorphic respond_to? (including singleton methods and respond_to_missing?),
+     * Fixnum + Float, Float == nil, bit shifts, succ, <=>, empty?, delete, and
+     * String subclass soundness (must NOT skip class guard after to_s). */
+    {
+        const char *src =
+            "class M1; def initialize(v); @v = v; end; def bonus; @v + 2; end; end; "
+            "class M2; def initialize(v); @v = v; end; end; "
+            "class M3; def initialize(v); @v = v; end; "
+            "def respond_to_missing?(m, inc = false); m == :ghost; end; "
+            "def method_missing(m, *a); @v + 9; end; end; "
+            "def work(obj, x, extra, h, txt); "
+            "r = 0; if obj.respond_to?(:bonus); r = r + 3; end; "
+            "if obj.respond_to?(:ghost); r = r + 5; end; "
+            "f = x + 0.5; if extra == nil; r = r + 1; else; r = r + extra.to_i; end; "
+            "k = (x % 7).to_s; s = :sym.to_s; "
+            "b = ((x & 15) << 2) + ((x >> 1) & 7) + x.succ + (x <=> 10) + (-1); "
+            "del = h.delete(k); e = (h.empty? && 1 || 0) + (s.empty? && 2 || 0); "
+            "fr = (txt.frozen? && 4 || 0) + txt.to_s.bytesize; "
+            "r + f.to_i + b + (del || 0) + e + fr + k.bytesize; end; "
+            "o1 = M1.new(4); o2 = M2.new(5); def o2.bonus; 13; end; o3 = M3.new(6); "
+            "objs = [o1, o2, o3, M2.new(7)]; ss = 'abc'; def ss.bytesize; 77; end; "
+            "i = 0; t = 0; while i < 200; "
+            "h = {'0' => 11, '3' => 17}; "
+            "ex = if i % 4 == 0; nil; else; i + 0.5; end; "
+            "tx = if i == 150; ss; else; 'hi'; end; "
+            "t = t + work(objs[i % 4], i, ex, h, tx); i = i + 1; end; t";
+        rb_state *a = open_vm(0), *b = open_vm(RB_JIT_DIRECT);
+        int64_t expected = eval(a, src);
+        check_execution(a, b, src, expected);
+        const rb_jit_cache *c = (const rb_jit_cache *)b->jit;
+        CHECK(c && c->body_compiled >= 1 && c->body_finishes > 100);
+        rb_close(b);
+        rb_close(a);
+    }
+
+    /* 3. Adversarial effect contract: aliasing mutating Array#pop to :to_s on a
+     * singleton class must be rejected by sf_leaf_call's effect/return contract. */
+    {
+        const char *setup =
+            "def fmt(x, a); t = x.to_s; a.length + (Integer === t && t || t.bytesize); end; 1";
+        rb_state *a = open_vm(0), *b = open_vm(RB_JIT_DIRECT);
+        CHECK(eval(a, setup) == 1);
+        check_execution(a, b, setup, 1);
+        const char *warm = "i = 0; t = 0; while i < 120; t = t + fmt(i, [1, 2]); i = i + 1; end; t";
+        int64_t rw = eval(a, warm);
+        check_execution(a, b, warm, rw);
+        const char *attack =
+            "ba = [10, 20, 30]; class << ba; alias_method :to_s, :pop; end; fmt(ba, ba) * 100 + ba.length";
+        int64_t ra = eval(a, attack);
+        check_execution(a, b, attack, ra);
+        rb_close(b);
+        rb_close(a);
+    }
+
+    /* 4. Redefining Integer#to_s mid-run invalidates compiled SF_OP_LEAF regions. */
+    {
+        const char *def = "def tag_len(x); ('p:' + x.to_s + ':q').bytesize + x % 7; end; 1";
+        rb_state *a = open_vm(0), *b = open_vm(RB_JIT_DIRECT);
+        CHECK(eval(a, def) == 1);
+        check_execution(a, b, def, 1);
+        const char *run = "i = 0; t = 0; while i < 120; t = t + tag_len(i); i = i + 1; end; t";
+        int64_t r1 = eval(a, run);
+        check_execution(a, b, run, r1);
+        const char *redef = "class Integer; def to_s; 'fixed'; end; end; 1";
+        CHECK(eval(a, redef) == 1);
+        check_execution(a, b, redef, 1);
+        int64_t r2 = eval(a, run);
+        check_execution(a, b, run, r2);
+        CHECK(r2 != r1);
+        rb_close(b);
+        rb_close(a);
+    }
+
+    /* 5. Early OP_RETURN in safepoint bodies (top-level and nested SF_OP_CALL_RUBY
+     * with distinct return registers across branches). */
+    {
+        const char *src =
+            "class Gate; def initialize(lim); @lim = lim; end; "
+            "def check(x, flag); "
+            "if flag && x == 0; a = @lim + 100; return a; end; "
+            "if x < 0; b = @lim - x; return b; end; "
+            "c = x * 3 + @lim; c + 1; end; "
+            "def outer(n); i = 0; t = 0; while i < n; "
+            "v = if i % 5 == 0; 0; else; if i % 7 == 0; -i; else; i; end; end; "
+            "t = t + check(v, i % 2 == 0); i = i + 1; end; t; end; end; "
+            "g = Gate.new(11); g.outer(300)";
+        rb_state *a = open_vm(0), *b = open_vm(RB_JIT_DIRECT);
+        int64_t expected = eval(a, src);
+        check_execution(a, b, src, expected);
+        const rb_jit_cache *c = (const rb_jit_cache *)b->jit;
+        CHECK(c && c->body_compiled >= 1 && c->body_finishes > 150 && c->iterations > 150);
+        rb_close(b);
+        rb_close(a);
+    }
+
+    /* 6. Tight heap_limit OOM during allocating SF_OP_LEAF (Integer#to_s). */
+    {
+        rb_state *lim = open_vm(RB_JIT_DIRECT);
+        CHECK(eval(lim, "def make_tags(n); a = []; i = 0; while i < n; "
+                        "a.push('k:' + i.to_s); i = i + 1; end; a.length; end; "
+                        "make_tags(120)") == 120);
+        rb_collect(lim);
+        lim->heap_limit = lim->gc.allocated_bytes + 4096;
+        rb_handle_scope sc; rb_handle res;
+        OK(rb_scope_open(lim, &sc));
+        CHECK(rb_eval(&sc, "make_tags(2000)", 15, NULL, &res) == RB_OOM);
+        OK(rb_scope_close(&sc));
+        rb_close(lim);
+    }
+}
+
 #endif /* RB_JIT_X64 */
 
 int main(int argc, char **argv) {
@@ -1814,6 +1950,7 @@ int main(int argc, char **argv) {
         safepoint_regions();
         nested_calls_and_tail();
         fast_keywords_super_enum();
+        leaf_and_return_ops();
         memory_plateau();
         competition(RB_JIT_DIRECT);
         boundaries(RB_JIT_DIRECT);

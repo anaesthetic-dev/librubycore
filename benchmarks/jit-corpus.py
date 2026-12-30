@@ -708,6 +708,100 @@ def adaptive_aba_loop(rng):
         sa + sb + sc)
 
 
+def leaf_to_s_loop(rng):
+    """Allocating loop with Integer#to_s, Symbol#to_s, String#+ and small Hash/Array."""
+    n = rng.randint(80, 160)
+    mod1 = rng.randint(7, 29)
+    mod2 = rng.randint(5, 19)
+    k = rng.randint(2, 9)
+    s = 0
+    for i in range(n):
+        tag = f"e{(i + k) % mod1}:{i % mod2}"
+        v = (i % 31) * k + len(tag)
+        s += v + len(tag) + (i % 11)
+    return checked(
+        "class Ef; def initialize(a, b, t); @a = a; @b = b; @t = t; end; "
+        "def fold; @a * @b + @t.bytesize; end; end; "
+        f"s = 0; i = 0; while i < {n}; "
+        f"tag = 'e' + ((i + {k}) % {mod1}).to_s + ':' + (i % {mod2}).to_s; "
+        f"tmp = Ef.new(i % 31, {k}, tag); h = {{'k' => tag, 'v' => tmp.fold}}; "
+        "s = s + h['v'] + tag.bytesize + (i % 11); i = i + 1; end", s)
+
+
+def leaf_respond_and_singletons(rng):
+    """Polymorphic respond_to?, singleton methods, respond_to_missing?, and frozen?."""
+    n = rng.randint(90, 170)
+    b1, b2, b3 = rng.randint(3, 19), rng.randint(5, 23), rng.randint(7, 29)
+    s = 0
+    for i in range(n):
+        kind = i % 4
+        if kind == 0:
+            s += b1 + 10
+        elif kind == 1:
+            s += b2 + 10
+        elif kind == 2:
+            s += b3 + 20
+        else:
+            s += 1
+    return checked(
+        f"class A; def bonus; {b1}; end; end; "
+        "class B; end; "
+        f"class C; def respond_to_missing?(m, inc = false); m == :ghost; end; def method_missing(m, *a); {b3}; end; end; "
+        "def eval_obj(o); t = 0; "
+        "if o.respond_to?(:bonus); t = t + o.bonus + 10; else; "
+        "if o.respond_to?(:ghost); t = t + o.ghost + 20; else; t = t + 1; end; end; t; end; "
+        f"o0 = A.new; o1 = B.new; def o1.bonus; {b2}; end; o2 = C.new; o3 = B.new; "
+        "arr = [o0, o1, o2, o3]; "
+        f"s = 0; i = 0; while i < {n}; s = s + eval_obj(arr[i % 4]); i = i + 1; end", s)
+
+
+def leaf_mixed_float_bits_alias(rng):
+    """Mix Fixnum+Float, Float==nil, bit shifts, succ, <=>, Hash#delete, and subclass alias."""
+    n = rng.randint(85, 165)
+    sh = rng.randint(1, 3)
+    hit = rng.randint(70, n - 5)
+    s = 0
+    for i in range(n):
+        ex = 0 if i % 4 == 0 else int(i + 0.5)
+        f = int(i + 0.5)
+        b = ((i & 15) << sh) + ((i >> 1) & 7) + (i + 1) + ((i > 10) - (i < 10))
+        d = 17 if (i % 5) == 3 else 0
+        s += ex + f + b + d + (99 if i == hit else 2)
+    return checked(
+        f"def mix(x, ex, h, txt); r = if ex == nil; 0; else; ex.to_i; end; "
+        f"f = x + 0.5; b = ((x & 15) << {sh}) + ((x >> 1) & 7) + x.succ + (x <=> 10); "
+        "d = h.delete((x % 5).to_s); r + f.to_i + b + (d || 0) + txt.to_s.bytesize; end; "
+        "sub = 'xy'; def sub.bytesize; 99; end; "
+        f"s = 0; i = 0; while i < {n}; "
+        "ex = if i % 4 == 0; nil; else; i + 0.5; end; "
+        f"tx = if i == {hit}; sub; else; 'ab'; end; "
+        "s = s + mix(i, ex, {'3' => 17}, tx); i = i + 1; end", s)
+
+
+def leaf_early_return_nested(rng):
+    """Early OP_RETURN across branches in direct and nested SF_OP_CALL_RUBY methods."""
+    n = rng.randint(100, 190)
+    base = rng.randint(3, 25)
+    m1, m2 = rng.randint(2, 7), rng.randint(3, 9)
+    s = 0
+    for i in range(n):
+        if i % 6 == 0:
+            v = base + 100
+        elif i % 5 == 0:
+            v = base + i * m1
+        else:
+            v = base + i * m2 + 1
+        s += v
+    return checked(
+        f"class R; def initialize(b); @b = b; end; "
+        "def pick(x, early); "
+        "if early; a = @b + 100; return a; end; "
+        f"if x % 5 == 0; c = @b + x * {m1}; return c; end; "
+        f"d = @b + x * {m2}; d + 1; end; "
+        "def run(n); i = 0; t = 0; while i < n; t = t + pick(i, i % 6 == 0); i = i + 1; end; t; end; end; "
+        f"s = R.new({base}).run({n})", s)
+
+
 def generate(seed, suite="loops"):
     rng = Random(seed)
     seen = set()
@@ -733,6 +827,9 @@ def generate(seed, suite="loops"):
                     (nested_opt_ctor, 300))
     elif suite == "adaptive":
         families = ((adaptive_zero_trip_loop, 1000), (adaptive_aba_loop, 1000))
+    elif suite == "leaves":
+        families = ((leaf_to_s_loop, 500), (leaf_respond_and_singletons, 500),
+                    (leaf_mixed_float_bits_alias, 500), (leaf_early_return_nested, 500))
     for family, count in families:
         while count:
             program = family(rng)
@@ -745,7 +842,7 @@ def generate(seed, suite="loops"):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--seed", type=lambda value: int(value, 0), default=0x4444)
-    parser.add_argument("--suite", choices=["loops", "calls", "iterators", "real", "allocating", "decisions", "nested", "adaptive"],
+    parser.add_argument("--suite", choices=["loops", "calls", "iterators", "real", "allocating", "decisions", "nested", "adaptive", "leaves"],
                         default="loops")
     parser.add_argument("--out", type=Path, help="write a new corpus file instead of standard output")
     args = parser.parse_args()

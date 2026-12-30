@@ -38,6 +38,21 @@ enum { B_CORE_FIRST = 64, B_IDENTITY = B_CORE_FIRST, B_NOT_EQUAL,
 rb_value rb_object_text(rb_state *s,rb_value object);
 enum { RB_INDEX_PROBE, RB_INDEX_RESPONDED, RB_INDEX_CLAIMED, RB_INDEX_RESULT,
        RB_INDEX_SPECULATIVE, RB_STORE_FILL };
+enum {
+    RB_LEAF_EFF_READ_ONLY  = 0u,
+    RB_LEAF_EFF_MAY_ALLOC  = 1u << 0,
+    RB_LEAF_EFF_MUTATES    = 1u << 1,
+    RB_LEAF_EFF_INVALIDATE = 1u << 2,
+    RB_LEAF_HAS_QUICKEN    = 1u << 3
+};
+enum {
+    RB_LEAF_RET_ANY    = 0u,
+    RB_LEAF_RET_FIXNUM = 1u,
+    RB_LEAF_RET_BOOL   = 2u,
+    RB_LEAF_RET_STRING = 3u,
+    RB_LEAF_RET_FLOAT  = 4u
+};
+int rb_leaf_meta(unsigned id, uint32_t argc, uint32_t flags, uint8_t *effects, uint8_t *ret_kind);
 int rb_leaf_call(rb_state *s, unsigned id, rb_value self, uint32_t args,
                  rb_leaf_args call, rb_value *out, uint32_t *effects);
 rb_step rb_core_step(rb_state *s, rb_index frame, unsigned id);
