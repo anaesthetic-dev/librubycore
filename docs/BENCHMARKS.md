@@ -28,6 +28,59 @@ SIGPROF samples of each workload. It uses GNU `readelf` and `addr2line` to
 resolve sampled instruction pointers to source lines and inline frames.
 Compare candidate timings with the uninstrumented drivers.
 
+### Phase 4.8.8 polymorphic constructors and keyword dispatch
+
+[Actions run 52709434844](https://github.com/anaesthetic-dev/librubycore/actions/runs/52709434844) compared `ba2cb5b` with Phase 4.8.7 (`2bf7eac`) on an AMD EPYC 9V74, Ubuntu 24.04, GCC 13.3 Release LTO. The table reports median thread CPU milliseconds per call over ten rounds. Each process ran two warmups. The CRuby 4.1.0 columns use the interpreter, YJIT and ZJIT on the same host. Native coverage estimates the fraction of VM steps executed in compiled regions, including warmups.
+
+| Workload | 4.8.7 | Idle | Direct | CRuby | YJIT | ZJIT | Change from 4.8.7 | Wins | Native |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `ast_eval` | 2.230 | 2.987 | 2.354 | 4.561 | 2.501 | 2.039 | +5.5% | 0/10 | 95.8% |
+| `middleware_stack` | 5.486 | 5.155 | 5.235 | 7.118 | 6.790 | 6.849 | −4.6% | 10/10 | 9.9% |
+| `model_hydrate` | 3.279 | 2.714 | 2.515 | 4.045 | 3.711 | 3.579 | −23.3% | 10/10 | 76.5% |
+| `json_tree` | 1.381 | 1.797 | 1.247 | 2.758 | 1.856 | 1.625 | −9.7% | 10/10 | 86.5% |
+| `event_fiber` | 7.684 | 7.534 | 7.865 | 9.126 | 7.975 | 7.228 | +2.4% | 2/10 | 33.0% |
+| `gc_churn` | 12.491 | 13.116 | 12.732 | 21.451 | 19.302 | 18.659 | +1.9% | 0/10 | 74.9% |
+| `records` | 12.887 | 14.652 | 13.264 | 45.482 | 28.249 | 18.949 | +2.9% | 0/10 | 50.6% |
+
+Across these seven workloads, the geometric mean of direct CPU time ratios was **0.960× 4.8.7**, 0.898× idle, 0.915× plain, 0.554× CRuby, 0.721× YJIT and 0.819× ZJIT. Direct beat ZJIT in five workloads. The largest regression against 4.8.7 was `ast_eval`. The separate non-LTO SIGPROF build attributed 36.5% of 4,597 samples there to `sf_call_ruby`.
+
+#### ORM scaling and attribution
+
+The separate `model_hydrate_hard` workload runs 3,200 records through 40 subclasses with prepended and included methods, keyword `super`, nested objects, late fields and singleton overrides. Direct took **12.390 ms**, down from 20.626 ms in 4.8.7 (−39.9%, 10/10 wins). Idle took 14.775 ms, CRuby 14.905 ms, YJIT 12.487 ms and ZJIT 12.281 ms. The two JIT comparisons were within 1% on this runner. The native step estimate rose from 16.2% to 92.8% on this workload and from 0.7% to 76.5% on the original model.
+
+A second ten-round comparison held the runtime revision fixed and switched `RB_JIT_ORM_OPS` off in B0. This isolates the native ORM paths from the changes shared with the interpreter.
+
+| Workload | B0 (ms) | Enabled (ms) | Change | Wins | Native loop trips, B0 → enabled |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `model_hydrate` | 2.795 | 2.515 | −10.0% | 10/10 | 0 → 7,409 |
+| `model_hydrate_hard` | 15.707 | 12.393 | −21.1% | 10/10 | 0 → 11,908 |
+
+Across the original seven, enabling ORM paths on the same revision gave 0.964× B0. The earlier [nested-call credit experiment](https://github.com/anaesthetic-dev/librubycore/actions/runs/52706983660/job/163119687874) on `f9380d7` measured 0.999× for 16 versus 4 units across eight workloads. We kept 4. That intermediate revision failed qualification. Only its controlled credit comparison is used here.
+
+#### Correctness and memory
+
+Cold calls and ten timed calls after two warmups returned the same checksums, VM steps and collection counts in idle and direct modes. The ten-call diagnostic records a small difference in GC work. The ordinary timed samples also passed the driver's GC work bound.
+
+| Workload | Checksum | Cold steps | Warm steps (10) | Collections (cold / warm) | Warm GC units (idle / direct) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `model_hydrate` | 436,785 | 289,944 | 2,899,005 | 8 / 88 | 420,517 / 420,565 |
+| `model_hydrate_hard` | 514,050 | 1,745,195 | 17,451,130 | 48 / 482 | 2,127,186 / 2,127,116 |
+
+| Workload | Committed RX | Metadata | Counters | Total JIT | Private peak, idle / direct / ZJIT |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `model_hydrate` | 65,536 B | 94,136 B | 16,392 B | 176,064 B | 2,176 / 2,356 / 14,664 KiB |
+| `model_hydrate_hard` | 122,880 B | 94,592 B | 16,392 B | 233,864 B | 2,900 / 3,100 / 16,444 KiB |
+
+The JIT totals sum the profiler's resident allocations, excluding temporary compilation scratch. Private process peaks come from separate, unprofiled samples. The on-demand call edge table occupies 45,056 B on Linux x86-64 and is included in metadata.
+
+The Debian GCC 14.2 stripped CLIs measured **441,160 B plain** and **588,680 B direct and dual**. Marking compiler paths cold and optimizing the x86-64 code writer for size helped bring the JIT builds down from [609,160 B in the first qualification](https://github.com/anaesthetic-dev/librubycore/actions/runs/52706983660/job/163119687846). On Ubuntu the builds measured 465,400 B plain and 616,952 B direct and dual, compared with 625,144 B for 4.8.7 direct. Usable CRT boot heap was 129,024 B plain and 129,040 B direct and dual. Each build released every tracked block on close.
+
+[Native CI](https://github.com/anaesthetic-dev/librubycore/actions/runs/52709434856) passed all eight scheduled checks on Linux x64, Linux ARM64 and Windows x64. [Qualification](https://github.com/anaesthetic-dev/librubycore/actions/runs/52709434844/job/163128026658) passed 16/16 Release CTests for plain, 19/19 each for direct and dual, the four non-LTO checks with poll tracing and all 42,000 programs in both JIT builds. The GC pressure test requires 16 recoveries and a maximum step of 256 units. All 13 compiler configurations passed. Standalone Clang UBSan passed the nested and ORM corpora with native execution enabled. The combined ASan, UBSan and leak checks also passed.
+
+#### Shared LuaJIT workloads
+
+Against LuaJIT 2.1.1703358377 with tracing enabled, the four primary workloads took 0.798× CPU and 0.799× wall time by geometric mean over 12 rounds. Their CPU ratios were 0.909× for `numeric_while`, 0.310× for `numeric`, 0.696× for `calls` and **2.072× for `records`**. With tracing disabled the CPU mean was 0.279×. The ten-round object and iterator suites measured 0.876× and 0.667× with tracing enabled. Relative to 4.8.7 the CPU means were 1.003× for primary workloads, 1.008× for objects and 0.997× for iterators.
+
 ### Phase 4.8.7 generic `SF_OP_LEAF` with effect contract and early `OP_RETURN` (GitHub Actions Linux x86-64)
 
 Commit [`2bf7eac`](https://github.com/anaesthetic-dev/librubycore/actions/runs/52687789460) adds `rb_leaf_meta()` compact effect/return contracts (`READ_ONLY`, `MAY_ALLOC`, `MUTATES`, `INVALIDATE`, `HAS_QUICKEN`) across the registered leaf builtins in `src/rb_leaf.inc`, generic `SF_OP_LEAF` safepoint dispatch (`RB_JIT_LEAF_OPS=1`) through `sf_leaf_call -> rb_leaf_call` with serial-parity guarding and automatic v2 upgrade when a mixed site later quickens, `Float == nil` leaf handling, early `OP_RETURN` in safepoint bodies and nested `SF_OP_CALL_RUBY`, and a 2,000-program `leaves` differential corpus (total **40,000** programs).

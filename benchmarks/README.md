@@ -162,12 +162,13 @@ The optional [generator](jit-corpus.py) writes distinct single-line Ruby program
 | `nested` | 2,000 | Polymorphic recursive AST evaluation, self-tail recursion (chains, subclasses, shapes, body-local reset, backtraces), Hash `key?`+`[]` reuse, polymorphic `+`/`== nil` overrides and optional-default constructors |
 | `adaptive` | 2,000 | Short zero-trip loop prefixes ending in unquickened sends (`to_s`) and `A → B → A` phased loops switching between zero-trip and native backedge arms |
 | `leaves` | 2,000 | Generic `SF_OP_LEAF` (`to_s`, `respond_to?`, `<<`/`>>`, `succ`, `<=>`, `empty?`, `frozen?`, `Float == nil`, `Fixnum + Float`), singleton overrides, adversarial `alias_method` contracts and early `OP_RETURN` in nested calls |
+| `orm` | 2,000 | Four groups of 500 programs covering polymorphic constructors and `super`, keywords and defaults, prepends and singleton aliases, redefinition and errors |
 
 The [C test driver](../tests/jit_native.c) runs each program in fresh states under the interpreter and every native backend included in the build. The ordinary CTest suite needs only C.
 
 ```sh
 nice -n 10 cmake --build build/both --target jit-native-test -j2
-for suite in loops calls iterators real allocating decisions nested adaptive leaves; do
+for suite in loops calls iterators real allocating decisions nested adaptive leaves orm; do
   nice -n 10 python3 -B benchmarks/jit-corpus.py --suite "$suite" --seed 0x4747 --out "build/both/$suite.txt" || exit 1
   nice -n 10 build/both/jit-native-test --corpus < "build/both/$suite.txt" || exit 1
 done
@@ -185,7 +186,9 @@ nice -n 10 ctest --test-dir build/both -R '^jit-native-test$' --output-on-failur
 nice -n 10 python3 -B benchmarks/jit-real.py --candidate build/both --cruby "$(command -v ruby)" --rounds 1 --out build/both/real-check.json
 ```
 
-The six workloads in [real](real/) run sequentially. The driver checks VM steps, completed collections and GC work units between idle and direct runs of the same binary. Collection timing can differ across builds or input paths. Compare matched runs, using one round for correctness checks and additional paired rounds for timing. The native coverage estimate includes warmups in the diagnostic run.
+The default real suite runs six [Ruby programs](real/) sequentially. The Actions comparison adds `records` for a fixed group of seven. Select `--workloads model_hydrate model_hydrate_hard` for the ORM pair. The larger input uses 40 subclasses and 3,200 records and reports separately from the seven-workload mean.
+
+For each timed sample the driver requires equal VM step counts in `idle` and `direct`, with at most the interpreter's collection count and GC work. The coverage estimate includes warmups. The separate one-call cold and ten-call warm checks in Actions compare checksums and VM steps and log GC counters.
 
 ### Compare CRuby engines on Linux
 
@@ -215,12 +218,13 @@ The cold window includes JIT compilation during the first invocation. Source par
 
 ## Compare speed on GitHub Actions
 
-For Phase 4 JIT qualification and CRuby/LuaJIT benchmarking, pushes to
-`phase-4-experimental` or `bench/**` (and manual **Actions → Phase 4 JIT Benchmark & Qualification → Run workflow**) run
-[`.github/workflows/jit-bench.yml`](../.github/workflows/jit-bench.yml) across three parallel `ubuntu-24.04` jobs:
-1. Release LTO `plain`/`direct`/`dual` builds, CTests, CRT boot-heap/footprint checks, and the **40,000-program** differential corpus (`direct` and `dual`).
-2. 12-mode `-Wall -Wextra -Werror` compile matrix (including strict `-std=c11` and call caches `0/1/2/4/8/16`), standalone Clang UBSan with active native JIT (`+ nested` corpus), and Clang ASan+UBSan+LSan.
-3. Same-host Release LTO ELF section/`nm` size reports, same-commit Phase 4.8.7 leaf/return A/B (`RB_JIT_LEAF_OPS=1` vs `0`), A/B benchmarks against `baseline`, CRuby 4.1.0 (`interpreter`, `yjit`, `zjit` via `ruby/setup-ruby`), LuaJIT 2.1 (`-joff`/`-jon` across primary/objects/iterators), `--private-memory` peaks, high-sample SIGPROF profiles (`[JIT RX]` vs `[libc]`) and per-site `RB_JIT_DIAG` reports, uploaded as workflow artifacts.
+Pushes to `phase-4-experimental` or `bench/**` run the [Phase 4 JIT workflow](../.github/workflows/jit-bench.yml). The same workflow accepts a manual candidate and baseline. The default baseline is `2bf7eac` (4.8.7). A full run uses five independent jobs.
+
+1. Debian with GCC 14 measures Release stripped CLIs against 450,000 B for `plain` and 600,000 B for `direct` and `dual`.
+2. Ubuntu 24.04 runs the active GC poll trace, Release LTO CTests, CRT boot checks and all 42,000 differential programs in both JIT builds.
+3. The compiler matrix exercises 13 configurations with `-Wall -Wextra -Werror`, including strict C11 and call caches of 0, 1, 2, 4, 8 and 16 entries.
+4. Standalone Clang UBSan runs the native JIT with the nested and ORM corpora. A separate job step combines ASan, UBSan and leak detection.
+5. One Ubuntu runner builds the baseline, the candidate, the candidate with `RB_JIT_ORM_OPS=0` and the plain interpreter. It measures them sequentially, compares CRuby 4.1 in interpreter, YJIT and ZJIT modes, then compares LuaJIT 2.1 with tracing off and on. The artifact includes `orm-steps.log`, `orm-ab.json`, `orm-hard.json`, `real.json`, size reports, private memory samples, SIGPROF profiles and per-site JIT diagnostics.
 
 For Phase 3 steady/CLI comparisons, open **Actions → Compare speed → Run workflow** after
 [the workflow](../.github/workflows/benchmark.yml) reaches the default branch.
