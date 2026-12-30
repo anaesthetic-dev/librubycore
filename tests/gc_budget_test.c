@@ -278,7 +278,7 @@ static void gb_generational(void) {
     GB(rb_scope_close(&scope) == RB_OK);
     rb_close(s);
 }
-/* Only automatic polls on the slab allocator get the higher floor.
+/* Automatic polls use separate floors for slab and tracked allocation.
  * Explicit steps and the charge against debt retain their exact budgets. */
 static void gb_active_poll(int custom) {
     gb_tracker t={0}; rb_config config={gb_allocate,&t,8u*1024u*1024u};
@@ -294,10 +294,10 @@ static void gb_active_poll(int custom) {
     GB(rb_gc_marking(s) && s->gc.metrics.last_step==1);
     s->gc.debt=87;
     rb_gc_poll(s);
-    GB(s->gc.metrics.last_step==(s->fast_alloc ? 64u : 13u) && s->gc.debt==7);
+    GB(s->gc.metrics.last_step==(s->fast_alloc ? 64u : 32u) && s->gc.debt==7);
     GB(rb_gc_marking(s));
     rb_gc_poll(s);
-    GB(s->gc.metrics.last_step==(s->fast_alloc ? 64u : 8u) && s->gc.debt==7);
+    GB(s->gc.metrics.last_step==(s->fast_alloc ? 64u : 32u) && s->gc.debt==7);
     for (i=0;i<1000000 && s->gc.phase!=RB_GC_SWEEP;++i) rb_gc_step(s,1);
     GB(s->gc.phase==RB_GC_SWEEP);
     swept=s->gc.metrics.sweep;
@@ -305,8 +305,11 @@ static void gb_active_poll(int custom) {
     GB(s->gc.metrics.sweep==swept+1);
     s->gc.debt=87;
     rb_gc_poll(s);
-    GB(s->gc.metrics.last_step==(s->fast_alloc ? 64u : 13u) && s->gc.debt==7);
+    GB(s->gc.metrics.last_step==(s->fast_alloc ? 64u : 32u) && s->gc.debt==7);
     GB(s->gc.metrics.sweep==swept+1+s->gc.metrics.last_step);
+    s->gc.debt=72u*16u+7u;
+    rb_gc_poll(s);
+    GB(s->gc.metrics.last_step==80u && s->gc.debt==7);
     while (s->gc.phase!=RB_GC_IDLE) {
         rb_gc_poll(s);
         GB(s->gc.metrics.last_step>0 && s->gc.metrics.last_step<=256);
