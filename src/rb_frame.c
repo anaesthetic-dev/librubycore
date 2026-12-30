@@ -1812,6 +1812,13 @@ int rb_fast_send_site(rb_state *s, const rb_frame *caller, uint32_t ordinal,
             cache->code!=ccode || cache->pc!=pc ||
             cache->call_flags!=lookup_flags || cache->cref!=caller->cref)
             return 0;
+#if RB_FAST_FIXNUM
+        /* The primary way and cache misses both compute this send without
+         * a builtin frame. Give a secondary hit the same step count via
+         * immediate_call, including the usual overflow fallback. */
+        if (s->fixnum_op[index^RB_CACHE_OTHER] && site.argc==1 && !(flags & ~1u) &&
+            rb_is_fixnum(receiver) && rb_is_fixnum(f->values[args])) return 0;
+#endif
 #else
         return 0;
 #endif

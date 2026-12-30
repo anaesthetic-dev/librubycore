@@ -159,7 +159,7 @@ jobs:
           retention-days: 14
 
   matrix-sanitizers:
-    name: 12-Mode -Werror Matrix, UBSan & ASan+UBSan
+    name: 13-Mode -Werror Matrix, UBSan & ASan+UBSan
     if: github.event_name == 'push' || inputs.mode == 'full' || inputs.mode == 'qualify'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -173,7 +173,7 @@ jobs:
         if: github.event_name == 'workflow_dispatch' && inputs.candidate != ''
         run: git checkout --detach "${{ inputs.candidate }}"
 
-      - name: Run 12-mode -Wall -Wextra -Werror compile matrix
+      - name: Run 13-mode -Wall -Wextra -Werror compile matrix
         run: |
           set -euo pipefail
           run_mode() {
@@ -291,7 +291,6 @@ jobs:
           build_arm B "$CANDIDATE" "-DRB_ENABLE_JIT=ON -DRB_JIT_TEMPLATES=OFF" "ruby-core ruby-steady ruby-steady-sample"
           build_arm B0 "$CANDIDATE" "-DRB_ENABLE_JIT=ON -DRB_JIT_TEMPLATES=OFF -DCMAKE_C_FLAGS=-DRB_JIT_ORM_OPS=0" "ruby-core ruby-steady"
           if [[ "$MODE" == "full" || "$MODE" == "real" ]]; then
-            build_arm C16 "$CANDIDATE" "-DRB_ENABLE_JIT=ON -DRB_JIT_TEMPLATES=OFF -DCMAKE_C_FLAGS=-DRB_JIT_NESTED_CREDIT=16" "ruby-core ruby-steady"
             build_arm P "$CANDIDATE" "-DRB_ENABLE_JIT=OFF" "ruby-core ruby-steady"
           fi
           a_sz=$(wc -c < "$RUNNER_TEMP/build-A/ruby-core.stripped")
@@ -399,13 +398,6 @@ jobs:
             --rounds "$ROUNDS" \
             --workloads model_hydrate model_hydrate_hard \
             --out results/orm-ab.json | tee results/orm-ab.log
-          if [[ -d "$RUNNER_TEMP/build-C16" ]]; then
-            python3 -B benchmarks/jit-real.py \
-              --candidate "$RUNNER_TEMP/build-C16" --previous "$RUNNER_TEMP/build-B" \
-              --rounds "$ROUNDS" \
-              --workloads ast_eval middleware_stack model_hydrate model_hydrate_hard json_tree event_fiber gc_churn records \
-              --out results/nested-credit.json | tee results/nested-credit.log
-          fi
 
       - name: Run 7 real workloads & scaled ORM stress vs Baseline & CRuby (interpreter / YJIT / ZJIT)
         run: |

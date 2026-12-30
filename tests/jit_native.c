@@ -1972,6 +1972,18 @@ static void check_orm_regions(const char *src) {
                             d->last_exit_op ? rb_jit_opcode_name(d->last_exit_op - 1u) : "-", d->last_exit_pc,
                             rb_jit_reject_name(d->reject_reason),
                             d->reject_op ? rb_jit_opcode_name(d->reject_op - 1u) : "-", d->reject_pc);
+                    const rb_code *code = site->code;
+                    for (uint32_t pc = site->pc; pc < code->word_count; pc += 4u) {
+                        uint32_t word = code->words[pc >> 2];
+                        if ((word & 255u) == OP_LOOP_LEAVE) break;
+                        if ((word & 255u) != OP_SEND) continue;
+                        const rb_site *sp = &((const rb_site *)code->metadata)[word >> 24];
+                        rb_value sel = code->constants[sp->selector];
+                        if (!rb_is_symbol(sel)) continue;
+                        const rb_name *name = (const rb_name *)b->symbols[rb_symbol_index(sel)].name;
+                        if (name) fprintf(stderr, "  SEND@%u %.*s flags=%u\n",
+                                          pc, (int)name->length, (const char *)name->bytes, sp->flags);
+                    }
                 }
 #endif
             }

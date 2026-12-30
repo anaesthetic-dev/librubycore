@@ -492,10 +492,14 @@ static inline rb_value fixnum_result(unsigned fop, rb_value left, rb_value right
     return fixnum_arith(fop, left, right);
 }
 
+#if RB_THREADED_DISPATCH && RB_CALL_CACHE_SIZE && !defined(RB_MEASURE_LOOKUP)
+static RB_NOINLINE uint32_t vm_quicken_fixnum(rb_state *s, const rb_frame *r, rb_code *code,
+                                              const uint32_t *insnp, unsigned fop, rb_value right);
+#endif
 /* Resolution and visibility have already selected this immutable builtin body.
  * Only allocation/callback-free results can bypass the ordinary invocation.
  * Misses leave the evaluated request and every frame/transfer untouched. */
-static int immediate_call(rb_state *s, rb_method *m, const rb_request *q) {
+static int immediate_call(rb_state *s, rb_method *m, const rb_request *q, const rb_class *site_class) {
     rb_fiber *f=s->current; unsigned fop=rb_fixnum_op(m->builtin_id); rb_value result;
     if (m->code || !fop) return 0;
     if (!f->frame_count || q->destination>=f->value_count || q->argc!=1 ||
@@ -504,6 +508,29 @@ static int immediate_call(rb_state *s, rb_method *m, const rb_request *q) {
         s->next_identity==UINT64_MAX) goto fallback;
     result=fixnum_result(fop,q->receiver,f->values[q->args_base]);
     if (result==RB_UNDEF) goto fallback;
+#if RB_THREADED_DISPATCH && RB_CALL_CACHE_SIZE && !defined(RB_MEASURE_LOOKUP)
+    /* A displaced site may never hit the primary cache way. Once the code
+     * is specializing, use this resolved call too. Read the divisor before
+     * storing the result, since the destination can overlap the argument. */
+    if (site_class==(rb_class *)rb_header_of(s->core[RB_CORE_INTEGER]) &&
+        s->gc.phase!=RB_GC_SWEEP && !(q->call_flags & ~1u)) {
+        const rb_frame *r=&f->frames[f->frame_count-1];
+        rb_code *code=r->code;
+        if ((r->flags & RB_F_BYTECODE) && rb_direct_local(r) &&
+            (code->h.flags & RB_CODE_SEALED) && (code->flags & C_WORD_MASK)==C_COMPACT &&
+            (code->quick_epoch==s->lookup_epoch || code->handler_count || (code->flags & (C_METHOD|C_BLOCK))) &&
+            r->pc && !(r->pc & 3u) && r->pc<=code->word_count) {
+            const uint32_t *ip=code->words+(r->pc>>2)-1;
+            if ((*ip & 255u)==OP_SEND && (*ip>>24)<code->metadata_bytes/sizeof(rb_site)) {
+                const rb_site *sp=&((const rb_site *)code->metadata)[*ip>>24];
+                if (!(sp->flags & ~1u) && sp->args<=255u)
+                    (void)vm_quicken_fixnum(s,r,code,ip,fop,f->values[q->args_base]);
+            }
+        }
+    }
+#else
+    (void)site_class;
+#endif
     ++s->next_identity; /* Even an unmaterialized invocation consumes its serial. */
     rb_call_store(s,f,q->destination,result); /* Fixnum or boolean. */
     RB_CACHE_EVENT(s,RB_FAST_HIT); return 1;
@@ -625,9 +652,7 @@ static rb_status prepare_call(rb_state *s, int site, const rb_call_cache *resolv
         if (pushed>0) return RB_OK;
     }
 #if RB_FAST_FIXNUM
-    /* Specialize Fixnum sends only on a validated primary-way hit in
-     * L_abc_send. A cold fill can belong to the other way of the pair. */
-    if (!resolved && immediate_call(s,m,&q)) return RB_OK;
+    if (!resolved && immediate_call(s,m,&q,entry && !entry->visibility ? recv_klass : NULL)) return RB_OK;
     if (!m->code && f->frame_count && q.destination<f->value_count && q.block==RB_NIL &&
         !rb_keyword_count(q.keywords) && s->next_identity<UINT64_MAX &&
         (!q.argc || (q.args_base<f->value_count && q.argc<=f->value_count-q.args_base))) {

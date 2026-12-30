@@ -7,6 +7,13 @@
 #if RB_ENABLE_JIT
 #if RB_JIT_X64
 #include <time.h>
+/* Keep analysis and publication small without changing the optimization
+ * policy for helpers executed on every native entry or method call. */
+#if defined(__GNUC__) || defined(__clang__)
+#define RB_JIT_COMPILER RB_NOINLINE __attribute__((cold))
+#else
+#define RB_JIT_COMPILER RB_NOINLINE
+#endif
 #ifndef RB_JIT_LOOP_FEEDBACK
 #define RB_JIT_LOOP_FEEDBACK 1
 #endif
@@ -1151,10 +1158,10 @@ static int analyze_loop(rb_state *s, rb_jit_region *body, rb_jit_slots *incoming
     return ANALYZE_READY;
 }
 
-static RB_NOINLINE void jit_compile_safepoint(rb_state *s, const rb_frame *r, rb_jit_site *site,
+static RB_JIT_COMPILER void jit_compile_safepoint(rb_state *s, const rb_frame *r, rb_jit_site *site,
                                               rb_jit_loop *loop, int is_loop);
 
-static RB_NOINLINE void jit_compile_loop(rb_state *s, const rb_frame *r, rb_jit_site *site,
+static RB_JIT_COMPILER void jit_compile_loop(rb_state *s, const rb_frame *r, rb_jit_site *site,
                                          rb_jit_loop *loop) {
     rb_jit_cache *cache = (rb_jit_cache *)s->jit;
     uint64_t begin = cpu_ns();
@@ -1826,7 +1833,7 @@ static int prepare_iterator(rb_state *s, rb_jit_call_ir *g, const rb_frame *r, u
     return 1;
 }
 
-static RB_NOINLINE void jit_compile_call(rb_state *s, const rb_frame *r, rb_jit_site *site,
+static RB_JIT_COMPILER void jit_compile_call(rb_state *s, const rb_frame *r, rb_jit_site *site,
                                          rb_jit_loop *loop, uint32_t word) {
     rb_jit_cache *cache = (rb_jit_cache *)s->jit;
     uint64_t begin = cpu_ns();
@@ -3920,7 +3927,7 @@ static RB_NOINLINE void sf_merge_edge(rb_jit_fact (*merges)[64], uint8_t *merge_
 
 /* Forward abstract interpretation over safepoint IR using 8 bytes per slot.
  * Keeps stack scratch bounded (~6 KiB) and discards all facts after emit. */
-static RB_NOINLINE void sf_propagate_facts(rb_state *s, rb_jit_sf_ir *ir, const rb_code *code) {
+static RB_JIT_COMPILER void sf_propagate_facts(rb_state *s, rb_jit_sf_ir *ir, const rb_code *code) {
     enum { SF_MAX_MERGES = 8, SF_MERGE_SLOTS = 64 };
     uint32_t nreg = code->register_count;
     if (nreg > RB_JIT_MAX_SLOTS) return;
@@ -5499,7 +5506,7 @@ static uint32_t sf_retry_analysis(rb_jit_site *site) {
     return sf_retry(site, delay > 4096 ? 4096 : delay);
 }
 
-static RB_NOINLINE void jit_compile_safepoint(rb_state *s, const rb_frame *r, rb_jit_site *site,
+static RB_JIT_COMPILER void jit_compile_safepoint(rb_state *s, const rb_frame *r, rb_jit_site *site,
                                               rb_jit_loop *loop, int mode) {
     int is_loop = mode == 1;
     rb_jit_cache *cache = (rb_jit_cache *)s->jit;
@@ -5634,11 +5641,7 @@ static RB_NOINLINE void jit_compile_safepoint(rb_state *s, const rb_frame *r, rb
 
 /* Feedback only. Never include this credit in a region's VM step count. */
 static unsigned sf_nested_credit(uint64_t nested) {
-#ifndef RB_JIT_NESTED_CREDIT
-#define RB_JIT_NESTED_CREDIT 4u
-#endif
-    _Static_assert(RB_JIT_NESTED_CREDIT == 4 || RB_JIT_NESTED_CREDIT == 16, "nested credit");
-    return nested > 256u / RB_JIT_NESTED_CREDIT ? 256u : (unsigned)nested * RB_JIT_NESTED_CREDIT;
+    return nested > 64u ? 256u : (unsigned)nested * 4u;
 }
 
 /* A helper saves less dispatch than inline code and pays for the native
