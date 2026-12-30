@@ -115,26 +115,25 @@ def benchmark(args, lib, build, std_build, ruby, data):
     # Always load the real, unmodified emulator. Do not give a failed load a time.
     commands = {name: cmd + ["-I", lib, "-e", 'puts eval(File.read("full.rb"))']
                 for name, cmd in engines.items()}
-    full = [build / "ruby-core", "-I", lib, "full.rb"]
+    exe = std_build / "ruby-std" if std_build else build / "ruby-core"
+    data["full_profile"] = "Standard" if std_build else "Core"
+    full = [exe, "-I", lib, "full.rb"]
     checksum = int(run(commands["CRuby"]).stdout)
     data["full_checksum"] = checksum
     if checksum != NES_CHECKSUM.get(args.frames, checksum):
         raise RuntimeError(f"Upstream NES checksum changed: {checksum}")
-    core = run(full, allow_error=True)
-    if core.returncode:
-        # Accept only a known parse failure inside the library. A broken CLI,
-        # bad path, unexpected exception or aborted process must fail the job.
-        load = 'begin; require "optcarrot"; 1; rescue SyntaxError; 0; end'
-        parsed = run([build / "ruby-core", "-I", lib, "-e", load])
-        if parsed.stdout.strip() != "0" or core.stderr.strip() not in {
-                item["message"] for item in data["compile_errors"].values()}:
-            raise RuntimeError("Core failed at runtime: " + core.stderr)
-        data["full_blocker"] = core.stderr.strip()
-        print("Full Core NES blocked:", core.stderr, flush=True)
-    else:
-        if int(core.stdout) != checksum:
-            raise RuntimeError("Core NES checksum mismatch")
-        commands.update(idle=full, direct=full)
+    if std_build and (data["compile_errors"] or any(v != "ok" for v in data["runtime_std"].values())):
+        raise RuntimeError(f"Standard preflight failed: {data['compile_errors']} {data['runtime_std']}")
+    for mode in ("idle", "direct"):
+        result = run(full, mode=mode, allow_error=True)
+        if result.returncode:
+            data["full_blocker"] = result.stderr.strip()
+            if std_build or args.require_full:
+                raise RuntimeError(f"NES failed on {exe.name} {mode}: {result.stderr}")
+            break
+        if int(result.stdout) != checksum:
+            raise RuntimeError(f"NES checksum mismatch on {exe.name} {mode}: {result.stdout}")
+        commands[mode] = full
 
     times = data["nes_wall_ms"] = {name: [] for name in commands}
     for i in range(args.rounds):
@@ -173,7 +172,8 @@ def report(data):
     print("|Engine|ms|frames/s incl. startup|\n|---|---:|---:|")
     for name, samples in data["nes_wall_ms"].items():
         ms = statistics.median(samples)
-        print(f"|{name}|{ms:.2f}|{data['frames'] * 1000 / ms:.2f}|")
+        label = f"{data['full_profile']} {name}" if name in ("idle", "direct") else name
+        print(f"|{label}|{ms:.2f}|{data['frames'] * 1000 / ms:.2f}|")
     if "full_blocker" in data:
         print(f"\nCore full NES blocked — `{data['full_blocker']}`")
     print(f"\n### Isolated CPU · {data['slices']} clock slices · checksum {data['cpu_checksum']}")

@@ -6,7 +6,7 @@ static int alpha(unsigned char c) { return upper(c) || (c>='a' && c<='z'); }
 static int digit(unsigned char c) { return c>='0' && c<='9'; }
 
 enum { T_EOF = 256, T_ID, T_INT, T_STRING, T_SYMBOL, T_FLOAT,
-       T_EQ, T_NE, T_LE, T_GE, T_SHL, T_AND, T_OR, T_ARROW, T_CASE_EQ, T_EXCEPTION, T_SCOPE, T_LAMBDA,
+       T_EQ, T_NE, T_LE, T_GE, T_SHL, T_AND, T_OR, T_ARROW, T_MATCH, T_CASE_EQ, T_EXCEPTION, T_SCOPE, T_LAMBDA,
        T_LABEL, T_DSTAR, T_FORWARD, T_QUOTED_LABEL, T_OP_ASSIGN, T_SHR, T_RANGE, T_CMP, T_QUOTED_SYMBOL, T_IVAR, T_GLOBAL };
 enum { P_RANGE=1, P_OR, P_AND, P_EQUAL, P_ORDER, P_BIT_OR, P_BIT_AND, P_SHIFT, P_ADD, P_MULTIPLY, P_POWER };
 typedef struct parser {
@@ -121,6 +121,7 @@ static size_t delimiter(parser *p,size_t i,int close,unsigned depth) {
         else if (close=='}') {
             if (ch=='"' || ch=='\'') i=delimiter(p,i,ch,depth+1);
             else if (ch=='{') i=delimiter(p,i,'}',depth+1);
+            else if (ch=='/' && i>=2 && (s[i-2]=='(' || s[i-2]==',')) i=delimiter(p,i,'/',depth+1);
             else if (ch=='#') while (i<p->size && s[i]!='\n') ++i;
         }
     }
@@ -141,7 +142,7 @@ static void next(parser *p) {
         i = identifier_end(p, i);
         p->token = T_ID;
         if (i<p->size && s[i]==':' && (i+1==p->size || s[i+1]!=':')) { ++i; p->token=T_LABEL; }
-    } else if (p->token=='$' && i<p->size && (s[i]==':' || s[i]=='"')) {
+    } else if (p->token=='$' && i<p->size && (digit(s[i]) || s[i]=='&' || s[i]=='\'' || s[i]==':' || s[i]=='"')) {
         ++i; p->token=T_GLOBAL;
     } else if (p->token=='$' && i<p->size && (alpha(s[i]) || s[i]=='_')) {
         do { ++i; } while (i<p->size && (alpha(s[i]) || digit(s[i]) || s[i]=='_'));
@@ -149,6 +150,8 @@ static void next(parser *p) {
     } else if (p->token=='@' && i<p->size && (alpha(s[i]) || s[i]=='_')) {
         do { ++i; } while (i<p->size && (alpha(s[i]) || digit(s[i]) || s[i]=='_'));
         p->token=T_IVAR;
+    } else if (p->token==':' && i+1<p->size && s[i]=='@' && (alpha(s[i+1]) || s[i+1]=='_')) {
+        i=identifier_end(p,i+2); p->token=T_SYMBOL;
     } else if (p->token == ':' && i < p->size &&
                (alpha(s[i]) || s[i] == '_')) {
         i = identifier_end(p, i + 1);
@@ -209,7 +212,7 @@ static void next(parser *p) {
     } else if (p->token == '=' && i+1 < p->size && s[i] == '=' && s[i+1] == '=') {
         i += 2; p->token = T_CASE_EQ;
     } else if (i < p->size) {
-        static const char pairs[][3] = {"==", "!=", "<=", ">=", "<<", "&&", "||", "=>"};
+        static const char pairs[][3] = {"==", "!=", "<=", ">=", "<<", "&&", "||", "=>", "=~"};
         unsigned j;
         for (j = 0; j < sizeof(pairs)/sizeof(pairs[0]); ++j)
             if (s[p->start] == pairs[j][0] && s[i] == pairs[j][1]) {
@@ -245,7 +248,7 @@ static int operator_precedence(int token) {
     case T_FORWARD: case T_RANGE: return P_RANGE;
     case T_OR: return P_OR;
     case T_AND: return P_AND;
-    case T_EQ: case T_NE: case T_CASE_EQ: case T_CMP: return P_EQUAL;
+    case T_MATCH: case T_EQ: case T_NE: case T_CASE_EQ: case T_CMP: return P_EQUAL;
     case '<': case '>': case T_LE: case T_GE: return P_ORDER;
     case '|': case '^': return P_BIT_OR;
     case '&': return P_BIT_AND;
@@ -401,7 +404,7 @@ static uint32_t method_name(compiler *c) {
         if (take(p, '=')) return constant(c, p->status == RB_OK ? rb_intern(p->s, "[]=", 3) : RB_UNDEF);
         return constant(c, p->status == RB_OK ? rb_intern(p->s, "[]", 2) : RB_UNDEF);
     }
-    if (p->token != T_ID && operator_precedence(p->token) < P_EQUAL)
+    if (p->token != T_ID && p->token!='!' && p->token!='~' && operator_precedence(p->token) < P_EQUAL)
         error(p, "method name expected");
     selector = constant(c, name(p)); next(p); return selector;
 }
@@ -1194,6 +1197,46 @@ static uint32_t range_literal(compiler *c,uint32_t left) {
     if (p->token==T_RANGE || p->token==T_FORWARD) error(p,"range operators cannot be chained");
     return r;
 }
+static uint32_t control_array(compiler *,uint32_t,uint32_t);
+
+static uint32_t array_literal(compiler *c) {
+    parser *p=c->p;
+    uint32_t tail=0,n=0,vec=RB_NO_INDEX;
+    newlines(p);
+    while (p->status==RB_OK && p->token!=']') {
+        int splat=take(p,'*');
+        uint32_t v=expression(c,0);
+        if (splat) {
+            v=converted_argument(c,v,0);
+            if (vec==RB_NO_INDEX) vec=control_array(c,tail,n);
+        }
+        if (vec!=RB_NO_INDEX) emit(c,OP_ARG_APPEND,vec,v,(unsigned)splat);
+        else { tail=emit(c,OP_MOVE,tail,v,0); ++n; }
+        newlines(p);
+        if (!take(p,',')) break;
+        newlines(p);
+    }
+    expect(p,']');
+    return vec==RB_NO_INDEX ? control_array(c,tail,n) : vec;
+}
+
+static uint32_t word_array(compiler *c) {
+    parser *p=c->p; const char *s=p->source;
+    size_t i=p->position+1; uint32_t tail=0,n=0;
+    int symbol=s[i-1]=='i';
+    char open=s[i++],close=open=='(' ? ')' : open=='[' ? ']' : open=='{' ? '}' : open=='<' ? '>' : open;
+    while (i<p->size && p->status==RB_OK) {
+        if (s[i]==close) { p->position=i+1; next(p); return control_array(c,tail,n); }
+        if (strchr(" \t\r\n",s[i])) { ++i; continue; }
+        size_t from=i;
+        while (i<p->size && s[i]!=close && !strchr(" \t\r\n",s[i])) ++i;
+        rb_value v=symbol ? rb_intern(p->s,s+from,i-from) : text_piece(p,from,i,'\'',0,0);
+        uint32_t r=literal(c,v);
+        tail=emit(c,OP_MOVE,tail,r,0); ++n;
+    }
+    error(p,"unterminated word array"); return 0;
+}
+
 static uint32_t primary(compiler *c, int assignable) {
     parser *p = c->p;
     uint32_t r = 0,first=c->code->word_count; const char *description=NULL;
@@ -1202,6 +1245,25 @@ static uint32_t primary(compiler *c, int assignable) {
     if (++p->depth > 64) { error(p, "parser nesting limit exceeded"); --p->depth; return 0; }
     if (word(p,"break") || word(p,"next") || word(p,"redo") || word(p,"retry") || word(p,"return"))
         error(p,"unexpected void value expression");
+    else if (word(p,"__FILE__")) {
+        r=literal(c,p->filename!=RB_NIL ? p->filename : rb_string_new(p->s,"(eval)",6)); next(p);
+    } else if (p->token=='/') {
+        size_t from=p->position,i=from;
+        while (i<p->size && p->source[i]!='/') {
+            if (p->source[i]=='\\' && i+1<p->size) ++i;
+            ++i;
+        }
+        if (i==p->size) error(p,"unterminated regexp");
+        else {
+            uint32_t klass=temp(c);
+            emit(c,OP_CONSTANT,klass,constant(c,rb_intern(p->s,"Regexp",6)),0);
+            uint32_t arg=literal(c,rb_string_new(p->s,p->source+from,i-from));
+            r=invocation(c,klass,constant(c,rb_intern(p->s,"new",3)),&arg,1,0);
+            p->position=i+1;
+            while (p->position<p->size && strchr("xim",p->source[p->position])) ++p->position;
+            next(p);
+        }
+    }
     else if (word(p,"defined?")) {r=defined_expression(c); description="expression";}
     else if (word(p, "if") || word(p, "unless")) {r = conditional(c); description="expression";}
     else if (word(p,"case")) r=case_expression(c);
@@ -1237,12 +1299,15 @@ static uint32_t primary(compiler *c, int assignable) {
         newlines(p); r=hash_body(c,'}',RB_NO_INDEX);
         c->condition=condition; c->void_value=0;
     } else if (take(p, '[')) {
-        int condition=c->condition;
-        uint32_t elements[128], count, base, i;
-        c->condition=0; count=argument_list(c, ']', elements); c->condition=condition;
-        base = temporaries(c, count); r = temp(c);
-        for (i = 0; i < count; ++i) emit(c, OP_MOVE, base + i, elements[i], 0);
-        emit(c, OP_ARRAY, r, base, count);
+        int condition=c->condition; c->condition=0;
+        r=array_literal(c); c->condition=condition;
+    } else if (p->token=='%' && p->position+1<p->size &&
+               (p->source[p->position]=='w' || p->source[p->position]=='i')) {
+        r=word_array(c);
+    } else if (p->token=='!' || p->token=='~') {
+        uint32_t sel=constant(c,name(p)); next(p); newlines(p);
+        uint32_t recv=primary(c,0);
+        r=invocation(c,recv,sel,NULL,0,0);
     } else if (take(p,T_LAMBDA)) {
         rb_code *child=nested(c,C_PROC,2,0);
         r=temp(c); if (child) emit(c,OP_PROC,r,constant(c,rb_heap_value(child)),RB_PROC_LAMBDA);
@@ -1857,10 +1922,102 @@ static uint32_t definition(compiler *c) {
     }
     c->void_value=0; return result;
 }
+/* Evaluate all target receivers first, then unpack a snapshot of the RHS
+ * before publishing any writes. OP_PART shares block parameter semantics. */
+static uint32_t parallel_assign(compiler *c) {
+    struct target { uint32_t key,index,value,recv,args[129],argc; int token; };
+    parser *p=c->p;
+    struct target *items=NULL;
+    uint32_t n=0,rest=RB_NO_INDEX,answer=0;
+    do {
+        newlines(p);
+        if (p->token=='=') break;
+        if (n==RB_PARAMETER_LIMIT) { p->status=RB_LIMIT; break; }
+        struct target *next_items=rb_mem(p->s,items,n*sizeof(*items),(n+1)*sizeof(*items));
+        if (!next_items) { p->status=RB_OOM; break; }
+        items=next_items; memset(items+n,0,sizeof(*items));
+        struct target *t=&items[n++];
+        if (take(p,'*')) {
+            if (rest!=RB_NO_INDEX) error(p,"multiple rest targets");
+            rest=n-1;
+        }
+        int token=p->token;
+        if (token!=T_IVAR && token!=T_GLOBAL && (token!=T_ID || keyword(p))) {
+            error(p,"assignment target expected"); break;
+        }
+        rb_value sym=name(p);
+        int suffix=peek_token(p);
+        t->token=token;
+        if (suffix=='[' || suffix=='.') {
+            t->token=OP_SEND; t->recv=temp(c);
+            uint32_t depth=0,index=0;
+            if (token==T_IVAR) emit(c,OP_IVAR_GET,t->recv,constant(c,sym),0);
+            else if (local_find(c,sym,&depth,&index)) emit(c,OP_GET,t->recv,depth,index);
+            else { error(p,"unsupported receiver"); break; }
+            next(p);
+            if (take(p,'[')) {
+                t->key=constant(c,rb_intern(p->s,"[]=",3));
+                t->argc=argument_list(c,']',t->args);
+            } else {
+                expect(p,'.'); t->key=setter_symbol(c); next(p);
+            }
+        } else {
+            if (token==T_ID && local_name(p)) local_target(c,sym,&t->key,&t->index);
+            else {
+                if (token==T_ID) {
+                    if (!upper(p->source[p->start]) || control_context(c,C_METHOD)) error(p,"invalid constant assignment");
+                    t->token=T_SCOPE;
+                }
+                t->key=constant(c,sym);
+            }
+            next(p);
+        }
+    } while (p->status==RB_OK && take(p,','));
+    expect(p,'='); newlines(p);
+    if (p->status==RB_OK) {
+        answer=control_value(c);
+        uint32_t ary=converted_argument(c,answer,3);
+        uint32_t pre=rest<n ? rest : n,post=rest<n ? n-rest-1 : 0;
+        for (uint32_t i=0;i<n;++i) {
+            unsigned mode=i<rest ? 0 : i==rest ? 1 : 2;
+            items[i].value=temp(c);
+            emit(c,OP_PART,items[i].value,ary,mode|(pre<<2)|(post<<10)|((i>rest ? i-rest-1 : i)<<18));
+        }
+        for (uint32_t i=0;i<n && p->status==RB_OK;++i) {
+            struct target *t=&items[i];
+            if (t->token==OP_SEND) {
+                t->args[t->argc++]=t->value;
+                invocation(c,t->recv,t->key,t->args,t->argc,0);
+            } else if (t->token==T_GLOBAL || t->token==T_SCOPE)
+                emit(c,OP_NAMED,t->value,t->key,t->token==T_GLOBAL ? RB_GLOBAL_WRITE : RB_CONSTANT_WRITE);
+            else emit(c,t->token==T_IVAR ? OP_IVAR_SET : OP_SET,t->value,t->key,t->index);
+        }
+    }
+    if (items) rb_mem(p->s,items,n*sizeof(*items),0);
+    return answer;
+}
+
+static int parallel_start(parser *p) {
+    if (p->token!=T_IVAR && p->token!=T_GLOBAL && (p->token!=T_ID || keyword(p))) return 0;
+    parser q=*p; next(&q);
+    if (q.token=='[' && q.start==p->position) {
+        unsigned depth=1;
+        do {
+            next(&q);
+            if (q.status!=RB_OK || q.token==T_EOF) return 0;
+            if (q.token=='[') ++depth;
+            if (q.token==']') --depth;
+        } while (depth);
+        next(&q);
+    }
+    return q.token==',';
+}
+
 static uint32_t bare_statement(compiler *c) {
     parser *p=c->p; uint32_t result=0;
     c->void_value=0;
-    if (word(p,"def")) result=definition(c);
+    if (parallel_start(p)) result=parallel_assign(c);
+    else if (word(p,"def")) result=definition(c);
     else if (word(p,"alias") || word(p,"undef")) {
         int alias=word(p,"alias"); uint32_t first,second=0;
         next(p);

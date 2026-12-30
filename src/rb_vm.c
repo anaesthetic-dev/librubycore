@@ -593,6 +593,21 @@ static rb_status prepare_call(rb_state *s, int site, const rb_call_cache *resolv
             if (!rb_class_has(caller,entry->owner)) missing=1;
         }
     }
+    /* A bound call reuses the original argument packet, including its block,
+     * without re-resolving a possibly redefined selector or caching the target
+     * against Method's class. The request roots the descriptor until push. */
+    while (m && !missing && m->builtin_id==B_BOUND_CALL) {
+        if (!rb_type(q.receiver,RB_T_DATA)) return rb_fail(s,RB_CORE_TYPE_ERROR,"invalid Method");
+        rb_data *d=(rb_data *)rb_header_of(q.receiver);
+        if (!rb_type(d->reference,RB_T_ARRAY)) return RB_BAD_HANDLE;
+        rb_array *a=(rb_array *)rb_header_of(d->reference);
+        if (a->length!=4 || !rb_type(a->items[1],RB_T_METHOD) || !rb_type(a->items[2],RB_T_ANCESTOR))
+            return RB_BAD_HANDLE;
+        q.receiver=a->items[0]; q.selector=a->items[3];
+        entry=m=(rb_method *)rb_header_of(a->items[1]);
+        origin=(rb_ancestor *)rb_header_of(a->items[2]);
+        site=0; recv_klass=NULL;
+    }
     if (!m || missing) {
         if (!m && selector_is(s,q.selector,"method_missing")) return rb_fail(s,RB_CORE_NO_METHOD_ERROR,"undefined method_missing");
         m=(rb_method *)rb_header_of(s->core[RB_CORE_MISSING_DRIVER]); origin=NULL; missing=1;
@@ -895,8 +910,12 @@ rb_step rb_builtin_step(rb_state *s, rb_index frame) {
         return builtin_call(s, frame, e->message, "to_s", base, 0, base);
     }
     if (id == B_METHOD_ADDED) { if (argc != 1) goto arity; return returned(s,RB_NIL); }
-    if (id == B_PUBLIC || id == B_PRIVATE || id == B_PROTECTED) {
-        unsigned visibility = id == B_PUBLIC ? 0u : (id == B_PRIVATE ? 1u : 2u);
+    if (id==B_LOGICAL_NOT) {
+        if (argc) goto arity;
+        return returned(s,rb_truthy(self) ? RB_FALSE : RB_TRUE);
+    }
+    if (id == B_PUBLIC || id == B_PRIVATE || id == B_PROTECTED || id==B_MODULE_FUNCTION) {
+        unsigned visibility = id==B_MODULE_FUNCTION ? 3u : id == B_PUBLIC ? 0u : (id == B_PRIVATE ? 1u : 2u);
         rb_class *owner;
         uint32_t i;
         if (!rb_type(self, RB_T_CLASS) && !rb_type(self, RB_T_MODULE)) {
@@ -929,7 +948,16 @@ rb_step rb_builtin_step(rb_state *s, rb_index frame) {
                 return vm_error(s,RB_CORE_TYPE_ERROR, "method name must be Symbol or String");
             }
             rb_root_store(s, &f->values[base+argc], name);
-            status = named_visibility(s, owner, name, visibility);
+            if (id==B_MODULE_FUNCTION) {
+                rb_class *singleton;
+                rb_ancestor *at=owner->lookup_head;
+                rb_method *body=rb_method_body(rb_lookup_chain(&at,name),&at);
+                if (!body) return vm_error(s,RB_CORE_NAME_ERROR,"undefined module function");
+                status=rb_singleton_class(s,self,&singleton);
+                if (status==RB_OK) status=install_method(s,singleton,name,body->code,body->builtin_id,0,0,body,NULL);
+                if (status!=RB_OK) return failed(s,status);
+            }
+            status = named_visibility(s, owner, name, visibility==3 ? 1 : visibility);
             if (status != RB_OK) return failed(s, status);
         }
         if (argc == 1) return returned(s, f->values[base]);
@@ -1629,6 +1657,13 @@ resolve_constant:
             if (!cref || cref->default_visibility) cref = visibility_cref(s, cref, 0);
             if (!cref) return raised(s);
             rb_gc_link(s, &body->h, &cref->h); body->cref = cref;
+        }
+        if (visibility==3) {
+            rb_class *singleton;
+            status=rb_singleton_class(s,rb_heap_value(owner),&singleton);
+            if (status==RB_OK) status=install_method(s,singleton,code->constants[b],body,0,0,0,NULL,NULL);
+            if (status!=RB_OK) return failed(s,status);
+            visibility=1;
         }
         if (owner->attached == RB_NIL && selector_is(s, code->constants[b], "initialize")) visibility = 1;
         status = install_method(s, owner, code->constants[b], body, 0, visibility, 0, NULL, NULL);

@@ -107,6 +107,18 @@ static void run_suite(rb_handle_scope *sc) {
     expect_int(sc, "a = []; a << a; begin; a.join; 0; rescue ArgumentError; 1; end", 1);
     expect_int(sc, "a = []; b = [a]; a << b; begin; a.flatten; 0; rescue ArgumentError; 1; end", 1);
     expect_int(sc, "a = [1]; [a,a].flatten == [1,1] && [a,a].join == '11' ? 1 : 0", 1);
+    expect_int(sc, "m = [42].method(:[]); 50.times { m[0] }; m.call(0)", 42);
+    expect_int(sc, "class BoundTest; def score(x); x+1; end; end; o=BoundTest.new; m=o.method(:score); "
+                   "class BoundTest; def score(x); x+8; end; end; m[1]*10 + o.score(1)", 29);
+    expect_int(sc, "class FieldsTest; attr_accessor :x; end; t=FieldsTest.new; t.x=7; t.x", 7);
+    expect_int(sc, "module FunctionsTest; module_function; def four; 4; end; end; FunctionsTest.four", 4);
+    expect_int(sc, "a,b=1,2; a,b=b,a; a*10+b", 21);
+    expect_int(sc, "a,*b,c=[1,2,3,4]; a+b.length+c", 7);
+    expect_int(sc, "a=[1,2,3,4]; a[0,2],a[2,2]=a[2,2],a[0,2]; a[0]*10+a[3]", 32);
+    expect_int(sc, "a = [*1..3]; a.rotate!(1); a[0]+a[2]", 3);
+    expect_int(sc, "a = [[1,2],[3,4]].transpose; a[0][1]", 3);
+    expect_int(sc, "(!false && ~0 == -1 && %w(a b)[1] == 'b') ? 1 : 0", 1);
+    expect_int(sc, "('-ab' =~ /\\A-(\\w{2,})\\z/) == 0 && ('--ab' =~ /\\A-(\\w{2,})\\z/) == nil ? 1 : 0", 1);
     /* 1. Optcarrot value runtime probes (5/5) */
     expect_int(sc, "0x100[8]", 1);
     expect_int(sc, "\"NES\".bytes[1]", 69);

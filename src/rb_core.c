@@ -433,6 +433,45 @@ rb_step rb_checked_send(rb_state *s, rb_index frame, rb_value receiver, const ch
 absent: f->values[slot]=RB_UNDEF; c->stage=RB_INDEX_RESULT; return RB_STEP_DISPATCH;
 oom: return rb_builtin_fail(s,RB_OOM);
 }
+/* Start/length access, including replacement by the receiver itself. */
+static rb_step array_span(rb_state *s,rb_frame *r,int writing) {
+    rb_array *a=(rb_array *)rb_header_of(r->self);
+    rb_value *args=s->current->values+r->base;
+    if (!rb_is_fixnum(args[0]) || !rb_is_fixnum(args[1]))
+        return rb_builtin_error(s,RB_CORE_TYPE_ERROR,"integer span required");
+    int64_t start=rb_fixnum_get(args[0]),count=rb_fixnum_get(args[1]);
+    if (start<0) start+=a->length;
+    if (start<0 || count<0 || (!writing && start>a->length))
+        return writing ? rb_builtin_error(s,RB_CORE_INDEX_ERROR,"invalid array span") : rb_builtin_return(s,RB_NIL);
+    if (start>UINT32_MAX) return core_fail(s,RB_LIMIT);
+    uint32_t pos=(uint32_t)start,left=pos<a->length ? a->length-pos : 0;
+    uint32_t cut=count<left ? (uint32_t)count : left;
+    if (!writing) {
+        rb_array *result=(rb_array *)rb_object_new(s,RB_T_ARRAY,sizeof(*result),RB_CORE_ARRAY);
+        if (!result) return core_fail(s,RB_OOM);
+        rb_status status=rb_array_reserve(s,result,cut);
+        if (status!=RB_OK) return core_fail(s,status);
+        for (uint32_t i=0;i<cut;++i) rb_gc_store(s,&result->h,&result->items[i],a->items[pos+i]);
+        result->length=cut;
+        return rb_builtin_return(s,rb_heap_value(result));
+    }
+    if (a->h.flags&RB_OBJ_FROZEN) return rb_builtin_error(s,RB_CORE_FROZEN_ERROR,"can't modify frozen Array");
+    rb_value value=args[2];
+    rb_array *src=rb_type(value,RB_T_ARRAY) ? (rb_array *)rb_header_of(value) : NULL;
+    uint32_t n=src ? src->length : 1,tail=left-cut;
+    if (n>UINT32_MAX-pos-tail) return core_fail(s,RB_LIMIT);
+    rb_status status=rb_array_reserve(s,a,pos+n+tail);
+    if (status!=RB_OK) return core_fail(s,status);
+    if (tail) memmove(a->items+pos+n,a->items+pos+cut,tail*sizeof(rb_value));
+    while (a->length<pos) a->items[a->length++]=RB_NIL;
+    if (src==a) {
+        if (n) memmove(a->items+pos,a->items,n*sizeof(rb_value));
+    } else for (uint32_t i=0;i<n;++i)
+        rb_gc_store(s,&a->h,&a->items[pos+i],src ? src->items[i] : value);
+    a->length=pos+n+tail; ++a->mutation;
+    return rb_builtin_return(s,value);
+}
+
 static rb_step array_index(rb_state *s, rb_index frame, int writing) {
     static const char *const probes[]={"begin","end","exclude_end?","to_int"};
     rb_fiber *f=s->current; rb_frame *r=&f->frames[frame]; rb_cont *c=&f->continuations[r->continuation];
@@ -794,6 +833,7 @@ rb_step rb_core_step(rb_state *s, rb_index frame, unsigned id) {
     if (id >= B_HASH_FIRST && id < B_HASH_LAST) return rb_hash_step(s, frame, id);
     if (id==B_ARRAY_AT || id==B_ARRAY_STORE) {
         int writing=id==B_ARRAY_STORE;
+        if (argc==2u+writing) return array_span(s,r,writing);
         if (argc!=1u+writing) goto arity;
         return array_index(s,frame,writing);
     }

@@ -549,6 +549,16 @@ static rb_status kernel_array(rb_handle_scope *sc, rb_handle self, uint32_t argc
     return rb_make_array(sc, 1, args, out);
 }
 
+static rb_status float_power(rb_handle_scope *sc, rb_handle self, uint32_t argc,
+                             const rb_handle *args, rb_handle *out, void *ctx) {
+    double x=0,y=0;
+    (void)ctx;
+    if (argc!=1) return rb_gem_arity_error(sc);
+    RB_TRY(rb_get_float(sc,self,&x));
+    RB_TRY(rb_get_number(sc,args[0],&y));
+    return rb_make_float(sc,pow(x,y),out);
+}
+
 rb_status rb_gem_numeric_init(rb_handle_scope *sc) {
     rb_handle integer, flt, obj;
     RB_TRY(rb_get_constant(sc, NULL, "Integer", &integer));
@@ -579,6 +589,7 @@ rb_status rb_gem_numeric_init(rb_handle_scope *sc) {
     RB_TRY(rb_define_method(sc, integer, "downto", int_upto_downto, (void *)(uintptr_t)1));
     RB_TRY(rb_define_method(sc, integer, "step", int_step, NULL));
 
+    RB_TRY(rb_define_method(sc,flt,"**",float_power,NULL));
     RB_TRY(rb_define_leaf_method(sc, flt, "floor", flt_round_op, (void *)(uintptr_t)FR_FLOOR, 0, 1, RB_LEAF_MAY_ALLOC, RB_LEAF_RET_ANY_VAL));
     RB_TRY(rb_define_leaf_method(sc, flt, "ceil", flt_round_op, (void *)(uintptr_t)FR_CEIL, 0, 1, RB_LEAF_MAY_ALLOC, RB_LEAF_RET_ANY_VAL));
     RB_TRY(rb_define_leaf_method(sc, flt, "round", flt_round_op, (void *)(uintptr_t)FR_ROUND, 0, 1, RB_LEAF_MAY_ALLOC, RB_LEAF_RET_ANY_VAL));

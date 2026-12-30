@@ -706,27 +706,65 @@ static rb_status arr_flatten(rb_handle_scope *sc, rb_handle self, uint32_t argc,
     return RB_OK;
 }
 
+static rb_status arr_rotate(rb_handle_scope *sc,rb_handle self,uint32_t argc,
+                            const rb_handle *args,rb_handle *out,void *ctx) {
+    int64_t offset=1;
+    size_t n;
+    rb_handle copy;
+    if (argc>1) return rb_gem_arity_error(sc);
+    if (argc) RB_TRY(rb_to_integer(sc,args[0],&offset));
+    if (ctx) RB_TRY(check_not_frozen(sc,self));
+    RB_TRY(rb_array_length(sc,self,&n));
+    if (n) { offset%=(int64_t)n; if (offset<0) offset+=(int64_t)n; }
+    else offset=0;
+    RB_TRY(rb_make_array_cap(sc,n,&copy));
+    RB_TRY(rb_array_append_span(sc,copy,self,(size_t)offset,n-(size_t)offset,1));
+    RB_TRY(rb_array_append_span(sc,copy,self,0,(size_t)offset,1));
+    if (ctx) {
+        RB_TRY(rb_array_resize(sc,self,0));
+        RB_TRY(rb_array_append_span(sc,self,copy,0,n,1));
+    }
+    *out=ctx ? self : copy;
+    return RB_OK;
+}
+
 static rb_status arr_uniq(rb_handle_scope *sc, rb_handle self, uint32_t argc,
                           const rb_handle *args, rb_handle *out, void *ctx) {
     size_t len = 0;
     rb_handle seen, res;
-    (void)args; (void)ctx;
+    int block=0;
+    (void)args;
+    RB_TRY(rb_block_given(sc,&block));
+    if (ctx) RB_TRY(check_not_frozen(sc,self));
     if (argc != 0) return rb_gem_arity_error(sc);
     RB_TRY(rb_array_length(sc, self, &len));
     RB_TRY(rb_make_hash(sc, &seen));
     RB_TRY(rb_make_array_cap(sc, len, &res));
     for (size_t i = 0; i < len; ++i) {
-        rb_handle_scope inner; rb_handle v, prev, t; int found = 0; rb_status st;
+        rb_handle_scope inner; rb_handle v, prev, t, key; int found = 0; rb_status st;
         RB_TRY(rb_scope_open(sc->state, &inner));
         st = rb_array_get(&inner, self, i, &v);
-        if (st == RB_OK) st = rb_hash_get(&inner, seen, v, &prev, &found);
+        if (st==RB_OK) {
+            if (block) st=rb_yield(&inner,1,&v,&key);
+            else key=v;
+        }
+        if (st == RB_OK) st = rb_hash_get(&inner, seen, key, &prev, &found);
         if (st == RB_OK && !found) {
             st = rb_make_bool(&inner, 1, &t);
-            if (st == RB_OK) st = rb_hash_set(&inner, seen, v, t);
+            if (st == RB_OK) st = rb_hash_set(&inner, seen, key, t);
             if (st == RB_OK) st = rb_array_push(&inner, res, v);
         }
         rb_scope_close(&inner);
         if (st != RB_OK) return st;
+    }
+    if (ctx) {
+        size_t count;
+        RB_TRY(rb_array_length(sc,res,&count));
+        if (count==len) return rb_make_nil(sc,out);
+        RB_TRY(rb_array_ensure(sc,self,count));
+        RB_TRY(rb_array_resize(sc,self,0));
+        RB_TRY(rb_array_append_span(sc,self,res,0,count,1));
+        res=self;
     }
     *out = res;
     return RB_OK;
@@ -944,6 +982,41 @@ static rb_status arr_pack(rb_handle_scope *sc, rb_handle self, uint32_t argc,
     return RB_OK;
 }
 
+static rb_status arr_transpose(rb_handle_scope *sc, rb_handle self, uint32_t argc,
+                               const rb_handle *args, rb_handle *out, void *ctx) {
+    size_t rows=0,width=0;
+    (void)args; (void)ctx;
+    if (argc) return rb_gem_arity_error(sc);
+    RB_TRY(rb_array_length(sc,self,&rows));
+    RB_TRY(rb_make_array_cap(sc,0,out));
+    for (size_t i=0;i<rows;++i) {
+        rb_handle_scope inner;
+        rb_handle row;
+        size_t n=0;
+        RB_TRY(rb_scope_open(sc->state,&inner));
+        rb_status status=rb_array_get(&inner,self,i,&row);
+        if (status==RB_OK) status=rb_array_length(&inner,row,&n);
+        if (!i) width=n;
+        if (status==RB_OK && width!=n) status=rb_gem_raise(&inner,"IndexError","element size differs");
+        for (size_t j=0;j<width && status==RB_OK;++j) {
+            rb_handle_scope cell;
+            rb_handle dest,item;
+            status=rb_scope_open(sc->state,&cell);
+            if (status!=RB_OK) break;
+            if (!i) {
+                status=rb_make_array_cap(&cell,rows,&dest);
+                if (status==RB_OK) status=rb_array_push(&cell,*out,dest);
+            } else status=rb_array_get(&cell,*out,j,&dest);
+            if (status==RB_OK) status=rb_array_get(&cell,row,j,&item);
+            if (status==RB_OK) status=rb_array_push(&cell,dest,item);
+            rb_scope_close(&cell);
+        }
+        rb_scope_close(&inner);
+        if (status!=RB_OK) return status;
+    }
+    return RB_OK;
+}
+
 rb_status rb_gem_array_init(rb_handle_scope *sc) {
     rb_handle arr;
     RB_TRY(rb_get_constant(sc, NULL, "Array", &arr));
@@ -982,6 +1055,10 @@ rb_status rb_gem_array_init(rb_handle_scope *sc) {
     RB_TRY(rb_define_method(sc, arr, "none?", arr_pred, (void *)(uintptr_t)AP_NONE));
     RB_TRY(rb_define_method(sc, arr, "one?", arr_pred, (void *)(uintptr_t)AP_ONE));
     RB_TRY(rb_define_method(sc, arr, "count", arr_count, NULL));
+    RB_TRY(rb_define_method(sc, arr, "uniq!", arr_uniq, (void *)1));
+    RB_TRY(rb_define_method(sc, arr, "rotate!", arr_rotate, (void *)1));
+    RB_TRY(rb_define_method(sc, arr, "rotate", arr_rotate, NULL));
+    RB_TRY(rb_define_method(sc, arr, "transpose", arr_transpose, NULL));
     RB_TRY(rb_define_method(sc, arr, "flatten", arr_flatten, NULL));
     RB_TRY(rb_define_method(sc, arr, "uniq", arr_uniq, NULL));
     RB_TRY(rb_define_method(sc, arr, "sort", arr_sort, (void *)(uintptr_t)0));

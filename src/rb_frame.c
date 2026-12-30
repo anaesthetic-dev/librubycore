@@ -1825,6 +1825,7 @@ int rb_fast_send_site(rb_state *s, const rb_frame *caller, uint32_t ordinal,
 #endif
     }
     body=cache->body;
+    if (body && body->builtin_id==B_BOUND_CALL) return 0;
     if (!body || (cache->entry->visibility && !(cache->entry->visibility==1 && (flags&1u)))) return 0;
     if ((flags&RB_TEXT_CHAIN) && body->builtin_id!=B_STRING_ADD) {
         /* A replacement may retain its receiver. Drop private ownership
