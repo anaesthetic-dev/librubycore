@@ -4899,6 +4899,7 @@ static RB_NOINLINE void jit_compile_safepoint(rb_state *s, const rb_frame *r, rb
     if (status == ANALYZE_READY &&
         rb_jit_arch_emit_safepoint(&ir, page_code, &stats) &&
         align16(stats.size) <= RB_JIT_PAGE) {
+        int was_paused = loop->entry && loop->sf_penalty;
         rb_jit_sf_meta meta = { ir.self_shape, ir.reader_shape, ir.reader_key, ir.flags,
                                 ir.reader_pc, ir.retry_send };
         loop->weight = (uint8_t)(ir.length > 255 ? 255 : ir.length);
@@ -4916,6 +4917,12 @@ static RB_NOINLINE void jit_compile_safepoint(rb_state *s, const rb_frame *r, rb
                                    (mode == 2 && ir.length <= RB_JIT_SF_MIN_WORK)
                                    ? RB_JIT_K_SF_CALLEE : RB_JIT_K_SF_BODY);
             if (!is_loop) ++cache->body_compiled;
+            if (was_paused) {
+                ++cache->sf_resumes;
+#ifdef RB_JIT_DIAG
+                if (cache->diag) ++cache->diag->sites[site - cache->profile.sites].resumes;
+#endif
+            }
             if (meta.self_shape) {
                 ++cache->shapes;
                 mark_shape_used(s, meta.self_shape);

@@ -1043,7 +1043,8 @@ static void adaptive_safepoints(void) {
         CHECK(c && c->sf_pauses >= 2 && c->side_exits && c->entries < 350 && c->iterations == 0);
         int64_t r2 = eval(a, "run_stream(1600, 1)");
         check_execution(a, b, "run_stream(1600, 1)", r2);
-        CHECK(c->sf_resumes >= 1 && c->iterations > 500);
+        CHECK(c->recompiled >= 1 && c->sf_resumes >= 1);
+        CHECK(c->iterations > 500);
         /* Returning to the zero-trip arm re-pauses without losing exact parity. */
         uint64_t pauses_before = c->sf_pauses;
         int64_t r3 = eval(a, "run_stream(1200, 0)");
