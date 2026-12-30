@@ -53,6 +53,12 @@ execute_process(COMMAND "${RUBYC}" compile "${ROOT}/lib/broken.rb" -o "${ROOT}/l
 if(rc STREQUAL "0" OR EXISTS "${ROOT}/lib/broken.rbc")
   message(FATAL_ERROR "Invalid program accepted by rubyc")
 endif()
+file(WRITE "${ROOT}/lib/base.rb" "answer =\n  0b12\n")
+execute_process(COMMAND "${RUBYC}" compile "${ROOT}/lib/base.rb" -o "${ROOT}/lib/base.rbc"
+  RESULT_VARIABLE rc ERROR_VARIABLE err TIMEOUT 15)
+if(NOT rc STREQUAL "1" OR NOT err MATCHES "base[.]rb:2:3: invalid integer digit")
+  message(FATAL_ERROR "Expected rubyc to locate the invalid literal, got [${err}]")
+endif()
 file(WRITE "${ROOT}/lib/entry.rb" [=[require_relative "unit"; Example.value]=])
 compile(unit)
 compile(entry)

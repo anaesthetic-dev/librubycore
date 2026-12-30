@@ -14,6 +14,7 @@ typedef struct parser {
     rb_handle_scope roots;
     const char *source;
     size_t size, position, start, length, heredoc_line, heredoc_end;
+    size_t *error_offset;
     int token, quote, frozen_strings;
     unsigned depth;
     rb_status status;
@@ -42,7 +43,9 @@ enum { CATCH_EFFECT=1, FREE_EFFECT=2 }; /* a suffix loop can claim the latter */
 _Static_assert(sizeof(rb_class_site) == sizeof(rb_site), "metadata record layout");
 
 static void error(parser *p, const char *message) {
-    if (p->status == RB_OK) p->status = rb_fail(p->s, RB_CORE_SYNTAX_ERROR, message);
+    if (p->status != RB_OK) return;
+    if (p->error_offset) *p->error_offset=p->start;
+    p->status = rb_fail(p->s, RB_CORE_SYNTAX_ERROR, message);
 }
 static int word(parser *p, const char *s) {
     return p->token == T_ID && strlen(s) == p->length && !memcmp(p->source + p->start, s, p->length);
@@ -1941,7 +1944,8 @@ static uint32_t sequence(compiler *c, int brace) {
     }
     --p->depth; c->void_value=void_value; return result;
 }
-rb_status rb_compile_named(rb_state *s,rb_value source,rb_binding *binding,rb_value filename,int64_t first_line,rb_code **out) {
+rb_status rb_compile_diagnostic(rb_state *s,rb_value source,rb_binding *binding,rb_value filename,
+                                int64_t first_line,rb_code **out,size_t *error_offset) {
     parser p;
     compiler c;
     rb_string *text;
@@ -1952,7 +1956,7 @@ rb_status rb_compile_named(rb_state *s,rb_value source,rb_binding *binding,rb_va
     if (!rb_type(source, RB_T_STRING)) return rb_fail(s, RB_CORE_TYPE_ERROR, "source must be String");
     if (((rb_string *)rb_header_of(source))->length>RB_SOURCE_LIMIT) return RB_LIMIT;
     memset(&p, 0, sizeof(p)); memset(&c, 0, sizeof(c)); p.s = s; c.p = &p; c.binding = binding;
-    p.filename=filename; p.first_line=first_line;
+    p.filename=filename; p.first_line=first_line; p.error_offset=error_offset;
     c.handler = c.retry = c.loop = RB_NO_INDEX;
     status = rb_scope_open(s, &p.roots);
     if (status != RB_OK) return status;
@@ -1984,6 +1988,9 @@ rb_status rb_compile_named(rb_state *s,rb_value source,rb_binding *binding,rb_va
     if (p.status == RB_OK) p.status = status;
     *out = p.status == RB_OK ? c.code : NULL;
     return p.status;
+}
+rb_status rb_compile_named(rb_state *s,rb_value source,rb_binding *binding,rb_value filename,int64_t first_line,rb_code **out) {
+    return rb_compile_diagnostic(s,source,binding,filename,first_line,out,NULL);
 }
 rb_status rb_compile_text(rb_state *s,rb_value source,rb_binding *binding,rb_code **out) {
     return rb_compile_named(s,source,binding,RB_NIL,1,out);

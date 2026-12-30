@@ -537,6 +537,8 @@ uint64_t rb_float_floor_bits(uint64_t bits);
 uint64_t rb_float_remainder_bits(uint64_t left, uint64_t right);
 rb_status rb_compile_text(rb_state *s, rb_value source, rb_binding *binding, rb_code **out);
 rb_status rb_compile_named(rb_state *s,rb_value source,rb_binding *binding,rb_value filename,int64_t first_line,rb_code **out);
+rb_status rb_compile_diagnostic(rb_state *s,rb_value source,rb_binding *binding,rb_value filename,
+                                int64_t first_line,rb_code **out,size_t *error_offset);
 
 static inline rb_header *rb_header_of(rb_value v) { return (rb_header *)rb_heap_get(v); }
 static inline int rb_type(rb_value v, unsigned type) {
