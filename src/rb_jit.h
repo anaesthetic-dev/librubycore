@@ -397,8 +397,10 @@ typedef struct {
     uint16_t self_shape; /* Monomorphic self shape hint, or 0 if polymorphic/unused. */
     uint16_t reader_shape; /* Zero if the region does not inline a reader. */
     uint16_t reader_key:10, flags:6;
-    uint8_t reader_pc, retry_send; /* One-based offset of a single unresolved send. */
+    uint8_t reader_pc, retry_send; /* 1..SF_INSNS: single send; 255: multiple unresolved sends. */
 } rb_jit_sf_meta;
+#define RB_JIT_RETRY_MULTI 255u
+_Static_assert((unsigned)RB_JIT_SF_INSNS < RB_JIT_RETRY_MULTI, "multi-send sentinel fits retry_send");
 _Static_assert(RB_JIT_CAPACITY <= 1024, "reader key fits the profile index");
 _Static_assert(sizeof(rb_jit_sf_meta) == 8, "compact region metadata");
 

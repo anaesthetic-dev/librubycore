@@ -36,7 +36,7 @@ concurrency:
 
 jobs:
   qualify-builds:
-    name: Release LTO (plain/direct/dual), Budgets & 36k Corpus
+    name: Release LTO (plain/direct/dual), Budgets & 38k Corpus
     if: github.event_name == 'push' || inputs.mode == 'full' || inputs.mode == 'qualify'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -385,15 +385,15 @@ jobs:
                   sym_addrs.append(int(parts[0], 16))
                   sym_names.append(parts[2])
 
-          # Tuned for >= 3,000 samples per workload at 200 us (5 kHz) on EPYC runners.
+          # Tuned for >= 3,000 samples per workload at ~1 kHz Linux ITIMER_PROF.
           workloads = [
-              ("ast_eval", "benchmarks/real/ast_eval.rb", "# timed", 350),
-              ("middleware_stack", "benchmarks/real/middleware_stack.rb", "# timed", 160),
-              ("model_hydrate", "benchmarks/real/model_hydrate.rb", "# timed", 260),
-              ("json_tree", "benchmarks/real/json_tree.rb", "# timed", 550),
-              ("event_fiber", "benchmarks/real/event_fiber.rb", "# timed", 120),
-              ("gc_churn", "benchmarks/real/gc_churn.rb", "# timed", 70),
-              ("records", "benchmarks/lua_compare/records.rb", "checksum = 0", 75),
+              ("ast_eval", "benchmarks/real/ast_eval.rb", "# timed", 1850),
+              ("middleware_stack", "benchmarks/real/middleware_stack.rb", "# timed", 680),
+              ("model_hydrate", "benchmarks/real/model_hydrate.rb", "# timed", 1200),
+              ("json_tree", "benchmarks/real/json_tree.rb", "# timed", 2500),
+              ("event_fiber", "benchmarks/real/event_fiber.rb", "# timed", 580),
+              ("gc_churn", "benchmarks/real/gc_churn.rb", "# timed", 260),
+              ("records", "benchmarks/lua_compare/records.rb", "checksum = 0", 285),
           ]
           env = dict(os.environ, RB_JIT="direct", RB_STEADY_SAMPLE_US="200")
           for name, path, marker, count in workloads:

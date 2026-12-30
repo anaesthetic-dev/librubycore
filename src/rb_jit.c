@@ -4703,8 +4703,9 @@ static int analyze_safepoint(rb_state *s, rb_jit_sf_ir *ir, const rb_frame *r,
                         break;
                     }
                 }
-                /* With several possible exits any one could quicken first. */
-                ir->retry_send = saw_unquickened ? 0 : (uint8_t)(i + 1);
+                /* Single unresolved send stores its one-based offset; multiple use
+                 * the sentinel so any arm that later quickens can trigger one rebuild. */
+                ir->retry_send = saw_unquickened ? RB_JIT_RETRY_MULTI : (uint8_t)(i + 1);
                 saw_unquickened = 1;
             }
             break;
@@ -4875,7 +4876,8 @@ static RB_NOINLINE void jit_compile_safepoint(rb_state *s, const rb_frame *r, rb
     int status = analyze_safepoint(s, &ir, r, start_ip, end_ip, mode);
     /* Require progress through the rest of the basic block. Quickening
      * one arithmetic op before another unsupported send is not enough. */
-    if (status == ANALYZE_READY && loop->entry) {
+    if (status == ANALYZE_READY && loop->entry &&
+        sf_info(loop)->retry_send && sf_info(loop)->retry_send <= ir.length) {
         unsigned i = sf_info(loop)->retry_send - 1u;
         while (i < ir.length) {
             const rb_jit_sf_op *op = &ir.ops[i];
@@ -4949,7 +4951,7 @@ static RB_NOINLINE void jit_compile_safepoint(rb_state *s, const rb_frame *r, rb
         }
 #endif
     } else if (status == ANALYZE_RETRY) {
-        if (!is_loop) loop->retry_send = ir.retry_send;
+        if (!is_loop) loop->retry_send = ir.retry_send <= RB_JIT_SF_INSNS ? ir.retry_send : 0;
         loop->retry = sf_retry_analysis(site);
 #ifdef RB_JIT_DIAG
         if (cache->diag) {
@@ -5326,12 +5328,16 @@ static RB_NO_UBSAN_FN uint64_t execute_safepoint(rb_state *s, const rb_frame *r,
         sf_feedback(cache, site, loop, reason, trips,
                     steps - ctx->extra_steps + ctx->builtin_sends + nbonus,
                     ctx->helper_calls, (unsigned)(nested > 255u ? 255u : nested));
-        /* A growing collection can delay quickening past the first
-         * compilation. Only rebuild on evidence from the actual exit. */
-        if (reason == RB_JIT_SIDE && loop->versions < RB_JIT_VERSIONS &&
-            meta->retry_send == relative + 1 && (code->words[start_ip + relative] & 255u) != OP_SEND) {
-            loop->misses = REBUILD;
-            loop->retry = sf_retry(site, 1);
+        /* A growing collection or cold branch can delay quickening past the
+         * first compilation. Only rebuild on evidence from the actual exit. */
+        if (reason == RB_JIT_SIDE && loop->versions < RB_JIT_VERSIONS) {
+            uint8_t cur_op = (uint8_t)(code->words[start_ip + relative] & 255u);
+            if ((meta->retry_send == relative + 1u && cur_op != OP_SEND) ||
+                (meta->retry_send == RB_JIT_RETRY_MULTI && cur_op >= RB_Q_FIX_ADD)) {
+                ((rb_jit_sf_meta *)loop->meta)->retry_send = (uint8_t)(relative + 1u);
+                loop->misses = REBUILD;
+                loop->retry = sf_retry(site, 1);
+            }
         }
     }
     return ((uint64_t)steps << 32) | ret_flags | (start_ip + relative);
