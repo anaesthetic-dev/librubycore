@@ -93,6 +93,54 @@ def cpu_run(build, expected, mode, profile=False):
     return float(stats["cpu_ms"]), int(stats["vm_steps"])
 
 
+def dispatch_probe(build, expected, ref, rounds):
+    """Counterfactuals on private CPU copies. Never replace the official fixture."""
+    original = Path("cpu.rb").read_text()
+    site = "send(*DISPATCH[@opcode])"
+    assert original.count(site) == 1
+    # The generated cartridge executes these opcodes. Keep the same branch
+    # sequence in every variant, including the splat control.
+    opcodes = [0xe6, 0xa5, 0x49, 0x24, 0x2a, 0x95, 0xe8, 0x4c, 0xa9, 0x8d, 0xa2]
+    variants = {}
+    for kind in ("splat", "indexed", "literal", "direct", "inner"):
+        branches = ["entry = DISPATCH[@opcode]", "case @opcode"]
+        extra = []
+        for op in opcodes:
+            row = re.search(rf"DISPATCH\[{op}\] = \[([^\]]+)\]", original)[1].split(", ")
+            name = row[0][1:]
+            args = ", ".join(row[1:])
+            indexed = ", ".join(f"entry[{i}]" for i in range(len(row)))
+            call = {"splat": "send(*entry)", "indexed": f"send({indexed})",
+                    "literal": f"send({', '.join(row)})"}.get(kind)
+            if kind == "inner" and len(row) > 1:
+                # Preserve the call boundary, parameters and method body.
+                # Only replace send(formal, ...) by the known target.
+                method = re.search(rf"def {name}\(([^)]*)\).*?\n    end", original, re.S)
+                new = f"probe_{op}"
+                body = method[0].replace(f"def {name}(", f"def {new}(")
+                for formal, sym in zip(method[1].split(", "), row[1:]):
+                    body = body.replace(f"send({formal})", f"{sym[1:]}()")
+                    body = body.replace(f"send({formal}, ", f"{sym[1:]}(")
+                assert "send(" not in body
+                extra.append(body)
+                name = new
+            branches.append(f"when {op} then {call or f'{name}({args})'}")
+        branches.extend(['else raise "unexpected opcode"', "end"])
+        source = original.replace(site, "\n".join(branches))
+        source = source.replace("def measure", "\n".join(extra + ["def measure"]))
+        variants[kind] = source
+    samples = {kind: {"CRuby": [], "idle": []} for kind in variants}
+    try:
+        for i in range(rounds):
+            for kind in list(variants)[::(-1 if i % 2 else 1)]:
+                Path("cpu.rb").write_text(variants[kind])
+                samples[kind]["CRuby"].append(float(run(ref + ["-e", STEADY, str(expected)]).stdout))
+                samples[kind]["idle"].append(cpu_run(build, expected, "idle")[0])
+    finally:
+        Path("cpu.rb").write_text(original)
+    return samples
+
+
 def benchmark(args, lib, build, std_build, ruby, data):
     engines = {"CRuby": [ruby, "--disable-gems", "--disable-yjit", "--disable-zjit"]}
     for name in ("YJIT", "ZJIT"):
@@ -162,6 +210,8 @@ def benchmark(args, lib, build, std_build, ruby, data):
                 if steps != data["jit"]["vm_steps"]:
                     raise RuntimeError(f"CPU instruction count mismatch on {name}: {steps}")
             times[name].append(ms)
+    if args.dispatch_probe:
+        data["dispatch_probe"] = dispatch_probe(build, expected, ref, args.rounds)
 
 
 def report(data):
@@ -181,6 +231,12 @@ def report(data):
     print("|Engine|ms|\n|---|---:|")
     for name, samples in data["cpu_ms"].items():
         print(f"|{name}|{statistics.median(samples):.2f}|")
+    if "dispatch_probe" in data:
+        print("\n### Diagnostic CPU copies · shared opcode case · thread ms")
+        print("|Call variant|CRuby|Core idle|")
+        print("|---|---:|---:|")
+        for kind, sample in data["dispatch_probe"].items():
+            print(f"|{kind}|{statistics.median(sample['CRuby']):.2f}|{statistics.median(sample['idle']):.2f}|")
     j = data["jit"]
     print(f"\nCore {j['vm_steps']} steps, direct {j['native_pct']:.2f}% native, "
           f"{j['code_bytes']} code bytes, {j['committed']} committed bytes")
@@ -208,6 +264,7 @@ def main():
     parser.add_argument("--rounds", type=int, default=5)
     parser.add_argument("--frames", type=int, default=60)
     parser.add_argument("--slices", type=int, default=8)
+    parser.add_argument("--dispatch-probe", action="store_true")
     parser.add_argument("--require-full", action="store_true")
     parser.add_argument("--out", required=True, type=Path)
     args = parser.parse_args()

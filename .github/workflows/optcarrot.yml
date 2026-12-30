@@ -42,7 +42,7 @@ jobs:
       - name: Verify and measure full NES and CPU component
         run: |
           nice -n 10 python3 -B benchmarks/optcarrot.py --source build/optcarrot \
-            --build build/nes --std-build build/nes-std --require-full --out optcarrot.json | tee optcarrot.md
+            --build build/nes --std-build build/nes-std --require-full --dispatch-probe --out optcarrot.json | tee optcarrot.md
           sed -n '/^## Optcarrot/,$p' optcarrot.md >> "$GITHUB_STEP_SUMMARY"
         shell: bash
       - uses: actions/upload-artifact@v4

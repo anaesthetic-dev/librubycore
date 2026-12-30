@@ -243,12 +243,21 @@ The driver runs two experiments, alternating engine order over five rounds.
   milliseconds after two warmups. Reset and checksum work are timed.
   The driver checks VM step parity and collects native coverage separately.
 
-Core's host loader can open Ruby sources even while the Ruby-level `File`
-class is missing. The workflow probes `File.binread` and other APIs separately
-so earlier parser failures cannot hide them. An upstream syntax error that
-also reproduces during `require` is reported as a compatibility blocker.
-Use `--require-full` to fail the job on this blocker as well. A crash, timeout,
-unexpected failure of the full harness or incorrect checksum fails the run.
+The full NES uses `ruby-std` in idle and direct modes. The isolated CPU
+continues to use `ruby-core` for historical comparability. The workflow
+requires all headless sources to compile and all nine Standard API probes
+to succeed. It checks the full checksum independently for each mode before
+timing and after every run. A crash, timeout, missing API or mismatch fails
+the job. The Core-only API report is informational.
+
+The optional `--dispatch-probe` measures five temporary CPU variants after
+the official timings. Each introduces the same opcode case and table read.
+`splat` retains the packed send, `indexed` passes individual table elements,
+`literal` passes known symbols to send, and `direct` calls the named handler.
+`inner` also specializes the sends inside each handler with a copy per opcode.
+The latter changes call-site locality as well as dispatch. Every variant
+must match the CPU checksum. Compare variants within this diagnostic only.
+They use knowledge of the fixture and cannot replace the general benchmark.
 
 To reproduce on a Linux x86-64 runner with Git, Python 3.9+ and CRuby 4.1,
 use an empty checkout destination and the same commands as Actions.
@@ -261,8 +270,11 @@ git -C build/optcarrot checkout --detach "$ref"
 nice -n 10 cmake -S . -B build/nes -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DRB_ENABLE_JIT=ON -DRB_JIT_TEMPLATES=OFF -DRB_BUILD_TOOLS=ON
 nice -n 10 cmake --build build/nes --target ruby-core rubyc ruby-steady -j2
+nice -n 10 cmake -S . -B build/nes-std -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DRB_ENABLE_JIT=ON -DRB_JIT_TEMPLATES=OFF -DRB_GEM_PROFILE=standard -DRB_BUILD_TESTS=OFF
+nice -n 10 cmake --build build/nes-std --target ruby-std -j2
 nice -n 10 python3 -B benchmarks/optcarrot.py --source build/optcarrot \
-  --build build/nes --out build/optcarrot.json
+  --build build/nes --std-build build/nes-std --require-full --dispatch-probe --out build/optcarrot.json
 ```
 
 ## Compare speed on GitHub Actions
