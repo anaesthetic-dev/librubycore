@@ -87,7 +87,7 @@ typedef struct rb_jit_loop {
 typedef struct rb_jit_helpers rb_jit_helpers;
 
 enum { RB_JIT_SF_MAX_DEPTH = 32, RB_JIT_SF_MAX_TAIL = 16 };
-enum { SF_CALL_PLAIN = 0, SF_CALL_KW = 1, SF_CALL_SUPER = 2, SF_CALL_NEW = 3 };
+enum { SF_CALL_PLAIN = 0, SF_CALL_KW = 1, SF_CALL_SUPER = 2, SF_CALL_NEW = 3, SF_CALL_SEND = 4 };
 enum { SF_EDGE_PLAIN = 0, SF_EDGE_GETTER = 1, SF_EDGE_NEW_NATIVE = 2, SF_EDGE_NEW_EMPTY = 3 };
 enum { SF_KW_CALLER = 1u, SF_KW_TARGET = 2u, SF_KW_TAIL = 4u };
 
@@ -495,6 +495,7 @@ struct rb_jit_helpers {
     const rb_class *(*case_class)(rb_jit_sf_ctx *ctx, rb_value value);
     int (*call_ruby)(rb_jit_sf_ctx *ctx, rb_value recv, uint32_t packed, rb_value *dst);
     int (*leaf_call)(rb_jit_sf_ctx *ctx, rb_value recv, uint32_t packed, rb_value *dst);
+    int (*symbol_send)(rb_jit_sf_ctx *ctx, rb_value recv, uint32_t packed, rb_value *dst);
 };
 
 enum { SF_OP_EXIT = 256, SF_OP_CONST_IMM, SF_OP_CONST_TBL, SF_OP_CONST_STR,

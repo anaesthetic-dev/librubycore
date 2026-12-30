@@ -3213,7 +3213,8 @@ static RB_NOINLINE int sf_edges_alloc(rb_state *s, rb_jit_cache *cache) {
  * 1-ivar/constant fast getters, and callee promotion. Returns 0 on decline,
  * 1 when an sf_edges slot was populated, or 2 when completed inline. */
 static RB_NOINLINE int sf_call_slow(rb_jit_sf_ctx *ctx, rb_value recv, uint32_t packed,
-                                    rb_value *dst, uint32_t eset, uint32_t *out_idx) {
+                                    rb_value *dst, uint32_t eset, uint32_t *out_idx,
+                                    const rb_call_cache *dynamic) {
     rb_state *s = ctx->s;
     rb_jit_cache *cache = (rb_jit_cache *)s->jit;
     const rb_code *ccode = ctx->code;
@@ -3222,7 +3223,7 @@ static RB_NOINLINE int sf_call_slow(rb_jit_sf_ctx *ctx, rb_value recv, uint32_t 
         return 0;
     uint32_t ordinal = packed & 255u;
     uint32_t send_ip = (packed >> 8) & 0xffffu;
-    uint32_t call_kind = (packed >> 24) & 3u;
+    uint32_t call_kind = packed >> 24;
     uint32_t nmeta = ccode->metadata_bytes / (uint32_t)sizeof(rb_site);
     if (RB_UNLIKELY(ordinal >= nmeta)) return 0;
     const rb_site *sp = &((const rb_site *)ccode->metadata)[ordinal];
@@ -3238,7 +3239,12 @@ static RB_NOINLINE int sf_call_slow(rb_jit_sf_ctx *ctx, rb_value recv, uint32_t 
     uint8_t edge_kind = SF_EDGE_PLAIN;
     int is_new = (call_kind == SF_CALL_NEW) || (call_kind == SF_CALL_KW && is_cls);
 
-    if (is_new) {
+    if (dynamic) {
+        body = dynamic->body;
+        origin = dynamic->origin;
+        pos_argc = body->code->simple_arity;
+        unwind_flags = 4u;
+    } else if (is_new) {
 #if !RB_JIT_ORM_OPS
         return 0;
 #else
@@ -3463,7 +3469,7 @@ static RB_NOINLINE int sf_call_slow(rb_jit_sf_ctx *ctx, rb_value recv, uint32_t 
          * standalone body threshold for the lifetime of the loop. Apply
          * the same four-visit gate as for constructors and keyword calls.
          * Only loop regions admit handlers in the safepoint compiler. */
-        int promote = is_new || call_kind == SF_CALL_SUPER || call_kind == SF_CALL_KW ||
+        int promote = is_new || dynamic || call_kind == SF_CALL_SUPER || call_kind == SF_CALL_KW ||
                       kw_target || (ccode->handler_count && target->jit_hits >= 4u);
         if (slot == 0 && words > RB_JIT_SF_MIN_WORK && (!promote || target->jit_hits < 4u))
             return 0;
@@ -3557,7 +3563,7 @@ static RB_NOINLINE int sf_call_slow(rb_jit_sf_ctx *ctx, rb_value recv, uint32_t 
     e->nslot = (uint16_t)nslot;
     e->slot = slot;
     e->args_off = (uint8_t)sp->args;
-    e->argc = (uint8_t)sp->argc;
+    e->argc = (uint8_t)(pos_argc + (uint32_t)has_kw);
     e->seed_self = target->seed_self;
     e->finish_reg = (uint8_t)freg;
     e->ivar_slot = 0;
@@ -3570,6 +3576,8 @@ static RB_NOINLINE int sf_call_slow(rb_jit_sf_ctx *ctx, rb_value recv, uint32_t 
 }
 
 enum { SF_SLOW_PROFILE = 1u, SF_SLOW_EVICT = 2u };
+
+static int sf_enter_edge(rb_jit_sf_ctx *, rb_value, const rb_value *, rb_value *, const rb_jit_sf_edge *);
 
 /* Hot native-to-native call dispatcher backed by a 2-way 512-entry edge cache.
  * Handles plain positional sends, simple keywords, OP_SUPER, and polymorphic Class#new. */
@@ -3612,7 +3620,7 @@ static RB_NO_UBSAN_FN int sf_call_ruby(rb_jit_sf_ctx *ctx, rb_value recv, uint32
         if (((rb_jit_cache *)s->jit)->diag) ++((rb_jit_cache *)s->jit)->diag->edge_misses;
 #endif
         uint32_t eidx = eset;
-        int slow = sf_call_slow(ctx, recv, packed, dst, eset, &eidx);
+        int slow = sf_call_slow(ctx, recv, packed, dst, eset, &eidx, NULL);
         if (!slow) return 0;
         if (slow == 2) return 1; /* Completed inline without caching (singleton / constant). */
         e = &ctx->sf_edges[eidx];
@@ -3620,6 +3628,14 @@ static RB_NO_UBSAN_FN int sf_call_ruby(rb_jit_sf_ctx *ctx, rb_value recv, uint32
 #ifdef RB_JIT_DIAG
     else if (((rb_jit_cache *)s->jit)->diag) ++((rb_jit_cache *)s->jit)->diag->edge_hits;
 #endif
+    return sf_enter_edge(ctx, recv, ctx->regs + e->args_off, dst, e);
+}
+
+static RB_NO_UBSAN_FN int sf_enter_edge(rb_jit_sf_ctx *ctx, rb_value recv, const rb_value *src_args,
+                                        rb_value *dst, const rb_jit_sf_edge *e) {
+    rb_state *s = ctx->s;
+    rb_header *rh = rb_header_of(recv);
+    const rb_class *klass = e->klass;
     uint8_t ekind = e->edge_kind;
     if (ekind == SF_EDGE_GETTER) {
         rb_table *tab = rh->ivars;
@@ -3680,7 +3696,6 @@ static RB_NO_UBSAN_FN int sf_call_ruby(rb_jit_sf_ctx *ctx, rb_value recv, uint32
     uint8_t kwm = e->kw_mode;
     uint32_t pos_argc = (kwm & SF_KW_CALLER) ? (uint32_t)(e->argc - 1u) : (uint32_t)e->argc;
     if (pos_argc) {
-        const rb_value *src_args = ctx->regs + e->args_off;
         callee_regs[0] = src_args[0];
         if (pos_argc > 1) {
             callee_regs[1] = src_args[1];
@@ -3690,7 +3705,7 @@ static RB_NO_UBSAN_FN int sf_call_ruby(rb_jit_sf_ctx *ctx, rb_value recv, uint32
             }
         }
     }
-    rb_value kw_val = (kwm & SF_KW_CALLER) ? ctx->regs[e->args_off + pos_argc] : RB_UNDEF;
+    rb_value kw_val = (kwm & SF_KW_CALLER) ? src_args[pos_argc] : RB_UNDEF;
     rb_code *target = e->target;
     if (RB_UNLIKELY(kwm & SF_KW_TARGET)) {
         if (RB_UNLIKELY(!sf_bind_kw(target, callee_regs, kw_val, pos_argc))) return 0;
@@ -3812,6 +3827,95 @@ static RB_NO_UBSAN_FN int sf_call_ruby(rb_jit_sf_ctx *ctx, rb_value recv, uint32
                           is_new ? (uint16_t)RB_F_CONSTRUCT : 0u, inv, res);
 }
 
+/* A dynamic send has two method resolutions, two serials and an observable
+ * builtin frame. Use the interpreter's weak caches for both lookups. Reserve
+ * its values before entering native code, publishing the continuation only
+ * if the target exits early. No Ruby callback while an RX return PC is live. */
+static int sf_symbol_send(rb_jit_sf_ctx *ctx, rb_value recv, uint32_t packed, rb_value *dst) {
+    rb_state *s = ctx->s;
+    rb_fiber *f = ctx->f;
+    const rb_code *code = ctx->code;
+    uint32_t ordinal = packed & 255u, ip = (packed >> 8) & 0xffffu;
+    const rb_site *sp = &((const rb_site *)code->metadata)[ordinal];
+    if (!rb_is_heap(recv) || rb_type(recv, RB_T_CLASS) || s->heap_limit != SIZE_MAX ||
+        ctx->depth + 2u > RB_JIT_SF_MAX_DEPTH || f->cont_count + ctx->depth >= f->cont_capacity ||
+        f->frame_count + ctx->depth + 2u > f->frame_capacity ||
+        ctx->identities >= 32768u || s->next_identity > UINT64_MAX - 65536u ||
+        s->gc.debt >= s->gc.threshold || (code->words[ip] & 255u) != OP_SEND)
+        return 0;
+    rb_class *klass = rb_header_of(recv)->klass;
+    const rb_call_cache *outer = rb_call_site_slot(s, code, ip << 2, ordinal, klass,
+                                                   sp->flags & 1u, code->constants[sp->selector]);
+    if (!outer || !outer->body || outer->body->code ||
+        (outer->entry->visibility && !(outer->entry->visibility == 1 && (sp->flags & 1u))))
+        return 0;
+    rb_method *method = outer->body;
+    rb_ancestor *origin = outer->origin;
+    if (method->builtin_id != B_SEND && method->builtin_id != B_PUBLIC_SEND) return 0;
+    uint32_t flags = method->builtin_id == B_SEND ? 4u : RB_CALL_PUBLIC;
+    uint32_t argc = sp->argc;
+    const rb_value *argv = ctx->regs + sp->args;
+    if (sp->flags & RB_ARGS_PACKED) {
+        if (!rb_type(*argv, RB_T_ARRAY)) return 0;
+        const rb_array *a = (const rb_array *)rb_header_of(*argv);
+        argc = a->length;
+        argv = a->items;
+    }
+    if (!argc || argc > 5 || !rb_is_symbol(argv[0]) || argc + 1u > f->value_capacity - f->value_count)
+        return 0;
+    const rb_call_cache *hit = rb_send_target(s, klass, argv[0], flags);
+    if (!hit || !hit->body->code || !(hit->body->code->h.flags & RB_CODE_SIMPLE_PARAMETERS) ||
+        hit->body->code->simple_arity != argc - 1u)
+        return 0;
+
+    uint32_t set = sf_edge_set(code, klass, packed ^ rb_symbol_index(argv[0]));
+    const rb_jit_sf_edge *edge = NULL;
+    if (ctx->sf_edges) {
+        for (uint32_t i = set; i < set + 2u; ++i) {
+            const rb_jit_sf_edge *p = &ctx->sf_edges[i];
+            if (p->caller == code && p->klass == klass && p->packed == packed &&
+                p->body == hit->body && p->origin == hit->origin) { edge = p; break; }
+        }
+    }
+    if (!edge) {
+        uint32_t slot;
+        int slow = sf_call_slow(ctx, recv, packed, dst, set, &slot, hit);
+        if (!slow) return 0;
+        if (slow == 2) {
+            ++ctx->identities;
+            ctx->call_steps += 2u;
+            return 1;
+        }
+        edge = &ctx->sf_edges[slot];
+    }
+    /* The target can mutate or reallocate the splatted Array. Keep the
+     * original arguments, including the selector, in the reserved window. */
+    uint32_t base = f->value_count;
+    memcpy(f->values + base, argv, argc * sizeof(rb_value));
+    f->values[base + argc] = RB_NIL;
+    f->value_count += argc + 1u;
+    ++ctx->depth;
+    uint64_t inv = s->next_identity + ctx->reader_hits + ctx->builtin_sends + ++ctx->identities;
+    int result = sf_enter_edge(ctx, recv, f->values + base + 1u, dst, edge);
+    --ctx->depth;
+    if (result == 2) {
+        assert(ctx->unwind_len && ctx->unwind_len < RB_JIT_SF_MAX_DEPTH);
+        rb_jit_sf_unwind *child = &ctx->unwind[ctx->unwind_len - 1u];
+        child->caller_dst = argc;
+        child->call_flags = (uint16_t)flags;
+        ctx->unwind[ctx->unwind_len++] = (rb_jit_sf_unwind){
+            NULL, method, origin, recv, RB_UNDEF, base, 0, (uint32_t)(dst - ctx->regs),
+            (uint16_t)argc, (uint16_t)(sp->flags & 1u), RB_F_BUILTIN, 0, inv
+        };
+        ++ctx->call_steps; /* stage 3 remains to be executed */
+    } else {
+        f->value_count = base;
+        if (result) ctx->call_steps += 2u;
+        else --ctx->identities;
+    }
+    return result;
+}
+
 /* Generic leaf builtin dispatch (rb_leaf_call) from safepoint code.
  * packed = ordinal | (send_ip << 8) | (allowed_eff << 24) | (expected_ret << 27). */
 static int sf_leaf_call(rb_jit_sf_ctx *ctx, rb_value recv, uint32_t packed, rb_value *dst) {
@@ -3899,7 +4003,7 @@ static const rb_jit_helpers jit_sf_helpers = {
     sf_const_get, sf_hash_new, sf_array_new, sf_str_add, sf_str_eq,
     sf_hash_get, sf_hash_set, sf_hash_key, sf_arr_set, sf_arr_push,
     sf_arr_pop, sf_class_new, sf_flt_op, sf_key_given, sf_case_class, sf_call_ruby,
-    sf_leaf_call
+    sf_leaf_call, sf_symbol_send
 };
 
 static rb_jit_fact sf_fact_join(rb_jit_fact a, rb_jit_fact b) {
@@ -4062,6 +4166,7 @@ static RB_JIT_COMPILER void sf_propagate_facts(rb_state *s, rb_jit_sf_ir *ir, co
             nil_cmp_dst = nil_cmp_slot = -1;
             hk_ip = -1; last_ivar_slot = -1;
             break;
+        case OP_ARG_CONVERT: /* guarded Array splat */
         case OP_MOVE: {
             uint32_t src = ins->b, dst = ins->dst;
             if (dst != src) {
@@ -5102,6 +5207,15 @@ static int analyze_safepoint(rb_state *s, rb_jit_sf_ir *ir, const rb_frame *r,
             continue;
         }
         switch (op) {
+        case OP_ARG_CONVERT:
+            if (!is_ad && !c && a < nreg && b < nreg && i + 1u < n && !ir->label[i + 1u] &&
+                code->words[start_ip + i + 1u] == w + (OP_ARG_CHECK - OP_ARG_CONVERT)) {
+                ins->op = OP_ARG_CONVERT;
+                ins->width = 2;
+                ins->dst = (uint8_t)a;
+                ins->b = (uint16_t)b;
+            }
+            break;
         case OP_MOVE:
             if (a < nreg && b < nreg) {
                 ins->op = OP_MOVE; ins->dst = (uint8_t)a; ins->b = (uint16_t)b;
@@ -5346,6 +5460,31 @@ static int analyze_safepoint(rb_state *s, rb_jit_sf_ir *ir, const rb_frame *r,
             if (reach[i]) {
                 if (a < nreg && b < nreg && c < nmeta) {
                     const rb_site *sp = &((const rb_site *)code->metadata)[c];
+                    /* Require a real hit on send or public_send. An ordinary
+                     * method named send still has ordinary dispatch semantics. */
+                    if (!(sp->flags & ~(1u | RB_ARGS_PACKED)) && sp->argc && sp->argc <= 5 &&
+                        sp->args < nreg && sp->argc <= nreg - sp->args && sp->selector < code->constant_count &&
+                        start_ip + i < 65536u) {
+                        uint32_t index = (code->site_base + c) & (RB_CALL_CACHE_SIZE - 1);
+                        for (uint32_t way = 0; way <= RB_CACHE_OTHER; ++way) {
+                            const rb_call_cache *cc = &s->call_cache[index ^ way];
+                            if (cc->epoch == s->lookup_epoch && cc->code == code &&
+                                cc->pc == ((start_ip + i) << 2) &&
+                                cc->call_flags == ((sp->flags & 1u) | RB_CACHE_SITE) &&
+                                cc->cref == code->cref && cc->body && !cc->body->code &&
+                                (cc->body->builtin_id == B_SEND || cc->body->builtin_id == B_PUBLIC_SEND)) {
+                                ins->op = SF_OP_CALL_RUBY;
+                                ins->dst = (uint8_t)a;
+                                ins->b = (uint16_t)b;
+                                ins->a = (uint8_t)sp->args;
+                                ins->c = (uint16_t)c;
+                                ins->cond = SF_CALL_SEND;
+                                ins->literal = start_ip + i;
+                                break;
+                            }
+                        }
+                        if (ins->op == SF_OP_CALL_RUBY) break;
+                    }
                     if (sf_class_case(s, code, ir, i, b, sp)) {
                         ins->op = SF_OP_CLASS_MATCH;
                         ins->cond = reach[i - 1] == 1 && case_slot[i - 1] == sp->args + 1u &&
@@ -5926,12 +6065,12 @@ static RB_NO_UBSAN_FN uint64_t execute_safepoint(rb_state *s, const rb_frame *r,
             nf->invocation = u->invocation;
             nf->code = u->code;
             nf->env = NULL;
-            nf->cref = u->code->cref;
+            nf->cref = u->code ? u->code->cref : NULL;
             nf->self = u->self;
             nf->block = RB_NIL;
             nf->keywords = u->keywords;
             nf->base = nf->arg_base = u->base;
-            nf->nslot = u->code->register_count;
+            nf->nslot = u->code ? u->code->register_count : u->argc + 1u;
             nf->pc = u->pc;
             nf->previous = f->frame_count - 2;
             nf->argc = u->argc;
@@ -5941,6 +6080,15 @@ static RB_NO_UBSAN_FN uint64_t execute_safepoint(rb_state *s, const rb_frame *r,
             nf->break_home = (rb_target){0, 0};
             nf->handler = nf->continuation = RB_NO_INDEX;
             nf->unwind_base = f->cont_count;
+            if (u->frame_flags & RB_F_BUILTIN) {
+                nf->flags = RB_F_BUILTIN;
+                nf->return_home = (rb_target){0,0};
+                nf->continuation = f->cont_count++;
+                rb_cont *c = &f->continuations[nf->continuation];
+                *c = (rb_cont){0};
+                c->stage = 3;
+                c->pending.value = RB_NIL;
+            }
         }
         uint32_t ureason = ctx->unwind_reason;
         if (RB_UNLIKELY(cache->deferred_release)) {

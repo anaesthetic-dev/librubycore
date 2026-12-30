@@ -398,14 +398,14 @@ static inline uint32_t rb_receiver_index(const rb_state *s, const rb_code *code,
     return index;
 }
 /* The ordinary send guard probes both ways after excluding sweep. */
-static inline const rb_call_cache *rb_call_site_slot(const rb_state *s, const rb_frame *caller,
-        uint32_t offset, const rb_class *klass, uint32_t flags, rb_value selector) {
-    uint32_t index=rb_receiver_index(s,caller->code,caller->pc-4,offset/sizeof(rb_site),klass), way;
+static inline const rb_call_cache *rb_call_site_slot(const rb_state *s, const rb_code *code, uint32_t pc,
+        uint32_t ordinal, const rb_class *klass, uint32_t flags, rb_value selector) {
+    uint32_t index=rb_receiver_index(s,code,pc,ordinal,klass), way;
     for (way=0;way<=RB_CACHE_OTHER;++way) {
         const rb_call_cache *c=&s->call_cache[index^way];
         if (c->epoch==s->lookup_epoch && c->call_flags==(flags|RB_CACHE_SITE) &&
-            c->code==caller->code && c->pc==caller->pc-4 && c->klass==klass &&
-            c->selector==selector && c->cref==caller->cref) return c;
+            c->code==code && c->pc==pc && c->klass==klass &&
+            c->selector==selector && c->cref==code->cref) return c;
     }
     return NULL;
 }

@@ -2250,6 +2250,51 @@ static rb_status jit_test_gem_init(rb_handle_scope *sc) {
                                  1, 1, RB_LEAF_READ_ONLY, RB_LEAF_RET_ANY_VAL);
 }
 
+static void symbol_sends(void) {
+    static const struct { const char *src; int64_t result; } cases[] = {
+        {"class D; def plus(x); x+1; end; def minus(x); x-1; end; end; "
+         "o=D.new; n=0; t=0; rows=[[:plus,42],[:minus,42]]; "
+         "while n<500; t+=o.send(*rows[n&1]); n+=1; end; t", 21000},
+        /* Each callee changes the selector for the next iteration. */
+        {"class D; def ping(a); a[0]=:pong; 41; end; def pong(a); a[0]=:ping; 43; end; end; "
+         "row=[:ping]; row<<row; o=D.new; n=0; t=0; "
+         "while n<500; t+=o.public_send(*row); n+=1; end; t", 21000},
+        /* An early exit must reconstruct both send frames in order. */
+        {"class D; def inner(x); if x==450; raise('boom'); end; x+1; end; "
+         "def outer(k,x); send(k,x); end; end; o=D.new; n=0; t=0; rows=[:outer,:outer]; "
+         "begin; while n<500; t+=o.public_send(rows[n&1],:inner,n); n+=1; end; "
+         "rescue RuntimeError => e; t+=e.backtrace.length; end; t", 101478},
+        {"class D; def ping(n); Fiber.yield(n) if n==390; n+2; end; end; "
+         "o=D.new; rows=[:ping,:ping]; f=Fiber.new { n=0; t=0; "
+         "while n<500; t+=o.send(rows[n&1],n); n+=1; end; t }; f.resume+f.resume", 126140},
+        {"class D; def one(x); x+1; end; end; o=D.new; n=0; t=0; rows=[:one,:one]; "
+         "while n<500; t+=o.send(rows[n&1],1); n+=1; "
+         "eval('class D; def one(x); x+3; end; end') if n==300; end; t", 1400},
+        {"class D; def one(x); x+1; end; end; o=D.new; n=0; t=0; rows=[:one,:one]; "
+         "while n<500; t+=o.send(rows[n&1],1); n+=1; "
+         "eval('class D; def send(k,x); x+3; end; end') if n==300; end; t", 1400},
+        {"class D; def one(x); x+1; end; end; o=D.new; n=0; t=0; rows=[:one,:one]; "
+         "begin; while n<500; t+=o.public_send(rows[n&1],1); n+=1; "
+         "eval('class D; private(:one); end') if n==300; end; rescue NoMethodError; t+=9; end; t", 609},
+        {"class D; def plus(x); x+1; end; end; class P; def to_a; [:plus,49]; end; end; "
+         "o=D.new; n=0; t=0; rows=[[:plus,1],[:plus,1]]; while n<500; "
+         "t+=o.send(*rows[n&1]); n+=1; rows[0]=P.new if n==300; end; t", 5800}
+    };
+    for (size_t i=0; i<sizeof(cases)/sizeof(cases[0]); ++i) {
+        rb_state *a=open_vm(0), *b=open_vm(RB_JIT_DIRECT);
+        OK(rb_set_jit_limit(b, 16 * RB_JIT_PAGE));
+        CHECK(eval(a,cases[i].src)==cases[i].result);
+        check_execution(a,b,cases[i].src,cases[i].result);
+        CHECK(a->next_identity==b->next_identity);
+        if (!i && RB_CALL_CACHE_SIZE>=256) {
+            const rb_jit_cache *cache=(const rb_jit_cache *)b->jit;
+            CHECK(cache && cache->iterations>300 && cache->body_hits>300);
+        }
+        rb_close(b);
+        rb_close(a);
+    }
+}
+
 static void native_leaf_ops(void) {
     /* 1. Built-in Math.sqrt fast leaf compiles into SF_OP_LEAF natively,
      * preserving exact vm_steps and DomainError fallback. */
@@ -2315,6 +2360,7 @@ int main(int argc, char **argv) {
         safepoint_regions();
         nested_calls_and_tail();
         fast_keywords_super_enum();
+        symbol_sends();
         leaf_and_return_ops();
         native_leaf_ops();
         memory_plateau();
