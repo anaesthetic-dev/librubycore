@@ -198,7 +198,11 @@ struct rb_ancestor {
 /* Weak intern index. The NAME object is marked by live immediate Symbols. */
 typedef struct rb_symbol_entry {
     rb_header *name;
-    uint32_t generation, next_free;
+    uint32_t generation;
+    union {
+        uint32_t next_free; /* Vacant entry only. */
+        uint32_t pair_slot; /* Live entry, always check the key in the target table. */
+    };
 } rb_symbol_entry;
 typedef struct rb_name { rb_header h; uint32_t length, hash; unsigned char bytes[]; } rb_name;
 
@@ -536,6 +540,7 @@ struct rb_state {
     uint32_t thread_count, next_thread_id;
     uint32_t vm_interrupt; /* Atomic poll/interrupt bitmask (0 on single-threaded runs). */
     uint8_t thread_abort_on_exception, thread_report_on_exception;
+    uint16_t intern_hint[128]; /* Weak indices, never pointers to NAME objects. */
 };
 
 /* Must never allocate, collect, execute Ruby, or invoke an allocator callback. */

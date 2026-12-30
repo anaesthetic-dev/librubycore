@@ -90,44 +90,56 @@ static void profile_intern(const char *bytes, size_t size, uint32_t probes) {
 #else
 #define profile_intern(bytes,size,probes) ((void)0)
 #endif
+static inline rb_name *intern_match(const rb_symbol_entry *entry, const char *bytes, size_t size) {
+    rb_name *name = (rb_name *)entry->name;
+    return name && name->length == size && (!size || !memcmp(name->bytes, bytes, size)) ? name : NULL;
+}
 rb_value rb_intern(rb_state *s, const char *bytes, size_t size) {
-    uint32_t i;
+    uint32_t i, bucket;
     rb_name *name;
     if (size > UINT32_MAX - sizeof(*name)) return RB_UNDEF;
-    for (i = 0; i < s->symbol_count; ++i) if (s->symbols[i].name) {
-        name = (rb_name *)s->symbols[i].name;
-        if (name->length == size && (!size || !memcmp(name->bytes, bytes, size))) {
-            /* A weak hit can revive an unswept NAME. It is an immutable
-             * internal leaf, so retaining it needs no tracing or allocation. */
-            if (s->gc.phase == RB_GC_SWEEP) {
-                name->h.epoch = s->gc.epoch;
-                name->h.color = (uint8_t)((name->h.color & ~RB_GC_COLOR_MASK) | RB_BLACK);
-            } else rb_publish(s, &name->h);
-            profile_intern(bytes,size,i+1);
-            return rb_symbol(i, s->symbols[i].generation);
+    /* Repeated native names (including generated attribute readers) need
+     * just one comparison. GC can recycle the index between any two hits. */
+    bucket = size ? ((uint32_t)size * 31u + (uint8_t)bytes[0] * 7u +
+                     (uint8_t)bytes[size / 2] * 17u + (uint8_t)bytes[size - 1]) & 127u : 0;
+    i = s->intern_hint[bucket];
+    name = i < s->symbol_count ? intern_match(&s->symbols[i],bytes,size) : NULL;
+    if (!name) {
+        for (i = 0; i < s->symbol_count; ++i)
+            if ((name = intern_match(&s->symbols[i],bytes,size)) != NULL) break;
+        profile_intern(bytes,size,i+(name!=NULL)+(s->symbol_count!=0));
+    } else profile_intern(bytes,size,1);
+    if (name) {
+        /* A weak hit can revive an unswept NAME. It is an immutable
+         * internal leaf, so retaining it needs no tracing or allocation. */
+        if (s->gc.phase == RB_GC_SWEEP) {
+            name->h.epoch = s->gc.epoch;
+            name->h.color = (uint8_t)((name->h.color & ~RB_GC_COLOR_MASK) | RB_BLACK);
+        } else rb_publish(s, &name->h);
+    } else {
+        if (s->free_symbol != RB_NO_INDEX) i = s->free_symbol;
+        else {
+            if (s->symbol_count == s->symbol_capacity) {
+                uint32_t cap = s->symbol_capacity ? s->symbol_capacity * 2 : 64;
+                rb_symbol_entry *p;
+                if (cap < s->symbol_capacity) return RB_UNDEF;
+                p = rb_mem(s, s->symbols, (size_t)s->symbol_capacity * sizeof(*p), (size_t)cap * sizeof(*p));
+                if (!p) return RB_UNDEF;
+                s->symbols = p; s->symbol_capacity = cap;
+            }
+            i = s->symbol_count;
         }
+        name = (rb_name *)rb_object_new(s, RB_T_NAME, sizeof(*name) + size, RB_CORE_COUNT);
+        if (!name) return RB_UNDEF;
+        name->length = (uint32_t)size; name->hash = i;
+        if (size) memcpy(name->bytes, bytes, size);
+        if (i == s->symbol_count) {
+            ++s->symbol_count; s->symbols[i].generation = 1;
+        } else s->free_symbol = s->symbols[i].next_free;
+        s->symbols[i].name = &name->h;
+        s->symbols[i].pair_slot = 0;
     }
-    profile_intern(bytes,size,i);
-    if (s->free_symbol != RB_NO_INDEX) i = s->free_symbol;
-    else {
-        if (s->symbol_count == s->symbol_capacity) {
-            uint32_t cap = s->symbol_capacity ? s->symbol_capacity * 2 : 64;
-            rb_symbol_entry *p;
-            if (cap < s->symbol_capacity) return RB_UNDEF;
-            p = rb_mem(s, s->symbols, (size_t)s->symbol_capacity * sizeof(*p), (size_t)cap * sizeof(*p));
-            if (!p) return RB_UNDEF;
-            s->symbols = p; s->symbol_capacity = cap;
-        }
-        i = s->symbol_count;
-    }
-    name = (rb_name *)rb_object_new(s, RB_T_NAME, sizeof(*name) + size, RB_CORE_COUNT);
-    if (!name) return RB_UNDEF;
-    name->length = (uint32_t)size; name->hash = i;
-    if (size) memcpy(name->bytes, bytes, size);
-    if (i == s->symbol_count) {
-        ++s->symbol_count; s->symbols[i].generation = 1;
-    } else s->free_symbol = s->symbols[i].next_free;
-    s->symbols[i].name = &name->h;
+    if (i <= UINT16_MAX) s->intern_hint[bucket] = (uint16_t)i;
     return rb_symbol(i, s->symbols[i].generation);
 }
 
@@ -164,9 +176,36 @@ rb_value rb_table_get(rb_table *t, rb_value key) {
         if (t->entries[i].state && t->entries[i].key == key) return t->entries[i].value;
     return RB_UNDEF;
 }
+static inline rb_symbol_entry *pair_symbol(rb_state *s, rb_value key) {
+    uint32_t index=rb_symbol_index(key);
+    if (!rb_is_symbol(key) || index>=s->symbol_count) return NULL;
+    rb_symbol_entry *e=&s->symbols[index];
+    return e->name && e->generation==rb_symbol_generation(key) ? e : NULL;
+}
+/* Wide objects leave the shape tree, but repeated names usually retain
+ * their positions. The hint is independent of owner, capacity and epoch. */
+rb_value rb_pair_get(rb_state *s, rb_table *t, rb_value key) {
+    if (!t) return RB_UNDEF;
+    assert(t->h.flags & RB_TABLE_PAIRS);
+    rb_symbol_entry *e=pair_symbol(s,key);
+    if (!e) return rb_table_get(t,key);
+    uint32_t i=e->pair_slot;
+    if (i<t->used && t->pairs[i].key==key) return t->pairs[i].value;
+    for (i=0;i<t->used;++i) if (t->pairs[i].key==key) {
+        e->pair_slot=i;
+        return t->pairs[i].value;
+    }
+    return RB_UNDEF;
+}
 rb_status rb_table_set(rb_state *s, rb_table *t, rb_value key, rb_value value) {
     uint32_t i, vacant=t->used;
+    rb_symbol_entry *e=pair_symbol(s,key);
     assert((t->h.flags & RB_TABLE_PAIRS) && key!=RB_UNDEF);
+    if (e && (i=e->pair_slot)<t->used && t->pairs[i].key==key) {
+        rb_gc_store_fast(s,&t->h,&t->pairs[i].value,value);
+        ++t->mutation;
+        return RB_OK;
+    }
     for (i=0;i<t->used;++i) {
         if (t->pairs[i].key==key) break;
         if (vacant==t->used && t->pairs[i].key==RB_UNDEF) vacant=i;
@@ -183,6 +222,7 @@ rb_status rb_table_set(rb_state *s, rb_table *t, rb_value key, rb_value value) {
     }
     rb_gc_store(s, &t->h, &t->pairs[i].key, key);
     rb_gc_store(s, &t->h, &t->pairs[i].value, value);
+    if (e) e->pair_slot=i;
     ++t->mutation;
     return RB_OK;
 }

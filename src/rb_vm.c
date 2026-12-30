@@ -4560,7 +4560,7 @@ L_op_ivar_get: {
                 } else value = RB_UNDEF;
             }
         } else value = RB_UNDEF;
-    } else value = table ? rb_table_get(table, name) : RB_UNDEF;
+    } else value = rb_pair_get(s, table, name);
     value = c ? (value == RB_UNDEF ? RB_FALSE : RB_TRUE) : (value == RB_UNDEF ? RB_NIL : value);
     VM_STORE_NEXT(a, value);
 }
@@ -5316,7 +5316,7 @@ dispatch:
                         } else value = RB_UNDEF;
                     }
                 } else value = RB_UNDEF;
-            } else value = table ? rb_table_get(table, name) : RB_UNDEF;
+            } else value = rb_pair_get(s, table, name);
             value = c ? (value == RB_UNDEF ? RB_FALSE : RB_TRUE) : (value == RB_UNDEF ? RB_NIL : value);
             goto store;
         }

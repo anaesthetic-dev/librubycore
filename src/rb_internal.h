@@ -278,6 +278,7 @@ static inline size_t rb_hash_buffer_bytes(uint32_t capacity) {
 }
 rb_status rb_pairs_reserve(rb_state *s, rb_table *table, uint32_t need);
 rb_value rb_table_get(rb_table *t, rb_value key);
+rb_value rb_pair_get(rb_state *s, rb_table *t, rb_value key);
 static inline rb_value rb_hash_symbol_get(const rb_hash *h, rb_value key) {
     if (!h) return RB_UNDEF;
     if (h->table) return rb_table_get(h->table, key);

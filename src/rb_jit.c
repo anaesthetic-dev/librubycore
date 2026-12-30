@@ -2548,7 +2548,7 @@ static int sf_ivar_get(rb_jit_sf_ctx *ctx, uint32_t kidx, uint32_t check, rb_val
                 } else value = RB_UNDEF;
             }
         } else value = RB_UNDEF;
-    } else value = table ? rb_table_get(table, name) : RB_UNDEF;
+    } else value = rb_pair_get(s, table, name);
     *dst = check ? (value == RB_UNDEF ? RB_FALSE : RB_TRUE) : (value == RB_UNDEF ? RB_NIL : value);
     return 1;
 }

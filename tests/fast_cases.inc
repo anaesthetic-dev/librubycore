@@ -635,6 +635,13 @@ FAST_CASE("class Wide; def initialize(x); @a=1; @b=2; @c=3; @d=4; @e=[x]; @f=6; 
           "def make(x); Wide.new(x); end; make(1); make(2); w=make(3); gc; a=w.values; "
           "w.put(begin_mark(['hi'])); gc; w.grow; gc; "
           "a==[1,4,[3],6,7,[4],nil] && w.values==[1,4,[3],6,7,['hi'],[9]]")
+FAST_CASE("class PairFields; def initialize(first); if first; @target=3; end; "
+          "@a=1; @b=2; @c=3; @d=4; @e=5; @f=6; @g=7; @h=8; @i=9; @j=10; @k=11; "
+          "@l=12; @m=13; @n=14; @o=15; @p=16; if first; @target=3; else; @target=8; end; end; "
+          "def put(v); @target=v; end; def read; [@target,@a,@p,@absent]; end; end; "
+          "a=PairFields.new(true); b=PairFields.new(false); gc; x=a.read; y=b.read; "
+          "a.put([4]); a.put(begin_mark([5])); b.put([6]); gc; "
+          "x==[3,1,16,nil] && y==[8,1,16,nil] && b.read==[[6],1,16,nil] && a.read==[[5],1,16,nil]")
 FAST_CASE("class RecBase; def count(n,&b); return 1 if n==0; count(n-1)+1; end; end; "
           "class RecChild<RecBase; def count(n); super(n); end; end; "
           "o=RecChild.new; a=o.count(32); gc; a==33 && o.count(32)==33")

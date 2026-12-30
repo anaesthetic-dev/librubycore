@@ -522,6 +522,15 @@ void rb_test_gc_budget(void) {
     gb_finish(s,&t);
     for (i=0;i<4;++i) GB(gb_alive(s,(uintptr_t)children[i]));
     GB(!gb_alive(s,dead)); GB(!s->symbols[symbol_index].name);
+    /* A weak intern hint may still hold the dead index. Reuse cannot
+     * resurrect the old generation or alias a different byte sequence. */
+    {
+        rb_value other = rb_intern(s,"gc_budget_unrootXd",18);
+        rb_value fresh = rb_intern(s,"gc_budget_unrooted",18);
+        GB(rb_is_symbol(other) && rb_is_symbol(fresh) && fresh!=symbol && fresh!=other);
+        GB(rb_intern(s,"gc_budget_unrootXd",18)==other);
+        GB(rb_intern(s,"gc_budget_unrooted",18)==fresh);
+    }
     GB(s->gc.metrics.recovery && s->gc.metrics.roots && s->gc.metrics.edges && s->gc.metrics.sweep);
     GB(s->gc.metrics.max_step <= 8 && t.moves > 0);
     freed = t.frees; GB(rb_scope_close(&scope) == RB_OK);
