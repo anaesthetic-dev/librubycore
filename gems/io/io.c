@@ -1,0 +1,1167 @@
+/* Standard IO & Kernel I/O gem. Portable POSIX + Win32, ruby_core.h API only. */
+#if !defined(_WIN32) && !defined(_XOPEN_SOURCE)
+#define _XOPEN_SOURCE 700
+#endif
+#include "rb_io.h"
+#include <ctype.h>
+#include <errno.h>
+#include <limits.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <fcntl.h>
+#include <io.h>
+#include <sys/stat.h>
+#define RB_OPEN  _open
+#define RB_CLOSE _close
+#define RB_LSEEK _lseeki64
+#define RB_ISATTY _isatty
+#define RB_O_RDONLY _O_RDONLY
+#define RB_O_WRONLY _O_WRONLY
+#define RB_O_RDWR   _O_RDWR
+#define RB_O_CREAT  _O_CREAT
+#define RB_O_TRUNC  _O_TRUNC
+#define RB_O_APPEND _O_APPEND
+#define RB_O_BINARY _O_BINARY
+#define RB_OPEN_PERM (_S_IREAD | _S_IWRITE)
+#else
+#include <fcntl.h>
+#include <poll.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#define RB_OPEN  open
+#define RB_CLOSE close
+#define RB_LSEEK lseek
+#define RB_ISATTY isatty
+#define RB_O_RDONLY O_RDONLY
+#define RB_O_WRONLY O_WRONLY
+#define RB_O_RDWR   O_RDWR
+#define RB_O_CREAT  O_CREAT
+#define RB_O_TRUNC  O_TRUNC
+#define RB_O_APPEND O_APPEND
+#define RB_O_BINARY 0
+#define RB_OPEN_PERM 0666
+#endif
+
+#define TRY(expr) do { rb_status st_ = (expr); if (st_ != RB_OK) return st_; } while (0)
+
+static rb_status raise_err(rb_handle_scope *sc, const char *name, const char *msg) {
+    rb_handle cls;
+    TRY(rb_get_constant(sc, NULL, name, &cls));
+    return rb_raise(sc, cls, msg);
+}
+
+static int64_t os_read(int fd, void *buf, size_t n) {
+#ifdef _WIN32
+    unsigned int chunk = n > (size_t)INT_MAX ? (unsigned int)INT_MAX : (unsigned int)n;
+    return (int64_t)_read(fd, buf, chunk);
+#else
+    ssize_t r;
+    do { r = read(fd, buf, n); } while (r < 0 && errno == EINTR);
+    return (int64_t)r;
+#endif
+}
+
+static int64_t os_write(int fd, const void *buf, size_t n) {
+#ifdef _WIN32
+    unsigned int chunk = n > (size_t)INT_MAX ? (unsigned int)INT_MAX : (unsigned int)n;
+    return (int64_t)_write(fd, buf, chunk);
+#else
+    ssize_t r;
+    do { r = write(fd, buf, n); } while (r < 0 && errno == EINTR);
+    return (int64_t)r;
+#endif
+}
+
+void rb_io_release_data(void *ptr) {
+    rb_io_data *io = (rb_io_data *)ptr;
+    if (!io) return;
+    if (--io->refs > 0) return;
+    if (!io->closed && io->autoclose && io->fd >= 0) {
+        (void)RB_CLOSE(io->fd);
+        io->fd = -1;
+        io->closed = 1;
+    }
+    free(io);
+}
+
+const rb_data_type rb_io_data_type = { rb_io_release_data, NULL };
+
+static const char *errno_class_name(int e) {
+    switch (e) {
+    case ENOENT: return "ENOENT";
+    case EACCES: return "EACCES";
+    case EEXIST: return "EEXIST";
+    case EISDIR: return "EISDIR";
+    case ENOTDIR: return "ENOTDIR";
+    case EINVAL: return "EINVAL";
+    case EPIPE: return "EPIPE";
+    case EAGAIN: return "EAGAIN";
+    case EINTR: return "EINTR";
+    case EBADF: return "EBADF";
+    case EMFILE: return "EMFILE";
+    case ENOSPC: return "ENOSPC";
+    default: return NULL;
+    }
+}
+
+rb_status rb_io_raise_errno(rb_handle_scope *sc, int errnum, const char *detail) {
+    rb_handle mod, cls;
+    const char *cname = errno_class_name(errnum);
+    char msg[512];
+    const char *sys = strerror(errnum);
+    if (detail && *detail) snprintf(msg, sizeof(msg), "%s - %.380s", sys ? sys : "system error", detail);
+    else snprintf(msg, sizeof(msg), "%s", sys ? sys : "system error");
+    if (cname && rb_get_constant(sc, NULL, "Errno", &mod) == RB_OK &&
+        rb_get_constant(sc, &mod, cname, &cls) == RB_OK)
+        return rb_raise(sc, cls, msg);
+    return raise_err(sc, "SystemCallError", msg);
+}
+
+int rb_io_parse_mode(const char *mode, size_t len, unsigned *io_flags, int *os_flags) {
+    if (!mode || len == 0) return 0;
+    unsigned f = 0;
+    int o = 0;
+    size_t i = 0;
+    if (mode[i] == 'r') { f = RB_IO_READABLE; o = RB_O_RDONLY; ++i; }
+    else if (mode[i] == 'w') { f = RB_IO_WRITABLE; o = RB_O_WRONLY | RB_O_CREAT | RB_O_TRUNC; ++i; }
+    else if (mode[i] == 'a') { f = RB_IO_WRITABLE | RB_IO_APPEND; o = RB_O_WRONLY | RB_O_CREAT | RB_O_APPEND; ++i; }
+    else return 0;
+    for (; i < len; ++i) {
+        if (mode[i] == '+') {
+            f |= RB_IO_READABLE | RB_IO_WRITABLE;
+            o = (o & ~(RB_O_RDONLY | RB_O_WRONLY)) | RB_O_RDWR;
+        } else if (mode[i] == 'b') {
+            f |= RB_IO_BINARY;
+            o |= RB_O_BINARY;
+        } else if (mode[i] == 't') {
+            /* text mode */
+        } else if (mode[i] == ':') {
+            break; /* ignore optional :encoding suffix for now */
+        } else {
+            return 0;
+        }
+    }
+    *io_flags = f;
+    *os_flags = o;
+    return 1;
+}
+
+rb_status rb_io_open_path(rb_handle_scope *sc, const char *path, int os_flags, int perm, int *fd_out) {
+    int fd;
+    do { fd = RB_OPEN(path, os_flags, perm ? perm : RB_OPEN_PERM); }
+    while (fd < 0 && errno == EINTR);
+    if (fd < 0) return rb_io_raise_errno(sc, errno, path);
+    *fd_out = fd;
+    return RB_OK;
+}
+
+rb_status rb_io_wrap_fd(rb_handle_scope *sc, rb_handle klass, const rb_data_type *dtype,
+                        int fd, unsigned flags, int autoclose, rb_handle *out) {
+    rb_io_data *io = (rb_io_data *)calloc(1, sizeof(*io));
+    if (!io) return RB_OOM;
+    io->fd = fd;
+    io->refs = 1;
+    io->flags = flags;
+    io->autoclose = autoclose;
+    io->sync = (fd == 1 || fd == 2) ? 1 : 0;
+    rb_status st = rb_wrap_data(sc, klass, dtype ? dtype : &rb_io_data_type, io, NULL, out);
+    if (st != RB_OK) { free(io); return st; }
+    return RB_OK;
+}
+
+static rb_status get_open_io(rb_handle_scope *sc, rb_handle self, rb_io_data **out) {
+    void *ptr = NULL;
+    TRY(rb_get_data(sc, self, &rb_io_data_type, &ptr, NULL));
+    rb_io_data *io = (rb_io_data *)ptr;
+    if (!io || io->closed || io->fd < 0) return raise_err(sc, "IOError", "closed stream");
+    *out = io;
+    return RB_OK;
+}
+
+rb_status rb_io_close_data(rb_handle_scope *sc, rb_io_data *io) {
+    if (!io || io->closed) return RB_OK;
+    int fd = io->fd;
+    io->closed = 1;
+    io->fd = -1;
+    io->rpos = io->rlen = 0;
+    if (fd >= 0 && io->autoclose) {
+        if (RB_CLOSE(fd) < 0) return rb_io_raise_errno(sc, errno, NULL);
+    }
+    return RB_OK;
+}
+
+rb_status rb_io_write_all_fd(rb_handle_scope *sc, int fd, const char *buf, size_t len, size_t *written) {
+    size_t done = 0;
+    while (done < len) {
+        int64_t n = os_write(fd, buf + done, len - done);
+        if (n < 0) return rb_io_raise_errno(sc, errno, NULL);
+        if (n == 0) return raise_err(sc, "IOError", "zero-byte write");
+        done += (size_t)n;
+    }
+    if (written) *written = done;
+    return RB_OK;
+}
+
+rb_status rb_io_read_all_fd(rb_handle_scope *sc, int fd, int64_t length, int64_t offset, rb_handle *out) {
+    if (offset > 0) {
+        if (RB_LSEEK(fd, offset, SEEK_SET) < 0) return rb_io_raise_errno(sc, errno, NULL);
+    }
+    if (length >= 0) {
+        if (length == 0) return rb_make_string(sc, "", 0, out);
+        char *dst = NULL;
+        TRY(rb_make_string_uninit(sc, (size_t)length, &dst, out));
+        size_t got = 0;
+        while (got < (size_t)length) {
+            int64_t n = os_read(fd, dst + got, (size_t)length - got);
+            if (n < 0) return rb_io_raise_errno(sc, errno, NULL);
+            if (n == 0) break;
+            got += (size_t)n;
+        }
+        if (got == 0) return rb_make_nil(sc, out);
+        if (got < (size_t)length) TRY(rb_string_resize(sc, *out, got, NULL));
+        return RB_OK;
+    }
+    /* Read until EOF. Stat regular files first for single-allocation bulk read! */
+    size_t cap = 4096;
+#ifdef _WIN32
+    struct _stat64 st;
+    if (_fstat64(fd, &st) == 0 && (st.st_mode & _S_IFREG) && st.st_size > 0) {
+        int64_t rem = st.st_size - (offset > 0 ? offset : 0);
+        if (rem > 0 && (uint64_t)rem <= (uint64_t)UINT32_MAX) cap = (size_t)rem;
+    }
+#else
+    struct stat st;
+    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
+        int64_t rem = (int64_t)st.st_size - (offset > 0 ? offset : 0);
+        if (rem > 0 && (uint64_t)rem <= (uint64_t)UINT32_MAX) cap = (size_t)rem;
+    }
+#endif
+    rb_handle str;
+    char *dst = NULL;
+    TRY(rb_make_string_uninit(sc, cap, &dst, &str));
+    size_t got = 0;
+    for (;;) {
+        if (got == cap) {
+            size_t ncap = cap < 65536 ? cap * 2 : cap + 65536;
+            TRY(rb_string_resize(sc, str, ncap, &dst));
+            cap = ncap;
+        }
+        int64_t n = os_read(fd, dst + got, cap - got);
+        if (n < 0) return rb_io_raise_errno(sc, errno, NULL);
+        if (n == 0) break;
+        got += (size_t)n;
+    }
+    TRY(rb_string_resize(sc, str, got, NULL));
+    *out = str;
+    return RB_OK;
+}
+
+static int io_fill_buf(rb_handle_scope *sc, rb_io_data *io, int *got_bytes) {
+    io->rpos = io->rlen = 0;
+    int64_t n = os_read(io->fd, io->rbuf, sizeof(io->rbuf));
+    if (n < 0) {
+        (void)rb_io_raise_errno(sc, errno, NULL);
+        return -1;
+    }
+    io->rlen = (size_t)n;
+    if (n == 0) io->eof = 1;
+    if (got_bytes) *got_bytes = (int)n;
+    return 0;
+}
+
+/* ---- IO instance methods ---- */
+
+static rb_status io_read(rb_handle_scope *sc, rb_handle self, uint32_t argc,
+                         const rb_handle *args, rb_handle *out, void *ctx) {
+    rb_io_data *io = NULL;
+    int64_t want = -1;
+    int has_buf = 0;
+    (void)ctx;
+    if (argc > 2) return raise_err(sc, "ArgumentError", "wrong number of arguments");
+    TRY(get_open_io(sc, self, &io));
+    if (!(io->flags & RB_IO_READABLE)) return raise_err(sc, "IOError", "not opened for reading");
+    if (argc >= 1) {
+        rb_type_tag t;
+        TRY(rb_value_type(sc, args[0], &t));
+        if (t != RB_TYPE_NIL) {
+            TRY(rb_to_integer(sc, args[0], &want));
+            if (want < 0) return raise_err(sc, "ArgumentError", "negative length given");
+        }
+    }
+    if (argc == 2) {
+        rb_type_tag t;
+        TRY(rb_value_type(sc, args[1], &t));
+        if (t != RB_TYPE_NIL) has_buf = 1;
+    }
+    rb_handle res = has_buf ? args[1] : (rb_handle){0};
+    if (has_buf) TRY(rb_string_resize(sc, res, 0, NULL));
+    else TRY(rb_make_string(sc, "", 0, &res));
+    if (want == 0) { *out = res; return RB_OK; }
+    size_t total = 0;
+    if (io->rpos < io->rlen) {
+        size_t avail = io->rlen - io->rpos;
+        size_t take = (want >= 0 && (uint64_t)want < avail) ? (size_t)want : avail;
+        TRY(rb_string_append(sc, res, (const char *)(io->rbuf + io->rpos), take));
+        io->rpos += take;
+        total += take;
+    }
+    if (want >= 0) {
+        if (total < (size_t)want) {
+            size_t rem = (size_t)want - total;
+            char *dst = NULL;
+            TRY(rb_string_resize(sc, res, (size_t)want, &dst));
+            while (rem > 0) {
+                int64_t n = os_read(io->fd, dst + total, rem);
+                if (n < 0) return rb_io_raise_errno(sc, errno, NULL);
+                if (n == 0) { io->eof = 1; break; }
+                total += (size_t)n;
+                rem -= (size_t)n;
+            }
+            TRY(rb_string_resize(sc, res, total, NULL));
+        }
+        if (total == 0) return rb_make_nil(sc, out);
+        *out = res;
+        return RB_OK;
+    }
+    /* Read until EOF */
+    for (;;) {
+        unsigned char tmp[8192];
+        int64_t n = os_read(io->fd, tmp, sizeof(tmp));
+        if (n < 0) return rb_io_raise_errno(sc, errno, NULL);
+        if (n == 0) { io->eof = 1; break; }
+        TRY(rb_string_append(sc, res, (const char *)tmp, (size_t)n));
+    }
+    *out = res;
+    return RB_OK;
+}
+
+static rb_status io_readpartial(rb_handle_scope *sc, rb_handle self, uint32_t argc,
+                                const rb_handle *args, rb_handle *out, void *ctx) {
+    rb_io_data *io = NULL;
+    int64_t maxlen = 0;
+    (void)ctx;
+    if (argc < 1 || argc > 2) return raise_err(sc, "ArgumentError", "wrong number of arguments");
+    TRY(get_open_io(sc, self, &io));
+    if (!(io->flags & RB_IO_READABLE)) return raise_err(sc, "IOError", "not opened for reading");
+    TRY(rb_to_integer(sc, args[0], &maxlen));
+    if (maxlen < 0) return raise_err(sc, "ArgumentError", "negative length given");
+    rb_handle res = (argc == 2) ? args[1] : (rb_handle){0};
+    if (argc == 2) TRY(rb_string_resize(sc, res, 0, NULL));
+    else TRY(rb_make_string(sc, "", 0, &res));
+    if (maxlen == 0) { *out = res; return RB_OK; }
+    if (io->rpos < io->rlen) {
+        size_t avail = io->rlen - io->rpos;
+        size_t take = (uint64_t)maxlen < avail ? (size_t)maxlen : avail;
+        TRY(rb_string_append(sc, res, (const char *)(io->rbuf + io->rpos), take));
+        io->rpos += take;
+        *out = res;
+        return RB_OK;
+    }
+    char *dst = NULL;
+    TRY(rb_string_resize(sc, res, (size_t)maxlen, &dst));
+    int64_t n = os_read(io->fd, dst, (size_t)maxlen);
+    if (n < 0) return rb_io_raise_errno(sc, errno, NULL);
+    if (n == 0) {
+        io->eof = 1;
+        TRY(rb_string_resize(sc, res, 0, NULL));
+        return raise_err(sc, "EOFError", "end of file reached");
+    }
+    TRY(rb_string_resize(sc, res, (size_t)n, NULL));
+    *out = res;
+    return RB_OK;
+}
+
+static rb_status io_gets_impl(rb_handle_scope *sc, rb_io_data *io, const char *sep, size_t slen,
+                              int has_sep, int64_t limit, rb_handle *out, int *got_eof) {
+    rb_handle line;
+    TRY(rb_make_string(sc, "", 0, &line));
+    size_t total = 0;
+    *got_eof = 0;
+    for (;;) {
+        if (io->rpos >= io->rlen) {
+            int n = 0;
+            if (io_fill_buf(sc, io, &n) < 0) return RB_EXCEPTION;
+            if (n == 0) {
+                if (total == 0) { *got_eof = 1; return rb_make_nil(sc, out); }
+                break;
+            }
+        }
+        size_t avail = io->rlen - io->rpos;
+        if (limit >= 0 && total + avail > (size_t)limit) avail = (size_t)limit - total;
+        size_t take = avail;
+        int done = 0;
+        if (has_sep && slen == 1) {
+            unsigned char *hit = memchr(io->rbuf + io->rpos, (unsigned char)sep[0], avail);
+            if (hit) { take = (size_t)(hit - (io->rbuf + io->rpos)) + 1u; done = 1; }
+        }
+        if (take > 0) {
+            TRY(rb_string_append(sc, line, (const char *)(io->rbuf + io->rpos), take));
+            io->rpos += take;
+            total += take;
+        }
+        if (has_sep && slen > 1 && total >= slen) {
+            const char *lp; size_t llen;
+            TRY(rb_string_view(sc, line, &lp, &llen));
+            if (llen >= slen && memcmp(lp + llen - slen, sep, slen) == 0) done = 1;
+        }
+        if (done || (limit >= 0 && total >= (size_t)limit)) break;
+    }
+    ++io->lineno;
+    *out = line;
+    return RB_OK;
+}
+
+static rb_status io_gets(rb_handle_scope *sc, rb_handle self, uint32_t argc,
+                         const rb_handle *args, rb_handle *out, void *ctx) {
+    rb_io_data *io = NULL;
+    int raise_eof = (int)(uintptr_t)ctx;
+    const char *sep = "\n"; size_t slen = 1;
+    int has_sep = 1; int64_t limit = -1;
+    if (argc > 2) return raise_err(sc, "ArgumentError", "wrong number of arguments");
+    TRY(get_open_io(sc, self, &io));
+    if (!(io->flags & RB_IO_READABLE)) return raise_err(sc, "IOError", "not opened for reading");
+    if (argc == 1) {
+        rb_type_tag t; TRY(rb_value_type(sc, args[0], &t));
+        if (t == RB_TYPE_NIL) has_sep = 0;
+        else if (t == RB_TYPE_INTEGER) TRY(rb_get_integer(sc, args[0], &limit));
+        else TRY(rb_string_view(sc, args[0], &sep, &slen));
+    } else if (argc == 2) {
+        rb_type_tag t; TRY(rb_value_type(sc, args[0], &t));
+        if (t == RB_TYPE_NIL) has_sep = 0;
+        else TRY(rb_string_view(sc, args[0], &sep, &slen));
+        TRY(rb_to_integer(sc, args[1], &limit));
+    }
+    int eof = 0;
+    TRY(io_gets_impl(sc, io, sep, slen, has_sep, limit, out, &eof));
+    if (eof && raise_eof) return raise_err(sc, "EOFError", "end of file reached");
+    return RB_OK;
+}
+
+static rb_status io_readlines(rb_handle_scope *sc, rb_handle self, uint32_t argc,
+                              const rb_handle *args, rb_handle *out, void *ctx) {
+    rb_io_data *io = NULL;
+    int each_mode = (int)(uintptr_t)ctx;
+    int has_blk = 0;
+    const char *sep = "\n"; size_t slen = 1; int has_sep = 1;
+    if (argc > 1) return raise_err(sc, "ArgumentError", "wrong number of arguments");
+    TRY(rb_block_given(sc, &has_blk));
+    if (each_mode && !has_blk) {
+        rb_handle sym, eargs[2];
+        TRY(rb_make_symbol(sc, "each_line", 9, &sym));
+        eargs[0] = sym; if (argc == 1) eargs[1] = args[0];
+        return rb_call(sc, self, "to_enum", argc + 1, eargs, out);
+    }
+    TRY(get_open_io(sc, self, &io));
+    if (!(io->flags & RB_IO_READABLE)) return raise_err(sc, "IOError", "not opened for reading");
+    if (argc == 1) {
+        rb_type_tag t; TRY(rb_value_type(sc, args[0], &t));
+        if (t == RB_TYPE_NIL) has_sep = 0;
+        else TRY(rb_string_view(sc, args[0], &sep, &slen));
+    }
+    rb_handle arr = {0};
+    if (!each_mode) TRY(rb_make_array_cap(sc, 8, &arr));
+    for (;;) {
+        rb_handle_scope inner; rb_handle line, res; int eof = 0; rb_status st;
+        TRY(rb_scope_open(sc->state, &inner));
+        if (argc == 1 && has_sep) (void)rb_string_view(&inner, args[0], &sep, &slen);
+        st = io_gets_impl(&inner, io, sep, slen, has_sep, -1, &line, &eof);
+        if (st == RB_OK && !eof)
+            st = each_mode ? rb_yield(&inner, 1, &line, &res) : rb_array_push(&inner, arr, line);
+        rb_scope_close(&inner);
+        if (st != RB_OK) return st;
+        if (eof) break;
+    }
+    *out = each_mode ? self : arr;
+    return RB_OK;
+}
+
+static rb_status io_getbyte(rb_handle_scope *sc, rb_handle self, uint32_t argc,
+                            const rb_handle *args, rb_handle *out, void *ctx) {
+    rb_io_data *io = NULL;
+    int as_char = (int)(uintptr_t)ctx;
+    (void)args;
+    if (argc != 0) return raise_err(sc, "ArgumentError", "wrong number of arguments");
+    TRY(get_open_io(sc, self, &io));
+    if (!(io->flags & RB_IO_READABLE)) return raise_err(sc, "IOError", "not opened for reading");
+    if (io->rpos >= io->rlen) {
+        int n = 0;
+        if (io_fill_buf(sc, io, &n) < 0) return RB_EXCEPTION;
+        if (n == 0) return rb_make_nil(sc, out);
+    }
+    unsigned char b = io->rbuf[io->rpos++];
+    if (as_char) { char c = (char)b; return rb_make_string(sc, &c, 1, out); }
+    return rb_make_integer(sc, b, out);
+}
+
+static rb_status io_each_byte(rb_handle_scope *sc, rb_handle self, uint32_t argc,
+                              const rb_handle *args, rb_handle *out, void *ctx) {
+    rb_io_data *io = NULL;
+    int has_blk = 0;
+    (void)args; (void)ctx;
+    if (argc != 0) return raise_err(sc, "ArgumentError", "wrong number of arguments");
+    TRY(rb_block_given(sc, &has_blk));
+    if (!has_blk) {
+        rb_handle sym;
+        TRY(rb_make_symbol(sc, "each_byte", 9, &sym));
+        return rb_call(sc, self, "to_enum", 1, &sym, out);
+    }
+    TRY(get_open_io(sc, self, &io));
+    for (;;) {
+        if (io->rpos >= io->rlen) {
+            int n = 0;
+            if (io_fill_buf(sc, io, &n) < 0) return RB_EXCEPTION;
+            if (n == 0) break;
+        }
+        unsigned char b = io->rbuf[io->rpos++];
+        rb_handle_scope inner; rb_handle bh, res; rb_status st;
+        TRY(rb_scope_open(sc->state, &inner));
+        st = rb_make_integer(&inner, b, &bh);
+        if (st == RB_OK) st = rb_yield(&inner, 1, &bh, &res);
+        rb_scope_close(&inner);
+        if (st != RB_OK) return st;
+    }
+    *out = self;
+    return RB_OK;
+}
+
+static rb_status io_write_val(rb_handle_scope *sc, rb_io_data *io, rb_handle val, size_t *written) {
+    rb_type_tag tag; rb_handle s; const char *p; size_t len;
+    TRY(rb_value_type(sc, val, &tag));
+    if (tag == RB_TYPE_STRING) s = val;
+    else TRY(rb_call(sc, val, "to_s", 0, NULL, &s));
+    TRY(rb_string_view(sc, s, &p, &len));
+    return rb_io_write_all_fd(sc, io->fd, p, len, written);
+}
+
+static rb_status io_write(rb_handle_scope *sc, rb_handle self, uint32_t argc,
+                          const rb_handle *args, rb_handle *out, void *ctx) {
+    rb_io_data *io = NULL;
+    int lshift = (int)(uintptr_t)ctx;
+    size_t total = 0;
+    if (lshift && argc != 1) return raise_err(sc, "ArgumentError", "wrong number of arguments");
+    TRY(get_open_io(sc, self, &io));
+    if (!(io->flags & RB_IO_WRITABLE)) return raise_err(sc, "IOError", "not opened for writing");
+    for (uint32_t i = 0; i < argc; ++i) {
+        size_t w = 0;
+        TRY(io_write_val(sc, io, args[i], &w));
+        total += w;
+    }
+    if (lshift) { *out = self; return RB_OK; }
+    return rb_make_integer(sc, (int64_t)total, out);
+}
+
+static rb_status io_puts_one(rb_handle_scope *sc, rb_io_data *io, rb_handle val) {
+    rb_type_tag tag;
+    TRY(rb_value_type(sc, val, &tag));
+    if (tag == RB_TYPE_ARRAY) {
+        size_t len = 0;
+        TRY(rb_array_length(sc, val, &len));
+        for (size_t i = 0; i < len; ++i) {
+            rb_handle_scope inner; rb_handle elem; rb_status st;
+            TRY(rb_scope_open(sc->state, &inner));
+            st = rb_array_get(&inner, val, i, &elem);
+            if (st == RB_OK) st = io_puts_one(&inner, io, elem);
+            rb_scope_close(&inner);
+            if (st != RB_OK) return st;
+        }
+        return RB_OK;
+    }
+    rb_handle s; const char *p; size_t len;
+    if (tag == RB_TYPE_NIL) {
+        return rb_io_write_all_fd(sc, io->fd, "\n", 1, NULL);
+    }
+    if (tag == RB_TYPE_STRING) s = val;
+    else TRY(rb_call(sc, val, "to_s", 0, NULL, &s));
+    TRY(rb_string_view(sc, s, &p, &len));
+    if (len > 0) TRY(rb_io_write_all_fd(sc, io->fd, p, len, NULL));
+    if (len == 0 || p[len - 1] != '\n') TRY(rb_io_write_all_fd(sc, io->fd, "\n", 1, NULL));
+    return RB_OK;
+}
+
+static rb_status io_puts(rb_handle_scope *sc, rb_handle self, uint32_t argc,
+                         const rb_handle *args, rb_handle *out, void *ctx) {
+    rb_io_data *io = NULL;
+    (void)ctx;
+    TRY(get_open_io(sc, self, &io));
+    if (!(io->flags & RB_IO_WRITABLE)) return raise_err(sc, "IOError", "not opened for writing");
+    if (argc == 0) TRY(rb_io_write_all_fd(sc, io->fd, "\n", 1, NULL));
+    else for (uint32_t i = 0; i < argc; ++i) TRY(io_puts_one(sc, io, args[i]));
+    return rb_make_nil(sc, out);
+}
+
+static rb_status io_print(rb_handle_scope *sc, rb_handle self, uint32_t argc,
+                          const rb_handle *args, rb_handle *out, void *ctx) {
+    rb_io_data *io = NULL;
+    (void)ctx;
+    TRY(get_open_io(sc, self, &io));
+    if (!(io->flags & RB_IO_WRITABLE)) return raise_err(sc, "IOError", "not opened for writing");
+    for (uint32_t i = 0; i < argc; ++i) TRY(io_write_val(sc, io, args[i], NULL));
+    return rb_make_nil(sc, out);
+}
+
+static rb_status io_close(rb_handle_scope *sc, rb_handle self, uint32_t argc,
+                          const rb_handle *args, rb_handle *out, void *ctx) {
+    void *ptr = NULL;
+    (void)args; (void)ctx;
+    if (argc != 0) return raise_err(sc, "ArgumentError", "wrong number of arguments");
+    TRY(rb_get_data(sc, self, &rb_io_data_type, &ptr, NULL));
+    TRY(rb_io_close_data(sc, (rb_io_data *)ptr));
+    return rb_make_nil(sc, out);
+}
+
+static rb_status io_closed_p(rb_handle_scope *sc, rb_handle self, uint32_t argc,
+                             const rb_handle *args, rb_handle *out, void *ctx) {
+    void *ptr = NULL;
+    (void)args; (void)ctx;
+    if (argc != 0) return raise_err(sc, "ArgumentError", "wrong number of arguments");
+    TRY(rb_get_data(sc, self, &rb_io_data_type, &ptr, NULL));
+    rb_io_data *io = (rb_io_data *)ptr;
+    return rb_make_bool(sc, !io || io->closed || io->fd < 0, out);
+}
+
+static rb_status io_eof_p(rb_handle_scope *sc, rb_handle self, uint32_t argc,
+                          const rb_handle *args, rb_handle *out, void *ctx) {
+    rb_io_data *io = NULL;
+    (void)args; (void)ctx;
+    if (argc != 0) return raise_err(sc, "ArgumentError", "wrong number of arguments");
+    TRY(get_open_io(sc, self, &io));
+    if (io->rpos < io->rlen) return rb_make_bool(sc, 0, out);
+    if (io->eof) return rb_make_bool(sc, 1, out);
+    int n = 0;
+    if (io_fill_buf(sc, io, &n) < 0) return RB_EXCEPTION;
+    return rb_make_bool(sc, n == 0, out);
+}
+
+static rb_status io_pos(rb_handle_scope *sc, rb_handle self, uint32_t argc,
+                        const rb_handle *args, rb_handle *out, void *ctx) {
+    rb_io_data *io = NULL;
+    (void)args; (void)ctx;
+    if (argc != 0) return raise_err(sc, "ArgumentError", "wrong number of arguments");
+    TRY(get_open_io(sc, self, &io));
+    int64_t pos = (int64_t)RB_LSEEK(io->fd, 0, SEEK_CUR);
+    if (pos < 0) return rb_io_raise_errno(sc, errno, NULL);
+    pos -= (int64_t)(io->rlen - io->rpos);
+    return rb_make_integer(sc, pos, out);
+}
+
+static rb_status io_seek(rb_handle_scope *sc, rb_handle self, uint32_t argc,
+                         const rb_handle *args, rb_handle *out, void *ctx) {
+    rb_io_data *io = NULL;
+    int64_t off = 0, whence = SEEK_SET;
+    int set_pos = (int)(uintptr_t)ctx;
+    if (set_pos ? (argc != 1) : (argc < 1 || argc > 2))
+        return raise_err(sc, "ArgumentError", "wrong number of arguments");
+    TRY(get_open_io(sc, self, &io));
+    TRY(rb_to_integer(sc, args[0], &off));
+    if (!set_pos && argc == 2) TRY(rb_to_integer(sc, args[1], &whence));
+    if (whence == SEEK_CUR && io->rpos < io->rlen) off -= (int64_t)(io->rlen - io->rpos);
+    io->rpos = io->rlen = 0;
+    io->eof = 0;
+    int64_t r = (int64_t)RB_LSEEK(io->fd, off, (int)whence);
+    if (r < 0) return rb_io_raise_errno(sc, errno, NULL);
+    return rb_make_integer(sc, set_pos ? off : 0, out);
+}
+
+static rb_status io_rewind(rb_handle_scope *sc, rb_handle self, uint32_t argc,
+                           const rb_handle *args, rb_handle *out, void *ctx) {
+    rb_io_data *io = NULL;
+    (void)args; (void)ctx;
+    if (argc != 0) return raise_err(sc, "ArgumentError", "wrong number of arguments");
+    TRY(get_open_io(sc, self, &io));
+    io->rpos = io->rlen = 0; io->eof = 0; io->lineno = 0;
+    if (RB_LSEEK(io->fd, 0, SEEK_SET) < 0) return rb_io_raise_errno(sc, errno, NULL);
+    return rb_make_integer(sc, 0, out);
+}
+
+static rb_status io_simple(rb_handle_scope *sc, rb_handle self, uint32_t argc,
+                           const rb_handle *args, rb_handle *out, void *ctx) {
+    rb_io_data *io = NULL;
+    int op = (int)(uintptr_t)ctx; /* 0=fileno, 1=flush, 2=fsync, 3=binmode, 4=binmode?, 5=sync, 6=sync=, 7=isatty, 8=lineno */
+    if (op == 6 ? (argc != 1) : (argc != 0))
+        return raise_err(sc, "ArgumentError", "wrong number of arguments");
+    TRY(get_open_io(sc, self, &io));
+    switch (op) {
+    case 0: return rb_make_integer(sc, io->fd, out);
+    case 1: *out = self; return RB_OK;
+    case 2:
+#ifdef _WIN32
+        if (_commit(io->fd) < 0) return rb_io_raise_errno(sc, errno, NULL);
+#else
+        if (fsync(io->fd) < 0) return rb_io_raise_errno(sc, errno, NULL);
+#endif
+        return rb_make_integer(sc, 0, out);
+    case 3:
+        io->flags |= RB_IO_BINARY;
+#ifdef _WIN32
+        (void)_setmode(io->fd, _O_BINARY);
+#endif
+        *out = self;
+        return RB_OK;
+    case 4: return rb_make_bool(sc, (io->flags & RB_IO_BINARY) != 0, out);
+    case 5: return rb_make_bool(sc, io->sync != 0, out);
+    case 6: {
+        int tr = 0; TRY(rb_is_truthy(sc, args[0], &tr));
+        io->sync = tr;
+        return rb_make_bool(sc, tr, out);
+    }
+    case 7: return rb_make_bool(sc, RB_ISATTY(io->fd) != 0, out);
+    default: return rb_make_integer(sc, io->lineno, out);
+    }
+}
+
+/* ---- IO class methods (IO.read, IO.binread, IO.write, IO.binwrite, IO.pipe, IO.select) ---- */
+
+static rb_status io_cls_read(rb_handle_scope *sc, rb_handle self, uint32_t argc,
+                             const rb_handle *args, rb_handle *out, void *ctx) {
+    int bin = (int)(uintptr_t)ctx;
+    int64_t length = -1, offset = 0;
+    const char *p; size_t plen;
+    char path[4096];
+    (void)self;
+    if (argc < 1 || argc > 3) return raise_err(sc, "ArgumentError", "wrong number of arguments");
+    TRY(rb_string_view(sc, args[0], &p, &plen));
+    if (plen == 0 || plen >= sizeof(path) || memchr(p, 0, plen))
+        return raise_err(sc, "ArgumentError", "invalid path");
+    memcpy(path, p, plen); path[plen] = '\0';
+    if (argc >= 2) {
+        rb_type_tag t; TRY(rb_value_type(sc, args[1], &t));
+        if (t != RB_TYPE_NIL) {
+            TRY(rb_to_integer(sc, args[1], &length));
+            if (length < 0) return raise_err(sc, "ArgumentError", "negative length");
+        }
+    }
+    if (argc == 3) {
+        rb_type_tag t; TRY(rb_value_type(sc, args[2], &t));
+        if (t != RB_TYPE_NIL) TRY(rb_to_integer(sc, args[2], &offset));
+    }
+    int fd = -1;
+    TRY(rb_io_open_path(sc, path, RB_O_RDONLY | (bin ? RB_O_BINARY : 0), 0, &fd));
+    rb_status st = rb_io_read_all_fd(sc, fd, length, offset, out);
+    (void)RB_CLOSE(fd);
+    return st;
+}
+
+static rb_status io_cls_write(rb_handle_scope *sc, rb_handle self, uint32_t argc,
+                              const rb_handle *args, rb_handle *out, void *ctx) {
+    int bin = (int)(uintptr_t)ctx;
+    const char *p; size_t plen; char path[4096];
+    int64_t offset = -1;
+    (void)self;
+    if (argc < 2 || argc > 3) return raise_err(sc, "ArgumentError", "wrong number of arguments");
+    TRY(rb_string_view(sc, args[0], &p, &plen));
+    if (plen == 0 || plen >= sizeof(path) || memchr(p, 0, plen))
+        return raise_err(sc, "ArgumentError", "invalid path");
+    memcpy(path, p, plen); path[plen] = '\0';
+    if (argc == 3) TRY(rb_to_integer(sc, args[2], &offset));
+    rb_handle data_h; rb_type_tag dt;
+    TRY(rb_value_type(sc, args[1], &dt));
+    if (dt == RB_TYPE_STRING) data_h = args[1];
+    else TRY(rb_call(sc, args[1], "to_s", 0, NULL, &data_h));
+    const char *dp; size_t dlen;
+    TRY(rb_string_view(sc, data_h, &dp, &dlen));
+    int oflags = RB_O_WRONLY | RB_O_CREAT | (offset >= 0 ? 0 : RB_O_TRUNC) | (bin ? RB_O_BINARY : 0);
+    int fd = -1;
+    TRY(rb_io_open_path(sc, path, oflags, RB_OPEN_PERM, &fd));
+    if (offset > 0 && RB_LSEEK(fd, offset, SEEK_SET) < 0) {
+        int e = errno; (void)RB_CLOSE(fd); return rb_io_raise_errno(sc, e, path);
+    }
+    size_t written = 0;
+    rb_status st = rb_io_write_all_fd(sc, fd, dp, dlen, &written);
+    if (RB_CLOSE(fd) < 0 && st == RB_OK) return rb_io_raise_errno(sc, errno, path);
+    if (st != RB_OK) return st;
+    return rb_make_integer(sc, (int64_t)written, out);
+}
+
+static rb_status io_cls_pipe(rb_handle_scope *sc, rb_handle self, uint32_t argc,
+                             const rb_handle *args, rb_handle *out, void *ctx) {
+    int fds[2];
+    int has_blk = 0;
+    (void)args; (void)ctx;
+    if (argc != 0) return raise_err(sc, "ArgumentError", "wrong number of arguments");
+    TRY(rb_block_given(sc, &has_blk));
+#ifdef _WIN32
+    if (_pipe(fds, 4096, _O_BINARY) < 0) return rb_io_raise_errno(sc, errno, NULL);
+#else
+    if (pipe(fds) < 0) return rb_io_raise_errno(sc, errno, NULL);
+#endif
+    rb_handle r_io, w_io, pair[2];
+    rb_status st = rb_io_wrap_fd(sc, self, &rb_io_data_type, fds[0], RB_IO_READABLE | RB_IO_BINARY, 1, &r_io);
+    if (st != RB_OK) { (void)RB_CLOSE(fds[0]); (void)RB_CLOSE(fds[1]); return st; }
+    st = rb_io_wrap_fd(sc, self, &rb_io_data_type, fds[1], RB_IO_WRITABLE | RB_IO_BINARY, 1, &w_io);
+    if (st != RB_OK) { (void)RB_CLOSE(fds[1]); return st; }
+    pair[0] = r_io; pair[1] = w_io;
+    if (has_blk) {
+        st = rb_yield(sc, 2, pair, out);
+        void *rp = NULL, *wp = NULL;
+        if (rb_get_data(sc, r_io, &rb_io_data_type, &rp, NULL) == RB_OK) (void)rb_io_close_data(sc, (rb_io_data *)rp);
+        if (rb_get_data(sc, w_io, &rb_io_data_type, &wp, NULL) == RB_OK) (void)rb_io_close_data(sc, (rb_io_data *)wp);
+        return st;
+    }
+    return rb_make_array(sc, 2, pair, out);
+}
+
+static rb_status io_cls_select(rb_handle_scope *sc, rb_handle self, uint32_t argc,
+                               const rb_handle *args, rb_handle *out, void *ctx) {
+    (void)self; (void)ctx;
+    if (argc < 1 || argc > 4) return raise_err(sc, "ArgumentError", "wrong number of arguments");
+    int timeout_ms = -1;
+    if (argc == 4) {
+        rb_type_tag tt; TRY(rb_value_type(sc, args[3], &tt));
+        if (tt != RB_TYPE_NIL) {
+            double sec = 0.0;
+            TRY(rb_get_number(sc, args[3], &sec));
+            if (sec < 0.0) return raise_err(sc, "ArgumentError", "time interval must not be negative");
+            timeout_ms = (int)(sec * 1000.0);
+        }
+    }
+    size_t rcnt = 0, wcnt = 0;
+    rb_type_tag rt = RB_TYPE_NIL, wt = RB_TYPE_NIL;
+    TRY(rb_value_type(sc, args[0], &rt));
+    if (rt == RB_TYPE_ARRAY) TRY(rb_array_length(sc, args[0], &rcnt));
+    if (argc >= 2) {
+        TRY(rb_value_type(sc, args[1], &wt));
+        if (wt == RB_TYPE_ARRAY) TRY(rb_array_length(sc, args[1], &wcnt));
+    }
+    rb_handle r_out, w_out, e_out;
+    TRY(rb_make_array(sc, 0, NULL, &r_out));
+    TRY(rb_make_array(sc, 0, NULL, &w_out));
+    TRY(rb_make_array(sc, 0, NULL, &e_out));
+    int ready = 0;
+#ifndef _WIN32
+    size_t total = rcnt + wcnt;
+    if (total == 0) {
+        if (timeout_ms > 0) (void)poll(NULL, 0, timeout_ms);
+        return rb_make_nil(sc, out);
+    }
+    struct pollfd *pfds = (struct pollfd *)calloc(total, sizeof(*pfds));
+    if (!pfds) return RB_OOM;
+    int pre_ready = 0;
+    for (size_t i = 0; i < rcnt; ++i) {
+        rb_handle item; rb_io_data *io = NULL;
+        rb_status st = rb_array_get(sc, args[0], i, &item);
+        if (st == RB_OK) st = get_open_io(sc, item, &io);
+        if (st != RB_OK) { free(pfds); return st; }
+        pfds[i].fd = io->fd;
+        pfds[i].events = POLLIN;
+        if (io->rpos < io->rlen) pre_ready = 1;
+    }
+    for (size_t i = 0; i < wcnt; ++i) {
+        rb_handle item; rb_io_data *io = NULL;
+        rb_status st = rb_array_get(sc, args[1], i, &item);
+        if (st == RB_OK) st = get_open_io(sc, item, &io);
+        if (st != RB_OK) { free(pfds); return st; }
+        pfds[rcnt + i].fd = io->fd;
+        pfds[rcnt + i].events = POLLOUT;
+    }
+    int pr;
+    do { pr = poll(pfds, (nfds_t)total, pre_ready ? 0 : timeout_ms); }
+    while (pr < 0 && errno == EINTR);
+    if (pr < 0) { int e = errno; free(pfds); return rb_io_raise_errno(sc, e, NULL); }
+    for (size_t i = 0; i < rcnt; ++i) {
+        rb_handle item; rb_io_data *io = NULL;
+        TRY(rb_array_get(sc, args[0], i, &item));
+        TRY(get_open_io(sc, item, &io));
+        if (io->rpos < io->rlen || (pfds[i].revents & (POLLIN | POLLHUP | POLLERR))) {
+            TRY(rb_array_push(sc, r_out, item));
+            ++ready;
+        }
+    }
+    for (size_t i = 0; i < wcnt; ++i) {
+        if (pfds[rcnt + i].revents & (POLLOUT | POLLERR)) {
+            rb_handle item;
+            TRY(rb_array_get(sc, args[1], i, &item));
+            TRY(rb_array_push(sc, w_out, item));
+            ++ready;
+        }
+    }
+    free(pfds);
+#else
+    /* Portable Win32 fallback: check buffered reads, pipe peek, and writable fds. */
+    for (size_t i = 0; i < rcnt; ++i) {
+        rb_handle item; rb_io_data *io = NULL;
+        TRY(rb_array_get(sc, args[0], i, &item));
+        TRY(get_open_io(sc, item, &io));
+        int ok = io->rpos < io->rlen;
+        if (!ok) {
+            HANDLE h = (HANDLE)_get_osfhandle(io->fd);
+            DWORD avail = 0;
+            if (h != INVALID_HANDLE_VALUE && PeekNamedPipe(h, NULL, 0, NULL, &avail, NULL))
+                ok = (avail > 0);
+            else ok = 1;
+        }
+        if (ok) { TRY(rb_array_push(sc, r_out, item)); ++ready; }
+    }
+    for (size_t i = 0; i < wcnt; ++i) {
+        rb_handle item; rb_io_data *io = NULL;
+        TRY(rb_array_get(sc, args[1], i, &item));
+        TRY(get_open_io(sc, item, &io));
+        TRY(rb_array_push(sc, w_out, item)); ++ready;
+    }
+    if (!ready && timeout_ms > 0) Sleep((DWORD)timeout_ms);
+#endif
+    if (!ready) return rb_make_nil(sc, out);
+    rb_handle tri[3] = { r_out, w_out, e_out };
+    return rb_make_array(sc, 3, tri, out);
+}
+
+/* ---- sprintf / format ---- */
+
+rb_status rb_io_sprintf(rb_handle_scope *sc, const char *fmt, size_t flen,
+                        uint32_t argc, const rb_handle *args, rb_handle *out) {
+    rb_handle acc;
+    TRY(rb_make_string(sc, "", 0, &acc));
+    size_t i = 0; uint32_t ai = 0;
+    while (i < flen) {
+        if (fmt[i] != '%') {
+            size_t start = i;
+            while (i < flen && fmt[i] != '%') ++i;
+            TRY(rb_string_append(sc, acc, fmt + start, i - start));
+            continue;
+        }
+        size_t spec_start = i++;
+        if (i < flen && fmt[i] == '%') {
+            TRY(rb_string_append(sc, acc, "%", 1));
+            ++i;
+            continue;
+        }
+        char spec[64]; size_t sp = 0;
+        spec[sp++] = '%';
+        while (i < flen && strchr("-+ 0#", fmt[i]) && sp + 8 < sizeof(spec)) spec[sp++] = fmt[i++];
+        while (i < flen && isdigit((unsigned char)fmt[i]) && sp + 8 < sizeof(spec)) spec[sp++] = fmt[i++];
+        if (i < flen && fmt[i] == '.' && sp + 8 < sizeof(spec)) {
+            spec[sp++] = fmt[i++];
+            while (i < flen && isdigit((unsigned char)fmt[i]) && sp + 8 < sizeof(spec)) spec[sp++] = fmt[i++];
+        }
+        if (i >= flen) return raise_err(sc, "ArgumentError", "malformed format string");
+        char conv = fmt[i++];
+        if (ai >= argc) return raise_err(sc, "ArgumentError", "too few arguments");
+        rb_handle arg = args[ai++];
+        char buf[512];
+        if (conv == 's') {
+            rb_handle s; const char *vp; size_t vlen;
+            rb_type_tag t; TRY(rb_value_type(sc, arg, &t));
+            if (t == RB_TYPE_STRING) s = arg;
+            else TRY(rb_call(sc, arg, "to_s", 0, NULL, &s));
+            TRY(rb_string_view(sc, s, &vp, &vlen));
+            if (sp == 1) { TRY(rb_string_append(sc, acc, vp, vlen)); }
+            else {
+                spec[sp++] = '.'; spec[sp++] = '*'; spec[sp++] = 's'; spec[sp] = '\0';
+                /* Replace width/prec cleanly if prec wasn't given. */
+                (void)spec_start;
+                int n = snprintf(buf, sizeof(buf), "%.*s", (int)vlen, vp);
+                if (n > 0) TRY(rb_string_append(sc, acc, buf, (size_t)n < sizeof(buf) ? (size_t)n : sizeof(buf) - 1));
+            }
+        } else if (conv == 'd' || conv == 'i' || conv == 'u' || conv == 'x' || conv == 'X' || conv == 'o') {
+            int64_t v = 0;
+            TRY(rb_to_integer(sc, arg, &v));
+            spec[sp++] = 'l'; spec[sp++] = 'l'; spec[sp++] = conv; spec[sp] = '\0';
+            int n = (conv == 'd' || conv == 'i') ? snprintf(buf, sizeof(buf), spec, (long long)v)
+                                                 : snprintf(buf, sizeof(buf), spec, (unsigned long long)v);
+            if (n > 0) TRY(rb_string_append(sc, acc, buf, (size_t)n < sizeof(buf) ? (size_t)n : sizeof(buf) - 1));
+        } else if (conv == 'b' || conv == 'B') {
+            int64_t v = 0;
+            TRY(rb_to_integer(sc, arg, &v));
+            uint64_t u = (uint64_t)v;
+            char bbuf[68]; size_t bp = sizeof(bbuf);
+            if (u == 0) bbuf[--bp] = '0';
+            else while (u) { bbuf[--bp] = (char)('0' + (u & 1u)); u >>= 1; }
+            TRY(rb_string_append(sc, acc, bbuf + bp, sizeof(bbuf) - bp));
+        } else if (conv == 'f' || conv == 'e' || conv == 'E' || conv == 'g' || conv == 'G') {
+            double d = 0.0;
+            TRY(rb_get_number(sc, arg, &d));
+            spec[sp++] = conv; spec[sp] = '\0';
+            int n = snprintf(buf, sizeof(buf), spec, d);
+            if (n > 0) TRY(rb_string_append(sc, acc, buf, (size_t)n < sizeof(buf) ? (size_t)n : sizeof(buf) - 1));
+        } else if (conv == 'c') {
+            rb_type_tag t; TRY(rb_value_type(sc, arg, &t));
+            if (t == RB_TYPE_INTEGER) {
+                int64_t v = 0; TRY(rb_get_integer(sc, arg, &v));
+                char ch = (char)(unsigned char)v;
+                TRY(rb_string_append(sc, acc, &ch, 1));
+            } else {
+                const char *vp; size_t vlen;
+                TRY(rb_string_view(sc, arg, &vp, &vlen));
+                if (vlen > 0) TRY(rb_string_append(sc, acc, vp, 1));
+            }
+        } else {
+            return raise_err(sc, "ArgumentError", "unsupported format specifier");
+        }
+    }
+    *out = acc;
+    return RB_OK;
+}
+
+static rb_status io_printf(rb_handle_scope *sc, rb_handle self, uint32_t argc,
+                           const rb_handle *args, rb_handle *out, void *ctx) {
+    rb_io_data *io = NULL;
+    const char *fp; size_t flen; rb_handle s;
+    (void)ctx;
+    if (argc < 1) return raise_err(sc, "ArgumentError", "wrong number of arguments");
+    TRY(get_open_io(sc, self, &io));
+    if (!(io->flags & RB_IO_WRITABLE)) return raise_err(sc, "IOError", "not opened for writing");
+    TRY(rb_string_view(sc, args[0], &fp, &flen));
+    char *fcopy = flen ? (char *)malloc(flen) : NULL;
+    if (flen && !fcopy) return RB_OOM;
+    if (flen) memcpy(fcopy, fp, flen);
+    rb_status st = rb_io_sprintf(sc, fcopy ? fcopy : "", flen, argc - 1, args + 1, &s);
+    free(fcopy);
+    if (st != RB_OK) return st;
+    TRY(io_write_val(sc, io, s, NULL));
+    return rb_make_nil(sc, out);
+}
+
+/* ---- Kernel I/O helpers on Object ---- */
+
+static rb_status kernel_puts(rb_handle_scope *sc, rb_handle self, uint32_t argc,
+                             const rb_handle *args, rb_handle *out, void *ctx) {
+    rb_handle target;
+    const char *gname = (const char *)ctx;
+    (void)self;
+    TRY(rb_get_global(sc, gname, &target));
+    return rb_call(sc, target, "puts", argc, args, out);
+}
+
+static rb_status kernel_print(rb_handle_scope *sc, rb_handle self, uint32_t argc,
+                              const rb_handle *args, rb_handle *out, void *ctx) {
+    rb_handle target;
+    (void)self; (void)ctx;
+    TRY(rb_get_global(sc, "$stdout", &target));
+    return rb_call(sc, target, "print", argc, args, out);
+}
+
+static rb_status kernel_printf(rb_handle_scope *sc, rb_handle self, uint32_t argc,
+                               const rb_handle *args, rb_handle *out, void *ctx) {
+    rb_handle target;
+    (void)self; (void)ctx;
+    TRY(rb_get_global(sc, "$stdout", &target));
+    return rb_call(sc, target, "printf", argc, args, out);
+}
+
+static rb_status kernel_sprintf(rb_handle_scope *sc, rb_handle self, uint32_t argc,
+                                const rb_handle *args, rb_handle *out, void *ctx) {
+    const char *fp; size_t flen;
+    (void)self; (void)ctx;
+    if (argc < 1) return raise_err(sc, "ArgumentError", "wrong number of arguments");
+    TRY(rb_string_view(sc, args[0], &fp, &flen));
+    char *fcopy = flen ? (char *)malloc(flen) : NULL;
+    if (flen && !fcopy) return RB_OOM;
+    if (flen) memcpy(fcopy, fp, flen);
+    rb_status st = rb_io_sprintf(sc, fcopy ? fcopy : "", flen, argc - 1, args + 1, out);
+    free(fcopy);
+    return st;
+}
+
+static rb_status kernel_p(rb_handle_scope *sc, rb_handle self, uint32_t argc,
+                          const rb_handle *args, rb_handle *out, void *ctx) {
+    rb_handle target, ignored;
+    (void)self; (void)ctx;
+    TRY(rb_get_global(sc, "$stdout", &target));
+    for (uint32_t i = 0; i < argc; ++i)
+        TRY(rb_call(sc, target, "puts", 1, &args[i], &ignored));
+    if (argc == 0) return rb_make_nil(sc, out);
+    if (argc == 1) { *out = args[0]; return RB_OK; }
+    return rb_make_array(sc, argc, args, out);
+}
+
+static rb_status kernel_gets(rb_handle_scope *sc, rb_handle self, uint32_t argc,
+                             const rb_handle *args, rb_handle *out, void *ctx) {
+    rb_handle target;
+    (void)self; (void)ctx;
+    TRY(rb_get_global(sc, "$stdin", &target));
+    return rb_call(sc, target, "gets", argc, args, out);
+}
+
+rb_status rb_gem_io_init(rb_handle_scope *sc) {
+    static const char *const errnos[] = {
+        "ENOENT", "EACCES", "EEXIST", "EISDIR", "ENOTDIR", "EINVAL",
+        "EPIPE", "EAGAIN", "EWOULDBLOCK", "EINTR", "EBADF", "EMFILE", "ENOSPC"
+    };
+    rb_handle std_err, io_err, eof_err, sys_err, errno_mod, io_cls, obj, v;
+    rb_handle stdin_h, stdout_h, stderr_h;
+
+    TRY(rb_get_constant(sc, NULL, "StandardError", &std_err));
+    TRY(rb_get_constant(sc, NULL, "Object", &obj));
+    TRY(rb_define_class(sc, NULL, "IOError", &std_err, &io_err));
+    TRY(rb_define_class(sc, NULL, "EOFError", &io_err, &eof_err));
+    TRY(rb_define_class(sc, NULL, "SystemCallError", &std_err, &sys_err));
+    TRY(rb_define_module(sc, NULL, "Errno", &errno_mod));
+    for (size_t i = 0; i < sizeof(errnos) / sizeof(*errnos); ++i) {
+        rb_handle ec;
+        TRY(rb_define_class(sc, &errno_mod, errnos[i], &sys_err, &ec));
+    }
+
+    TRY(rb_define_class(sc, NULL, "IO", NULL, &io_cls));
+    TRY(rb_make_integer(sc, SEEK_SET, &v)); TRY(rb_define_constant(sc, &io_cls, "SEEK_SET", v));
+    TRY(rb_make_integer(sc, SEEK_CUR, &v)); TRY(rb_define_constant(sc, &io_cls, "SEEK_CUR", v));
+    TRY(rb_make_integer(sc, SEEK_END, &v)); TRY(rb_define_constant(sc, &io_cls, "SEEK_END", v));
+
+    TRY(rb_define_method(sc, io_cls, "read", io_read, NULL));
+    TRY(rb_define_method(sc, io_cls, "readpartial", io_readpartial, NULL));
+    TRY(rb_define_method(sc, io_cls, "sysread", io_readpartial, NULL));
+    TRY(rb_define_method(sc, io_cls, "gets", io_gets, (void *)(uintptr_t)0));
+    TRY(rb_define_method(sc, io_cls, "readline", io_gets, (void *)(uintptr_t)1));
+    TRY(rb_define_method(sc, io_cls, "readlines", io_readlines, (void *)(uintptr_t)0));
+    TRY(rb_define_method(sc, io_cls, "each_line", io_readlines, (void *)(uintptr_t)1));
+    TRY(rb_define_method(sc, io_cls, "each", io_readlines, (void *)(uintptr_t)1));
+    TRY(rb_define_method(sc, io_cls, "getbyte", io_getbyte, (void *)(uintptr_t)0));
+    TRY(rb_define_method(sc, io_cls, "getc", io_getbyte, (void *)(uintptr_t)1));
+    TRY(rb_define_method(sc, io_cls, "each_byte", io_each_byte, NULL));
+    TRY(rb_define_method(sc, io_cls, "write", io_write, (void *)(uintptr_t)0));
+    TRY(rb_define_method(sc, io_cls, "syswrite", io_write, (void *)(uintptr_t)0));
+    TRY(rb_define_method(sc, io_cls, "<<", io_write, (void *)(uintptr_t)1));
+    TRY(rb_define_method(sc, io_cls, "puts", io_puts, NULL));
+    TRY(rb_define_method(sc, io_cls, "print", io_print, NULL));
+    TRY(rb_define_method(sc, io_cls, "printf", io_printf, NULL));
+    TRY(rb_define_method(sc, io_cls, "close", io_close, NULL));
+    TRY(rb_define_leaf_method(sc, io_cls, "closed?", io_closed_p, NULL, 0, 0, RB_LEAF_READ_ONLY, RB_LEAF_RET_BOOL_VAL));
+    TRY(rb_define_method(sc, io_cls, "eof", io_eof_p, NULL));
+    TRY(rb_define_method(sc, io_cls, "eof?", io_eof_p, NULL));
+    TRY(rb_define_method(sc, io_cls, "pos", io_pos, NULL));
+    TRY(rb_define_method(sc, io_cls, "tell", io_pos, NULL));
+    TRY(rb_define_method(sc, io_cls, "pos=", io_seek, (void *)(uintptr_t)1));
+    TRY(rb_define_method(sc, io_cls, "seek", io_seek, (void *)(uintptr_t)0));
+    TRY(rb_define_method(sc, io_cls, "rewind", io_rewind, NULL));
+    TRY(rb_define_leaf_method(sc, io_cls, "fileno", io_simple, (void *)(uintptr_t)0, 0, 0, RB_LEAF_READ_ONLY, RB_LEAF_RET_INT_VAL));
+    TRY(rb_define_leaf_method(sc, io_cls, "to_i", io_simple, (void *)(uintptr_t)0, 0, 0, RB_LEAF_READ_ONLY, RB_LEAF_RET_INT_VAL));
+    TRY(rb_define_leaf_method(sc, io_cls, "flush", io_simple, (void *)(uintptr_t)1, 0, 0, RB_LEAF_READ_ONLY, RB_LEAF_RET_ANY_VAL));
+    TRY(rb_define_method(sc, io_cls, "fsync", io_simple, (void *)(uintptr_t)2));
+    TRY(rb_define_leaf_method(sc, io_cls, "binmode", io_simple, (void *)(uintptr_t)3, 0, 0, RB_LEAF_MUTATES_SELF, RB_LEAF_RET_ANY_VAL));
+    TRY(rb_define_leaf_method(sc, io_cls, "binmode?", io_simple, (void *)(uintptr_t)4, 0, 0, RB_LEAF_READ_ONLY, RB_LEAF_RET_BOOL_VAL));
+    TRY(rb_define_leaf_method(sc, io_cls, "sync", io_simple, (void *)(uintptr_t)5, 0, 0, RB_LEAF_READ_ONLY, RB_LEAF_RET_BOOL_VAL));
+    TRY(rb_define_leaf_method(sc, io_cls, "sync=", io_simple, (void *)(uintptr_t)6, 1, 1, RB_LEAF_MUTATES_SELF, RB_LEAF_RET_BOOL_VAL));
+    TRY(rb_define_leaf_method(sc, io_cls, "isatty", io_simple, (void *)(uintptr_t)7, 0, 0, RB_LEAF_READ_ONLY, RB_LEAF_RET_BOOL_VAL));
+    TRY(rb_define_leaf_method(sc, io_cls, "tty?", io_simple, (void *)(uintptr_t)7, 0, 0, RB_LEAF_READ_ONLY, RB_LEAF_RET_BOOL_VAL));
+    TRY(rb_define_leaf_method(sc, io_cls, "lineno", io_simple, (void *)(uintptr_t)8, 0, 0, RB_LEAF_READ_ONLY, RB_LEAF_RET_INT_VAL));
+
+    TRY(rb_define_singleton_method(sc, io_cls, "read", io_cls_read, (void *)(uintptr_t)0));
+    TRY(rb_define_singleton_method(sc, io_cls, "binread", io_cls_read, (void *)(uintptr_t)1));
+    TRY(rb_define_singleton_method(sc, io_cls, "write", io_cls_write, (void *)(uintptr_t)0));
+    TRY(rb_define_singleton_method(sc, io_cls, "binwrite", io_cls_write, (void *)(uintptr_t)1));
+    TRY(rb_define_singleton_method(sc, io_cls, "pipe", io_cls_pipe, NULL));
+    TRY(rb_define_singleton_method(sc, io_cls, "select", io_cls_select, NULL));
+
+    TRY(rb_io_wrap_fd(sc, io_cls, &rb_io_data_type, 0, RB_IO_READABLE, 0, &stdin_h));
+    TRY(rb_io_wrap_fd(sc, io_cls, &rb_io_data_type, 1, RB_IO_WRITABLE, 0, &stdout_h));
+    TRY(rb_io_wrap_fd(sc, io_cls, &rb_io_data_type, 2, RB_IO_WRITABLE, 0, &stderr_h));
+    TRY(rb_define_constant(sc, NULL, "STDIN", stdin_h));
+    TRY(rb_define_constant(sc, NULL, "STDOUT", stdout_h));
+    TRY(rb_define_constant(sc, NULL, "STDERR", stderr_h));
+    TRY(rb_define_global(sc, "$stdin", stdin_h));
+    TRY(rb_define_global(sc, "$stdout", stdout_h));
+    TRY(rb_define_global(sc, "$stderr", stderr_h));
+
+    TRY(rb_define_method(sc, obj, "puts", kernel_puts, (void *)"$stdout"));
+    TRY(rb_define_method(sc, obj, "warn", kernel_puts, (void *)"$stderr"));
+    TRY(rb_define_method(sc, obj, "print", kernel_print, NULL));
+    TRY(rb_define_method(sc, obj, "printf", kernel_printf, NULL));
+    TRY(rb_define_method(sc, obj, "sprintf", kernel_sprintf, NULL));
+    TRY(rb_define_method(sc, obj, "format", kernel_sprintf, NULL));
+    TRY(rb_define_method(sc, obj, "p", kernel_p, NULL));
+    TRY(rb_define_method(sc, obj, "gets", kernel_gets, NULL));
+    return RB_OK;
+}
