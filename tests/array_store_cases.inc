@@ -48,7 +48,8 @@ static void g2_array_stores(void) {
       "a=[0]; x=begin; a[-2]=8; false; rescue IndexError; true; end; x && a==[0]",
       "a=[]; x=(a[2]=[2,3]); a==[nil,nil,[2,3]] && x==[2,3]",
       "a=[]; begin; a.send(:[]=,0); false; rescue ArgumentError; a.empty?; end",
-      "a=[]; begin; a.send(:[]=,0,1,2); false; rescue ArgumentError; a.empty?; end",
+      "a=[]; a.send(:[]=,0,1,2)==2 && a==[2]",
+      "a=[]; begin; a.send(:[]=,0,1,2,3); false; rescue ArgumentError; a.empty?; end",
       "a=[4]; a[1.9]=8; a[-1.9]=42; a==[4,42]",
       "class StState<Hash; def initialize(t); self[:t]=t; end; end; class StOrder<Hash; def pick(t,a); t<<1; a; end; def idx(t); t<<2; self[:t]=t; self; end; def rhs(t); t<<3; 6; end; private; def to_int(); self[:t]<<4; g2_checkpoint; -1; end; end; "
         "k=StOrder.new; a=[0]; t=[]; x=k.pick(t,a)[k.idx(t)]=k.rhs(t); [a,t,x]==[[6],[1,2,3,4],6]",
