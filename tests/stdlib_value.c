@@ -91,6 +91,16 @@ static void test_bulk(void) {
     OK(rb_string_bytes_array(&sc, item, &bytes));
     OK(rb_array_length(&sc, bytes, &length));
     CHECK(length == 4);
+    {
+        rb_handle callback, result;
+        const char *source="class ParentCb; def f; 21; end; end; class ChildCb < ParentCb; "
+                           "def f; super * 2; end; end; ChildCb.new.method(:f)";
+        OK(rb_eval(&sc,source,strlen(source),NULL,&callback));
+        rb_collect(s);
+        OK(rb_call(&sc,callback,"call",0,NULL,&result));
+        OK(rb_get_integer(&sc,result,&n));
+        CHECK(n==42);
+    }
     OK(rb_scope_close(&sc));
     rb_close(s);
 }
@@ -112,6 +122,11 @@ static void run_suite(rb_handle_scope *sc) {
                    "class BoundTest; def score(x); x+8; end; end; m[1]*10 + o.score(1)", 29);
     expect_int(sc, "class FieldsTest; attr_accessor :x; end; t=FieldsTest.new; t.x=7; t.x", 7);
     expect_int(sc, "module FunctionsTest; module_function; def four; 4; end; end; FunctionsTest.four", 4);
+    expect_int(sc, "class CallbackTest; def compute(a: 2); yield a; end; end; "
+                   "obj=CallbackTest.new; m=obj.method(:compute); "
+                   "m.receiver.equal?(obj) && m.name==:compute && m.owner==CallbackTest ? m.call(a: 5){|v| v+2} : 0", 7);
+    expect_int(sc, "a=[1,2,3]; a[1,1]=a; a==[1,1,2,3,3] ? 1 : 0", 1);
+    expect_int(sc, "a=[1,2,3]; a.rotate!(-1); a[0]*10+a[1]", 31);
     expect_int(sc, "a,b=1,2; a,b=b,a; a*10+b", 21);
     expect_int(sc, "a,*b,c=[1,2,3,4]; a+b.length+c", 7);
     expect_int(sc, "a=[1,2,3,4]; a[0,2],a[2,2]=a[2,2],a[0,2]; a[0]*10+a[3]", 32);

@@ -468,7 +468,10 @@ static rb_step array_span(rb_state *s,rb_frame *r,int writing) {
         if (n) memmove(a->items+pos,a->items,n*sizeof(rb_value));
     } else for (uint32_t i=0;i<n;++i)
         rb_gc_store(s,&a->h,&a->items[pos+i],src ? src->items[i] : value);
-    a->length=pos+n+tail; ++a->mutation;
+    a->length=pos+n+tail;
+    if (rb_gc_marking(s)) for (uint32_t i=pos;i<a->length;++i)
+        rb_gc_barrier_value_fast(s,&a->h,a->items[i]);
+    ++a->mutation;
     return rb_builtin_return(s,value);
 }
 

@@ -799,6 +799,32 @@ rb_status rb_array_ensure(rb_handle_scope *sc,rb_handle h,size_t capacity) {
     if (capacity>UINT32_MAX) return RB_LIMIT;
     return rb_array_reserve(s,a,(uint32_t)capacity);
 }
+static void reverse_values(rb_value *items,uint32_t begin,uint32_t end) {
+    while (begin<end && begin<--end) {
+        rb_value tmp=items[begin];
+        items[begin++]=items[end];
+        items[end]=tmp;
+    }
+}
+
+rb_status rb_array_rotate(rb_handle_scope *sc,rb_handle h,int64_t offset) {
+    rb_array *a=NULL;
+    TRY(writable_array(sc,h,&a));
+    if (!a->length) return RB_OK;
+    offset%=a->length;
+    if (offset<0) offset+=a->length;
+    uint32_t shift=(uint32_t)offset;
+    if (!shift) return RB_OK;
+    /* During incremental marking a moved edge may cross the scan cursor. */
+    if (rb_gc_marking(sc->state)) for (uint32_t i=0;i<a->length;++i)
+        rb_gc_barrier_value_fast(sc->state,&a->h,a->items[i]);
+    reverse_values(a->items,0,shift);
+    reverse_values(a->items,shift,a->length);
+    reverse_values(a->items,0,a->length);
+    ++a->mutation;
+    return RB_OK;
+}
+
 rb_status rb_array_resize(rb_handle_scope *sc,rb_handle h,size_t new_length) {
     rb_value av; rb_array *a; rb_state *s;
     TRY(api_scope(sc)); TRY(rb_handle_get(sc,h,&av));

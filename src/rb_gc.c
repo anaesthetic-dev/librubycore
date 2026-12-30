@@ -1545,11 +1545,11 @@ void rb_gc_poll(rb_state *s) {
     extra=g->debt/16;
     if (extra>248) extra=248;
     budget=8+(uint32_t)extra;
-    /* On the slab allocator, short batches during tracing let many new
-     * objects survive until the next cycle. Give all active phases the
-     * sweep floor, charging only the work backed by allocation debt. */
+    /* Keep marking ahead of allocations even with the tracked allocator
+     * and Standard's larger root set. Charge only debt-backed work. */
     if (g->phase!=RB_GC_IDLE) {
-        if (s->fast_alloc && budget<64) budget=64;
+        uint32_t floor_units=s->fast_alloc ? 64u : 32u;
+        if (budget<floor_units) budget=floor_units;
         g->debt-=extra*16;
     }
     rb_gc_step(s,budget);

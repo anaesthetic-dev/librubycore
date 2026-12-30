@@ -1999,17 +1999,25 @@ static uint32_t parallel_assign(compiler *c) {
 
 static int parallel_start(parser *p) {
     if (p->token!=T_IVAR && p->token!=T_GLOBAL && (p->token!=T_ID || keyword(p))) return 0;
+    size_t pos=p->position;
+    while (pos<p->size && horizontal(p->source[pos])) ++pos;
+    if (pos==p->size || (p->source[pos]!=',' && p->source[pos]!='[' && p->source[pos]!='.')) return 0;
     parser q=*p; next(&q);
-    if (q.token=='[' && q.start==p->position) {
+    if (q.token=='.') {
+        next(&q);
+        if (q.token!=T_ID) return 0;
+        next(&q);
+    } else if (q.token=='[' && q.start==p->position) {
         unsigned depth=1;
         do {
             next(&q);
-            if (q.status!=RB_OK || q.token==T_EOF) return 0;
+            if (q.status!=RB_OK || q.token==T_EOF) { p->status=q.status; return 0; }
             if (q.token=='[') ++depth;
             if (q.token==']') --depth;
         } while (depth);
         next(&q);
     }
+    p->status=q.status;
     return q.token==',';
 }
 

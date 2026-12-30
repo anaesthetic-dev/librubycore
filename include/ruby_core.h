@@ -141,6 +141,8 @@ rb_status rb_array_get(rb_handle_scope *, rb_handle, size_t index, rb_handle *ou
 rb_status rb_array_set(rb_handle_scope *, rb_handle, size_t index, rb_handle value);
 rb_status rb_array_push(rb_handle_scope *, rb_handle, rb_handle value);
 rb_status rb_array_ensure(rb_handle_scope *, rb_handle, size_t capacity);
+/* Rotate existing elements left in place. Negative offsets rotate right. */
+rb_status rb_array_rotate(rb_handle_scope *, rb_handle, int64_t offset);
 rb_status rb_array_resize(rb_handle_scope *, rb_handle, size_t new_length);
 
 /* Bulk operations validate once and never invoke Ruby. Append repeats the

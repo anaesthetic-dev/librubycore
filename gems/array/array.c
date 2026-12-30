@@ -713,18 +713,18 @@ static rb_status arr_rotate(rb_handle_scope *sc,rb_handle self,uint32_t argc,
     rb_handle copy;
     if (argc>1) return rb_gem_arity_error(sc);
     if (argc) RB_TRY(rb_to_integer(sc,args[0],&offset));
-    if (ctx) RB_TRY(check_not_frozen(sc,self));
+    if (ctx) {
+        RB_TRY(rb_array_rotate(sc,self,offset));
+        *out=self;
+        return RB_OK;
+    }
     RB_TRY(rb_array_length(sc,self,&n));
     if (n) { offset%=(int64_t)n; if (offset<0) offset+=(int64_t)n; }
     else offset=0;
     RB_TRY(rb_make_array_cap(sc,n,&copy));
     RB_TRY(rb_array_append_span(sc,copy,self,(size_t)offset,n-(size_t)offset,1));
     RB_TRY(rb_array_append_span(sc,copy,self,0,(size_t)offset,1));
-    if (ctx) {
-        RB_TRY(rb_array_resize(sc,self,0));
-        RB_TRY(rb_array_append_span(sc,self,copy,0,n,1));
-    }
-    *out=ctx ? self : copy;
+    *out=copy;
     return RB_OK;
 }
 
@@ -741,7 +741,7 @@ static rb_status arr_uniq(rb_handle_scope *sc, rb_handle self, uint32_t argc,
     RB_TRY(rb_make_hash(sc, &seen));
     RB_TRY(rb_make_array_cap(sc, len, &res));
     for (size_t i = 0; i < len; ++i) {
-        rb_handle_scope inner; rb_handle v, prev, t, key; int found = 0; rb_status st;
+        rb_handle_scope inner; rb_handle v, prev, t, key={0}; int found = 0; rb_status st;
         RB_TRY(rb_scope_open(sc->state, &inner));
         st = rb_array_get(&inner, self, i, &v);
         if (st==RB_OK) {
@@ -1000,7 +1000,7 @@ static rb_status arr_transpose(rb_handle_scope *sc, rb_handle self, uint32_t arg
         if (status==RB_OK && width!=n) status=rb_gem_raise(&inner,"IndexError","element size differs");
         for (size_t j=0;j<width && status==RB_OK;++j) {
             rb_handle_scope cell;
-            rb_handle dest,item;
+            rb_handle dest={0},item={0};
             status=rb_scope_open(sc->state,&cell);
             if (status!=RB_OK) break;
             if (!i) {
