@@ -55,22 +55,6 @@ static int code_can_borrow_block(const rb_code *c, const rb_parameters *params) 
     unsigned fwd_count = 0, fi;
     for (pc = 0; pc < n; pc += 4) {
         uint32_t op = w[pc];
-        if (op == OP_PRIMITIVE) {
-            rb_site site;
-            uint32_t off = w[pc + 2];
-            if (w[pc + 3] || (off % sizeof(site)) || off >= c->metadata_bytes) return 0;
-            memcpy(&site, c->metadata + off, sizeof(site));
-            switch (site.selector) {
-            case P_BLOCK_GIVEN: case P_SAME: case P_INTEGER_ORDER:
-            case P_ARRAY_APPEND: case P_RANGE_PART: case P_RANGE_COUNT:
-            case P_HASH_SIZE: case P_ARGUMENT_COUNT:
-            case P_ENUMERATOR: case P_RECEIVER_ENUMERATOR:
-                break;
-            default:
-                return 0;
-            }
-            continue;
-        }
         if (op == OP_NAMED || op == OP_PROC || op == OP_SUPER ||
             op == OP_FORWARD || op == OP_DEF || op == OP_DEF_EXT ||
             op == OP_CLASS || op == OP_CLASS_EXT || op == OP_PROBE)

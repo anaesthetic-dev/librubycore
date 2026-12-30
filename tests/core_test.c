@@ -22,12 +22,15 @@ static void *tracked(void *context, void *old, size_t before, size_t after) {
     t->bytes = t->bytes - before + after;
     return b + 1;
 }
+#ifndef RB_BOOT_HEAP_BUDGET
+#define RB_BOOT_HEAP_BUDGET 136000u
+#endif
 static rb_state *open_state(tracker *t) {
     rb_config config = {tracked, t, 16 * 1024 * 1024};
     rb_state *s;
     CHECK(rb_open(&config, &s) == RB_OK);
     CHECK(s->gc.allocated_bytes == t->bytes);
-    CHECK(t->bytes < (RB_CODE_FORCE_WIDE ? 160000u : 136000u));
+    CHECK(t->bytes < (RB_CODE_FORCE_WIDE ? (RB_BOOT_HEAP_BUDGET + 24000u) : RB_BOOT_HEAP_BUDGET));
     s->flags |= RB_STRESS;
     return s;
 }

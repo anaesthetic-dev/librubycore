@@ -6,7 +6,7 @@ static const char *const front_op_names[]={
     "JUMP","BRANCH_FALSE","BRANCH_TRUE","RESCUE_ELSE","CAUGHT","RESCUE_BODY","RESCUE_MATCH","RERAISE",
     "RETRY","EXCEPTION","HASH","ENUM_DRIVE","ENUM_YIELD","SUPER","DEF_EXT","CONSTANT_AT","DEFAULT",
     "ARG_CONVERT","ARG_CHECK","ARG_APPEND","FORWARD","KEY_DEFAULT","KEY_MERGE","KEY_FORWARD","KEY_INIT",
-    "PRIMITIVE","ALIAS","UNDEF","LOOP_ENTER","LOOP_LEAVE","LOOP_CONTROL","OUTER_REDO","DECOMPOSE",
+    "ALIAS","UNDEF","LOOP_ENTER","LOOP_LEAVE","LOOP_CONTROL","OUTER_REDO","DECOMPOSE",
     "STRINGIFY","TEXT_JOIN","INTERN_TEXT","RANGE","UNIT","AUTOSPLIT","PATTERN","PART","PROBE","RANGE_COMPARE","CASE_NEXT",
     "IVAR_GET","IVAR_SET"
 };
@@ -143,6 +143,9 @@ static void front_peak_reset(tracker *t) {
     t->peak_committed=t->peak_reserved=0;
     if (t->walk_each) (void)heap_usage(t);
 }
+extern const unsigned char rb_test_image[];
+extern const size_t rb_test_image_size;
+
 static void front_measure(front_inventory *v, const char *name, const char *source, size_t length,
                           int private_heap, int binding, int invalid, int image) {
     tracker t; rb_state *s; rb_config config={allocate,&t,32u*1024u*1024u}; rb_code *code=NULL;
@@ -161,7 +164,7 @@ static void front_measure(front_inventory *v, const char *name, const char *sour
     if (!image) { text=rb_string_new(s,source,length); CHECK(text!=RB_UNDEF); }
     with_source=t.requested; front_peak_reset(&t); calls=t.allocations; resizes=t.resizes;
     collections=s->collections; started=clock_ticks();
-    status=image ? rb_image_load(s,rb_prelude_image,rb_prelude_image_size,&code) : rb_compile_text(s,text,b,&code);
+    status=image ? rb_image_load(s,rb_test_image,rb_test_image_size,&code) : rb_compile_text(s,text,b,&code);
     elapsed=clock_ticks()-started;
     end=t.requested; peak=t.peak_requested; overlap=private_heap ? t.transient_requested : 0; commit=t.peak_committed;
     calls=t.allocations-calls; resizes=t.resizes-resizes; collections=s->collections-collections;

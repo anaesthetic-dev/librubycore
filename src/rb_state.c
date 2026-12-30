@@ -269,7 +269,7 @@ rb_status rb_constants_init(rb_state *s) {
 #define BOOT_NAMES(X) \
     X(BASIC_OBJECT,BasicObject) X(MODULE,Module) X(CLASS,Class) X(OBJECT,Object) \
     X(INTEGER,Integer) X(ARRAY,Array) X(STRING,String) X(PROC,Proc) X(BINDING,Binding) \
-    X(HASH,Hash) X(FLOAT,Float) X(ENUMERATOR,Enumerator) X(SYMBOL,Symbol) X(ENUMERABLE,Enumerable) X(RANGE,Range) \
+    X(HASH,Hash) X(FLOAT,Float) X(ENUMERATOR,Enumerator) X(SYMBOL,Symbol) X(ENUMERABLE,Enumerable) X(COMPARABLE,Comparable) X(RANGE,Range) \
     X(EXCEPTION,Exception) X(STANDARD_ERROR,StandardError) X(NO_MEMORY_ERROR,NoMemoryError) \
     X(LOCAL_JUMP_ERROR,LocalJumpError) X(FIBER_ERROR,FiberError) X(TYPE_ERROR,TypeError) \
     X(ARGUMENT_ERROR,ArgumentError) X(NAME_ERROR,NameError) X(NO_METHOD_ERROR,NoMethodError) \
@@ -340,15 +340,17 @@ rb_status rb_open(const rb_config *config, rb_state **out) {
     for (i = 0; i < RB_CORE_COUNT; ++i) s->core[i] = RB_NIL;
     s->pending_error = s->handoff = RB_NIL;
     for (i = 0; i < RB_CORE_TOP_SELF; ++i) {
-        rb_class *c = (rb_class *)rb_object_new(s, i == RB_CORE_ENUMERABLE ? RB_T_MODULE : RB_T_CLASS,
+        int is_mod = i == RB_CORE_ENUMERABLE || i == RB_CORE_COMPARABLE;
+        rb_class *c = (rb_class *)rb_object_new(s, is_mod ? RB_T_MODULE : RB_T_CLASS,
                                               sizeof(*c), RB_CORE_COUNT);
         if (!c) goto fail;
         c->attached = c->name = RB_NIL; s->core[i] = rb_heap_value(c);
     }
     for (i = 0; i < RB_CORE_TOP_SELF; ++i) {
+        int is_mod = i == RB_CORE_ENUMERABLE || i == RB_CORE_COMPARABLE;
         rb_class *c = (rb_class *)rb_header_of(s->core[i]);
-        c->h.klass = (rb_class *)rb_header_of(s->core[i == RB_CORE_ENUMERABLE ? RB_CORE_MODULE : RB_CORE_CLASS]);
-        if (i != RB_CORE_BASIC_OBJECT && i != RB_CORE_ENUMERABLE)
+        c->h.klass = (rb_class *)rb_header_of(s->core[is_mod ? RB_CORE_MODULE : RB_CORE_CLASS]);
+        if (i != RB_CORE_BASIC_OBJECT && !is_mod)
             c->superclass = (rb_class *)rb_header_of(s->core[RB_CORE_OBJECT]);
     }
     ((rb_class *)rb_header_of(s->core[RB_CORE_OBJECT]))->superclass =
@@ -382,12 +384,6 @@ rb_status rb_open(const rb_config *config, rb_state **out) {
     status=rb_constants_init(s); if (status!=RB_OK) goto fail;
     status=rb_load_init(s); if (status!=RB_OK) goto fail;
     s->flags = 0;
-#ifndef RB_NO_PRELUDE
-    status=rb_prelude_init(s); if (status!=RB_OK) goto fail;
-    /* Prelude defines Comparable#== (unincluded on Object) and Range#==
-     * (whose nil check only invokes Range.===, guarded in rb_fast_flags). */
-    s->flags &= ~RB_STATE_CUSTOM_EQ;
-#endif
     status=rb_gems_install(s); if (status!=RB_OK) goto fail;
     if (f->values || f->frames || f->continuations) {
         /* These vectors served installation only; no published state has used them. */
@@ -395,7 +391,7 @@ rb_status rb_open(const rb_config *config, rb_state **out) {
         rb_mem(s,f->frames,(size_t)f->frame_capacity*sizeof(*f->frames),0); f->frames=NULL; f->frame_capacity=0;
         rb_mem(s,f->continuations,(size_t)f->cont_capacity*sizeof(*f->continuations),0); f->continuations=NULL; f->cont_capacity=0;
     }
-#if !defined(RB_NO_PRELUDE) || !defined(RB_NO_GEMS)
+#ifndef RB_NO_GEMS
     rb_collect(s); rb_collect(s);
 #endif
     s->gc.threshold = s->gc.allocated_bytes >> 2;

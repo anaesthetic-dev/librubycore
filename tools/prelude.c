@@ -40,7 +40,7 @@ int main(int argc, char **argv) {
         while (k && strcmp(unit_name(inputs[k-1]),unit_name(input))>0) {inputs[k]=inputs[k-1];--k;} inputs[k]=input; }
     number(count);
     if (rb_open(NULL,&s)!=RB_OK || rb_scope_open(s,&roots)!=RB_OK) die("bootstrap failure");
-    s->flags|=(gem_mode ? RB_COMPILE_RBC : RB_COMPILE_PRELUDE)|RB_STRESS;
+    s->flags|=RB_COMPILE_RBC|RB_STRESS;
     for (j=0;j<count;++j) {
     if (j && !strcmp(unit_name(inputs[j-1]),unit_name(inputs[j]))) die("duplicate prelude unit name");
     length=read_source(inputs[j],source);

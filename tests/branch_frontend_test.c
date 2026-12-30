@@ -379,13 +379,13 @@ static void bf_syntax(void) {
 }
 
 static void bf_nested_gc(void) {
-    bf_fixture f; char source[16384]; size_t used; unsigned i; int n;
+    bf_fixture f; char source[24576]; size_t used; unsigned i; int n;
     uint64_t collections; rb_code *code; rb_handle held, result;
     bf_open(&f);
     n = snprintf(source, sizeof(source),
         "class BranchGC; def build(flag); outer=:branch_gc_kept; proc { || begin; if flag then ");
     BF_CHECK(n > 0 && (size_t)n < sizeof(source)); used = (size_t)n;
-    for (i = 0; i < 512; ++i) {
+    for (i = 0; i < 1024; ++i) {
         n = snprintf(source + used, sizeof(source) - used, ":branch_gc_%u;", i);
         BF_CHECK(n > 0 && (size_t)n < sizeof(source) - used); used += (size_t)n;
     }

@@ -315,14 +315,14 @@ static void control_syntax(void) {
 
 static void control_compile_gc(void) {
     control_tracker t = {0}; rb_handle_scope scope; rb_state *s = control_open(&t, &scope);
-    char source[12288]; size_t used; int n; unsigned i;
+    char source[24576]; size_t used; int n; unsigned i;
     uint64_t collections;
     rb_code *code;
     n = snprintf(source, sizeof(source),
         "def control_gc?(n); target { |x| keep=proc { next :control_kept! }; "
         "begin; break yield(n,x); ensure; ");
     CONTROL_CHECK(n > 0 && (size_t)n < sizeof(source)); used = (size_t)n;
-    for (i = 0; i < 512; ++i) {
+    for (i = 0; i < 1024; ++i) {
         n = snprintf(source + used, sizeof(source) - used, ":control_gc_%u!;", i);
         CONTROL_CHECK(n > 0 && (size_t)n < sizeof(source) - used); used += (size_t)n;
     }

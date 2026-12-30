@@ -672,43 +672,16 @@ rb_step rb_core_step(rb_state *s, rb_index frame, unsigned id) {
         if (argc) goto arity;
         if (!rb_type(self,RB_T_RANGE)) return rb_builtin_error(s,RB_CORE_TYPE_ERROR,"Range required");
         if (!rb_type(r->block,RB_T_PROC) && !rb_is_sblock(r->block)) {
-            rb_value e;
-            if (!rb_type(s->core[RB_CORE_RANGE_SIZE_CODE],RB_T_CODE))
-                return rb_builtin_error(s,RB_CORE_RUNTIME_ERROR,"missing range size helper");
-            e=rb_enumerator_new(s,self,r->method->selector,RB_NIL,RB_NIL,RB_ENUM_RANGE_SIZE);
+            rb_value e=rb_enumerator_new(s,self,r->method->selector,RB_NIL,RB_NIL,RB_ENUM_RANGE_SIZE);
             return e==RB_UNDEF ? rb_builtin_fail(s,RB_OOM) : rb_builtin_return(s,e);
         }
-        if (c->stage==9) return rb_builtin_return(s,f->values[base+1]);
+        if (c->stage>=10) return rb_range_each_general(s,frame);
         range=(rb_range *)rb_header_of(self);
         if (!c->stage) {
             rb_value first=range->first, last=range->last;
             int int_first=rb_is_fixnum(first) || rb_type(first,RB_T_BIGINT);
             int int_last=last==RB_NIL || rb_is_fixnum(last) || rb_type(last,RB_T_BIGINT);
-            if (!int_first || !int_last) {
-                rb_target home={0,0}, bh;
-                rb_value blk;
-                rb_status st;
-                if (!rb_type(s->core[RB_CORE_RANGE_EACH_CODE],RB_T_CODE))
-                    return rb_builtin_error(s,RB_CORE_RUNTIME_ERROR,"missing range iterator helper");
-                if (rb_is_sblock(r->block)) {
-                    rb_value real_proc;
-                    st=rb_materialize_sblock(s,f,r->block,r->break_home,&real_proc);
-                    if (st!=RB_OK) return core_fail(s,st);
-                    r=&f->frames[frame];
-                    rb_gc_store(s,&f->h,&r->block,real_proc);
-                }
-                blk=r->block; bh=r->break_home;
-                st=rb_push_code(s,(rb_code *)rb_header_of(s->core[RB_CORE_RANGE_EACH_CODE]),
-                                NULL,NULL,self,home,0,0,base+1);
-                if (st!=RB_OK) return core_fail(s,st);
-                {
-                    rb_frame *child=&f->frames[f->frame_count-1];
-                    rb_gc_store(s,&f->h,&child->block,blk);
-                    child->break_home=bh;
-                }
-                f->continuations[f->frames[frame].continuation].stage=9;
-                return RB_STEP_DISPATCH;
-            }
+            if (!int_first || !int_last) return rb_range_each_general(s,frame);
             rb_root_store(s,&f->values[base],first);
             if (rb_is_fixnum(first) && (last==RB_NIL || rb_is_fixnum(last))) {
                 int64_t cur=rb_fixnum_get(first);
@@ -812,6 +785,9 @@ rb_step rb_core_step(rb_state *s, rb_index frame, unsigned id) {
         if (argc) goto arity;
         return rb_builtin_return(s,range_part(range,id));
     }
+    if (id>=B_RANGE_COVER && id<=B_RANGE_SIZE) return rb_range_step(s,frame,id);
+    if (id>=B_COMP_EQ && id<=B_COMP_CLAMP) return rb_comparable_step(s,frame,id);
+    if (id>=B_ENUM_FIND && id<=B_ENUM_MAP) return rb_enumerable_step(s,frame,id);
     if (id>=B_ENUM_FIRST && id<B_ENUM_LAST) return rb_enumerator_step(s,frame,id);
     if (id==B_ADD || id==B_SUB || (id>=B_NUMBER_FIRST && id<B_NUMBER_LAST)) return numeric_operation(s,frame,id);
     if (id >= B_KEY_FIRST && id < B_KEY_LAST) return rb_key_step(s, frame, id);

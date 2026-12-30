@@ -185,7 +185,7 @@ static int image_verify(rb_code *c, rb_code **ancestors, unsigned depth, int ext
             if (!external || b>=c->register_count || !image_constant(c,d,RB_T_NAME)) return 0;
             break;
         case OP_ALIAS: case OP_UNDEF:
-            if (!external || !image_constant(c,b,RB_T_NAME) || (op==OP_ALIAS && !image_constant(c,d,RB_T_NAME))) return 0;
+            if ((!external && op==OP_UNDEF) || !image_constant(c,b,RB_T_NAME) || (op==OP_ALIAS && !image_constant(c,d,RB_T_NAME))) return 0;
             break;
         case OP_FORWARD: case OP_KEY_FORWARD:
             if (!external || b || d || c->register_count-a<(op==OP_FORWARD ? 4u : 6u)) return 0;
@@ -258,28 +258,16 @@ static int image_verify(rb_code *c, rb_code **ancestors, unsigned depth, int ext
             if (!image_constant(c,b,RB_T_NAME) || !image_constant(c,d,RB_T_CODE) ||
                 (((rb_code *)rb_header_of(c->constants[d]))->flags & (C_PROC|C_METHOD|C_CLASS))!=C_METHOD) return 0;
             break;
-        case OP_CLASS_EXT: case OP_PRIMITIVE:
+        case OP_CLASS_EXT:
             if (d || b%16 || b>c->metadata_bytes || sizeof(site)>c->metadata_bytes-b) return 0;
             memcpy(&site,c->metadata+b,sizeof(site));
-            if (op==OP_CLASS_EXT) {
+            {
                 unsigned mode=site.flags & ~RB_META_CLASS;
                 if (!(site.flags&RB_META_CLASS) ||
                     (mode && mode!=RB_CLASS_MODULE && !(external && (mode==RB_CLASS_SUPER || mode==RB_CLASS_SINGLETON))) ||
                     ((mode==RB_CLASS_SUPER || mode==RB_CLASS_SINGLETON) ? site.argc>=c->register_count : site.argc!=0) ||
                     (mode!=RB_CLASS_SINGLETON && !image_constant(c,site.selector,RB_T_NAME)) || !image_constant(c,site.args,RB_T_CODE) ||
                     rb_code_flags((rb_code *)rb_header_of(c->constants[site.args]))!=C_CLASS) return 0;
-            } else {
-                if (external) return 0;
-                static const unsigned counts[]={0,0,1,2,2,2,2,2,0,2,1,0,2,1,1,1,1,1,1,3,1};
-                _Static_assert(sizeof(counts)/sizeof(*counts)==P_COUNT,"prelude primitive arities");
-                uint32_t extra=(site.flags & 2u)!=0;
-                if (site.selector>=P_COUNT || (site.flags & ~(2u|RB_CALL_LITERAL))!=UINT32_C(0x04000000) ||
-                    site.args>c->register_count || site.argc>c->register_count-site.args || site.argc<extra ||
-                    (!extra && (site.flags & RB_CALL_LITERAL)) ||
-                    ((site.selector==P_REGISTER_COMPARE || site.selector==P_REGISTER_RANGE_SIZE ||
-                      site.selector==P_REGISTER_RANGE_EACH) && kind!=C_CLASS) ||
-                    (site.selector==P_SEND ? site.argc-extra<2 : site.argc-extra!=counts[site.selector]) ||
-                    (site.selector!=P_SEND && extra!=(unsigned)(site.selector==P_HASH_PAIRS))) return 0;
             }
             break;
         default: return 0;
@@ -367,8 +355,3 @@ rb_status rb_image_exec(rb_state *s, const unsigned char *bytes, size_t length) 
     rb_request_clear(s); f->value_count=0;
     return RB_OK;
 }
-#ifndef RB_NO_PRELUDE
-rb_status rb_prelude_init(rb_state *s) {
-    return rb_image_exec(s,rb_prelude_image,rb_prelude_image_size);
-}
-#endif

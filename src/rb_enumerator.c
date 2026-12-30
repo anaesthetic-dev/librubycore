@@ -201,11 +201,11 @@ rb_step rb_enumerator_step(rb_state *s, rb_index frame, unsigned id) {
         }
         if (c->stage) return rb_builtin_return(s,f->values[slot]);
         if (e->flags & RB_ENUM_RANGE_SIZE) {
-            rb_target home={0,0};
-            c->stage=1;
-            status=rb_push_code(s,(rb_code *)rb_header_of(s->core[RB_CORE_RANGE_SIZE_CODE]),NULL,NULL,
-                                e->receiver,home,0,0,slot);
-            return status==RB_OK ? RB_STEP_DISPATCH : enum_fail(s,status);
+            rb_root_store(s,&f->request.receiver,e->receiver);
+            f->request.selector=RB_NIL; f->request.block=RB_NIL; f->request.keywords=RB_UNDEF;
+            f->request.args_base=slot; f->request.argc=0; f->request.destination=slot;
+            f->request.call_flags=RB_CALL_RANGE_SIZE; c->stage=1;
+            return RB_STEP_CALL;
         }
         if (!rb_type(e->size_proc,RB_T_PROC)) {
             if (e->flags & RB_ENUM_HASH_SIZE)
@@ -251,5 +251,9 @@ rb_status rb_enumerators_init(rb_state *s) {
     selector=rb_intern(s,"resume",6); if (selector==RB_UNDEF) return RB_OOM;
     resume=rb_lookup((rb_class *)rb_header_of(s->core[RB_CORE_FIBER]),selector);
     assert(resume && resume->builtin_id==B_FIBER_RESUME);
-    rb_root_store(s,&s->core[RB_CORE_ENUM_RESUME],rb_heap_value(resume)); return RB_OK;
+    rb_root_store(s,&s->core[RB_CORE_ENUM_RESUME],rb_heap_value(resume));
+    selector=rb_intern(s,"size",4); if (selector==RB_UNDEF) return RB_OOM;
+    resume=rb_lookup((rb_class *)rb_header_of(s->core[RB_CORE_RANGE]),selector);
+    assert(resume && resume->builtin_id==B_RANGE_SIZE);
+    rb_root_store(s,&s->core[RB_CORE_RANGE_SIZE],rb_heap_value(resume)); return RB_OK;
 }

@@ -317,7 +317,7 @@ enum {
     CALL_DEPTH = 32, CALL_BUDGET = 128, CALL_HEAT = 128,
     MAX_YIELDS = 64, STAGE_REGS = 256
 };
-enum { ITER_INDEX = 1, ITER_ITEMS, ITER_MAP };
+enum { ITER_INDEX = 1, ITER_ITEMS, ITER_MAP, ITER_FIND };
 
 typedef struct { uint8_t parent, ordinal, child; } call_edge;
 typedef struct { uint8_t depth, slot, write, yielded; } call_local;
@@ -393,6 +393,7 @@ typedef struct {
     unsigned count, send_pc;
     int scheduled;
     const rb_frame *caller;
+    const rb_env *caller_env;
     const rb_proc *yielded;
     const rb_class *klass;
     rb_value receiver;

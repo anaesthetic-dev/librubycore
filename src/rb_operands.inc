@@ -332,7 +332,7 @@ static rb_status fold_operands(compiler *c) {
                     if (i>last[k]) last[k]=i;
                 }
                 if (end>wend[start]) wend[start]=end;
-            } else if (op==OP_SEND || op==OP_YIELD || op==OP_SUPER || op==OP_PRIMITIVE ||
+            } else if (op==OP_SEND || op==OP_YIELD || op==OP_SUPER ||
                        op==OP_DEF_EXT || op==OP_CLASS_EXT) {
                 rb_site site;
                 uint32_t off=op==OP_SEND ? w[i+3] : w[i+2];

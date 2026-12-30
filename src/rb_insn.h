@@ -7,7 +7,7 @@ _Static_assert(3*OP_COUNT<=RB_I_WIDE16 && RB_Q_LAST<RB_I_WIDE16,"physical opcode
 static inline unsigned rb_b_shift(uint32_t op,uint32_t d) {
     static const uint8_t shift[OP_COUNT]={
         [OP_BRANCH_TRUE]=2,[OP_BRANCH_FALSE]=2,[OP_JUMP]=2,[OP_DEFAULT]=2,[OP_KEY_DEFAULT]=2,[OP_PATTERN]=2,
-        [OP_YIELD]=4,[OP_SUPER]=4,[OP_CLASS_EXT]=4,[OP_DEF_EXT]=4,[OP_PRIMITIVE]=4
+        [OP_YIELD]=4,[OP_SUPER]=4,[OP_CLASS_EXT]=4,[OP_DEF_EXT]=4
     };
     assert(op<OP_COUNT);
     return op==OP_LOOP_CONTROL && d==RB_X_REDO ? 2 : shift[op];

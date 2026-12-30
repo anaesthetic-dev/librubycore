@@ -45,10 +45,9 @@ static int resolve_arr_range(rb_handle_scope *sc, rb_handle rgh, size_t total,
 
 /* ---- Construction & Fast Leaves ---- */
 
-static rb_status arr_new(rb_handle_scope *sc, rb_handle self, uint32_t argc,
-                         const rb_handle *args, rb_handle *out, void *ctx) {
+static rb_status arr_new_impl(rb_handle_scope *sc, uint32_t argc,
+                              const rb_handle *args, rb_handle *out) {
     int has_blk = 0;
-    (void)self; (void)ctx;
     if (argc > 2) return raise_err(sc, "ArgumentError", "wrong number of arguments");
     TRY(rb_block_given(sc, &has_blk));
     if (argc == 0) return rb_make_array(sc, 0, NULL, out);
@@ -91,6 +90,16 @@ static rb_status arr_new(rb_handle_scope *sc, rb_handle self, uint32_t argc,
     }
     *out = res;
     return RB_OK;
+}
+
+static rb_status arr_new(rb_handle_scope *sc, rb_handle self, uint32_t argc,
+                         const rb_handle *args, rb_handle *out, void *ctx) {
+    rb_handle arr_cls; int is_arr = 0;
+    (void)ctx;
+    TRY(rb_get_constant(sc, NULL, "Array", &arr_cls));
+    TRY(rb_equal_identity(sc, self, arr_cls, &is_arr));
+    if (!is_arr) return raise_err(sc, "TypeError", "subclassing Array is not supported");
+    return arr_new_impl(sc, argc, args, out);
 }
 
 static rb_status arr_fill(rb_handle_scope *sc, rb_handle self, uint32_t argc,
@@ -466,7 +475,7 @@ static rb_status arr_dup(rb_handle_scope *sc, rb_handle self, uint32_t argc,
                          const rb_handle *args, rb_handle *out, void *ctx) {
     (void)args; (void)ctx;
     if (argc != 0) return raise_err(sc, "ArgumentError", "wrong number of arguments");
-    return arr_new(sc, self, 1, &self, out, NULL);
+    return arr_new_impl(sc, 1, &self, out);
 }
 
 static rb_status arr_compact(rb_handle_scope *sc, rb_handle self, uint32_t argc,

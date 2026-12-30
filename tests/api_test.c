@@ -641,7 +641,7 @@ static void api_image_failures(void) {
         0,0,1,8,1,0,0,0, OP_CONST,0,0,0, OP_FINISH,0,0,0, I_INTEGER,0,42,0
     };
     const unsigned char bad[][2]={{4,2},{18,0},{19,7},{24,OP_CELL_GET},
-        {24,OP_PRIMITIVE},{24,OP_UNIT},{24,OP_ENUM_DRIVE},{24,OP_GET},{25,1},{26,1},
+        {24,OP_UNIT},{24,OP_ENUM_DRIVE},{24,OP_GET},{25,1},{26,1},
         {28,OP_MOVE},{32,127},{35,128}};
     size_t point,limit=0; unsigned persistent;
     api_checksum_image(data,sizeof(data));

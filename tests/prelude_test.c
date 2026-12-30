@@ -1,6 +1,9 @@
 #include "../src/rb_internal.h"
 #include <stdio.h>
 
+extern const unsigned char rb_test_image[];
+extern const size_t rb_test_image_size;
+
 #define PF_CHECK(c) do { if (!(c)) { fprintf(stderr,"%s:%d: prelude: %s\n",__FILE__,__LINE__,#c); exit(1); } } while (0)
 #include "../tools/test_align.h"
 typedef union pf_header { rb_test_alignment align; size_t bytes; } pf_header;
@@ -54,7 +57,7 @@ static void pf_semantics(void) {
         pf_tracker t={0}; rb_handle_scope scope; rb_state *s=pf_open(&t,&scope);
         rb_class *owner=(rb_class *)rb_header_of(s->core[RB_CORE_ENUMERABLE]);
         rb_method *find=rb_lookup(owner,rb_intern(s,"find",4)),*detect=rb_lookup(owner,rb_intern(s,"detect",6));
-        PF_CHECK(find && detect && find!=detect && find->code && find->code==detect->code);
+        PF_CHECK(find && detect && find!=detect && !find->code && find->builtin_id==detect->builtin_id);
         pf_true(&scope,cases[i],NULL); pf_close(&t,&scope);
     }
     {
@@ -138,33 +141,34 @@ static void pf_rehash(unsigned char *bytes, size_t size) {
 static void pf_images(void) {
     pf_tracker t={0}; rb_handle_scope scope; rb_state *s=pf_open(&t,&scope); rb_code *code;
     unsigned char bytes[RB_IMAGE_LIMIT]; size_t i,accepted=0; rb_status status;
-    for (i=0;i<rb_prelude_image_size;++i) {
-        memcpy(bytes,rb_prelude_image,rb_prelude_image_size);
+    for (i=0;i<rb_test_image_size;++i) {
+        memcpy(bytes,rb_test_image,rb_test_image_size);
         if (i>=16) pf_rehash(bytes,i);
         PF_CHECK(rb_image_load(s,bytes,i,&code)==RB_EXCEPTION && !code);
         rb_collect(s);
     }
-    for (i=0;i<rb_prelude_image_size;++i) {
-        memcpy(bytes,rb_prelude_image,rb_prelude_image_size); bytes[i]^=0xff;
-        if (i>=16) pf_rehash(bytes,rb_prelude_image_size);
-        status=rb_image_load(s,bytes,rb_prelude_image_size,&code);
+    for (i=0;i<rb_test_image_size;++i) {
+        memcpy(bytes,rb_test_image,rb_test_image_size); bytes[i]^=0xff;
+        if (i>=16) pf_rehash(bytes,rb_test_image_size);
+        status=rb_image_load(s,bytes,rb_test_image_size,&code);
         PF_CHECK(status==RB_OK || (status==RB_EXCEPTION && !code));
         accepted+=status==RB_OK; rb_collect(s);
     }
-    memcpy(bytes,rb_prelude_image,rb_prelude_image_size); bytes[16]^=1;
-    PF_CHECK(rb_image_load(s,bytes,rb_prelude_image_size,&code)==RB_EXCEPTION && !code);
+    memcpy(bytes,rb_test_image,rb_test_image_size); bytes[16]^=1;
+    PF_CHECK(rb_image_load(s,bytes,rb_test_image_size,&code)==RB_EXCEPTION && !code);
     {
         rb_handle keep,out; rb_target home={0,0};
-        memcpy(bytes,rb_prelude_image,rb_prelude_image_size);
-        PF_CHECK(rb_image_load(s,bytes,rb_prelude_image_size,&code)==RB_OK && code);
+        memcpy(bytes,rb_test_image,rb_test_image_size);
+        PF_CHECK(rb_image_load(s,bytes,rb_test_image_size,&code)==RB_OK && code);
         PF_CHECK(rb_handle_push(&scope,rb_heap_value(code),&keep)==RB_OK);
         memset(bytes,0,sizeof(bytes)); rb_collect(s); rb_collect(s);
         PF_CHECK(rb_push_code(s,code,NULL,NULL,s->core[RB_CORE_TOP_SELF],home,0,0,RB_NO_INDEX)==RB_OK);
         PF_CHECK(rb_api_drive(s,&out)==RB_OK);
+        PF_CHECK(pf_value(&scope,out)==rb_fixnum(42));
     }
     pf_true(&scope,"[42].find {true}==42",NULL); pf_close(&t,&scope);
     printf("prelude image: %zu truncations + %zu rechecksummed mutations (%zu valid variants), checksum/recovery passed\n",
-        rb_prelude_image_size,rb_prelude_image_size,accepted);
+        rb_test_image_size,rb_test_image_size,accepted);
 }
 static void pf_failures(void) {
     static const char *const setups[]={

@@ -572,10 +572,10 @@ static rb_status prepare_call(rb_state *s, int site, const rb_call_cache *resolv
         if (!rb_type(q.receiver,RB_T_HASH) || q.argc!=1)
             return rb_fail(s,RB_CORE_RUNTIME_ERROR,"invalid Hash merge");
         entry=m=(rb_method *)rb_header_of(s->core[RB_CORE_HASH_MERGE]);
-    } else if (q.call_flags & RB_CALL_HASH_PAIRS) {
-        if (!rb_type(q.receiver,RB_T_HASH) || q.argc || !rb_type(q.block,RB_T_PROC))
-            return rb_fail(s,RB_CORE_RUNTIME_ERROR,"invalid Hash pair traversal");
-        entry=m=(rb_method *)rb_header_of(s->core[RB_CORE_HASH_PAIRS]);
+    } else if (q.call_flags & RB_CALL_RANGE_SIZE) {
+        if (!rb_type(q.receiver,RB_T_RANGE) || q.argc)
+            return rb_fail(s,RB_CORE_RUNTIME_ERROR,"invalid Range size probe");
+        entry=m=(rb_method *)rb_header_of(s->core[RB_CORE_RANGE_SIZE]);
     } else {
         rb_class *klass=rb_lookup_class(s,q.receiver);
         recv_klass=klass;
@@ -606,11 +606,12 @@ static rb_status prepare_call(rb_state *s, int site, const rb_call_cache *resolv
     if (rb_is_sblock(q.block) &&
         (q.keywords != RB_UNDEF ||
          (m->code ? !(m->code->h.flags & RB_CODE_BLOCK_BORROW)
-                  : !( !q.argc && (
+                  : !( (!q.argc && (
                         ((m->builtin_id == B_EACH || m->builtin_id == B_ARRAY_MAP) && rb_type(q.receiver, RB_T_ARRAY)) ||
                         (m->builtin_id == B_TIMES && (rb_is_fixnum(q.receiver) || rb_type(q.receiver, RB_T_BIGINT))) ||
                         (m->builtin_id == B_RANGE_EACH && rb_type(q.receiver, RB_T_RANGE)) ||
-                        (m->builtin_id >= B_HASH_EACH && m->builtin_id <= B_HASH_EACH_VALUE && rb_type(q.receiver, RB_T_HASH))))))) {
+                        (m->builtin_id >= B_HASH_EACH && m->builtin_id <= B_HASH_EACH_VALUE && rb_type(q.receiver, RB_T_HASH)))) ||
+                       (m->builtin_id == B_ENUM_FIND && q.argc <= 1 && rb_type(q.receiver, RB_T_ARRAY)))))) {
         rb_target bh = (q.call_flags & RB_CALL_LITERAL) ? (rb_target){0, 0} : f->frames[f->frame_count - 1].break_home;
         status = rb_materialize_sblock(s, f, q.block, bh, &q.block);
         if (status != RB_OK) return status;
@@ -1326,10 +1327,21 @@ static RB_NOINLINE rb_step vm_cold_op(rb_state *s, rb_fiber *f, rb_frame *r, rb_
         out->length = total; value = rb_heap_value(out);
         goto store_and_poll;
     }
-    case OP_PRIMITIVE: return rb_primitive_step(s, f->frame_count - 1, a, b);
     case OP_ENUM_DRIVE: return rb_enumerator_drive(s, f->frame_count - 1);
     case OP_ENUM_YIELD:
-        if (!(code->flags & C_RAW_ARGS) || !(f->flags & RB_FIBER_ENUMERATOR) ||
+        if (!(code->flags & C_RAW_ARGS))
+            return vm_error(s, RB_CORE_FIBER_ERROR, "invalid Enumerator producer");
+        if (rb_type(r->self, RB_T_ARRAY)) {
+            uint32_t yframe = f->frame_count - 1;
+            int done = 0;
+            rb_step ystep = rb_enum_yield_step(s, yframe, &done);
+            if (done == 2) return transfer(s, RB_X_RETURN, f->frames[yframe].return_home,
+                                           f->values[f->frames[yframe].base + f->frames[yframe].argc + 2]);
+            if (done == 1) { value = RB_NIL; break; }
+            f->frames[yframe].pc = 0;
+            return ystep;
+        }
+        if (!(f->flags & RB_FIBER_ENUMERATOR) ||
             !rb_type(r->self, RB_T_ENUMERATOR) || ((rb_enumerator *)rb_header_of(r->self))->producer != f)
             return vm_error(s, RB_CORE_FIBER_ERROR, "invalid Enumerator producer");
         return rb_fiber_yield_values(s, base, r->argc, base + r->argc, 1);
@@ -1950,7 +1962,7 @@ static int quicken_temp_dead(const rb_code *code, uint32_t reg, uint32_t next_ip
             if (jb == reg || (reg >= sp->args && reg < sp->args + sp->argc)) return 0;
             break;
         }
-        case OP_YIELD: case OP_SUPER: case OP_PRIMITIVE: {
+        case OP_YIELD: case OP_SUPER: {
             const rb_site *sp = &((const rb_site *)code->metadata)[jb];
             if (reg >= sp->args && reg < sp->args + sp->argc) return 0;
             break;
@@ -2381,6 +2393,12 @@ static RB_NOINLINE int vm_iter_advance(rb_state *s, rb_fiber *f, rb_frame *r,
             res->items[res->length++] = value;
             ++res->mutation;
         }
+    } else if (id == B_ENUM_FIND) {
+        const rb_array *arr = (const rb_array *)rb_header_of(caller->self);
+        if (RB_UNLIKELY(cont->flags != 1 || rb_truthy(value) || next >= arr->length)) return 0;
+        item = arr->items[next];
+        if (RB_UNLIKELY(rb_gc_marking(s) && (rb_is_heap(item) || rb_is_symbol(item)))) return 0;
+        base += caller->argc + 1u;
     } else if (id == B_TIMES) {
         if (RB_UNLIKELY(cont->flags != 1 || next >= cont->limit || !s->fast_epoch ||
             s->fast_epoch != s->lookup_epoch || !(s->fast_flags & RB_FAST_INT_LT))) return 0;
@@ -2423,11 +2441,15 @@ static RB_ALWAYS_INLINE int vm_iter_step(rb_state *s, rb_fiber *f, rb_frame *r,
                                          rb_value *regs, rb_value value) {
     const rb_code *code = r->code;
     uint32_t argc = r->argc, nslot = r->nslot;
-    if (RB_UNLIKELY(!(r->flags & RB_F_LIVE_OUTER) || rb_gc_observed ||
-        !code->init_regs || nslot + 3u > f->value_capacity - r->base ||
+    if (RB_UNLIKELY((!(r->flags & RB_F_LIVE_OUTER) &&
+        (!(r->flags & RB_F_LAZY_ENV) || (code->flags & C_DECOMPOSE) ||
+         !(code->h.flags & RB_CODE_SIMPLE_PARAMETERS) || code->simple_arity != argc)) ||
+        rb_gc_observed || !code->init_regs || nslot + 3u > f->value_capacity - r->base ||
         s->next_identity == UINT64_MAX)) return 0;
     if (RB_UNLIKELY(!vm_iter_advance(s, f, r, regs, value))) return 0;
     r->invocation = ++s->next_identity;
+    if (RB_UNLIKELY(r->flags & RB_F_LAMBDA))
+        r->return_home.invocation = r->break_home.invocation = r->invocation;
     /* Both buffers include three spare slots for the final four-value copy. */
     if (RB_LIKELY(argc < nslot)) {
         const rb_value *tpl = code->init_regs;
@@ -2593,86 +2615,6 @@ iter_finish:
     return NULL;
 }
 
-static RB_NOINLINE int vm_fast_primitive(rb_state *s, const rb_frame *r, const rb_code *code,
-                                         rb_value *regs, uint32_t a, uint32_t b) {
-    const rb_site *sp;
-    uint32_t argc, extra, count;
-    const rb_value *av;
-    if (RB_UNLIKELY(b >= (code->metadata_bytes >> 4))) return 0;
-    sp = &((const rb_site *)code->metadata)[b];
-    argc = sp->argc;
-    extra = (sp->flags & 2u) != 0;
-    if (RB_UNLIKELY(sp->args > r->nslot || argc > r->nslot - sp->args || argc < extra)) return 0;
-    count = argc - extra;
-    av = regs + sp->args;
-    switch (sp->selector) {
-    case P_BLOCK_GIVEN:
-        if (RB_LIKELY(!count)) {
-            regs[a] = r->block != RB_NIL ? RB_TRUE : RB_FALSE;
-            return 1;
-        }
-        return 0;
-    case P_SAME:
-        if (RB_LIKELY(count == 2)) {
-            regs[a] = av[0] == av[1] ? RB_TRUE : RB_FALSE;
-            return 1;
-        }
-        return 0;
-    case P_INTEGER_ORDER:
-        if (RB_LIKELY(count == 2)) {
-            rb_value l = av[0], rt = av[1];
-            if (RB_LIKELY((l & rt) & UINT64_C(1))) {
-                int64_t ord = (int64_t)l < (int64_t)rt ? -1 : (int64_t)l > (int64_t)rt ? 1 : 0;
-                regs[a] = rb_fixnum(ord);
-                return 1;
-            }
-        }
-        return 0;
-    case P_ARRAY_APPEND:
-        if (RB_LIKELY(count == 2 && rb_type(av[0], RB_T_ARRAY))) {
-            rb_array *arr = (rb_array *)rb_header_of(av[0]);
-            if (RB_LIKELY(arr->length < arr->capacity && arr->mutation != UINT64_MAX)) {
-                rb_gc_store_fast(s, &arr->h, &arr->items[arr->length++], av[1]);
-                ++arr->mutation;
-                regs[a] = RB_NIL;
-                return 1;
-            }
-        }
-        return 0;
-    case P_RANGE_PART:
-        if (RB_LIKELY(count == 2 && rb_type(av[0], RB_T_RANGE))) {
-            const rb_range *rng = (const rb_range *)rb_header_of(av[0]);
-            rb_value field = av[1];
-            if (field == rb_fixnum(0) || field == rb_fixnum(1)) {
-                rb_value val = field == rb_fixnum(0) ? rng->first : rng->last;
-                regs[a] = val;
-                if (RB_UNLIKELY(rb_gc_marking(s) && (rb_is_heap(val) || rb_is_symbol(val))))
-                    vm_reg_barrier(s, r->base + a, val);
-                return 1;
-            }
-            if (field == rb_fixnum(2)) {
-                regs[a] = rng->exclusive ? RB_TRUE : RB_FALSE;
-                return 1;
-            }
-        }
-        return 0;
-    case P_ARGUMENT_COUNT:
-        if (RB_LIKELY(!count)) {
-            regs[a] = rb_fixnum(r->argc);
-            return 1;
-        }
-        return 0;
-    case P_HASH_SIZE:
-        if (RB_LIKELY(count == 1 && rb_type(av[0], RB_T_HASH))) {
-            regs[a] = rb_fixnum(rb_hash_live((const rb_hash *)rb_header_of(av[0])));
-            return 1;
-        }
-        return 0;
-    default:
-        return 0;
-    }
-}
-
 /* Execute consecutive builtin frames, fiber switches (at top-level limit 0),
  * and simple builtin returns out-of-line so vm_run_loop keeps its hot register budget. */
 static RB_NOINLINE int vm_run_builtin(rb_state *s, uint32_t limit, rb_step *out) {
@@ -2745,7 +2687,6 @@ static rb_step vm_run_loop(rb_state *s, uint32_t limit) {
         [OP_CONSTANT] = &&L_abc_constant,
         [OP_ARG_CONVERT] = &&L_abc_arg_convert,
         [OP_PROC] = &&L_abc_proc,
-        [OP_PRIMITIVE] = &&L_abc_primitive,
         [OP_LOOP_ENTER] = &&L_abc_loop_enter,
         [OP_LOOP_LEAVE] = &&L_abc_loop_leave,
         [OP_DEFAULT] = &&L_abc_default,
@@ -2760,7 +2701,6 @@ static rb_step vm_run_loop(rb_state *s, uint32_t limit) {
         [RB_I_AD + OP_IVAR_SET] = &&L_ad_ivar_set,
         [RB_I_AD + OP_CONSTANT] = &&L_ad_constant,
         [RB_I_AD + OP_PROC] = &&L_ad_proc,
-        [RB_I_AD + OP_PRIMITIVE] = &&L_ad_primitive,
         [RB_I_PAIR + OP_JUMP] = &&L_pair_jump,
 #if RB_QUICKEN_FIXNUM
         [RB_Q_FIX_ADD] = &&L_q_fix_add,
@@ -4350,7 +4290,8 @@ L_abc_finish: {
             cd = (cd & ~3) | (RB_LIKELY(code->quick_epoch == s->active_quick_epoch) ? 3 : 1);
             VM_NEXT();
         }
-        if (RB_UNLIKELY((caller->flags & RB_F_BUILTIN) && rb_is_sblock(caller->block) &&
+        if (RB_UNLIKELY((caller->flags & RB_F_BUILTIN) &&
+            (rb_is_sblock(caller->block) || rb_type(caller->block, RB_T_PROC)) &&
             !(s->flags & RB_STRESS))) {
             if (RB_LIKELY(vm_iter_step(s, f, r, regs, value))) {
 #if RB_ENABLE_JIT && RB_JIT_X64
@@ -4726,19 +4667,6 @@ L_abc_loop_leave:
     op = OP_LOOP_LEAVE; b = (h >> 16) & 255u; c = h >> 24;
     goto cold_logical;
 
-L_ad_primitive:
-    a = (h >> 8) & 255u; b = h >> 16;
-    goto L_op_primitive;
-L_abc_primitive:
-    a = (h >> 8) & 255u; b = (h >> 16) & 255u;
-L_op_primitive:
-    RB_PROFILE(RB_PROF_OPCODE, OP_PRIMITIVE);
-    if (RB_LIKELY(VM_DIRECT() && vm_fast_primitive(s, r, code, regs, a, b))) {
-        VM_NEXT();
-    }
-    op = OP_PRIMITIVE; b <<= 4; c = 0;
-    goto cold_logical;
-
 L_pair_jump: {
     uint32_t at = h >> 8;
     const uint32_t *tail;
@@ -4895,7 +4823,6 @@ L_wide_dispatch:
     case OP_CONSTANT: goto L_op_constant;
     case OP_ARG_CONVERT: goto L_op_arg_convert;
     case OP_PROC: goto L_op_proc;
-    case OP_PRIMITIVE: goto L_op_primitive;
     default: goto L_op_cold;
     }
 }

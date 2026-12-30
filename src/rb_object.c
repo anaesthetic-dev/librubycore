@@ -345,10 +345,16 @@ rb_status rb_objects_init(rb_state *s) {
         status=rb_class_prepare(s,(rb_class *)rb_header_of(s->core[i])); if (status!=RB_OK) return status;
     }
     {
-        static const unsigned enumerable[]={RB_CORE_ARRAY,RB_CORE_HASH,RB_CORE_ENUMERATOR};
+        static const unsigned enumerable[]={RB_CORE_ARRAY,RB_CORE_HASH,RB_CORE_ENUMERATOR,RB_CORE_RANGE};
+        static const unsigned comparable[]={RB_CORE_FLOAT,RB_CORE_INTEGER,RB_CORE_STRING};
         for (i=0;i<sizeof(enumerable)/sizeof(*enumerable);++i) {
             status=mixin(s,(rb_class *)rb_header_of(s->core[enumerable[i]]),
                 (rb_class *)rb_header_of(s->core[RB_CORE_ENUMERABLE]),0);
+            if (status!=RB_OK) return status;
+        }
+        for (i=0;i<sizeof(comparable)/sizeof(*comparable);++i) {
+            status=mixin(s,(rb_class *)rb_header_of(s->core[comparable[i]]),
+                (rb_class *)rb_header_of(s->core[RB_CORE_COMPARABLE]),0);
             if (status!=RB_OK) return status;
         }
     }

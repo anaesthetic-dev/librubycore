@@ -1146,14 +1146,15 @@ static void allocating_readers(void) {
 
     /* The push is already visible on a class, layout, tag or overflow
      * exit. Resuming before it or after the SEND changes the checksum. */
-    const char *warm =
+    const char *defs =
         "class Part; def initialize(x,y); @x=x; @y=y; end; "
         "def pad; @extra=1; self; end; def value; @x*3-@y; end; end; "
         "class Other < Part; def value; 9; end; end; "
         "ONE=Part.new(3,4); TWO=Other.new(3,4); PAD=Part.new(3,4).pad; "
         "WIDE=Part.new(2305843009213693952,4); FLOAT=Part.new(3.0,4); "
         "def tally(v,n); a=[]; i=0; sum=0; while i<n; "
-        "a.push(v); sum=sum+v.value; i=i+1; end; sum+a.length; end; tally(ONE,600)";
+        "a.push(v); sum=sum+v.value; i=i+1; end; sum+a.length; end; 1";
+    const char *warm = "tally(ONE,600)";
     const char *changes[] = {
         "tally(TWO,200)", "tally(PAD,200)", "tally(FLOAT,200).to_i",
         "tally(WIDE,200)/200/3", "tally(ONE,3000)",
@@ -1162,6 +1163,9 @@ static void allocating_readers(void) {
     const int64_t values[] = {2000, 1200, 1200, INT64_C(2305843009213693951), 18000, 5400};
     rb_state *a = open_vm(0);
     b = open_vm(RB_JIT_DIRECT);
+    CHECK(eval(a, defs) == 1);
+    check_execution(a, b, defs, 1);
+    rb_collect(a); rb_collect(b);
     CHECK(eval(a, warm) == 3600);
     check_execution(a, b, warm, 3600);
     c = (const rb_jit_cache *)b->jit;

@@ -735,6 +735,12 @@ static void emit_schedule(x64_buffer *b, rb_jit_call_ir *g, unsigned first) {
     bind_label(b, L_GUARD);
     if (g->plan.iterator == ITER_MAP)
         PUT(b, 0x48,0x8b,0x56,offsetof(call_work,output), 0x4a,0x89,0x04,0xca);
+    else if (g->plan.iterator == ITER_FIND) {
+        /* RB_NIL (0x04) and RB_FALSE (0x0c) are the only values with (v & ~8) == 4. */
+        PUT(b, 0x48,0x89,0xc2, 0x48,0x83,0xe2,0xf7, 0x48,0x83,0xfa,0x04);
+        jump(b, JNE, L_FAILURE);
+        ++b->guard_tests;
+    }
     PUT(b, 0x41,0xff,0xc1, 0x41,0x83,0xf9,q->count);
     jump(b, JB, 0);
     for (unsigned i = 0; i < g->plan.locals && i < 2; ++i) {

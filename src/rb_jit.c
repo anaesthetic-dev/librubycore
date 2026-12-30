@@ -120,7 +120,6 @@ const char *rb_jit_opcode_name(uint32_t raw_op) {
     case OP_KEY_MERGE: return "KEY_MERGE";
     case OP_KEY_FORWARD: return "KEY_FORWARD";
     case OP_KEY_INIT: return "KEY_INIT";
-    case OP_PRIMITIVE: return "PRIMITIVE";
     case OP_LOOP_ENTER: return "LOOP_ENTER";
     case OP_LOOP_LEAVE: return "LOOP_LEAVE";
     case OP_LOOP_CONTROL: return "LOOP_CONTROL";
@@ -1271,8 +1270,9 @@ static rb_value *local_slot(const rb_state *s, const rb_frame *r, const call_loc
     return cell_slot(r->env, depth, slot);
 }
 
-static int jit_local(const rb_state *s, const rb_frame *r, const call_local *local, rb_value *out) {
-    rb_value *value = local_slot(s, r, local);
+static int jit_local(const rb_state *s, const rb_frame *r, const rb_env *env,
+                     const call_local *local, rb_value *out) {
+    rb_value *value = r ? local_slot(s, r, local) : cell_slot(env, local->depth - 1u, local->slot);
     if (!value || rb_is_sblock(*value) || *value == RB_UNDEF) return 0;
     *out = *value;
     return 1;
@@ -1314,7 +1314,7 @@ static int call_lambda(rb_state *s, rb_jit_call_ir *g, unsigned argc) {
     if (p->lambda) return p->lambda - 1;
     for (unsigned i = 0; i < p->locals; ++i) {
         rb_value v;
-        if (!jit_local(s, g->caller, &p->local[i], &v) || !rb_type(v, RB_T_PROC)) continue;
+        if (!jit_local(s, g->caller, g->caller_env, &p->local[i], &v) || !rb_type(v, RB_T_PROC)) continue;
         const rb_proc *proc = (const rb_proc *)rb_header_of(v);
         if (!(proc->flags & RB_PROC_LAMBDA) || !proc->code || !(proc->code->flags & C_PROC) ||
             (proc->code->flags & (C_ARGMAP | C_BLOCK))) continue;
@@ -1773,7 +1773,7 @@ static void schedule_facts(rb_state *s, rb_jit_call_ir *g) {
     for (unsigned j = 0; j < 2 && j < g->plan.locals; ++j) {
         rb_value v;
         if (!g->plan.local[j].yielded &&
-            jit_local(s, g->caller, &g->plan.local[j], &v) && rb_is_fixnum(v))
+            jit_local(s, g->caller, g->caller_env, &g->plan.local[j], &v) && rb_is_fixnum(v))
             q->fix_captures |= jit_slot_bit(j);
     }
     if (g->plan.iterator) return;
@@ -1835,9 +1835,14 @@ static int prepare_send(rb_state *s, rb_jit_call_ir *g, const rb_frame *r, uint3
  * The C runner selects the input sequence and commits a complete batch. */
 static int prepare_iterator(rb_state *s, rb_jit_call_ir *g, const rb_frame *r, unsigned kind) {
     const rb_code *code = r->code;
-    if (!(code->flags & C_BLOCK) || (code->flags & C_ARGMAP) || call_node_for(g, code, 1) != 0)
+    if (!(code->flags & (C_BLOCK | C_PROC)) || (code->flags & C_ARGMAP) || call_node_for(g, code, 1) != 0)
         return 0;
-    g->caller = &s->current->frames[r->outer_frame];
+    if (r->flags & RB_F_LIVE_OUTER) {
+        g->caller = &s->current->frames[r->outer_frame];
+    } else {
+        g->caller = NULL;
+        g->caller_env = r->env;
+    }
     g->klass = rb_fast_lookup_class(s, r->self);
     if (rb_type(r->block, RB_T_PROC)) g->yielded = (const rb_proc *)rb_header_of(r->block);
     g->plan.iterator = (uint8_t)kind;
@@ -1956,7 +1961,7 @@ static int call_guards(const rb_state *s, const rb_frame *r, const rb_site_ic *i
         for (unsigned i = 0; i < p->locals; ++i) {
             call_local local = p->local[i];
             if (p->wrapper && !--local.depth) continue; /* internal to the enclosing block */
-            if (!jit_local(s, r, &local, &w->local[i])) return 0;
+            if (!jit_local(s, r, NULL, &local, &w->local[i])) return 0;
         }
     }
     if (p->lambda) {
@@ -2122,11 +2127,12 @@ RB_NOINLINE RB_NO_UBSAN_FN uint32_t rb_jit_iter(rb_state *s, rb_frame *r, rb_con
         code = yielded->code;
     if (r->code->quick_epoch == s->lookup_epoch && r->cref != r->code->cref) return 0;
     if (!can_run(s, code)) return 0;
-    if (id == B_EACH || id == B_ARRAY_MAP) {
+    if (id == B_EACH || id == B_ARRAY_MAP || id == B_ENUM_FIND) {
+        if (id == B_ENUM_FIND && cont->flags != 1) return 0;
         arr = (const rb_array *)rb_header_of(caller->self);
         if (cont->cursor >= arr->length) return 0;
         remaining = arr->length - cont->cursor - 1;
-        kind = id == B_ARRAY_MAP ? ITER_MAP : ITER_ITEMS;
+        kind = id == B_ARRAY_MAP ? ITER_MAP : id == B_ENUM_FIND ? ITER_FIND : ITER_ITEMS;
         if (kind == ITER_MAP) {
             res = (rb_array *)rb_header_of(f->values[caller->base + 2]);
             if (res == arr) return 0;
@@ -2142,7 +2148,7 @@ RB_NOINLINE RB_NO_UBSAN_FN uint32_t rb_jit_iter(rb_state *s, rb_frame *r, rb_con
         kind = ITER_INDEX;
     } else return 0;
     if (remaining < N) return 0;
-    const rb_frame *owner = &f->frames[r->outer_frame];
+    const rb_frame *owner = (r->flags & RB_F_LIVE_OUTER) ? &f->frames[r->outer_frame] : NULL;
     rb_jit_site *site = probe(s, code, code == r->code ? RB_JIT_ITER : RB_JIT_YIELDED, 1);
     if (!site) return 0;
     site->hits = after(site->hits, N - 1);
@@ -2170,7 +2176,8 @@ RB_NOINLINE RB_NO_UBSAN_FN uint32_t rb_jit_iter(rb_state *s, rb_frame *r, rb_con
         if (local->yielded) {
             if (!yielded) return 0;
             slots[i] = cell_slot(yielded->env, local->depth - 1u, local->slot);
-        } else slots[i] = local_slot(s, owner, local);
+        } else if (owner) slots[i] = local_slot(s, owner, local);
+        else slots[i] = cell_slot(r->env, local->depth - 1u, local->slot);
         if (!slots[i] || rb_is_sblock(*slots[i]) || *slots[i] == RB_UNDEF) return 0;
         /* A forwarded closure might refer to a cell already captured by
          * its wrapper. Two speculative copies must never diverge. */
@@ -2209,9 +2216,11 @@ RB_NOINLINE RB_NO_UBSAN_FN uint32_t rb_jit_iter(rb_state *s, rb_frame *r, rb_con
         }
         cont->cursor += N;
         rb_value next = arr ? arr->items[cont->cursor] : rb_fixnum((int64_t)cont->cursor);
-        f->values[caller->base] = f->values[r->base] = next;
+        f->values[id == B_ENUM_FIND ? caller->base + caller->argc + 1u : caller->base] = f->values[r->base] = next;
         s->next_identity += N * p->frames_per_item;
         r->invocation = s->next_identity;
+        if (r->flags & RB_F_LAMBDA)
+            r->return_home.invocation = r->break_home.invocation = r->invocation;
         ++cache->iter_batches;
         steps += work.steps;
         if (batch) {
@@ -2231,7 +2240,7 @@ static int prepare_objects(rb_state *s, const rb_frame *r, uint32_t header,
     if (o->array) in->array = (const rb_class *)rb_header_of(s->core[RB_CORE_ARRAY]);
     if (o->capture) {
         call_local c = {2, o->slot, 0, 0};
-        if (!jit_local(s, r, &c, &in->capture)) return 0;
+        if (!jit_local(s, r, NULL, &c, &in->capture)) return 0;
     }
     if (o->shape) {
         if (!rb_type(r->self, RB_T_OBJECT)) return 0;
@@ -2461,7 +2470,7 @@ static rb_value *sf_outer_slot(const rb_state *s, const rb_frame *r, uint32_t de
     const rb_fiber *f = s->current;
     *out_uv = NULL;
     if (r->flags & RB_F_LIVE_OUTER) {
-        const rb_frame *owner = &f->frames[r->outer_frame];
+        const rb_frame *owner = (r->flags & RB_F_LIVE_OUTER) ? &f->frames[r->outer_frame] : NULL;
         uint32_t d = depth - 1u;
         while (d && (owner->flags & RB_F_LIVE_OUTER)) {
             owner = &f->frames[owner->outer_frame];
@@ -4962,7 +4971,7 @@ static int sf_probe_leaf(const rb_state *s, const rb_code *code, const rb_jit_sf
         eff_union |= (uint8_t)(eff & 7u);
         if (!ret_set) { ret_common = ret; ret_set = 1; }
         else if (ret_common != ret) ret_common = RB_LEAF_RET_ANY;
-        if (!(eff & RB_LEAF_HAS_QUICKEN)) {
+        if (!(eff & RB_LEAF_HAS_QUICKEN) && body->builtin_id < B_NATIVE) {
             admitted = 1;
         } else if (!admitted) {
             int ok_mixed = 0;
@@ -5804,7 +5813,7 @@ static RB_NO_UBSAN_FN uint64_t execute_safepoint(rb_state *s, const rb_frame *r,
     ctx->sf_edges = cache->sf_edges;
     ctx->outer_regs = NULL;
     if ((meta->flags & SF_META_OUTER) && (r->flags & RB_F_LIVE_OUTER)) {
-        const rb_frame *owner = &f->frames[r->outer_frame];
+        const rb_frame *owner = (r->flags & RB_F_LIVE_OUTER) ? &f->frames[r->outer_frame] : NULL;
         if (rb_direct_local(owner)) ctx->outer_regs = f->values + owner->base;
     }
     ctx->self_ivars = NULL;

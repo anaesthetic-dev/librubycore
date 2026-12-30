@@ -48,9 +48,9 @@ void rb_profile_vm(unsigned event,unsigned detail);
 #define RB_IVAR_SHAPES 1
 #endif
 
-enum { RB_BOOT = 1u, RB_STRESS = 2u, RB_IN_ALLOCATOR = 4u, RB_COMPILE_PRELUDE = 8u, RB_COMPILE_RBC = 16u,
+enum { RB_BOOT = 1u, RB_STRESS = 2u, RB_IN_ALLOCATOR = 4u, RB_COMPILE_RBC = 16u,
        RB_STATE_CUSTOM_EQ = 32u, RB_IN_LEAF = 64u };
-#define RB_PORTABLE_CODE (RB_COMPILE_PRELUDE|RB_COMPILE_RBC)
+#define RB_PORTABLE_CODE RB_COMPILE_RBC
 enum { RB_GLOBAL_READ, RB_GLOBAL_WRITE, RB_CONSTANT_WRITE };
 #define RB_SOURCE_LIMIT (8u * 1024u * 1024u)
 enum { C_PROC = 1u << 16, C_METHOD = 1u << 17, C_CLASS = 1u << 18, C_BLOCK = 1u << 19,
@@ -124,7 +124,7 @@ enum { RB_PROBE_CALL, RB_PROBE_IMPLICIT, RB_PROBE_CONST, RB_PROBE_AT, RB_PROBE_Y
 #define RB_CALL_TO_A 8192u
 #define RB_CALL_TO_HASH 16384u
 #define RB_CALL_TO_ARY 32768u
-#define RB_CALL_HASH_PAIRS 65536u
+#define RB_CALL_RANGE_SIZE 65536u
 #define RB_CALL_AUTOLOAD 1048576u
 /* A source-only send can borrow the first literal argument until a miss.
  * Clear this flag before lookup or publishing a Ruby request. */

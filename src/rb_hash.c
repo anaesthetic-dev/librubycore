@@ -651,6 +651,36 @@ static rb_step hash_each(rb_state *s, rb_index frame, unsigned id) {
     }
     return c->cursor<t->used ? RB_STEP_DISPATCH : rb_builtin_return(s,r->self);
 }
+static rb_step hash_any(rb_state *s, rb_index frame) {
+    rb_fiber *f=s->current; rb_frame *r=&f->frames[frame]; rb_cont *c=&f->continuations[r->continuation];
+    rb_hash *h=(rb_hash *)rb_header_of(r->self); rb_table *t=h->table;
+    uint32_t slot=r->base+r->argc, work=128;
+    int patterned=r->argc==1;
+    if (!c->stage) {
+        if (!patterned && r->block==RB_NIL)
+            return rb_builtin_return(s,rb_hash_live(h) ? RB_TRUE : RB_FALSE);
+        if (!rb_hash_live(h)) return rb_builtin_return(s,RB_FALSE);
+        if (!t && h->small_len) {
+            if (rb_hash_promote(s,h)!=RB_OK) return rb_builtin_fail(s,RB_OOM);
+            t=h->table;
+        }
+        if (h->iterators==UINT32_MAX) return hash_fail(s,RB_LIMIT);
+        ++h->iterators; r->flags|=RB_F_HASH_ITERATION; c->stage=21;
+        rb_root_store(s,&f->values[slot+3],rb_heap_value(t));
+    } else if (rb_truthy(f->values[slot])) {
+        return rb_builtin_return(s,RB_TRUE);
+    }
+    if (!t || f->values[slot+3]!=rb_heap_value(t)) return rb_builtin_return(s,RB_FALSE);
+    while (c->cursor<t->used && work--) {
+        rb_entry *e=&t->entries[c->cursor++];
+        if (!e->state) continue;
+        if (!hash_pair(s,&f->values[slot+1],e)) return rb_builtin_fail(s,RB_OOM);
+        if (patterned)
+            return hash_request(s,frame,f->values[r->base],s->core[RB_CORE_CASE_EQ_SELECTOR],f->values[slot+1],1,21);
+        return rb_push_iter_block(s,frame,slot+1,1,slot);
+    }
+    return c->cursor<t->used ? RB_STEP_DISPATCH : rb_builtin_return(s,RB_FALSE);
+}
 /* Keyword expansion uses each's unwind-owned source guard. Future source
  * replacements/deletions remain visible after callbacks. */
 static rb_step hash_merge(rb_state *s, rb_index frame) {
@@ -777,7 +807,7 @@ rb_step rb_hash_step(rb_state *s, rb_index frame, unsigned id) {
     rb_value key=f->values[base]; unsigned expected=id==B_HASH_SET ? 2u :
         (id==B_HASH_GET || id==B_HASH_DELETE || id==B_HASH_KEY || id==B_HASH_PROBE ||
          id==B_HASH_DEFAULT_SET || id==B_HASH_DEFAULT_PROC_SET || id==B_HASH_MERGE ? 1u : 0u);
-    if ((id==B_HASH_INIT || id==B_HASH_DEFAULT) ? argc>1 : id==B_HASH_FETCH ? (!argc || argc>2) : argc!=expected)
+    if ((id==B_HASH_INIT || id==B_HASH_DEFAULT || id==B_HASH_ANY) ? argc>1 : id==B_HASH_FETCH ? (!argc || argc>2) : argc!=expected)
         return rb_builtin_error(s,RB_CORE_ARGUMENT_ERROR,"wrong number of arguments");
     if (id==B_KEY_ERROR_RECEIVER || id==B_KEY_ERROR_KEY) {
         rb_value payload;
@@ -793,6 +823,7 @@ rb_step rb_hash_step(rb_state *s, rb_index frame, unsigned id) {
     if (id==B_HASH_IDENTITY_P) return rb_builtin_return(s,h->flags & RB_HASH_IDENTITY ? RB_TRUE : RB_FALSE);
     if (id==B_HASH_REHASH || id==B_HASH_IDENTITY_MODE) return hash_rebuild(s,frame,id);
     if (id>=B_HASH_EACH && id<=B_HASH_EACH_VALUE) return hash_each(s,frame,id);
+    if (id==B_HASH_ANY) return hash_any(s,frame);
     if (c->stage==9) return rb_builtin_return(s,f->values[slot]);
     if (id==B_HASH_INIT) {
         rb_status status;
@@ -929,7 +960,7 @@ rb_step rb_hash_step(rb_state *s, rb_index frame, unsigned id) {
 rb_status rb_hash_init(rb_state *s) {
     static const struct { unsigned root, builtin; } internal_methods[]={
         {RB_CORE_HASH_STORE,B_HASH_SET}, {RB_CORE_HASH_PROBE,B_HASH_PROBE},
-        {RB_CORE_HASH_MERGE,B_HASH_MERGE}, {RB_CORE_HASH_PAIRS,B_HASH_EACH}
+        {RB_CORE_HASH_MERGE,B_HASH_MERGE}
     };
     static const struct { unsigned root; const char *name; } selectors[]={
         {RB_CORE_HASH_SELECTOR,"hash"}, {RB_CORE_EQL_SELECTOR,"eql?"},

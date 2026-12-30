@@ -271,7 +271,7 @@ static rb_status push_code(rb_state *s, rb_code *code, rb_env *outer, rb_binding
         if (effective==UINT32_MAX) return RB_LIMIT;
         ++effective;
     }
-    if (code->flags & C_RAW_ARGS) { if (effective==UINT32_MAX) return RB_LIMIT; slots=effective+1; }
+    if (code->flags & C_RAW_ARGS) { if (effective > UINT32_MAX - 4u) return RB_LIMIT; slots=effective+4u; }
     if (slots > UINT32_MAX - f->value_count || conts > UINT32_MAX - f->cont_count ||
         f->frame_count == UINT32_MAX || s->next_identity == UINT64_MAX) return RB_LIMIT;
     if (((code->flags & C_METHOD) || (flags & RB_F_LAMBDA)) && (effective<params.pre+params.post ||

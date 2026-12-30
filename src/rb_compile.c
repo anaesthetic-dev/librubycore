@@ -39,7 +39,6 @@ typedef struct compiler {
 } compiler;
 enum { CATCH_EFFECT=1, FREE_EFFECT=2 }; /* a suffix loop can claim the latter */
 #define TEMP UINT32_C(0x80000000)
-#define META_PRIMITIVE UINT32_C(0x04000000)
 _Static_assert(sizeof(rb_class_site) == sizeof(rb_site), "metadata record layout");
 
 static void error(parser *p, const char *message) {
@@ -858,8 +857,7 @@ static uint32_t invocation(compiler *c, uint32_t receiver, uint32_t selector, ui
     if (!direct) for (i = 0; i < argc; ++i) emit(c, OP_MOVE, base + i, args[i], 0);
     site.selector = selector; site.args = base; site.argc = argc; site.flags = flags;
     offset = metadata(c, &site);
-    if (flags & META_PRIMITIVE) emit(c, OP_PRIMITIVE, result, offset, 0);
-    else if (flags & RB_META_YIELD) emit(c, OP_YIELD, result, offset, 0);
+    if (flags & RB_META_YIELD) emit(c, OP_YIELD, result, offset, 0);
     else if (flags & RB_META_SUPER) emit(c, OP_SUPER, result, offset, 0);
     else emit(c, OP_SEND, result, receiver, offset);
     return result;
@@ -1145,22 +1143,6 @@ static uint32_t number_literal(compiler *c, int negative) {
     }
     result=literal(c,v); next(p); return result;
 }
-#ifdef RB_PRELUDE_COMPILER
-static int primitive_name(parser *p) {
-    static const char *const names[]={"__core_block_given__","__core_enumerator__","__core_pack__",
-        "__core_yield_packet__","__core_same__","__core_send__","__core_alias__","__core_array_append__",
-        "__core_receiver_enumerator__","__core_integer_order__",
-        "__core_comparison_active__","__core_argument_count__","__core_range_part__",
-        "__core_hash_pairs__","__core_range_count__","__core_hash_size__",
-        "__core_register_compare__","__core_register_range_size__",
-        "__core_register_range_each__","__core_comparison_order__","__core_builtin_array_each__"};
-    _Static_assert(sizeof(names)/sizeof(*names)==P_COUNT,"prelude primitive names");
-    unsigned i;
-    if (p->s->flags & RB_COMPILE_PRELUDE)
-        for (i=0;i<P_COUNT;++i) if (word(p,names[i])) return (int)i;
-    return -1;
-}
-#endif
 static uint32_t loop_test(compiler *c) {
     parser *p=c->p; uint32_t value; int condition=c->condition;
     next(p); newlines(p); c->condition=1; value=expression(c,0); c->condition=condition;
@@ -1275,12 +1257,6 @@ static uint32_t primary(compiler *c, int assignable) {
     } else if (word(p, "nil") || word(p, "true") || word(p, "false")) {
         r = literal(c, word(p, "nil") ? RB_NIL : (word(p, "true") ? RB_TRUE : RB_FALSE)); next(p);
     } else if (word(p, "self")) { r = temp(c); emit(c, OP_SELF, r, 0, 0); next(p); }
-#ifdef RB_PRELUDE_COMPILER
-    else if (primitive_name(p)>=0) {
-        uint32_t id=(uint32_t)primitive_name(p); next(p);
-        r=arguments(c,0,id,META_PRIMITIVE,0,0);
-    }
-#endif
     else if (p->token == T_ID && !keyword(p)) {
         rb_value symbol = name(p);
         uint32_t depth, index;

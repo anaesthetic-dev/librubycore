@@ -20,7 +20,7 @@ static void fault_tests(const char *source,size_t length,const char *filename,un
             fault_tracker t={0}; rb_config config={fault_alloc,&t,8u*1024u*1024u}; rb_state *s;
             rb_handle_scope scope; rb_handle keep; rb_code *c; rb_value text,path; rb_status status; size_t before;
             if (rb_open(&config,&s)!=RB_OK || rb_scope_open(s,&scope)!=RB_OK) die("fault bootstrap");
-            s->flags|=RB_COMPILE_PRELUDE|RB_STRESS;
+            s->flags|=RB_COMPILE_RBC|RB_STRESS;
             text=rb_string_new(s,source,length);
             if (text==RB_UNDEF || rb_handle_push(&scope,text,&keep)!=RB_OK) die("fault source");
             path=rb_string_new(s,filename,strlen(filename)); if (path==RB_UNDEF || rb_handle_push(&scope,path,&keep)!=RB_OK) die("fault filename");
