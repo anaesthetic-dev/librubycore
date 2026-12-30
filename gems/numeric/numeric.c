@@ -1,5 +1,5 @@
-/* Standard Numeric & core Object gem. Uses only the public ruby_core.h API. */
-#include <ruby_core.h>
+/* Standard Numeric & core Object gem. */
+#include "rb_internal.h"
 #include <ctype.h>
 #include <errno.h>
 #include <math.h>
@@ -9,6 +9,13 @@
 #include <ruby_gem.h>
 
 /* ---- Integer fast leaves ---- */
+
+static rb_value int_bit_value(rb_value self, const rb_value *args, uint32_t argc) {
+    if (argc!=1 || !rb_is_fixnum(self) || !rb_is_fixnum(args[0])) return RB_UNDEF;
+    int64_t bit=rb_fixnum_get(args[0]), n=rb_fixnum_get(self);
+    if ((uint64_t)bit>=63u) return rb_fixnum(bit>=63 && n<0);
+    return rb_fixnum((int64_t)(((uint64_t)n>>(unsigned)bit)&1u));
+}
 
 static rb_status int_bit_ref(rb_handle_scope *sc, rb_handle self, uint32_t argc,
                              const rb_handle *args, rb_handle *out, void *ctx) {
@@ -565,7 +572,8 @@ rb_status rb_gem_numeric_init(rb_handle_scope *sc) {
     RB_TRY(rb_get_constant(sc, NULL, "Float", &flt));
     RB_TRY(rb_get_constant(sc, NULL, "Object", &obj));
 
-    RB_TRY(rb_define_leaf_method(sc, integer, "[]", int_bit_ref, NULL, 1, 2, RB_LEAF_READ_ONLY, RB_LEAF_RET_INT_VAL));
+    static rb_leaf_primitive bit_ref = {int_bit_value};
+    RB_TRY(rb_define_primitive(sc, integer, "[]", int_bit_ref, &bit_ref, 1, 2, RB_LEAF_RET_INT_VAL));
     RB_TRY(rb_define_leaf_method(sc, integer, "bit_length", int_bit_length, NULL, 0, 0, RB_LEAF_READ_ONLY, RB_LEAF_RET_INT_VAL));
     RB_TRY(rb_define_leaf_method(sc, integer, "abs", int_abs, NULL, 0, 0, RB_LEAF_READ_ONLY, RB_LEAF_RET_INT_VAL));
     RB_TRY(rb_define_leaf_method(sc, integer, "magnitude", int_abs, NULL, 0, 0, RB_LEAF_READ_ONLY, RB_LEAF_RET_INT_VAL));

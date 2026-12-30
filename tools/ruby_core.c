@@ -54,6 +54,7 @@ int main(int argc, char **argv) {
     }
 #if RB_ENABLE_JIT
     int report_jit = jit_profile_start(s);
+    uint64_t start_steps = s->instructions;
 #endif
 #ifdef RB_SAMPLE_CPU
     rb_sample_begin();
@@ -72,7 +73,10 @@ int main(int argc, char **argv) {
         if (printed<0) { fputs("could not write result\n",stderr); status=RB_LIMIT; }
     }
 #if RB_ENABLE_JIT
-    if (report_jit) jit_profile_report(s);
+    if (report_jit) {
+        fprintf(stderr,"jit_execution vm_steps=%" PRIu64 "\n",s->instructions-start_steps);
+        jit_profile_report(s);
+    }
 #endif
 #ifdef RB_SAMPLE_CPU
     rb_sample_report();

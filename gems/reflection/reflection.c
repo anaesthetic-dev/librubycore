@@ -80,6 +80,35 @@ CALLBACK(ivar) {
     *out=args[argc-1]; return RB_OK;
 }
 
+/* Seal the same two instructions as a Ruby reader. The constant owns the
+ * field Symbol, even when the reader outlives its original name via alias. */
+static rb_status define_reader(rb_handle_scope *sc, rb_handle owner, rb_value selector, rb_value field) {
+    static const uint32_t words[] = {OP_IVAR_GET, 0, 0, 0, OP_FINISH, 0, 0, 0};
+    rb_state *s=sc->state;
+    rb_handle keep;
+    rb_value klass;
+    RB_TRY(rb_handle_get(sc,owner,&klass));
+    if (!rb_type(klass,RB_T_CLASS)) return rb_gem_raise(sc,"TypeError","expected class or module");
+    if (rb_header_of(klass)->flags & RB_OBJ_FROZEN)
+        return rb_gem_raise(sc,"FrozenError","frozen namespace");
+    rb_code *code=(rb_code *)rb_object_new(s,RB_T_CODE,sizeof(*code),RB_CORE_COUNT);
+    if (!code) return RB_OOM;
+    RB_TRY(rb_handle_push(sc,rb_heap_value(code),&keep));
+    code->constants=rb_mem(s,NULL,0,sizeof(rb_value));
+    if (!code->constants) return RB_OOM;
+    code->constants[0]=RB_NIL;
+    code->constant_count=1;
+    rb_gc_store(s,&code->h,code->constants,field);
+    code->words=rb_mem(s,NULL,0,sizeof(words));
+    if (!code->words) return RB_OOM;
+    memcpy(code->words,words,sizeof(words));
+    code->word_count=8;
+    code->register_count=1;
+    code->flags=C_METHOD;
+    RB_TRY(rb_code_seal(s,code,RB_SEAL_SOURCE));
+    return rb_define(s,(rb_class *)rb_header_of(klass),selector,code,0);
+}
+
 CALLBACK(attributes) {
     unsigned mode=(unsigned)(uintptr_t)ctx;
     RB_TRY(rb_make_array_cap(sc,argc,out));
@@ -94,12 +123,18 @@ CALLBACK(attributes) {
         rb_value field=rb_intern(sc->state,buf,n);
         if (field==RB_UNDEF) return RB_OOM;
         if (!rb_ivar_name(sc->state,field)) return rb_gem_raise(sc,"NameError","invalid attribute");
+        rb_handle keep;
+        RB_TRY(rb_handle_push(sc,field,&keep));
         for (unsigned j=0;j<2;++j) if (mode&(1u<<j)) {
             rb_handle sym;
             if (j) buf[n]='=';
             buf[n+j]=0;
-            RB_TRY(rb_define_method(sc,self,buf+1,ivar,(void *)(uintptr_t)(2+j)));
             RB_TRY(rb_make_symbol(sc,buf+1,n+j-1,&sym));
+            if (j) {
+                RB_TRY(rb_define_method(sc,self,buf+1,ivar,(void *)3));
+            } else {
+                RB_TRY(define_reader(sc,self,key,field));
+            }
             RB_TRY(rb_array_push(sc,*out,sym));
         }
     }

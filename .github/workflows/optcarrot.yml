@@ -21,7 +21,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
-          ref: 99185139e5810d7f25ef8d9321e23b04c46287dc
+          ref: 44c605f79a7aeea71f8a8a9425f78619d3379c67
           path: build/baseline
           persist-credentials: false
       - id: upstream
@@ -52,7 +52,7 @@ jobs:
       - name: Verify and measure full NES and CPU component
         run: |
           RB_STEADY_SAMPLE_US=500 nice -n 10 python3 -B benchmarks/optcarrot.py --source build/optcarrot \
-            --build build/nes --std-build build/nes-std --require-full --dispatch-probe \
+            --build build/nes --std-build build/nes-std --require-full --phase-probe \
             --baseline build/previous --baseline-std build/previous-std --out optcarrot.json | tee optcarrot.md
           sed -n '/^## Optcarrot/,$p' optcarrot.md >> "$GITHUB_STEP_SUMMARY"
         shell: bash

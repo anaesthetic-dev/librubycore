@@ -121,6 +121,13 @@ static void run_suite(rb_handle_scope *sc) {
     expect_int(sc, "class BoundTest; def score(x); x+1; end; end; o=BoundTest.new; m=o.method(:score); "
                    "class BoundTest; def score(x); x+8; end; end; m[1]*10 + o.score(1)", 29);
     expect_int(sc, "class FieldsTest; attr_accessor :x; end; t=FieldsTest.new; t.x=7; t.x", 7);
+    expect_int(sc, "class Reading; attr_reader 'a'; alias_method(:old_a,:a); "
+                   "def initialize(v); @a=v; end; end; "
+                   "x=Reading.new(4); y=Reading.new(5); saved=x.method(:a); "
+                   "n=0; t=0; while n<200; t+=x.a+y.a; n+=1; end; "
+                   "class Reading; def a; 10; end; end; t+saved.call+x.a+y.old_a", 1819);
+    expect_int(sc, "class EmptyReader; attr_reader :absent; end; o=EmptyReader.new; "
+                   "begin; o.absent(1); 0; rescue ArgumentError; o.absent.nil? ? 1 : 0; end", 1);
     expect_int(sc, "module FunctionsTest; module_function; def four; 4; end; end; FunctionsTest.four", 4);
     expect_int(sc, "class CallbackTest; def compute(a: 2); yield a; end; end; "
                    "obj=CallbackTest.new; m=obj.method(:compute); "
@@ -151,6 +158,10 @@ static void run_suite(rb_handle_scope *sc) {
     expect_int(sc, "0b10110[1..3]", 3);
     expect_int(sc, "0b10110[1...4]", 3);
     expect_int(sc, "(-1)[100]", 1);
+    expect_int(sc, "i=0; t=0; ix=[-1,0,1,62,63,200]; while i<600; "
+                   "k=ix[i%6]; t+=(-2)[k]*10+3[k]; i+=1; end; t", 4200);
+    expect_int(sc, "def bit_at(n,k); n[k]; end; 100.times { bit_at(42,1) }; "
+                   "bit_at(42,1..4)+bit_at(42,0)", 5);
     expect_int(sc, "0.bit_length + 1.bit_length + 255.bit_length + (-1).bit_length + (-2).bit_length", 10);
     expect_int(sc, "(-42).abs", 42);
     expect_int(sc, "4.even? && 5.odd? && 0.zero? && 1.positive? && (-1).negative? ? 1 : 0", 1);

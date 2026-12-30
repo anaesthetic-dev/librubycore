@@ -142,6 +142,36 @@ def dispatch_probe(build, expected, ref, rounds):
     return samples
 
 
+def phase_probe(commands, checksum, rounds):
+    # Instrument a second driver only. Keep the end-to-end runs unchanged.
+    stamp = "Process.clock_gettime(Process::CLOCK_MONOTONIC)"
+    lines = [f"t0 = {stamp}"]
+    for line in Path("full.rb").read_text().splitlines():
+        lines.append(line)
+        if line == 'require "optcarrot"':
+            lines.append(f"t1 = {stamp}")
+        elif line == "nes.reset":
+            lines.append(f"t2 = {stamp}")
+        elif line.endswith(".times { nes.step }"):
+            lines.append(f"t3 = {stamp}")
+    lines += [f"t4 = {stamp}", '"#{checksum} #{t1-t0} #{t2-t1} #{t3-t2} #{t4-t3}"']
+    Path("phases.rb").write_text("\n".join(lines) + "\n")
+    samples = {name: [] for name in commands}
+    for i in range(rounds):
+        for name in list(commands)[::(-1 if i % 2 else 1)]:
+            cmd = commands[name]
+            if cmd[-1] == "full.rb":
+                cmd = cmd[:-1] + ["phases.rb"]
+            else:
+                cmd = cmd[:-1] + ['puts eval(File.read("phases.rb"))']
+            result = run(cmd, mode=name.removeprefix("previous "))
+            values = result.stdout.split()
+            if len(values) != 5 or int(values[0]) != checksum:
+                raise RuntimeError(f"NES phase probe mismatch on {name}: {result.stdout}")
+            samples[name].append([1000 * float(v) for v in values[1:]])
+    return samples
+
+
 def sample_nes(exe, lib, checksum):
     result = run([exe, "-I", lib, "full.rb"], mode="idle")
     if int(result.stdout.splitlines()[0]) != checksum:
@@ -190,7 +220,8 @@ def benchmark(args, lib, build, std_build, ruby, data):
     if std_build and (data["compile_errors"] or any(v != "ok" for v in data["runtime_std"].values())):
         raise RuntimeError(f"Standard preflight failed: {data['compile_errors']} {data['runtime_std']}")
     for mode in ("idle", "direct"):
-        result = run(full, mode=mode, allow_error=True)
+        profile = args.phase_probe and mode == "direct"
+        result = run(full, mode=mode, profile=profile, allow_error=True)
         if result.returncode:
             data["full_blocker"] = result.stderr.strip()
             if std_build or args.require_full:
@@ -198,6 +229,12 @@ def benchmark(args, lib, build, std_build, ruby, data):
             break
         if int(result.stdout) != checksum:
             raise RuntimeError(f"NES checksum mismatch on {exe.name} {mode}: {result.stdout}")
+        if profile:
+            stats = result.stderr.splitlines()
+            jit = fields(next(line for line in stats if line.startswith("jit_native ")))
+            vm = fields(next(line for line in stats if line.startswith("jit_execution ")))
+            steps = sum(int(jit[k]) for k in ("steps", "call_steps", "iter_steps", "body_steps"))
+            data["nes_jit"] = dict(jit, vm_steps=int(vm["vm_steps"]), native_pct=100 * steps / int(vm["vm_steps"]))
         if args.baseline:
             commands["previous " + mode] = [args.baseline_std / "ruby-std", "-I", lib, "full.rb"]
         commands[mode] = full
@@ -238,6 +275,8 @@ def benchmark(args, lib, build, std_build, ruby, data):
             times[name].append(ms)
     if args.dispatch_probe:
         data["dispatch_probe"] = dispatch_probe(build, expected, ref, args.rounds)
+    if args.phase_probe:
+        data["nes_phases_ms"] = phase_probe(commands, checksum, min(args.rounds, 3))
     if std_build and os.environ.get("RB_STEADY_SAMPLE_US"):
         data["nes_profile"] = sample_nes(std_build / "ruby-std-sample", lib, checksum)
 
@@ -254,6 +293,14 @@ def report(data):
         print(f"|{label}|{ms:.2f}|{data['frames'] * 1000 / ms:.2f}|")
     if "full_blocker" in data:
         print(f"\nCore full NES blocked — `{data['full_blocker']}`")
+    if "nes_phases_ms" in data:
+        p = data["nes_jit"]
+        print(f"\nStandard direct preflight {p['native_pct']:.2f}% of {p['vm_steps']} VM steps native, "
+              f"{p['side_exits']} loop exits, {p['safepoint_calls']} helpers, {p['committed']} committed bytes")
+        print("\n### Full NES · separate phase probes · median ms inside Ruby")
+        print("|Engine|Require|Construct/reset|Frames|Checksum/dispose|\n|---|---:|---:|---:|---:|")
+        for name, rows in data["nes_phases_ms"].items():
+            print(f"|{name}|" + "".join(f"{statistics.median(col):.2f}|" for col in zip(*rows)))
     print(f"\n### Isolated CPU · {data['slices']} clock slices · checksum {data['cpu_checksum']}")
     print("Median thread CPU time after two warmups. No PPU, APU or input.\n")
     print("|Engine|ms|\n|---|---:|")
@@ -308,9 +355,12 @@ def main():
     parser.add_argument("--frames", type=int, default=60)
     parser.add_argument("--slices", type=int, default=8)
     parser.add_argument("--dispatch-probe", action="store_true")
+    parser.add_argument("--phase-probe", action="store_true")
     parser.add_argument("--require-full", action="store_true")
     parser.add_argument("--out", required=True, type=Path)
     args = parser.parse_args()
+    if args.phase_probe and not args.std_build:
+        parser.error("--phase-probe needs --std-build with JIT enabled")
     if args.baseline or args.baseline_std:
         if not (args.baseline and args.baseline_std and args.std_build):
             parser.error("paired runs need --baseline, --baseline-std and --std-build")

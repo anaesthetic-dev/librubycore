@@ -430,6 +430,15 @@ int rb_leaf_call(rb_state *s, unsigned id, rb_value self, uint32_t args,
             return 0;
         native=s->natives[idx];
         if (!native.leaf_flags || argc<native.min_argc || argc>native.max_argc) return 0;
+        if (native.native_flags & RB_NATIVE_PRIMITIVE) {
+            const rb_leaf_primitive *p=native.context;
+            rb_value v=p->apply(self,s->current->values+args,argc);
+            if (v!=RB_UNDEF) {
+                *out=v;
+                *effects=0;
+                return 1;
+            }
+        }
         saved_err=s->pending_error;
         cap0=s->root_capacity;
         status=rb_scope_open(s,&roots);

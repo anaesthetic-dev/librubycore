@@ -418,6 +418,16 @@ rb_status rb_define_leaf_method(rb_handle_scope *sc,rb_handle owner,const char *
     if (klass->h.flags&RB_OBJ_FROZEN) return rb_fail(sc->state,RB_CORE_FROZEN_ERROR,"frozen namespace");
     return add_native_ext(sc->state,klass,name,fn,ctx,0,min_argc,max_argc,normalize_leaf_flags(leaf_flags),ret_hint,0);
 }
+rb_status rb_define_primitive(rb_handle_scope *sc, rb_handle owner, const char *name,
+                              rb_native_function fallback, rb_leaf_primitive *primitive,
+                              uint8_t min_argc, uint8_t max_argc, uint8_t ret_hint) {
+    rb_class *klass;
+    TRY(api_owner(sc,&owner,&klass));
+    if (!primitive || !primitive->apply || min_argc>max_argc || max_argc>3) return RB_BAD_HANDLE;
+    if (klass->h.flags&RB_OBJ_FROZEN) return rb_fail(sc->state,RB_CORE_FROZEN_ERROR,"frozen namespace");
+    return add_native_ext(sc->state,klass,name,fallback,primitive,0,min_argc,max_argc,
+                          RB_LEAF_READ_ONLY,ret_hint,RB_NATIVE_PRIMITIVE);
+}
 rb_status rb_define_leaf_singleton_method(rb_handle_scope *sc,rb_handle recv,const char *name,rb_native_function fn,void *ctx,
                                           uint8_t min_argc,uint8_t max_argc,uint32_t leaf_flags,uint8_t ret_hint) {
     rb_class *klass; rb_value v;

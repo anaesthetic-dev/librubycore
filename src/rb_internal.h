@@ -167,7 +167,15 @@ static inline int rb_accepts_keywords(const rb_parameters *p) {
     return p->keyreq || p->key || p->keyrest!=RB_NO_INDEX || p->nokey;
 }
 _Static_assert(sizeof(rb_site)==16 && sizeof(rb_class_site)==16,"metadata record width");
-enum { RB_NATIVE_KW = 1u };
+enum { RB_NATIVE_KW = 1u, RB_NATIVE_PRIMITIVE = 2u };
+/* Private to built-in gems. No allocation, reentry or mutation. The arguments
+ * are borrowed for this call only. RB_UNDEF selects the handle-based leaf. */
+typedef struct rb_leaf_primitive {
+    rb_value (*apply)(rb_value, const rb_value *, uint32_t);
+} rb_leaf_primitive;
+rb_status rb_define_primitive(rb_handle_scope *, rb_handle, const char *,
+                              rb_native_function, rb_leaf_primitive *,
+                              uint8_t, uint8_t, uint8_t);
 typedef struct rb_native_entry {
     rb_native_function function;
     void *context;
