@@ -1955,9 +1955,26 @@ static void check_orm_regions(const char *src) {
         const rb_jit_cache *c = (const rb_jit_cache *)b->jit;
         CHECK(c && c->committed <= c->peak && c->peak <= pages * RB_JIT_PAGE);
         if (pages > 1 && RB_IVAR_SHAPES && RB_JIT_ORM_OPS) {
-            if (c->iterations <= 100 || c->body_finishes <= 400)
+            if (c->iterations <= 100 || c->body_finishes <= 400) {
                 fprintf(stderr, "ORM trips=%" PRIu64 " finishes=%" PRIu64 " peak=%u denied=%" PRIu64 "\n",
                         c->iterations, c->body_finishes, c->peak, c->denied);
+#ifdef RB_JIT_DIAG
+                const rb_jit_diag *diag = rb_jit_diagnostics(b);
+                for (unsigned i = 0; diag && i < RB_JIT_CAPACITY; ++i) {
+                    const rb_jit_site *site = &c->profile.sites[i];
+                    const rb_jit_diag_site *d = &diag->sites[i];
+                    if (!site->code || (site->pc & 3u)) continue;
+                    fprintf(stderr, "loop pc=%u hits=%u retry=%u versions=%u entries=%" PRIu64
+                            " guards=%" PRIu64 " sides=%" PRIu64 " unwinds=%" PRIu64
+                            " polls=%" PRIu64 " last=%s@%u rejected=%s:%s@%u\n",
+                            site->pc, site->hits, c->loops[i].retry, c->loops[i].versions,
+                            d->entries, d->guard_exits, d->side_exits, d->unwind_exits, d->poll_exits,
+                            d->last_exit_op ? rb_jit_opcode_name(d->last_exit_op - 1u) : "-", d->last_exit_pc,
+                            rb_jit_reject_name(d->reject_reason),
+                            d->reject_op ? rb_jit_opcode_name(d->reject_op - 1u) : "-", d->reject_pc);
+                }
+#endif
+            }
             CHECK(c->iterations > 100 && c->body_finishes > 400);
         }
         rb_close(b);

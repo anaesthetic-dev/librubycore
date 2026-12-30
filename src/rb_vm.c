@@ -512,10 +512,6 @@ fallback:
 }
 #endif
 
-#if RB_THREADED_DISPATCH && RB_FAST_FIXNUM && RB_CALL_CACHE_SIZE && !defined(RB_MEASURE_LOOKUP)
-static RB_NOINLINE uint32_t vm_quicken_fixnum(rb_state *s, const rb_frame *r, rb_code *code,
-                                              const uint32_t *insnp, unsigned fop, rb_value right);
-#endif
 static rb_status prepare_call(rb_state *s, int site, const rb_call_cache *resolved) {
     rb_fiber *f = s->current;
     rb_request q = f->request;
@@ -629,29 +625,9 @@ static rb_status prepare_call(rb_state *s, int site, const rb_call_cache *resolv
         if (pushed>0) return RB_OK;
     }
 #if RB_FAST_FIXNUM
-    if (!resolved && immediate_call(s,m,&q)) {
-#if RB_THREADED_DISPATCH && RB_CALL_CACHE_SIZE && !defined(RB_MEASURE_LOOKUP)
-        if (s->gc.phase!=RB_GC_SWEEP && f->frame_count && recv_klass == (rb_class *)rb_header_of(s->core[RB_CORE_INTEGER]) &&
-            !entry->visibility && !(q.call_flags & ~1u)) {
-            const rb_frame *caller = &f->frames[f->frame_count - 1];
-            if ((caller->flags & RB_F_BYTECODE) && caller->pc >= 4 && !(caller->pc & 3u) &&
-                (caller->code->h.flags & RB_CODE_SEALED) && (caller->code->flags & C_WORD_MASK) == C_COMPACT &&
-                rb_direct_local(caller)) {
-                uint32_t ip = (caller->pc >> 2) - 1u;
-                if (ip < (caller->code->word_count >> 2) && (caller->code->words[ip] & 255u) == OP_SEND) {
-                    uint32_t ord = caller->code->words[ip] >> 24;
-                    if (ord < caller->code->metadata_bytes / (uint32_t)sizeof(rb_site)) {
-                        const rb_site *sp = &((const rb_site *)caller->code->metadata)[ord];
-                        if (sp->args <= 255u && !(sp->flags & ~1u))
-                            (void)vm_quicken_fixnum(s, caller, caller->code, caller->code->words + ip,
-                                                    rb_fixnum_op(m->builtin_id), f->values[q.args_base]);
-                    }
-                }
-            }
-        }
-#endif
-        return RB_OK;
-    }
+    /* Specialize Fixnum sends only on a validated primary-way hit in
+     * L_abc_send. A cold fill can belong to the other way of the pair. */
+    if (!resolved && immediate_call(s,m,&q)) return RB_OK;
     if (!m->code && f->frame_count && q.destination<f->value_count && q.block==RB_NIL &&
         !rb_keyword_count(q.keywords) && s->next_identity<UINT64_MAX &&
         (!q.argc || (q.args_base<f->value_count && q.argc<=f->value_count-q.args_base))) {

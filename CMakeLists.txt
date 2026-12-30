@@ -93,6 +93,9 @@ else()
   set(rb_cold -Os)
 endif()
 set_source_files_properties(src/rb_compile.c src/rb_code.c src/rb_image.c PROPERTIES COMPILE_OPTIONS "${rb_cold}")
+# Optimize the machine-code writer for size. The generated instructions
+# and the hot runtime helpers in rb_jit.c retain their own optimizations.
+set_source_files_properties(src/rb_jit_x64.c PROPERTIES COMPILE_OPTIONS "$<$<CONFIG:Release>:${rb_cold}>")
 add_library(rubycore STATIC ${rb_sources} "${rb_image}")
 if(TARGET rb_image_data)
   add_dependencies(rubycore rb_image_data)

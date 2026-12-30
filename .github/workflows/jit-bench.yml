@@ -88,7 +88,7 @@ jobs:
         run: |
           set -euo pipefail
           cmake -S . -B build/devboth -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-            -DCMAKE_C_FLAGS="-Wall -Wextra -Werror" -DRB_ENABLE_JIT=ON -DRB_JIT_TEMPLATES=ON -DRB_BUILD_TOOLS=ON
+            -DCMAKE_C_FLAGS="-Wall -Wextra -Werror -DRB_JIT_DIAG=1" -DRB_ENABLE_JIT=ON -DRB_JIT_TEMPLATES=ON -DRB_BUILD_TOOLS=ON
           cmake --build build/devboth --target core-test jit-test jit-native-test ruby-measure --parallel 4
           ctest --test-dir build/devboth --output-on-failure -R '^(core-test|jit-test|jit-native-test|gc-pressure)$'
 
