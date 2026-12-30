@@ -2606,8 +2606,17 @@ static rb_value sf_cached_constant(const rb_state *s, const rb_cref *cref, rb_va
 
 static int sf_const_get(rb_jit_sf_ctx *ctx, uint32_t kidx, rb_value *dst) {
     ++ctx->helper_calls;
-    rb_value value = sf_cached_constant(ctx->s, ctx->code->cref, ctx->constants[kidx]);
-    if (value == RB_UNDEF) return 0;
+    rb_value name = ctx->constants[kidx];
+    rb_cref *cref = ctx->code->cref;
+    rb_value value = sf_cached_constant(ctx->s, cref, name);
+    if (RB_UNLIKELY(value == RB_UNDEF)) {
+        /* Nested scopes can evict each other's direct-mapped entries on
+         * every trip. The unqualified table walk cannot allocate or run
+         * Ruby. Leave exceptions and autoload at the original VM PC. */
+        if (ctx->s->gc.phase != RB_GC_IDLE) return 0;
+        value = rb_lookup_constant(ctx->s, cref, name);
+        if (value == RB_UNDEF || rb_type(value, RB_T_AUTOLOAD)) return 0;
+    }
     *dst = value;
     return 1;
 }

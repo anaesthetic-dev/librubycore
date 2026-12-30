@@ -434,6 +434,8 @@ rb_step rb_load_step(rb_state *,uint32_t,unsigned);
 rb_status rb_math_init(rb_handle_scope *);
 rb_status rb_define_private(rb_state *, rb_class *, rb_value, unsigned);
 rb_status rb_const_store(rb_state *, rb_class *, rb_value, rb_value);
+/* Lexical lookup only. The VM handles absent names and autoload entries. */
+rb_value rb_lookup_constant(rb_state *s, rb_cref *cref, rb_value name);
 rb_status rb_namespace_new(rb_state *, rb_class *, rb_value, rb_class *, rb_class **);
 rb_status rb_define(rb_state *s, rb_class *klass, rb_value name, rb_code *code, unsigned builtin);
 enum rb_boot_group { RB_BOOT_EARLY, RB_BOOT_OBJECTS, RB_BOOT_DISPATCH, RB_BOOT_CORE, RB_BOOT_KEYS, RB_BOOT_HASH, RB_BOOT_ENUM };

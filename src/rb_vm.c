@@ -378,7 +378,7 @@ static void env_set(rb_state *s, rb_frame *r, uint32_t depth, uint32_t slot, rb_
     if (u->state == RB_UV_CLOSED) rb_gc_store(s, &u->h, &u->closed, v);
     else rb_root_store(s, &u->owner->values[u->slot], v);
 }
-static rb_value constant_lookup(rb_state *s, rb_cref *cref, rb_value name) {
+rb_value rb_lookup_constant(rb_state *s, rb_cref *cref, rb_value name) {
     rb_cref *key_cref = cref;
     rb_class *scope = cref ? cref->scope : (rb_class *)rb_header_of(s->core[RB_CORE_OBJECT]);
     rb_value v = RB_UNDEF; rb_ancestor *a;
@@ -1233,7 +1233,7 @@ static RB_NOINLINE rb_step vm_cold_op(rb_state *s, rb_fiber *f, rb_frame *r, rb_
             goto store_and_poll;
         }
         if (!rb_is_symbol(selector)) return vm_error(s, RB_CORE_RUNTIME_ERROR, "invalid defined? selector");
-        if (c == RB_PROBE_CONST) { if (constant_lookup(s, r->cref, selector) != RB_UNDEF) value = RB_TRUE; break; }
+        if (c == RB_PROBE_CONST) { if (rb_lookup_constant(s, r->cref, selector) != RB_UNDEF) value = RB_TRUE; break; }
         if (c == RB_PROBE_AT) {
             if (rb_type(receiver, RB_T_MODULE) || rb_type(receiver, RB_T_CLASS))
                 for (origin = ((rb_class *)rb_header_of(receiver))->lookup_head; origin; origin = rb_ancestor_next(origin))
@@ -1376,7 +1376,7 @@ static RB_NOINLINE rb_step vm_cold_op(rb_state *s, rb_fiber *f, rb_frame *r, rb_
         *stay=2; return RB_STEP_DISPATCH;
     }
     case OP_CONSTANT:
-        value = constant_lookup(s, r->cref, code->constants[b]);
+        value = rb_lookup_constant(s, r->cref, code->constants[b]);
         goto resolve_constant;
     case OP_CONSTANT_AT: {
         rb_class *klass; rb_ancestor *at;

@@ -1940,6 +1940,43 @@ static void leaf_and_return_ops(void) {
     }
 }
 
+/* Pick two names with the same low index bits. In one lexical scope
+ * each read displaces the other, independent of the allocator or ASLR. */
+static void constant_collisions(void) {
+    rb_state *a = open_vm(0), *b = open_vm(RB_JIT_DIRECT);
+    unsigned seen[RB_CONST_CACHE_SIZE] = {0};
+    unsigned first = 0, last = 0;
+    char name[40], src[256];
+    for (unsigned i = 1; i <= RB_CONST_CACHE_SIZE + 1u; ++i) {
+        snprintf(name, sizeof(name), "JitCollision%u", i);
+        rb_value sa = rb_intern(a, name, strlen(name));
+        rb_value sb = rb_intern(b, name, strlen(name));
+        CHECK(rb_is_symbol(sa) && rb_is_symbol(sb));
+        OK(rb_const_store(a, (rb_class *)rb_header_of(a->core[RB_CORE_OBJECT]), sa, rb_fixnum(i)));
+        OK(rb_const_store(b, (rb_class *)rb_header_of(b->core[RB_CORE_OBJECT]), sb, rb_fixnum(i)));
+        unsigned slot = rb_symbol_index(sb) & (RB_CONST_CACHE_SIZE - 1u);
+        if (seen[slot]) { first = seen[slot]; last = i; break; }
+        seen[slot] = i;
+    }
+    CHECK(first && last);
+    snprintf(src, sizeof(src), "def read_pair; i = 0; x = 0; while i < 600; "
+             "x = x + JitCollision%u + JitCollision%u; i = i + 1; end; x; end; read_pair",
+             first, last);
+    rb_collect(a);
+    rb_collect(b);
+    int64_t expected = 600 * (first + last);
+    CHECK(eval(a, src) == expected);
+    check_execution(a, b, src, expected);
+    if (RB_CALL_CACHE_SIZE >= LOOP_SENDS)
+        CHECK(b->jit && ((rb_jit_cache *)b->jit)->iterations > 100);
+    snprintf(src, sizeof(src), "JitCollision%u = 101; read_pair", last);
+    expected = 600 * (first + 101u);
+    CHECK(eval(a, src) == expected);
+    check_execution(a, b, src, expected);
+    rb_close(b);
+    rb_close(a);
+}
+
 /* A one-page arena must fall back cleanly. Coverage requires room for
  * both the caller and several different constructors and super methods. */
 static void check_orm_regions(const char *src) {
@@ -2200,6 +2237,7 @@ int main(int argc, char **argv) {
         if (run_corpus) { corpus(); return 0; }
         differential(RB_JIT_DIRECT);
         cold_sends();
+        constant_collisions();
         orm_ops();
         guarded_calls();
         guarded_iterators();
