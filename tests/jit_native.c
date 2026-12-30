@@ -2250,6 +2250,33 @@ static rb_status jit_test_gem_init(rb_handle_scope *sc) {
                                  1, 1, RB_LEAF_READ_ONLY, RB_LEAF_RET_ANY_VAL);
 }
 
+static void large_ivar_reads(void) {
+    /* One method runs on receivers with different field orders, fewer pairs
+     * than the cached index, inline fields, and no fields at all. */
+    const char *warm =
+        "class WideRecord; def prepare(k); "
+        "if k==1; @target=11; end; "
+        "if k<3; @a=1; @b=2; @c=3; @d=4; @e=5; @f=6; @g=7; @h=8; end; "
+        "if k<2; @i=9; @j=10; @k=11; @l=12; @m=13; @n=14; @o=15; @p=16; end; "
+        "@target=40+k unless k==1; self; end; "
+        "def total(n); i=0; t=0; while i<n; t+=(@target || 7); i+=1; end; t; end; end; "
+        "WIDE=WideRecord.new.prepare(0); WIDE.total(500)";
+    const char *others =
+        "WideRecord.new.prepare(1).total(10)+WideRecord.new.prepare(2).total(10)+"
+        "WideRecord.new.prepare(3).total(10)+WideRecord.new.total(10)+WIDE.total(10)";
+    rb_state *a=open_vm(0), *b=open_vm(RB_JIT_DIRECT);
+    CHECK(eval(a,warm)==20000);
+    check_execution(a,b,warm,20000);
+    const rb_jit_cache *cache=(const rb_jit_cache *)b->jit;
+    if (RB_CALL_CACHE_SIZE>=LOOP_SENDS)
+        CHECK(cache && cache->iterations>300 && !cache->safepoint_calls);
+    CHECK(eval(a,others)==1430);
+    check_execution(a,b,others,1430);
+    if (RB_CALL_CACHE_SIZE>=LOOP_SENDS) CHECK(cache->safepoint_calls);
+    rb_close(b);
+    rb_close(a);
+}
+
 static void large_send_hints(void) {
     /* Put the hot send beyond both the inline hints and the first spill byte.
      * Skipped sites are distinct even when they share a selector. */
@@ -2428,6 +2455,7 @@ int main(int argc, char **argv) {
         safepoint_regions();
         nested_calls_and_tail();
         fast_keywords_super_enum();
+        large_ivar_reads();
         large_send_hints();
         range_map_frames();
         symbol_sends();

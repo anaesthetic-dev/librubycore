@@ -1365,30 +1365,50 @@ int rb_jit_arch_emit_safepoint(const rb_jit_sf_ir *ir, uint8_t *out_code, rb_jit
             }
             ++pending;
             break;
-        case OP_IVAR_GET:
-            if (ins->field_slot >= 0 && !ins->c) {
-                unsigned foff = (unsigned)offsetof(rb_table, shaped_values) + 8u * (unsigned)ins->field_slot;
-                sf_ctx_mem(b, 0x8b, 2, (unsigned)offsetof(rb_jit_sf_ctx, self_ivars));
-                SF_PUT(b, 0x48, 0x85, 0xd2); /* test rdx, rdx */
-                unsigned slow = sf_jcc8_begin(b, 0x74);
+        case OP_IVAR_GET: {
+            unsigned slow[6], ns = 0, done = 0;
+            if (!ins->c && (ins->field_slot >= 0 || ins->a)) {
+                unsigned foff;
+                if (ins->a) {
+                    /* Reload after mutations, nested calls and tail switches.
+                     * Compare the full Symbol, including its generation. */
+                    unsigned slot = ins->a - 1u;
+                    sf_ctx_mem(b, 0x8b, 2, (unsigned)offsetof(rb_jit_sf_ctx, self));
+                    SF_PUT(b, 0x48, 0x85, 0xd2); slow[ns++] = sf_jcc8_begin(b, 0x74);
+                    SF_PUT(b, 0xf6, 0xc2, 7); slow[ns++] = sf_jcc8_begin(b, 0x75);
+                    SF_PUT(b, 0x48, 0x8b, 0x52, (uint8_t)offsetof(rb_header, ivars));
+                    SF_PUT(b, 0x48, 0x85, 0xd2); slow[ns++] = sf_jcc8_begin(b, 0x74);
+                    SF_PUT(b, 0xf6, 0x42, (uint8_t)offsetof(rb_header, flags), RB_TABLE_PAIRS);
+                    slow[ns++] = sf_jcc8_begin(b, 0x74);
+                    SF_PUT(b, 0x83, 0x7a, (uint8_t)offsetof(rb_table, used), (uint8_t)slot);
+                    slow[ns++] = sf_jcc8_begin(b, 0x76); /* used <= slot */
+                    SF_PUT(b, 0x48, 0x8b, 0x52, (uint8_t)offsetof(rb_table, pairs));
+                    sf_ctx_mem(b, 0x8b, 1, (unsigned)offsetof(rb_jit_sf_ctx, constants));
+                    SF_PUT(b, 0x48, 0x8b, 0x89); sf_u32(b, 8u * ins->b);
+                    foff = slot * (unsigned)sizeof(rb_name_pair);
+                    SF_PUT(b, 0x48, 0x39, 0x8a); sf_u32(b, foff);
+                    slow[ns++] = sf_jcc8_begin(b, 0x75);
+                    foff += (unsigned)offsetof(rb_name_pair, value);
+                } else {
+                    foff = (unsigned)offsetof(rb_table, shaped_values) + 8u * (unsigned)ins->field_slot;
+                    sf_ctx_mem(b, 0x8b, 2, (unsigned)offsetof(rb_jit_sf_ctx, self_ivars));
+                    SF_PUT(b, 0x48, 0x85, 0xd2); slow[ns++] = sf_jcc8_begin(b, 0x74);
+                }
                 if (foff < 128) SF_PUT(b, 0x48, 0x8b, 0x42, (uint8_t)foff);
                 else { SF_PUT(b, 0x48, 0x8b, 0x82); sf_u32(b, foff); }
                 sf_reg_mem(b, 0x89, 0, ins->dst);
-                unsigned done = sf_jcc8_begin(b, 0xeb);
-                sf_jcc8_end(b, slow);
-                sf_mov_imm32(b, 6, ins->b);
-                SF_PUT(b, 0x31, 0xd2); /* xor edx, edx */
-                sf_reg_mem(b, 0x8d, 1, ins->dst);
-                sf_call_helper(b, (unsigned)offsetof(rb_jit_helpers, ivar_get), i, pending, 0);
-                sf_jcc8_end(b, done);
-            } else {
-                sf_mov_imm32(b, 6, ins->b);
-                sf_mov_imm32(b, 2, ins->c);
-                sf_reg_mem(b, 0x8d, 1, ins->dst);
-                sf_call_helper(b, (unsigned)offsetof(rb_jit_helpers, ivar_get), i, pending, 0);
+                done = sf_jcc8_begin(b, 0xeb);
+                while (ns) sf_jcc8_end(b, slow[--ns]);
             }
+            sf_mov_imm32(b, 6, ins->b);
+            if (ins->c) sf_mov_imm32(b, 2, ins->c);
+            else SF_PUT(b, 0x31, 0xd2); /* xor edx, edx */
+            sf_reg_mem(b, 0x8d, 1, ins->dst);
+            sf_call_helper(b, (unsigned)offsetof(rb_jit_helpers, ivar_get), i, pending, 0);
+            if (done) sf_jcc8_end(b, done);
             ++pending;
             break;
+        }
         case OP_IVAR_SET:
             sf_mov_imm32(b, 6, ins->b);
             sf_reg_mem(b, 0x8b, 2, ins->a);

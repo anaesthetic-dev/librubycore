@@ -4551,16 +4551,6 @@ L_op_ivar_get: {
         } else value = RB_UNDEF;
     } else value = rb_ivar_pair_get(s, table, name);
     value = c ? (value == RB_UNDEF ? RB_FALSE : RB_TRUE) : (value == RB_UNDEF ? RB_NIL : value);
-    /* A forward predicate on the value just read needs no second dispatch.
-     * Keep the destination live for joins, and never cross a poll or backedge. */
-    if ((*pc & 65535u) == (OP_BRANCH_FALSE | (a << 8)) && cd >= 8 && VM_DIRECT()) {
-        const uint32_t *target = code->words + ((*pc >> 16) & 255u);
-        if (target > pc) {
-            cd -= 4;
-            RB_PROFILE(RB_PROF_OPCODE, OP_BRANCH_FALSE);
-            pc = rb_truthy(value) ? pc + 1 : target;
-        }
-    }
     VM_STORE_NEXT(a, value);
 }
 

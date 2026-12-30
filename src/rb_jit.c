@@ -5308,6 +5308,15 @@ static RB_JIT_COMPILER int analyze_safepoint(rb_state *s, rb_jit_sf_ir *ir, cons
                         ir->self_shape = self_sh->id;
                         ir->flags |= SF_META_IVAR;
                     }
+                } else if (!c && rb_is_heap(r->self)) {
+                    /* Keep only a one-based slot hint. The current receiver,
+                     * backing store and Symbol are rechecked at each read. */
+                    rb_table *t = rb_header_of(r->self)->ivars;
+                    rb_value key = code->constants[b];
+                    if (t && (t->h.flags & RB_TABLE_PAIRS) && rb_ivar_pair_hit(s, t, key)) {
+                        uint32_t slot = s->symbols[rb_symbol_index(key)].pair_slot;
+                        if (slot <= INT8_MAX) ins->a = (uint8_t)(1u + slot);
+                    }
                 }
             }
             break;
