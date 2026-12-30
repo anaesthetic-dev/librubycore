@@ -13,7 +13,8 @@ end
 program.push(0xa2, 0)                         # LDX #0
 loop_start = program.size
 program.push(0xe6, 0x10, 0xa5, 0x10, 0x49, 0x5a, # INC $10; LDA $10; EOR #$5a
-             0x95, 0x40, 0xe8, 0x4c, loop_start, 0x80) # STA $40,X; INX; JMP
+             0x24, 0x10, 0x2a, 0x95, 0x40,       # BIT $10; ROL A; STA $40,X
+             0xe8, 0x4c, loop_start, 0x80)       # INX; JMP
 prg = program.pack("C*").ljust(0x4000, "\xea".b)
 prg[-6, 6] = [0x8000].pack("v") * 3
 tile = ([0xaa, 0x55] * 4 + [0] * 8).pack("C*")
@@ -48,7 +49,7 @@ slices.times do
   cpu.run
   cpu.vsync
 end
-state = %i[@_pc @_a @_x @_p_nz @clk @clk_total].map { |key| cpu.instance_variable_get(key) }
+state = %i[@_pc @_a @_x @_p_nz @_p_c @_p_v @clk @clk_total].map { |key| cpu.instance_variable_get(key) }
 puts (state + cpu.ram).reduce(1) { |h, n| (h * 257 + n) % 1000000007 }
 
 # Import the exact methods used by the cartridge, including the nested
@@ -56,11 +57,11 @@ puts (state + cpu.ram).reduce(1) { |h, n| (h * 257 + n) % 1000000007 }
 klass = Optcarrot::CPU
 methods = %i[boot next_frame_clock= run do_clock vsync fetch peek16 store
              r_op w_op rw_op imm abs read_write zpg zpg_x zpg_reg store_mem
-             store_zpg _lda _ldx _sta _eor _inc _inx _jmp_a]
+             store_zpg a_op _lda _ldx _sta _eor _bit _rol _inc _inx _jmp_a]
 source = methods.map do |name|
   path, line = klass.instance_method(name).source_location
   lines = File.readlines(path)
-  last = (line...lines.length).find { |i| lines[i] == "    end\n" }
+  last = (line...lines.length).find { |i| lines[i] == "    end\n" } or raise "unclosed #{name}"
   lines[(line - 1)..last].join
 end
 constants = (%i[RESET_VECTOR NMI_VECTOR IRQ_VECTOR] + (1..8).map { |i| "CLK_#{i}" })
@@ -105,6 +106,7 @@ File.write("cpu.rb", <<~CODE)
         2048.times { @ram << 0xff }
         @_a = @_x = @_y = @clk_total = @clk_target = 0
         @_p_nz = 1
+        @_p_c = @_p_v = 0
         @clk_irq = @clk_nmi = FOREVER_CLOCK
         boot
         #{slices}.times do
@@ -113,7 +115,7 @@ File.write("cpu.rb", <<~CODE)
           vsync
         end
         h = 1
-        [@_pc, @_a, @_x, @_p_nz, @clk, @clk_total].each { |n| h = (h * 257 + n) % 1000000007 }
+        [@_pc, @_a, @_x, @_p_nz, @_p_c, @_p_v, @clk, @clk_total].each { |n| h = (h * 257 + n) % 1000000007 }
         @ram.each { |n| h = (h * 257 + n) % 1000000007 }
         h
       end

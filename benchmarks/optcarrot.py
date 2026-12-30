@@ -4,6 +4,8 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
+import shutil
 import statistics
 import subprocess
 import tempfile
@@ -38,15 +40,17 @@ def fields(line):
 
 def probe(lib, build):
     errors = {}
+    run([build / "rubyc", "compile", "full.rb", "-o", "full.rbc"])
     for path in sorted(lib.rglob("*.rb")):
         if "driver" in path.relative_to(lib).parts:  # No optional drivers in headless mode.
             continue
         result = run([build / "rubyc", "compile", path, "-o", "probe.rbc"], allow_error=True)
         if result.returncode:
-            message = result.stderr.strip().removeprefix(f"{path}: ")
-            if message.startswith("rubyc:"):
-                raise RuntimeError(message)
-            errors[str(path.relative_to(lib))] = message
+            match = re.fullmatch(r"(\d+):(\d+): (.+)", result.stderr.strip().removeprefix(f"{path}:"))
+            if not match:
+                raise RuntimeError(result.stderr)
+            line, column, message = match.groups()
+            errors[str(path.relative_to(lib))] = dict(line=int(line), column=int(column), message=message)
     return errors
 
 
@@ -75,7 +79,7 @@ def benchmark(args, lib, build, ruby, data):
     expected = int(run(ref + ["-I", lib, HERE / "prepare.rb", str(args.frames), str(args.slices)]).stdout)
     data["cpu_checksum"] = expected
     data["compile_errors"] = probe(lib, build)
-    print("Headless source diagnostics:", data["compile_errors"], flush=True)
+    print("Headless source errors:", len(data["compile_errors"]), flush=True)
 
     # Always load the real, unmodified emulator. Do not give a failed load a time.
     commands = {name: cmd + ["-I", lib, "-e", 'puts eval(File.read("full.rb"))']
@@ -85,7 +89,7 @@ def benchmark(args, lib, build, ruby, data):
     data["full_checksum"] = checksum
     core = run(full, allow_error=True)
     if core.returncode:
-        if not data["compile_errors"]:
+        if core.stderr.strip() not in {item["message"] for item in data["compile_errors"].values()}:
             raise RuntimeError("Core failed at runtime: " + core.stderr)
         data["full_blocker"] = core.stderr.strip()
         print("Full Core NES blocked:", core.stderr, flush=True)
@@ -145,8 +149,9 @@ def report(data):
     print(f"\nCore {j['vm_steps']} steps, direct {j['native_pct']:.2f}% native, "
           f"{j['code_bytes']} code bytes, {j['committed']} committed bytes")
     print("\n### Headless library compile errors\n")
-    for path, message in data["compile_errors"].items():
-        print(f"- `{path}` — {message}")
+    for path, error in data["compile_errors"].items():
+        url = f"https://github.com/mame/optcarrot/blob/{REVISION}/lib/{path}#L{error['line']}"
+        print(f"- [`{path}:{error['line']}:{error['column']}`]({url}) — {error['message']}")
 
 
 def main():
@@ -164,16 +169,22 @@ def main():
     if min(args.rounds, args.frames, args.slices) <= 0:
         parser.error("rounds, frames and slices must be positive")
     src, build, out = args.source.resolve(), args.build.resolve(), args.out.resolve()
+    ruby = shutil.which(args.ruby)
+    if not ruby:
+        parser.error("CRuby executable not found")
+    ruby = Path(ruby).absolute()
     git = ["git", "-C", src]
     if run(git + ["rev-parse", "HEAD"]).stdout.strip() != REVISION or run(
             git + ["status", "--porcelain", "--", "lib"]).stdout:
         parser.error(f"expected unmodified Optcarrot lib at {REVISION}")
     data = dict(revision=REVISION, rounds=args.rounds, frames=args.frames, slices=args.slices)
+    cwd = Path.cwd()
     with tempfile.TemporaryDirectory() as temp:
-        os.chdir(temp)
         try:
-            benchmark(args, src / "lib", build, args.ruby, data)
+            os.chdir(temp)
+            benchmark(args, src / "lib", build, ruby, data)
         finally:
+            os.chdir(cwd)
             out.write_text(json.dumps(data, indent=2) + "\n")
     report(data)
 
