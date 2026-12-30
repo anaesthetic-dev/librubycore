@@ -115,6 +115,9 @@ static void nt_semantics(void) {
         "(1e-320).positive? && (-1e-320).negative? && 1e300.finite? && 1.0.infinite?==nil",
         "(-2.5).abs==2.5 && (-2.5).magnitude==2.5 && (+2.5)==2.5 && (+2)==2",
         "1_000.0e-0_3==1.0 && 08.25==8.25 && 1e2==100 && 012==10 && 1_000==1000",
+        "0xfffc==65532 && 0Xde_ad==57005 && 0xE+2==16 && 0e2==0",
+        "0b10_10==0o12 && 0B11==0D03 && 0O72==0d58 && -0x80==-128",
+        "0xffff_ffff_ffff_ffff==18446744073709551615 && (0b101 << 2 | 0x03)==23",
         "(2.9).to_i==2 && (-2.9).to_int==-2 && (1e-300).to_i==0",
         "(1e100).to_i.to_f==1e100 && (-1e100).to_i.to_f==-1e100",
         "(1e100).to_i<1e101 && (-1e100).to_i>-1e101",
@@ -143,7 +146,11 @@ static void nt_semantics(void) {
         "class NTRaising; def coerce(x); raise('coercion'); end; end; begin; 1.0+NTRaising.new; false; rescue=>e; e.message=='coercion'; end",
         "h={1.0=>40,1=>2}; h[1.0]+h[1]==42 && h.size==2"
     };
-    static const char *const bad[]={"1.0e", "1e+", "1e-", "1e_2", "1.0__2", "1.0_", ".5", "1.2.3", "1e1.2", "1.2r", "1.2i", "1.0**", "1.0/", "1.0*", "def nt_splat(); yield *[1.0e]; end"};
+    static const char *const bad[]={
+        "0x", "0B", "0o", "0d", "0x_1", "0xA__B", "0b0_", "0b12", "0o8", "0dA", "0x10000000000000000",
+        "1.0e", "1e+", "1e-", "1e_2", "1.0__2", "1.0_", ".5", "1.2.3", "1e1.2", "1.2r", "1.2i",
+        "1.0**", "1.0/", "1.0*", "def nt_splat(); yield *[1.0e]; end"
+    };
     for (i=0;i<sizeof(cases)/sizeof(*cases);++i) { nt_true(&scope,cases[i]); nt_idle(s); nt_collect(s,&t); }
     for (i=0;i<sizeof(bad)/sizeof(*bad);++i) {
         rb_handle h; NT(rb_eval(&scope,bad[i],strlen(bad[i]),NULL,&h)==RB_EXCEPTION);

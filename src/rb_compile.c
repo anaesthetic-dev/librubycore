@@ -92,6 +92,20 @@ static size_t digits_end(parser *p, size_t i) {
     }
     return i;
 }
+static unsigned integer_digit(unsigned char c) {
+    if (digit(c)) return c-'0';
+    c|=32;
+    return c>='a' && c<='f' ? (unsigned)(c-'a'+10) : 16u;
+}
+static unsigned radix_prefix(unsigned char c) {
+    switch (c|32) {
+    case 'x': return 16;
+    case 'b': return 2;
+    case 'o': return 8;
+    case 'd': return 10;
+    default: return 0;
+    }
+}
 /* Locate the closing delimiter without interpreting tokens inside #{...} as
  * outer string text. Nested strings and brace groups share a depth bound. */
 static size_t delimiter(parser *p,size_t i,int close,unsigned depth) {
@@ -138,20 +152,33 @@ static void next(parser *p) {
         i = identifier_end(p, i + 1);
         p->token = T_SYMBOL;
     } else if (digit(s[p->start])) {
-        uint64_t n=0; unsigned radix=s[p->start]=='0' ? 8u : 10u; size_t j;
-        i=digits_end(p,i); p->token=T_INT;
-        if (i+1<p->size && s[i]=='.' && digit(s[i+1])) {
-            p->token=T_FLOAT; i=digits_end(p,i+1);
-        }
-        if (i<p->size && (s[i]=='e' || s[i]=='E')) {
-            p->token=T_FLOAT; ++i;
-            if (i<p->size && (s[i]=='+' || s[i]=='-')) ++i;
-            if (i==p->size || !digit(s[i])) error(p,"exponent digits expected");
+        uint64_t n=0; size_t j=p->start;
+        unsigned radix=s[j]=='0' && i<p->size ? radix_prefix(s[i]) : 0;
+        p->token=T_INT;
+        if (radix) {
+            j=++i;
+            while (i<p->size && (integer_digit(s[i])<16 || s[i]=='_')) {
+                if (s[i]=='_' && (i==j || s[i-1]=='_' || i+1==p->size ||
+                                  integer_digit(s[i+1])>=radix)) error(p,"invalid numeric separator");
+                ++i;
+            }
+            if (i==j) error(p,"integer digits expected after base prefix");
+        } else {
+            radix=s[j]=='0' ? 8u : 10u;
             i=digits_end(p,i);
+            if (i+1<p->size && s[i]=='.' && digit(s[i+1])) {
+                p->token=T_FLOAT; i=digits_end(p,i+1);
+            }
+            if (i<p->size && (s[i]=='e' || s[i]=='E')) {
+                p->token=T_FLOAT; ++i;
+                if (i<p->size && (s[i]=='+' || s[i]=='-')) ++i;
+                if (i==p->size || !digit(s[i])) error(p,"exponent digits expected");
+                i=digits_end(p,i);
+            }
         }
-        if (p->token==T_INT) for (j=p->start;j<i;++j) if (s[j]!='_') {
-            unsigned d=(unsigned)(s[j]-'0');
-            if (d>=radix) { error(p,"invalid octal digit"); break; }
+        if (p->token==T_INT) for (;j<i;++j) if (s[j]!='_') {
+            unsigned d=integer_digit(s[j]);
+            if (d>=radix) { error(p,radix==8 ? "invalid octal digit" : "invalid integer digit"); break; }
             if (n>(UINT64_MAX-d)/radix) { error(p,"integer literal exceeds current frontend range"); break; }
             n=n*radix+d;
         }
