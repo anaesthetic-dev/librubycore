@@ -203,6 +203,9 @@ static void guard_cache_pair(void) {
     }
 #endif
     CHECK(lookup_execute(s,code[0],&result)==RB_OK && result==rb_fixnum(5));
+#if RB_CALL_CACHE_SIZE>1 && RB_FAST_FIXNUM
+    uint64_t start_steps=s->instructions, start_ids=s->next_identity;
+#endif
     CHECK(lookup_execute(s,code[1],&result)==RB_OK && result==rb_fixnum(6));
 #if RB_CALL_CACHE_SIZE>1
     CHECK(s->call_cache[index].code==code[0] && s->call_cache[index^1u].code==code[1]);
@@ -213,7 +216,16 @@ static void guard_cache_pair(void) {
         CHECK(rb_call_site_slot(s,&caller,offset,lookup_class(s,"Integer"),site.flags,
                                 code[i]->constants[site.selector])==&s->call_cache[index^i]);
     }
+#if RB_FAST_FIXNUM
+    /* The same send hits the secondary way. Its result, charged steps
+     * and serials must match the preceding miss. */
+    uint64_t hit_steps=s->instructions, hit_ids=s->next_identity;
+#endif
     CHECK(lookup_execute(s,code[1],&result)==RB_OK && result==rb_fixnum(6));
+#if RB_FAST_FIXNUM
+    CHECK(s->instructions-hit_steps==hit_steps-start_steps);
+    CHECK(s->next_identity-hit_ids==hit_ids-start_ids);
+#endif
     CHECK(lookup_execute(s,code[0],&result)==RB_OK && result==rb_fixnum(5));
 #endif
     CHECK(lookup_execute(s,code[2],&result)==RB_OK && result==rb_fixnum(8));

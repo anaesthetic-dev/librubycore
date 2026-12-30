@@ -3419,8 +3419,13 @@ static RB_NOINLINE int sf_call_slow(rb_jit_sf_ctx *ctx, rb_value recv, uint32_t 
     if (RB_UNLIKELY(slot == 0 || slot == RB_JIT_REJECTED_BODY)) {
         uint32_t words = (target->word_count >> 2) - (uint32_t)(target->seed_pc >> 2);
 #if RB_JIT_ORM_OPS
-        int orm_promote = is_new || call_kind == SF_CALL_SUPER || call_kind == SF_CALL_KW || kw_target;
-        if (slot == 0 && words > RB_JIT_SF_MIN_WORK && (!orm_promote || target->jit_hits < 4u))
+        /* A conditional send in an already hot loop can stay below the
+         * standalone body threshold for the lifetime of the loop. Apply
+         * the same four-visit gate as for constructors and keyword calls.
+         * Only loop regions admit handlers in the safepoint compiler. */
+        int promote = is_new || call_kind == SF_CALL_SUPER || call_kind == SF_CALL_KW ||
+                      kw_target || (ccode->handler_count && target->jit_hits >= 4u);
+        if (slot == 0 && words > RB_JIT_SF_MIN_WORK && (!promote || target->jit_hits < 4u))
             return 0;
 #else
         if (slot == 0 && words > RB_JIT_SF_MIN_WORK) return 0;
@@ -3430,7 +3435,7 @@ static RB_NOINLINE int sf_call_slow(rb_jit_sf_ctx *ctx, rb_value recv, uint32_t 
             nslot <= RB_JIT_MAX_SLOTS && words >= 2u && words <= RB_JIT_SF_INSNS) {
             target->jit_slot = RB_JIT_WANT_CALLEE;
 #if RB_JIT_ORM_OPS
-            if (orm_promote && target->jit_hits < RB_JIT_HOT) target->jit_hits = RB_JIT_HOT;
+            if (promote && target->jit_hits < RB_JIT_HOT) target->jit_hits = RB_JIT_HOT;
 #endif
             ctx->promoting = 1;
         } else {
