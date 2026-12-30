@@ -35,10 +35,10 @@ if(rb_cache_remainder)
   message(FATAL_ERROR "RB_CALL_CACHE_SIZE must be zero or a power of two")
 endif()
 
-set(rb_input "${PROJECT_SOURCE_DIR}/prelude/enumerable.rb")
-set(rb_extra "${PROJECT_SOURCE_DIR}/prelude/comparable.rb"
-             "${PROJECT_SOURCE_DIR}/prelude/hash.rb"
-             "${PROJECT_SOURCE_DIR}/prelude/range.rb")
+set(rb_input "${PROJECT_SOURCE_DIR}/gems/core/enumerable.rb")
+set(rb_extra "${PROJECT_SOURCE_DIR}/gems/core/comparable.rb"
+             "${PROJECT_SOURCE_DIR}/gems/core/hash.rb"
+             "${PROJECT_SOURCE_DIR}/gems/core/range.rb")
 set(rb_snapshot "${PROJECT_SOURCE_DIR}/src/rb_prelude_data.c")
 set(rb_generated "${PROJECT_BINARY_DIR}/generated")
 if(RB_PRELUDE_TOOL)
@@ -95,7 +95,7 @@ if(CMAKE_C_COMPILER_ID STREQUAL "MSVC" OR CMAKE_C_COMPILER_FRONTEND_VARIANT STRE
 else()
   set(rb_cold -Os)
 endif()
-set_source_files_properties(src/rb_compile.c src/rb_code.c src/rb_image.c PROPERTIES COMPILE_OPTIONS "${rb_cold}")
+set_source_files_properties(src/rb_compile.c src/rb_code.c src/rb_image.c src/rb_api.c src/rb_gems.c PROPERTIES COMPILE_OPTIONS "${rb_cold}")
 # Optimize the machine-code writer for size. The generated instructions
 # and the hot runtime helpers in rb_jit.c retain their own optimizations.
 set_source_files_properties(src/rb_jit_x64.c PROPERTIES COMPILE_OPTIONS "$<$<CONFIG:Release>:${rb_cold}>")
@@ -218,6 +218,10 @@ if(RB_BUILD_TESTS)
       add_dependencies(gems-test rb_demo_gem_data)
       target_include_directories(gems-test PRIVATE "${PROJECT_SOURCE_DIR}/src")
       add_test(NAME gems-test COMMAND gems-test)
+    endif()
+    if(RB_GEM_PROFILE STREQUAL "standard")
+      rb_program(stdlib-value-test tests/stdlib_value.c)
+      add_test(NAME stdlib-value-test COMMAND stdlib-value-test)
     endif()
     if(RB_ENABLE_JIT)
       rb_program(jit-test tests/jit.c)

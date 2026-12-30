@@ -1288,7 +1288,7 @@ static uint32_t primary(compiler *c, int assignable) {
         next(p);
         if (take(p, '=')) {
             error(p, "invalid assignment position");
-        } else if (uppercase) { r = temp(c); emit(c, OP_CONSTANT, r, constant(c,symbol), 0); }
+        } else if (uppercase && p->token != '(' && !block_here(c)) { r = temp(c); emit(c, OP_CONSTANT, r, constant(c,symbol), 0); }
         else if (p->token != '(' && !block_here(c) && local_find(c, symbol, &depth, &index)) {
             r=temp(c); emit(c,OP_GET,r,depth,index);
         } else {
