@@ -3,27 +3,29 @@
 #include <math.h>
 
 #define TRY(expr) do { rb_status st=(expr); if (st!=RB_OK) return st; } while (0)
+enum math_id {
+    M_SQRT, M_SIN, M_COS, M_TAN, M_ASIN, M_ACOS, M_ATAN, M_ATAN2,
+    M_EXP, M_LOG, M_LOG2, M_LOG10, M_HYPOT, M_CBRT, M_SINH, M_COSH, M_TANH
+};
 typedef struct math_op {
     const char *name;
-    double (*unary)(double);
-    double (*binary)(double,double);
+    uint8_t id, binary;
 } math_op;
-/* Wrap dllimport C99 math functions so static table initializers stay constant on MSVC /MD. */
-static double math_hypot(double x, double y) { return hypot(x, y); }
-static double math_cbrt(double x) { return cbrt(x); }
+/* Use integer IDs rather than function pointers so static initializers stay
+ * constant expressions even when <math.h> functions are dllimport on MSVC. */
 static math_op ops[]={
-    {"sqrt",sqrt,NULL},{"sin",sin,NULL},{"cos",cos,NULL},{"tan",tan,NULL},
-    {"asin",asin,NULL},{"acos",acos,NULL},{"atan",atan,NULL},{"atan2",NULL,atan2},
-    {"exp",exp,NULL},{"log",log,NULL},{"log2",log2,NULL},{"log10",log10,NULL},
-    {"hypot",NULL,math_hypot},{"cbrt",math_cbrt,NULL},{"sinh",sinh,NULL},{"cosh",cosh,NULL},
-    {"tanh",tanh,NULL}
+    {"sqrt",M_SQRT,0},{"sin",M_SIN,0},{"cos",M_COS,0},{"tan",M_TAN,0},
+    {"asin",M_ASIN,0},{"acos",M_ACOS,0},{"atan",M_ATAN,0},{"atan2",M_ATAN2,1},
+    {"exp",M_EXP,0},{"log",M_LOG,0},{"log2",M_LOG2,0},{"log10",M_LOG10,0},
+    {"hypot",M_HYPOT,1},{"cbrt",M_CBRT,0},{"sinh",M_SINH,0},{"cosh",M_COSH,0},
+    {"tanh",M_TANH,0}
 };
 static rb_status math_call(rb_handle_scope *sc,rb_handle self,uint32_t argc,
                            const rb_handle *args,rb_handle *out,void *ctx) {
     math_op *op=ctx;
     rb_handle error,math;
     double x,y=0,z;
-    int base=op->unary==log && argc==2;
+    int base=op->id==M_LOG && argc==2;
     (void)self;
     if (argc!=(op->binary || base ? 2u : 1u)) {
         TRY(rb_get_constant(sc,NULL,"ArgumentError",&error));
@@ -31,14 +33,32 @@ static rb_status math_call(rb_handle_scope *sc,rb_handle self,uint32_t argc,
     }
     TRY(rb_get_number(sc,args[0],&x));
     if (argc==2) { TRY(rb_get_number(sc,args[1],&y)); }
-    if ((op->unary==sqrt && x<0) ||
-        ((op->unary==log || op->unary==log2 || op->unary==log10) && (x<0 || (base && y<0))) ||
-        ((op->unary==asin || op->unary==acos) && fabs(x)>1)) {
+    if ((op->id==M_SQRT && x<0) ||
+        ((op->id==M_LOG || op->id==M_LOG2 || op->id==M_LOG10) && (x<0 || (base && y<0))) ||
+        ((op->id==M_ASIN || op->id==M_ACOS) && fabs(x)>1)) {
         TRY(rb_get_constant(sc,NULL,"Math",&math));
         TRY(rb_get_constant(sc,&math,"DomainError",&error));
         return rb_raise(sc,error,"Numerical argument is out of domain");
     }
-    z=op->unary ? op->unary(x) : op->binary(x,y);
+    switch (op->id) {
+    case M_SQRT: z=sqrt(x); break;
+    case M_SIN: z=sin(x); break;
+    case M_COS: z=cos(x); break;
+    case M_TAN: z=tan(x); break;
+    case M_ASIN: z=asin(x); break;
+    case M_ACOS: z=acos(x); break;
+    case M_ATAN: z=atan(x); break;
+    case M_ATAN2: z=atan2(x,y); break;
+    case M_EXP: z=exp(x); break;
+    case M_LOG: z=log(x); break;
+    case M_LOG2: z=log2(x); break;
+    case M_LOG10: z=log10(x); break;
+    case M_HYPOT: z=hypot(x,y); break;
+    case M_CBRT: z=cbrt(x); break;
+    case M_SINH: z=sinh(x); break;
+    case M_COSH: z=cosh(x); break;
+    default: z=tanh(x); break;
+    }
     return rb_make_float(sc,base ? z/log(y) : z,out);
 }
 rb_status rb_math_init(rb_handle_scope *sc) {

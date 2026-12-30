@@ -155,7 +155,7 @@ static int code_can_borrow_block(const rb_code *c, const rb_parameters *params) 
 rb_status rb_code_seal(rb_state *s, rb_code *c, enum rb_code_origin origin) {
     uint32_t pc,i,line=0,redo=RB_NO_INDEX,n=c->word_count; const uint32_t *w=c->words;
     rb_parameters params = {0}; rb_status status;
-    int simple_parameters=0, simple_kw=0, initial_ivar=0, block_borrow=0, has_autosplit=0;
+    int simple_parameters=0, simple_kw=0, initial_ivar=0, has_super=0, block_borrow=0, has_autosplit=0;
     rb_value fields[RB_INLINE_FIELDS];
     uint32_t field_count=0;
     if (!w || !n || (n&3u) || (c->flags&C_WORD_MASK) || !c->register_count || c->local_count>c->register_count ||
@@ -188,7 +188,6 @@ rb_status rb_code_seal(rb_state *s, rb_code *c, enum rb_code_origin origin) {
               w[1]>=c->local_count && w[1]<c->register_count && c->register_count-w[1]>=2 && !w[2] && !w[3]) ||
              (w[0]==OP_DECOMPOSE && (c->flags & C_DECOMPOSE) && !(c->flags & C_ARGMAP) &&
               w[1]==c->local_count && !w[2] && !w[3]));
-        uint32_t init_pc=0;
         if (!c->unwind_reserve && !(c->flags & C_FOR) &&
             ((!(c->flags & C_DECOMPOSE) && w[0]!=OP_AUTOSPLIT) || has_autosplit)) {
             unsigned kind=c->flags & (C_METHOD|C_PROC|C_CLASS);
@@ -206,10 +205,8 @@ rb_status rb_code_seal(rb_state *s, rb_code *c, enum rb_code_origin origin) {
                     if (i==total) {
                         while (dpc<n && w[dpc]==OP_DEFAULT && w[dpc+2]>dpc && w[dpc+2]<n && !(w[dpc+2]&3u))
                             dpc=w[dpc+2];
-                        if (dpc && dpc<n && w[dpc]!=OP_DEFAULT) {
+                        if (dpc && dpc<n && w[dpc]!=OP_DEFAULT)
                             simple_parameters=1;
-                            init_pc=dpc;
-                        }
                     }
                 } else if (!(c->flags&C_FORWARD) && rb_accepts_keywords(&params) && !params.nokey &&
                            !params.optional && params.rest==RB_NO_INDEX && !params.post &&
@@ -218,15 +215,6 @@ rb_status rb_code_seal(rb_state *s, rb_code *c, enum rb_code_origin origin) {
                     for (i=0;i<params.pre;++i) if (rb_parameter_at(c,i).local!=i) break;
                     simple_kw=i==params.pre;
                 }
-            }
-        }
-        /* A fresh self will need ivar storage before any branch, call or
-         * escape. Inspect only the straight-line prefix of a simple method. */
-        if (simple_parameters && (c->flags&C_METHOD)) {
-            for (i=init_pc;i<n;i+=4) {
-                if (w[i]==OP_CONST || w[i]==OP_MOVE || w[i]==OP_SELF || (w[i]==OP_GET && !w[i+2])) continue;
-                initial_ivar=w[i]==OP_IVAR_SET;
-                break;
             }
         }
         for (i=0;i<c->handler_count;++i) if (!region_valid(c,i)) goto invalid;
@@ -312,7 +300,7 @@ rb_status rb_code_seal(rb_state *s, rb_code *c, enum rb_code_origin origin) {
             case OP_IVAR_GET: case OP_IVAR_SET:
                 if (a>=c->register_count || b>=c->constant_count || !rb_ivar_name(s,c->constants[b]) ||
                     d>(uint32_t)(op==OP_IVAR_GET)) goto invalid;
-                if (initial_ivar && op==OP_IVAR_SET && field_count<RB_INLINE_FIELDS) {
+                if (simple_parameters && (c->flags&C_METHOD) && op==OP_IVAR_SET && field_count<RB_INLINE_FIELDS) {
                     for (i=0;i<field_count && fields[i]!=c->constants[b];++i) {}
                     if (i==field_count) fields[field_count++]=c->constants[b];
                 }
@@ -327,9 +315,13 @@ rb_status rb_code_seal(rb_state *s, rb_code *c, enum rb_code_origin origin) {
                 if (op==OP_END_ENSURE && !(c->handlers[a].kind&RB_H_ENSURE)) goto invalid;
                 if ((op==OP_RESCUE_ELSE || op==OP_RESCUE_BODY || op==OP_RERAISE || op==OP_RETRY) && !(c->handlers[a].kind&RB_H_RESCUE)) goto invalid;
                 break;
-            default: if (a>=c->register_count) goto invalid; break;
+            default:
+                if (op==OP_SUPER) has_super=1;
+                if (a>=c->register_count) goto invalid;
+                break;
             }
         }
+        initial_ivar = simple_parameters && (c->flags&C_METHOD) && (field_count>0 || has_super);
         if (simple_parameters && (c->flags&C_METHOD))
             block_borrow=code_can_borrow_block(c,&params);
     }
@@ -372,12 +364,17 @@ rb_status rb_code_seal(rb_state *s, rb_code *c, enum rb_code_origin origin) {
             }
         }
         if (initial_ivar) {
-            /* Only reserve storage. Branches, dynamic writes and re-entry
-             * still determine the actual shape and initialization order. */
+            /* Reserve inline ivar storage for constructors, including methods
+             * that evaluate sends or call super before setting subclass fields. */
+            uint32_t total_fields = field_count;
+            if (has_super) {
+                total_fields = field_count + 4u;
+                if (total_fields > RB_INLINE_FIELDS) total_fields = RB_INLINE_FIELDS;
+            }
             c->instance_bytes=sizeof(rb_table);
-            if (field_count>RB_SHAPE_FIELDS)
+            if (total_fields>RB_SHAPE_FIELDS)
                 c->instance_bytes=(uint16_t)(sizeof(rb_inline_object)+
-                    (field_count-RB_SHAPE_FIELDS)*sizeof(rb_value));
+                    (total_fields-RB_SHAPE_FIELDS)*sizeof(rb_value));
             c->h.flags |= RB_CODE_INITIAL_IVAR;
         }
         if (block_borrow) c->h.flags |= RB_CODE_BLOCK_BORROW;

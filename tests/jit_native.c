@@ -1728,11 +1728,12 @@ static void fast_keywords_super_enum(void) {
     {
         const char *fb_src =
             "f = Fiber.new { |n| s = 0; while n > 0; s = s + n; n = Fiber.yield(s); end; s }; "
-            "i = 1; t = 0; while i <= 120; t = t + (f.alive? ? 1 : 0) + f.resume(i); i = i + 1; end; "
-            "t = t + f.resume(0) + (f.alive? ? 1000 : 0); "
-            "class ShapeBox; def initialize(k); @a = k; end; "
-            "def mutate; @b = @a + 1; @c = @b + 2; end; "
-            "def read_after; x = @a; mutate; y = @a + (@b || 0) + (@c || 0); x + y; end; "
+            "i = 1; t = 0; while i <= 120; a = f.alive? && 1 || 0; t = t + a + f.resume(i); i = i + 1; end; "
+            "t = t + f.resume(0) + (f.alive? && 1000 || 0); "
+            "class BaseBox; def initialize(k); @a = k; @x1 = k + 1; @x2 = k + 2; @x3 = k + 3; end; end; "
+            "class ShapeBox < BaseBox; def initialize(k); super(k); @s1 = k + 4; @s2 = k + 5; @s3 = k + 6; @s4 = k + 7; @s5 = k + 8; end; "
+            "def mutate; @b = @a + 1; end; "
+            "def read_after; x = @a; mutate; y = @a + @s1 + @s5 + (@b || 0); x + y; end; "
             "def pub(v, add: 1); v + add; end; end; "
             "sb = ShapeBox.new(1); st = 0; j = 0; "
             "while j < 100; b = ShapeBox.new(j); st = st + b.read_after + b.public_send(:pub, j, add: 3); j = j + 1; end; "

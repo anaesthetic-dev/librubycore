@@ -1630,7 +1630,8 @@ static RB_NOINLINE int push_builtin_fast(rb_state *s, rb_fiber *f, rb_method *bo
     uint32_t base, slots, i;
     rb_frame *r;
     rb_cont *c;
-    if (RB_UNLIKELY(s->gc.phase==RB_GC_SWEEP || !f->frame_count || s->next_identity==UINT64_MAX ||
+    if (RB_UNLIKELY(s->gc.phase==RB_GC_SWEEP || !f->frame_count ||
+                    s->next_identity >= (id==B_NEW ? UINT64_MAX-1 : UINT64_MAX) ||
                     (flags & (2u|RB_ARGS_TEXT|RB_TEXT_CHAIN))))
         return 0;
     if (kw_val!=RB_UNDEF) {
@@ -1796,7 +1797,7 @@ int rb_fast_send_site(rb_state *s, const rb_frame *caller, uint32_t ordinal,
         }
         if (fast<0) return fast;
 #endif
-        if (!(flags & (2u|RB_ARGS_TEXT|RB_TEXT_CHAIN)) &&
+        if (body->builtin_id!=B_NEW && !(flags & (2u|RB_ARGS_TEXT|RB_TEXT_CHAIN)) &&
             push_builtin_fast(s,f,body,cache->origin,receiver,flags,args,site.argc,RB_UNDEF,destination)) {
             RB_CACHE_EVENT(s,RB_CACHE_HIT);
             return 1;

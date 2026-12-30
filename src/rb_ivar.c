@@ -202,6 +202,22 @@ rb_status rb_ivar_set(rb_state *s, rb_value receiver, rb_value name, rb_value va
         }
         shape=rb_shape_fits(table,rb_shape_count(table)) ? shape_transition(s,table->shape,name) : NULL;
         if (shape) { shape_append(s,table,shape,name,value); return RB_OK; }
+        /* If an in-place object overflows during initialize (e.g., deep super chain
+         * or helper method), expand the constructor's inline budget for future instances. */
+        if (owner==&table->h && rb_shape_count(table)<RB_INLINE_FIELDS && s->current) {
+            rb_fiber *f=s->current;
+            uint32_t fi=f->frame_count, lim=fi>4u ? fi-4u : 0u;
+            while (fi>lim) {
+                rb_frame *fr=&f->frames[--fi];
+                if ((fr->flags & RB_F_CONSTRUCT) && fr->self==receiver &&
+                    fr->code && (fr->code->h.flags & RB_CODE_INITIAL_IVAR)) {
+                    uint16_t full=(uint16_t)(sizeof(rb_inline_object)+
+                        (RB_INLINE_FIELDS-RB_SHAPE_FIELDS)*sizeof(rb_value));
+                    if (fr->code->instance_bytes<full) fr->code->instance_bytes=full;
+                    break;
+                }
+            }
+        }
         status=shape_to_pairs(s,table);
         if (status!=RB_OK) return status;
     }
