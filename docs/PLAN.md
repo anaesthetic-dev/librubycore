@@ -255,7 +255,7 @@ The [seventh experiment (Phase 4.8.7)](BENCHMARKS.md#phase-487-generic-sf_op_lea
 
 The [Phase 4.8.8 ORM experiment](BENCHMARKS.md#phase-488-polymorphic-constructors-and-keyword-dispatch) extends native calls through constructors, explicit `super`, keyword binding and shared ivar layouts. A compiled loop can request compilation of a conditional callee after four observed visits. The regression fixture calls that method only 60 times, below the standalone threshold of 64. A separate 40-class workload measures scaling without changing the original seven-workload mean.
 
-Use the [isolated Optcarrot CPU](BENCHMARKS.md#optcarrot-compatibility-and-cpu-baseline) to profile nested post-test loops and dynamic dispatch through splatted arguments. Keep the isolated result separate from NES frame throughput. The full emulator also tracks compatibility work for Phase 5. Use `--require-full` once Core can run the unmodified headless library.
+Use the [isolated Optcarrot CPU](BENCHMARKS.md#optcarrot-compatibility-and-cpu-baseline) to profile nested post-test loops and dynamic sends. Keep the full Standard run as a separate end-to-end acceptance test with `--require-full`.
 
 Keep the 4.7 JIT footprint ceilings of 600,000 B on Debian GCC 14 and 640,000 B on Ubuntu Actions. Continue measuring against the same workloads, with the following open experiments.
 
@@ -275,9 +275,13 @@ CMake selects [C-first gems](GEMS.md) per build profile. Standard adds numeric a
 
 The shared gem header propagates statuses without changing the embedding ABI. Explicit cleanup protects temporary resources and pending exceptions. Bulk Array and String operations preserve opaque handles and place barriers at the runtime boundary. Tests exercise callbacks, interrupted waits, self-aliasing, cycles and deterministic allocation failure. [Paired measurements](BENCHMARKS.md#standard-bulk-operations) compare Standard against `1b652dc`. Core and Standard have separate CLI and boot memory gates.
 
+### 5.7 — headless Optcarrot
+
+The [Optcarrot workflow](../.github/workflows/optcarrot.yml) exercises the pinned, unmodified Ruby library in Standard. Loading uses parallel assignment, splatted arrays and word lists. Dispatch uses captured Method descriptors and generated accessors. The emulated PPU uses matrix transposition, slice replacement and in-place rotation. See the [compatibility boundaries](COMPATIBILITY.md) and [measurement protocol](../benchmarks/README.md#optcarrot-on-github-actions).
+
 ### Remaining compatibility work
 
-`Method` and `UnboundMethod` remain a separate milestone. Continue the standard library through gems. Further work includes Regexp, encodings, Unicode, IO and File coverage, Struct, Rational, Complex, freezing, refinements and pattern matching. Package resolution, dynamic native libraries and optional extension discovery remain separate work.
+Complete `Method` reflection and implement `UnboundMethod` separately. Continue the standard library through gems. Further work includes Regexp, encodings, Unicode, IO and File coverage, Struct, Rational, Complex, freezing, refinements and pattern matching. Package resolution, dynamic native libraries and optional extension discovery remain separate work.
 
 **Gems and native extensibility policy.** Provide direct compatibility with **pure-Ruby CRuby gems**: `$LOAD_PATH`, `$LOADED_FEATURES`, `require` / `require_relative`, standard `lib/` and `.gemspec` package layout, and an optional pure-Ruby RubyGems/Bundler loader layer. Explicitly **do not copy CRuby's `ruby.h` / `VALUE` C-extension ABI into the core**: CRuby C extensions assume raw `VALUE` layouts, conservative/non-moving C-stack assumptions, and MRI internal structs that conflict with `librubycore`'s opaque handle boundary, incremental GC, custom-allocator OOM recovery, and compact object representations. Keep `include/ruby_core.h` as the sole public native embedding/extension boundary, and evaluate an optional FFI (`ffi` / `fiddle`-compatible) layer for calling external C shared libraries from pure-Ruby gems without exposing VM internals.
 

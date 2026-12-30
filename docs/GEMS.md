@@ -1,6 +1,6 @@
 # Built-in gems
 
-A build selects one registry for the entire library. Use separate build directories for Core and Standard. Core includes Math. Standard also loads numeric, string, array, IO, File and thread extensions at startup. Standard registers StringIO for `require "stringio"`. A direct `cc` build uses an empty registry.
+A build selects one registry for the entire library. Use separate build directories for Core and Standard. Core includes Math. Standard also loads numeric, string, array, reflection, IO, File and thread extensions at startup. Standard registers StringIO for `require "stringio"`. A direct `cc` build uses an empty registry.
 
 ```sh
 nice -n 10 cmake --preset standard
@@ -38,3 +38,7 @@ Optional Ruby sources in the gem directory are compiled by our host C frontend. 
 ## Verification
 
 The Standard tests cover allocation refusal, aliasing, transfers, cyclic arrays, binary strings, IO buffering, interruption and mutex ownership. Native CI runs the Standard suites under Clang ASan and with UBSan plus the direct JIT on Linux x64. TSan covers IO and threads separately. Windows checks the allocator-inclusive boot budget for each profile. See [bulk measurements](BENCHMARKS.md#standard-bulk-operations).
+
+## Standard reflection and collection helpers
+
+The [reflection gem](../gems/reflection/) registers native method capture, attribute readers and writers, constant lookup, Struct construction, clock and byte matching helpers. Its optional Ruby unit supplies higher-level collection methods and formatting. CMake builds that unit with the host frontend, so Standard cross builds need a host tool or a gem image. The [compatibility ledger](COMPATIBILITY.md#headless-library-subset) lists supported forms.
