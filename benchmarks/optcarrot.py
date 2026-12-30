@@ -13,6 +13,10 @@ import time
 
 REVISION = "c215378a27b2dce8d8e5d98a3ed75e0354c5a840"
 HERE = Path(__file__).resolve().parent / "optcarrot"
+# Fixed by the upstream reference on the default fixture. Custom lengths
+# still use the upstream NES and the independent CPU oracle on every run.
+NES_CHECKSUM = {60: 738376415}
+CPU_CHECKSUM = {8: 47235604}
 STEADY = """
 setup, body = File.read("cpu.rb").split("# timed", 2)
 work = eval(setup + "\\nproc do\\n" + body + "\\nend")
@@ -38,7 +42,7 @@ def fields(line):
     return dict(item.split("=", 1) for item in line.split() if "=" in item)
 
 
-def probe(lib, build):
+def syntax_probe(lib, build):
     errors = {}
     run([build / "rubyc", "compile", "full.rb", "-o", "full.rbc"])
     for path in sorted(lib.rglob("*.rb")):
@@ -52,6 +56,28 @@ def probe(lib, build):
             line, column, message = match.groups()
             errors[str(path.relative_to(lib))] = dict(line=int(line), column=int(column), message=message)
     return errors
+
+
+def runtime_probe(build):
+    # Check APIs used after parsing, even when require stops in the first file.
+    checks = {
+        "File.binread": ('File.binread("probe.nes").bytesize', 16 + 0x4000 + 0x2000),
+        "File.basename": ('File.basename("dir/probe.nes").bytesize', 9),
+        "File.extname": ('File.extname("probe.nes").bytesize', 4),
+        "Object#method + Method#[]": ("[42].method(:[])[0]", 42),
+        "Integer#[]": ("0x100[8]", 1),
+        "String#bytes": ('"NES".bytes[1]', 69),
+        "Array#fill": ("[0, 0].fill(255)[1]", 255),
+        "Array#*": ("([0xff] * 8).length", 8),
+        "Array#slice!": ("[1, 2, 3].slice!(1, 2)[1]", 3),
+    }
+    results = {}
+    for name, (expression, expected) in checks.items():
+        result = run([build / "ruby-core", "-e", expression], allow_error=True)
+        if not result.returncode and result.stdout.strip() != str(expected):
+            raise RuntimeError(f"Incorrect result from {name}: {result.stdout}")
+        results[name] = result.stderr.strip() if result.returncode else "ok"
+    return results
 
 
 def cpu_run(build, expected, mode, profile=False):
@@ -78,7 +104,10 @@ def benchmark(args, lib, build, ruby, data):
     data["ruby"] = run(ref + ["-v"]).stdout.strip()
     expected = int(run(ref + ["-I", lib, HERE / "prepare.rb", str(args.frames), str(args.slices)]).stdout)
     data["cpu_checksum"] = expected
-    data["compile_errors"] = probe(lib, build)
+    if expected != CPU_CHECKSUM.get(args.slices, expected):
+        raise RuntimeError(f"Upstream CPU checksum changed: {expected}")
+    data["compile_errors"] = syntax_probe(lib, build)
+    data["runtime"] = runtime_probe(build)
     print("Headless source errors:", len(data["compile_errors"]), flush=True)
 
     # Always load the real, unmodified emulator. Do not give a failed load a time.
@@ -87,9 +116,16 @@ def benchmark(args, lib, build, ruby, data):
     full = [build / "ruby-core", "-I", lib, "full.rb"]
     checksum = int(run(commands["CRuby"]).stdout)
     data["full_checksum"] = checksum
+    if checksum != NES_CHECKSUM.get(args.frames, checksum):
+        raise RuntimeError(f"Upstream NES checksum changed: {checksum}")
     core = run(full, allow_error=True)
     if core.returncode:
-        if core.stderr.strip() not in {item["message"] for item in data["compile_errors"].values()}:
+        # Accept only a known parse failure inside the library. A broken CLI,
+        # bad path, unexpected exception or aborted process must fail the job.
+        load = 'begin; require "optcarrot"; 1; rescue SyntaxError; 0; end'
+        parsed = run([build / "ruby-core", "-I", lib, "-e", load])
+        if parsed.stdout.strip() != "0" or core.stderr.strip() not in {
+                item["message"] for item in data["compile_errors"].values()}:
             raise RuntimeError("Core failed at runtime: " + core.stderr)
         data["full_blocker"] = core.stderr.strip()
         print("Full Core NES blocked:", core.stderr, flush=True)
@@ -125,8 +161,6 @@ def benchmark(args, lib, build, ruby, data):
                 if steps != data["jit"]["vm_steps"]:
                     raise RuntimeError(f"CPU instruction count mismatch on {name}: {steps}")
             times[name].append(ms)
-    if args.require_full and "full_blocker" in data:
-        raise RuntimeError("Full Optcarrot on Core required")
 
 
 def report(data):
@@ -152,6 +186,9 @@ def report(data):
     for path, error in data["compile_errors"].items():
         url = f"https://github.com/mame/optcarrot/blob/{REVISION}/lib/{path}#L{error['line']}"
         print(f"- [`{path}:{error['line']}:{error['column']}`]({url}) — {error['message']}")
+    print("\n### Independent Core API checks\n")
+    for name, status in data["runtime"].items():
+        print(f"- `{name}` — {status}")
 
 
 def main():
@@ -160,7 +197,7 @@ def main():
     parser.add_argument("--source", required=True, type=Path)
     parser.add_argument("--build", required=True, type=Path)
     parser.add_argument("--ruby", default="ruby")
-    parser.add_argument("--rounds", type=int, default=3)
+    parser.add_argument("--rounds", type=int, default=5)
     parser.add_argument("--frames", type=int, default=60)
     parser.add_argument("--slices", type=int, default=8)
     parser.add_argument("--require-full", action="store_true")
@@ -187,6 +224,8 @@ def main():
             os.chdir(cwd)
             out.write_text(json.dumps(data, indent=2) + "\n")
     report(data)
+    if args.require_full and "full_blocker" in data:
+        raise SystemExit("Full Optcarrot on Core required")
 
 
 if __name__ == "__main__":
