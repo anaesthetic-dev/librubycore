@@ -51,20 +51,24 @@ jobs:
         with:
           ref: ${{ inputs.candidate || github.sha }}
           persist-credentials: false
-      - name: Measure all three Release CLIs
+      - name: Measure Core and Standard Release CLIs
         run: |
           set -eu
           status=0
-          for profile in plain direct dual; do
-            jit=ON; templates=OFF; limit=600000
+          for profile in plain direct dual std-plain std-direct; do
+            jit=ON; templates=OFF; gem_profile=core; target=ruby-core; limit=600000
             if [ "$profile" = plain ]; then jit=OFF; limit=450000; fi
             if [ "$profile" = dual ]; then templates=ON; fi
+            if [ "$profile" = std-plain ]; then jit=OFF; gem_profile=standard; target=ruby-std; limit=1000000; fi
+            if [ "$profile" = std-direct ]; then gem_profile=standard; target=ruby-std; limit=1250000; fi
             cmake -S . -B "build/$profile" -G Ninja -DCMAKE_BUILD_TYPE=Release \
-              -DRB_ENABLE_JIT="$jit" -DRB_JIT_TEMPLATES="$templates" -DRB_BUILD_TESTS=OFF
-            cmake --build "build/$profile" --target ruby-core --parallel 4
-            strip -o "build/$profile/cli" "build/$profile/ruby-core"
+              -DRB_ENABLE_JIT="$jit" -DRB_JIT_TEMPLATES="$templates" \
+              -DRB_GEM_PROFILE="$gem_profile" -DRB_BUILD_TESTS=OFF
+            cmake --build "build/$profile" --target "$target" --parallel 4
+            strip -o "build/$profile/cli" "build/$profile/$target"
             bytes=$(wc -c < "build/$profile/cli")
-            echo "$profile stripped_bytes=$bytes limit=$limit" | tee -a "$GITHUB_STEP_SUMMARY"
+            boot=$("build/$profile/$target" --stats)
+            echo "$profile stripped_bytes=$bytes limit=$limit $boot" | tee -a "$GITHUB_STEP_SUMMARY"
             if [ "$bytes" -gt "$limit" ]; then status=1; fi
           done
           exit "$status"
@@ -249,6 +253,19 @@ jobs:
           ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
             ctest --test-dir build/asan --output-on-failure -R '^(core-test|jit-test|jit-native-test|gc-pressure)$'
           rm -rf build/asan
+
+      - name: Run Clang TSan on Standard Thread and IO tests
+        run: |
+          set -euo pipefail
+          cmake -S . -B build/tsan -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_C_COMPILER=clang -DRB_GEM_PROFILE=standard -DRB_ENABLE_JIT=OFF \
+            -DRB_BUILD_TESTS=ON -DRB_BUILD_TOOLS=OFF \
+            -DCMAKE_C_FLAGS="-fsanitize=thread -fno-omit-frame-pointer" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=thread"
+          cmake --build build/tsan --target stdlib-thread-test stdlib-io-test --parallel 4
+          build/tsan/stdlib-thread-test
+          build/tsan/stdlib-io-test
+          rm -rf build/tsan
 
   bench-real:
     name: Release LTO Benchmarks vs Baseline, CRuby & LuaJIT

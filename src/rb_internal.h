@@ -175,6 +175,7 @@ typedef struct rb_native_entry {
     uint8_t native_flags;
 } rb_native_entry;
 #include "rb_core.h"
+#include "rb_thread.h"
 
 static RB_ALWAYS_INLINE uint64_t rb_hash_finalize(uint64_t x) {
     x ^= x >> 33;

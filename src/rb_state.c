@@ -327,6 +327,7 @@ rb_status rb_open(const rb_config *config, rb_state **out) {
     s->heap_limit = config && config->heap_limit ? config->heap_limit : SIZE_MAX;
     s->gc.allocated_bytes = sizeof(*s); s->gc.threshold = 4096; s->flags = RB_BOOT;
     s->lookup_epoch = 1; s->shape_epoch = 1; s->quick_epoch = 1; s->active_quick_epoch = 1;
+    s->thread_count = 1; s->next_thread_id = 1; s->thread_report_on_exception = 1;
 #if !defined(RB_PROFILE_VM) && !defined(__SANITIZE_ADDRESS__)
 #if defined(__has_feature)
 #if !__has_feature(address_sanitizer)
@@ -375,7 +376,7 @@ rb_status rb_open(const rb_config *config, rb_state **out) {
     }
     f = (rb_fiber *)rb_object_new(s, RB_T_FIBER, sizeof(*f), RB_CORE_FIBER);
     if (!f) goto fail;
-    f->identity = ++s->next_identity; f->status = RB_FIBER_RUNNING;
+    f->identity = ++s->next_identity; f->status = RB_FIBER_RUNNING; f->owner_thread = 1u;
     f->exception = f->entry_proc = f->storage = f->transfer.value = f->handled_exception = RB_NIL;
     f->request.receiver = f->request.selector = f->request.block = f->request.keywords = RB_NIL;
     s->current = s->main_fiber = f;
@@ -407,6 +408,7 @@ void rb_close(rb_state *s) {
     rb_header *h, *next;
     if (!s) return;
     if (s->flags & RB_IN_ALLOCATOR) return;
+    rb_threads_shutdown(s);
     s->flags |= RB_BOOT;
 #if RB_ENABLE_JIT
     rb_jit_release(s);

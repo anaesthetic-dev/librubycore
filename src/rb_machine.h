@@ -20,6 +20,8 @@ typedef struct rb_method rb_method;
 typedef struct rb_table rb_table;
 typedef struct rb_shape rb_shape;
 typedef struct rb_ancestor rb_ancestor;
+typedef struct rb_thread rb_thread;
+typedef struct rb_gvl rb_gvl;
 
 typedef uint32_t rb_index;
 #define RB_NO_INDEX UINT32_MAX
@@ -46,7 +48,7 @@ enum rb_object_type {
     RB_T_OBJECT, RB_T_CLASS, RB_T_MODULE, RB_T_FLOAT, RB_T_BIGINT,
     RB_T_STRING, RB_T_ARRAY, RB_T_TABLE, RB_T_HASH, RB_T_NAME,
     RB_T_CODE, RB_T_CREF, RB_T_METHOD, RB_T_ENV, RB_T_UPVALUE,
-    RB_T_PROC, RB_T_BINDING, RB_T_FIBER, RB_T_ENUMERATOR, RB_T_EXCEPTION, RB_T_ANCESTOR, RB_T_RANGE, RB_T_DATA, RB_T_AUTOLOAD
+    RB_T_PROC, RB_T_BINDING, RB_T_FIBER, RB_T_ENUMERATOR, RB_T_EXCEPTION, RB_T_ANCESTOR, RB_T_RANGE, RB_T_DATA, RB_T_AUTOLOAD, RB_T_THREAD
 };
 enum {
     RB_GRAY = 1, RB_BLACK = 2, RB_GC_COLOR_MASK = 3u,
@@ -172,6 +174,7 @@ typedef struct rb_exception {
     rb_header h;
     rb_value message, backtrace, cause, result; /* StopIteration result or private KeyError [receiver,key]. */
 } rb_exception;
+enum { RB_EXC_THREAD_KILL = 16u }; /* Private Exception header flag: uncatchable kill unwind. */
 /* Learned by the ordinary allocator. The superclass chain is immutable. */
 enum { RB_PLAIN_INSTANCES = 1u, RB_CLASS_SINGLETON_LEAF = 2u, RB_CLASS_CACHED = 4u };
 struct rb_class {
@@ -430,7 +433,7 @@ struct rb_fiber {
     uint64_t identity;
     uint32_t value_count, value_capacity, frame_count, frame_capacity;
     uint32_t cont_count, cont_capacity, resumer_destination, status;
-    uint32_t api_depth, flags;
+    uint32_t owner_thread, flags;
     rb_fiber *remembered_next; /* Collector worklist link. */
 };
 typedef struct rb_enumerator {
@@ -527,6 +530,12 @@ struct rb_state {
 #endif
     uint16_t shape_trans_cache[256]; /* Weak (parent, name) -> shape id transition cache. */
     const struct rb_gem_desc *gem_table; /* Optional per-state override for built-in gems. */
+    rb_gvl *gvl;
+    rb_thread *main_thread, *active_thread, *threads_head;
+    rb_class *thread_class, *thread_error_class;
+    uint32_t thread_count, next_thread_id;
+    uint32_t vm_interrupt; /* Atomic poll/interrupt bitmask (0 on single-threaded runs). */
+    uint8_t thread_abort_on_exception, thread_report_on_exception;
 };
 
 /* Must never allocate, collect, execute Ruby, or invoke an allocator callback. */
@@ -581,6 +590,7 @@ _Static_assert(sizeof(rb_hash) == 104 && offsetof(rb_hash, iterators) == 64 &&
 _Static_assert(sizeof(rb_name_pair)==16 && !((unsigned)RB_TABLE_PAIRS & (RB_GC_QUEUED|RB_OBJ_FROZEN)), "name pair storage");
 _Static_assert(!((unsigned)RB_TABLE_SHAPED & ((RB_GC_QUEUED|RB_OBJ_FROZEN)|(unsigned)RB_TABLE_PAIRS)), "ivar shape flag");
 _Static_assert(!((unsigned)RB_FIBER_REMEMBERED & (RB_GC_QUEUED|RB_OBJ_FROZEN)), "fiber remembered flag");
+_Static_assert(!((unsigned)RB_EXC_THREAD_KILL & (RB_GC_QUEUED|RB_OBJ_FROZEN|RB_GC_FAST_FREE)), "thread kill flag");
 _Static_assert(sizeof(rb_fiber) == 272 && offsetof(rb_fiber, handled_exception) == 104, "fiber exception layout");
 
 #endif

@@ -522,6 +522,21 @@ static RB_NOINLINE rb_value edge(rb_header *h, uint64_t *cursor, int *done) {
             }
             break;
         }
+        case RB_T_THREAD: {
+            rb_thread *t = (rb_thread *)h;
+            rb_value vals[] = {
+                t->value, t->exception, t->entry_proc, t->entry_args,
+                t->locals, t->name, t->async_exc,
+                t->ec.pending_error, t->ec.handoff
+            };
+            if (n < 9) return vals[n];
+            if (n == 9) p = (rb_header *)t->next_live;
+            else if (n == 10) p = (rb_header *)t->ec.current;
+            else if (n == 11) p = (rb_header *)t->ec.main_fiber;
+            else if (n - 12 < t->ec.root_count) return t->ec.roots[n - 12].value;
+            else *done = 1;
+            break;
+        }
         default: *done = 1; break;
         }
     }
@@ -591,6 +606,8 @@ void rb_object_free(rb_state *s, rb_header *h) {
         FREE(v->values, (size_t)v->value_capacity * 8);
         FREE(v->frames, (size_t)v->frame_capacity * sizeof(rb_frame));
         FREE(v->continuations, (size_t)v->cont_capacity * sizeof(rb_cont)); break; }
+    case RB_T_THREAD: { rb_thread *v = (rb_thread *)h;
+        FREE(v->ec.roots, (size_t)v->ec.root_capacity * sizeof(*v->ec.roots)); break; }
     case RB_T_NAME: { rb_name *v = (rb_name *)h;
         uint32_t i = v->hash;
         if (i < s->symbol_count && s->symbols[i].name == h) {
@@ -612,7 +629,15 @@ static inline int root_step(rb_state *s) {
     else if (n == RB_CORE_COUNT) shade_val(s, s->pending_error);
     else if (n == RB_CORE_COUNT+1) shade_val(s, s->handoff);
     else if (n == RB_CORE_COUNT+2) shade_ptr(s, (rb_header *)s->current);
-    else if (n == RB_CORE_COUNT+3) shade_ptr(s, (rb_header *)s->main_fiber);
+    else if (n == RB_CORE_COUNT+3) {
+        shade_ptr(s, (rb_header *)s->main_fiber);
+        if (RB_UNLIKELY(s->main_thread || s->threads_head || s->thread_class)) {
+            shade_ptr(s, (rb_header *)s->main_thread);
+            shade_ptr(s, (rb_header *)s->threads_head);
+            shade_ptr(s, (rb_header *)s->thread_class);
+            shade_ptr(s, (rb_header *)s->thread_error_class);
+        }
+    }
     else if (n - (RB_CORE_COUNT+4) < s->root_count) shade_val(s, s->roots[n - (RB_CORE_COUNT+4)].value);
     else return 0;
     return 1;
@@ -640,8 +665,8 @@ static inline int minor_shade_ptr(rb_gc *g, rb_header *h, uint8_t minor_mark) {
         h->gc_next = g->gray;
         g->gray = h;
     }
-    /* Remains young after this Minor GC unless AGE1 non-Fiber (which promotes). */
-    return !(h->color & RB_GEN_AGE1) || h->type == RB_T_FIBER;
+    /* Remains young after this Minor GC unless AGE1 non-Fiber/Thread (which promotes). */
+    return !(h->color & RB_GEN_AGE1) || h->type == RB_T_FIBER || h->type == RB_T_THREAD;
 }
 static inline int minor_shade_sym(rb_state *s, rb_value v, uint8_t minor_mark) {
     uint32_t i = rb_symbol_index(v);
@@ -864,6 +889,12 @@ static RB_NOINLINE void gc_minor(rb_state *s) {
     (void)minor_shade_val(s, s->handoff, minor_mark);
     (void)minor_shade_ptr(g, (rb_header *)s->current, minor_mark);
     (void)minor_shade_ptr(g, (rb_header *)s->main_fiber, minor_mark);
+    if (RB_UNLIKELY(s->main_thread || s->threads_head || s->thread_class)) {
+        (void)minor_shade_ptr(g, (rb_header *)s->main_thread, minor_mark);
+        (void)minor_shade_ptr(g, (rb_header *)s->threads_head, minor_mark);
+        (void)minor_shade_ptr(g, (rb_header *)s->thread_class, minor_mark);
+        (void)minor_shade_ptr(g, (rb_header *)s->thread_error_class, minor_mark);
+    }
     for (uint32_t k = 0; k < s->root_count; ++k)
         (void)minor_shade_val(s, s->roots[k].value, minor_mark);
     /* 2. Trace and compact remembered OLD objects. */
@@ -942,14 +973,14 @@ static RB_NOINLINE void gc_minor(rb_state *s) {
                 }
             } else {
                 h->epoch = g->epoch;
-                if ((h->color & RB_GEN_AGE1) && h->type != RB_T_FIBER) {
+                if ((h->color & RB_GEN_AGE1) && h->type != RB_T_FIBER && h->type != RB_T_THREAD) {
                     h->color = (uint8_t)((h->color & ~(RB_GEN_AGE1 | RB_GC_COLOR_MASK)) |
                                          RB_GEN_OLD | RB_BLACK);
                     if (RB_UNLIKELY(gc_is_meta(h->type))) --g->young_meta;
                     h->alloc_next = old_head; old_head = h;
                     if (!gc_is_pure_leaf(h)) rb_gc_remember_old(s, h);
                 } else {
-                    if (h->type != RB_T_FIBER) h->color |= RB_GEN_AGE1;
+                    if (h->type != RB_T_FIBER && h->type != RB_T_THREAD) h->color |= RB_GEN_AGE1;
                     h->alloc_next = young; young = h;
                 }
             }
@@ -1048,7 +1079,7 @@ void rb_gc_step(rb_state *s, uint32_t budget) {
                             }
                         } else if (h->color & RB_GEN_OLD) {
                             h->alloc_next = old_objs; old_objs = h; h = next;
-                        } else if (gen_on && h->type != RB_T_FIBER) {
+                        } else if (gen_on && h->type != RB_T_FIBER && h->type != RB_T_THREAD) {
                             if (h->color & RB_GEN_AGE1) {
                                 h->color = (uint8_t)((h->color & ~(RB_GEN_AGE1 | RB_GC_COLOR_MASK)) |
                                                      RB_GEN_OLD | RB_BLACK);
@@ -1503,6 +1534,7 @@ void rb_gc_poll(rb_state *s) {
     uint64_t trigger=g->threshold < 4096 ? 4096 : g->threshold, extra;
     uint32_t budget;
     if (s->flags & (RB_BOOT | RB_IN_ALLOCATOR)) return;
+    if (RB_UNLIKELY(rb_thread_has_interrupt(s))) rb_thread_poll(s);
     if (g->phase==RB_GC_IDLE && g->debt<trigger && !(s->flags & RB_STRESS)) {
         rb_gc_step(s,0); return;
     }

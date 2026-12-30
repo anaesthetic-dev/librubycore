@@ -77,6 +77,134 @@ static int64_t os_write(int fd, const void *buf, size_t n) {
 #endif
 }
 
+#ifndef _WIN32
+static void io_pipe_unblock(void *arg) {
+    int wfd = *(int *)arg;
+    if (wfd >= 0) {
+        char b = 1;
+        ssize_t ignored = write(wfd, &b, 1);
+        (void)ignored;
+    }
+}
+static int io_make_wake_pipe(int wfd[2]) {
+    if (pipe(wfd) != 0) { wfd[0] = wfd[1] = -1; return 0; }
+    (void)fcntl(wfd[0], F_SETFL, fcntl(wfd[0], F_GETFL, 0) | O_NONBLOCK);
+    (void)fcntl(wfd[1], F_SETFL, fcntl(wfd[1], F_GETFL, 0) | O_NONBLOCK);
+    return 1;
+}
+#endif
+
+typedef struct {
+    int fd;
+    int nonreg;
+    int wake_r;
+    void *buf;
+    const void *cbuf;
+    size_t n;
+    int64_t ret;
+    int err;
+    int interrupted;
+} io_rw_req;
+
+static void *io_read_nogvl_fn(void *arg) {
+    io_rw_req *req = (io_rw_req *)arg;
+#ifndef _WIN32
+    if (req->wake_r >= 0) {
+        struct pollfd pfds[2];
+        pfds[0].fd = req->fd; pfds[0].events = POLLIN; pfds[0].revents = 0;
+        pfds[1].fd = req->wake_r; pfds[1].events = POLLIN; pfds[1].revents = 0;
+        int pr;
+        do { pr = poll(pfds, 2, -1); } while (pr < 0 && errno == EINTR);
+        if (pr < 0) { req->ret = -1; req->err = errno; return NULL; }
+        if ((pfds[1].revents & POLLIN) && !(pfds[0].revents & (POLLIN | POLLHUP | POLLERR))) {
+            req->ret = 0; req->interrupted = 1; return NULL;
+        }
+    }
+#endif
+    req->ret = os_read(req->fd, req->buf, req->n);
+    req->err = (req->ret < 0) ? errno : 0;
+    return NULL;
+}
+
+static void *io_write_nogvl_fn(void *arg) {
+    io_rw_req *req = (io_rw_req *)arg;
+#ifndef _WIN32
+    if (req->wake_r >= 0) {
+        struct pollfd pfds[2];
+        pfds[0].fd = req->fd; pfds[0].events = POLLOUT; pfds[0].revents = 0;
+        pfds[1].fd = req->wake_r; pfds[1].events = POLLIN; pfds[1].revents = 0;
+        int pr;
+        do { pr = poll(pfds, 2, -1); } while (pr < 0 && errno == EINTR);
+        if (pr < 0) { req->ret = -1; req->err = errno; return NULL; }
+        if ((pfds[1].revents & POLLIN) && !(pfds[0].revents & (POLLOUT | POLLERR | POLLHUP))) {
+            req->ret = 0; req->interrupted = 1; return NULL;
+        }
+    }
+#endif
+    req->ret = os_write(req->fd, req->cbuf, req->n);
+    req->err = (req->ret < 0) ? errno : 0;
+    return NULL;
+}
+
+/* Blocking read/write through rb_nogvl using caller-owned C buffers. */
+static rb_status io_nogvl_read(rb_handle_scope *sc, rb_io_data *io, int fd, int nonreg,
+                               void *buf, size_t n, int64_t *got_out) {
+    for (;;) {
+        io_rw_req req = { fd, nonreg, -1, buf, NULL, n, 0, 0, 0 };
+        rb_unblock_fn ufn = NULL;
+        void *uarg = NULL;
+#ifndef _WIN32
+        int wfd[2] = { -1, -1 };
+        if (nonreg && io_make_wake_pipe(wfd)) {
+            req.wake_r = wfd[0];
+            ufn = io_pipe_unblock;
+            uarg = &wfd[1];
+        }
+#endif
+        if (io) ++io->refs;
+        rb_status st = rb_nogvl(sc, io_read_nogvl_fn, &req, ufn, uarg, NULL);
+        if (io) rb_io_release_data(io);
+#ifndef _WIN32
+        if (wfd[0] >= 0) (void)close(wfd[0]);
+        if (wfd[1] >= 0) (void)close(wfd[1]);
+#endif
+        if (st != RB_OK) return st;
+        if (req.interrupted) continue;
+        if (req.ret < 0) return rb_io_raise_errno(sc, req.err, NULL);
+        *got_out = req.ret;
+        return RB_OK;
+    }
+}
+
+static rb_status io_nogvl_write(rb_handle_scope *sc, rb_io_data *io, int fd, int nonreg,
+                                const void *buf, size_t n, int64_t *wrote_out) {
+    for (;;) {
+        io_rw_req req = { fd, nonreg, -1, NULL, buf, n, 0, 0, 0 };
+        rb_unblock_fn ufn = NULL;
+        void *uarg = NULL;
+#ifndef _WIN32
+        int wfd[2] = { -1, -1 };
+        if (nonreg && io_make_wake_pipe(wfd)) {
+            req.wake_r = wfd[0];
+            ufn = io_pipe_unblock;
+            uarg = &wfd[1];
+        }
+#endif
+        if (io) ++io->refs;
+        rb_status st = rb_nogvl(sc, io_write_nogvl_fn, &req, ufn, uarg, NULL);
+        if (io) rb_io_release_data(io);
+#ifndef _WIN32
+        if (wfd[0] >= 0) (void)close(wfd[0]);
+        if (wfd[1] >= 0) (void)close(wfd[1]);
+#endif
+        if (st != RB_OK) return st;
+        if (req.interrupted) continue;
+        if (req.ret < 0) return rb_io_raise_errno(sc, req.err, NULL);
+        *wrote_out = req.ret;
+        return RB_OK;
+    }
+}
+
 void rb_io_release_data(void *ptr) {
     rb_io_data *io = (rb_io_data *)ptr;
     if (!io) return;
@@ -169,6 +297,12 @@ rb_status rb_io_wrap_fd(rb_handle_scope *sc, rb_handle klass, const rb_data_type
     io->flags = flags;
     io->autoclose = autoclose;
     io->sync = (fd == 1 || fd == 2) ? 1 : 0;
+#ifndef _WIN32
+    {
+        struct stat st;
+        io->nonreg = (fd >= 0 && (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))) ? 1 : 0;
+    }
+#endif
     rb_status st = rb_wrap_data(sc, klass, dtype ? dtype : &rb_io_data_type, io, NULL, out);
     if (st != RB_OK) { free(io); return st; }
     return RB_OK;
@@ -198,8 +332,30 @@ rb_status rb_io_close_data(rb_handle_scope *sc, rb_io_data *io) {
 rb_status rb_io_write_all_fd(rb_handle_scope *sc, int fd, const char *buf, size_t len, size_t *written) {
     size_t done = 0;
     while (done < len) {
-        int64_t n = os_write(fd, buf + done, len - done);
-        if (n < 0) return rb_io_raise_errno(sc, errno, NULL);
+        char tmp[8192];
+        size_t chunk = len - done < sizeof(tmp) ? len - done : sizeof(tmp);
+        int64_t n = 0;
+        memcpy(tmp, buf + done, chunk);
+        TRY(io_nogvl_write(sc, NULL, fd, 0, tmp, chunk, &n));
+        if (n == 0) return raise_err(sc, "IOError", "zero-byte write");
+        done += (size_t)n;
+    }
+    if (written) *written = done;
+    return RB_OK;
+}
+
+static rb_status io_write_handle_str(rb_handle_scope *sc, rb_io_data *io, int fd, int nonreg,
+                                     rb_handle str_h, size_t *written) {
+    size_t done = 0;
+    for (;;) {
+        const char *p = NULL; size_t len = 0;
+        TRY(rb_string_view(sc, str_h, &p, &len));
+        if (done >= len) break;
+        char tmp[8192];
+        size_t chunk = len - done < sizeof(tmp) ? len - done : sizeof(tmp);
+        int64_t n = 0;
+        memcpy(tmp, p + done, chunk);
+        TRY(io_nogvl_write(sc, io, fd, nonreg, tmp, chunk, &n));
         if (n == 0) return raise_err(sc, "IOError", "zero-byte write");
         done += (size_t)n;
     }
@@ -213,65 +369,46 @@ rb_status rb_io_read_all_fd(rb_handle_scope *sc, int fd, int64_t length, int64_t
     }
     if (length >= 0) {
         if (length == 0) return rb_make_string(sc, "", 0, out);
-        char *dst = NULL;
-        TRY(rb_make_string_uninit(sc, (size_t)length, &dst, out));
+        rb_handle str;
+        TRY(rb_make_string(sc, "", 0, &str));
         size_t got = 0;
         while (got < (size_t)length) {
-            int64_t n = os_read(fd, dst + got, (size_t)length - got);
-            if (n < 0) return rb_io_raise_errno(sc, errno, NULL);
+            unsigned char tmp[8192];
+            size_t want = (size_t)length - got < sizeof(tmp) ? (size_t)length - got : sizeof(tmp);
+            int64_t n = 0;
+            TRY(io_nogvl_read(sc, NULL, fd, 0, tmp, want, &n));
             if (n == 0) break;
+            TRY(rb_string_append(sc, str, (const char *)tmp, (size_t)n));
             got += (size_t)n;
         }
         if (got == 0) return rb_make_nil(sc, out);
-        if (got < (size_t)length) TRY(rb_string_resize(sc, *out, got, NULL));
+        *out = str;
         return RB_OK;
     }
-    /* Read until EOF. Stat regular files first for single-allocation bulk read! */
-    size_t cap = 4096;
-#ifdef _WIN32
-    struct _stat64 st;
-    if (_fstat64(fd, &st) == 0 && (st.st_mode & _S_IFREG) && st.st_size > 0) {
-        int64_t rem = st.st_size - (offset > 0 ? offset : 0);
-        if (rem > 0 && (uint64_t)rem <= (uint64_t)UINT32_MAX) cap = (size_t)rem;
-    }
-#else
-    struct stat st;
-    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
-        int64_t rem = (int64_t)st.st_size - (offset > 0 ? offset : 0);
-        if (rem > 0 && (uint64_t)rem <= (uint64_t)UINT32_MAX) cap = (size_t)rem;
-    }
-#endif
     rb_handle str;
-    char *dst = NULL;
-    TRY(rb_make_string_uninit(sc, cap, &dst, &str));
-    size_t got = 0;
+    TRY(rb_make_string(sc, "", 0, &str));
     for (;;) {
-        if (got == cap) {
-            size_t ncap = cap < 65536 ? cap * 2 : cap + 65536;
-            TRY(rb_string_resize(sc, str, ncap, &dst));
-            cap = ncap;
-        }
-        int64_t n = os_read(fd, dst + got, cap - got);
-        if (n < 0) return rb_io_raise_errno(sc, errno, NULL);
+        unsigned char tmp[8192];
+        int64_t n = 0;
+        TRY(io_nogvl_read(sc, NULL, fd, 0, tmp, sizeof(tmp), &n));
         if (n == 0) break;
-        got += (size_t)n;
+        TRY(rb_string_append(sc, str, (const char *)tmp, (size_t)n));
     }
-    TRY(rb_string_resize(sc, str, got, NULL));
     *out = str;
     return RB_OK;
 }
 
-static int io_fill_buf(rb_handle_scope *sc, rb_io_data *io, int *got_bytes) {
+static rb_status io_fill_buf(rb_handle_scope *sc, rb_io_data *io, int *got_bytes) {
+    unsigned char tmp[sizeof(io->rbuf)];
+    int64_t n = 0;
     io->rpos = io->rlen = 0;
-    int64_t n = os_read(io->fd, io->rbuf, sizeof(io->rbuf));
-    if (n < 0) {
-        (void)rb_io_raise_errno(sc, errno, NULL);
-        return -1;
-    }
+    TRY(io_nogvl_read(sc, io, io->fd, io->nonreg, tmp, sizeof(tmp), &n));
+    if (io->closed) return raise_err(sc, "IOError", "closed stream");
+    if (n > 0) memcpy(io->rbuf, tmp, (size_t)n);
     io->rlen = (size_t)n;
     if (n == 0) io->eof = 1;
     if (got_bytes) *got_bytes = (int)n;
-    return 0;
+    return RB_OK;
 }
 
 /* ---- IO instance methods ---- */
@@ -311,18 +448,16 @@ static rb_status io_read(rb_handle_scope *sc, rb_handle self, uint32_t argc,
         total += take;
     }
     if (want >= 0) {
-        if (total < (size_t)want) {
+        while (total < (size_t)want) {
+            unsigned char tmp[8192];
             size_t rem = (size_t)want - total;
-            char *dst = NULL;
-            TRY(rb_string_resize(sc, res, (size_t)want, &dst));
-            while (rem > 0) {
-                int64_t n = os_read(io->fd, dst + total, rem);
-                if (n < 0) return rb_io_raise_errno(sc, errno, NULL);
-                if (n == 0) { io->eof = 1; break; }
-                total += (size_t)n;
-                rem -= (size_t)n;
-            }
-            TRY(rb_string_resize(sc, res, total, NULL));
+            size_t chunk = rem < sizeof(tmp) ? rem : sizeof(tmp);
+            int64_t n = 0;
+            if (io->closed) return raise_err(sc, "IOError", "closed stream");
+            TRY(io_nogvl_read(sc, io, io->fd, io->nonreg, tmp, chunk, &n));
+            if (n == 0) { io->eof = 1; break; }
+            TRY(rb_string_append(sc, res, (const char *)tmp, (size_t)n));
+            total += (size_t)n;
         }
         if (total == 0) return rb_make_nil(sc, out);
         *out = res;
@@ -331,8 +466,9 @@ static rb_status io_read(rb_handle_scope *sc, rb_handle self, uint32_t argc,
     /* Read until EOF */
     for (;;) {
         unsigned char tmp[8192];
-        int64_t n = os_read(io->fd, tmp, sizeof(tmp));
-        if (n < 0) return rb_io_raise_errno(sc, errno, NULL);
+        int64_t n = 0;
+        if (io->closed) return raise_err(sc, "IOError", "closed stream");
+        TRY(io_nogvl_read(sc, io, io->fd, io->nonreg, tmp, sizeof(tmp), &n));
         if (n == 0) { io->eof = 1; break; }
         TRY(rb_string_append(sc, res, (const char *)tmp, (size_t)n));
     }
@@ -362,16 +498,19 @@ static rb_status io_readpartial(rb_handle_scope *sc, rb_handle self, uint32_t ar
         *out = res;
         return RB_OK;
     }
-    char *dst = NULL;
-    TRY(rb_string_resize(sc, res, (size_t)maxlen, &dst));
-    int64_t n = os_read(io->fd, dst, (size_t)maxlen);
-    if (n < 0) return rb_io_raise_errno(sc, errno, NULL);
-    if (n == 0) {
+    unsigned char stack_buf[8192];
+    unsigned char *cbuf = (size_t)maxlen <= sizeof(stack_buf) ? stack_buf : (unsigned char *)malloc((size_t)maxlen);
+    if (!cbuf) return RB_OOM;
+    int64_t n = 0;
+    rb_status st = io_nogvl_read(sc, io, io->fd, io->nonreg, cbuf, (size_t)maxlen, &n);
+    if (st == RB_OK && n == 0) {
         io->eof = 1;
-        TRY(rb_string_resize(sc, res, 0, NULL));
+        if (cbuf != stack_buf) free(cbuf);
         return raise_err(sc, "EOFError", "end of file reached");
     }
-    TRY(rb_string_resize(sc, res, (size_t)n, NULL));
+    if (st == RB_OK) st = rb_string_append(sc, res, (const char *)cbuf, (size_t)n);
+    if (cbuf != stack_buf) free(cbuf);
+    if (st != RB_OK) return st;
     *out = res;
     return RB_OK;
 }
@@ -385,7 +524,7 @@ static rb_status io_gets_impl(rb_handle_scope *sc, rb_io_data *io, const char *s
     for (;;) {
         if (io->rpos >= io->rlen) {
             int n = 0;
-            if (io_fill_buf(sc, io, &n) < 0) return RB_EXCEPTION;
+            TRY(io_fill_buf(sc, io, &n));
             if (n == 0) {
                 if (total == 0) { *got_eof = 1; return rb_make_nil(sc, out); }
                 break;
@@ -490,7 +629,7 @@ static rb_status io_getbyte(rb_handle_scope *sc, rb_handle self, uint32_t argc,
     if (!(io->flags & RB_IO_READABLE)) return raise_err(sc, "IOError", "not opened for reading");
     if (io->rpos >= io->rlen) {
         int n = 0;
-        if (io_fill_buf(sc, io, &n) < 0) return RB_EXCEPTION;
+        TRY(io_fill_buf(sc, io, &n));
         if (n == 0) return rb_make_nil(sc, out);
     }
     unsigned char b = io->rbuf[io->rpos++];
@@ -514,7 +653,7 @@ static rb_status io_each_byte(rb_handle_scope *sc, rb_handle self, uint32_t argc
     for (;;) {
         if (io->rpos >= io->rlen) {
             int n = 0;
-            if (io_fill_buf(sc, io, &n) < 0) return RB_EXCEPTION;
+            TRY(io_fill_buf(sc, io, &n));
             if (n == 0) break;
         }
         unsigned char b = io->rbuf[io->rpos++];
@@ -530,12 +669,11 @@ static rb_status io_each_byte(rb_handle_scope *sc, rb_handle self, uint32_t argc
 }
 
 static rb_status io_write_val(rb_handle_scope *sc, rb_io_data *io, rb_handle val, size_t *written) {
-    rb_type_tag tag; rb_handle s; const char *p; size_t len;
+    rb_type_tag tag; rb_handle s;
     TRY(rb_value_type(sc, val, &tag));
     if (tag == RB_TYPE_STRING) s = val;
     else TRY(rb_call(sc, val, "to_s", 0, NULL, &s));
-    TRY(rb_string_view(sc, s, &p, &len));
-    return rb_io_write_all_fd(sc, io->fd, p, len, written);
+    return io_write_handle_str(sc, io, io->fd, io->nonreg, s, written);
 }
 
 static rb_status io_write(rb_handle_scope *sc, rb_handle self, uint32_t argc,
@@ -571,15 +709,20 @@ static rb_status io_puts_one(rb_handle_scope *sc, rb_io_data *io, rb_handle val)
         }
         return RB_OK;
     }
-    rb_handle s; const char *p; size_t len;
+    rb_handle s; const char *p; size_t len; int needs_nl = 1;
     if (tag == RB_TYPE_NIL) {
-        return rb_io_write_all_fd(sc, io->fd, "\n", 1, NULL);
+        int64_t n = 0;
+        return io_nogvl_write(sc, io, io->fd, io->nonreg, "\n", 1, &n);
     }
     if (tag == RB_TYPE_STRING) s = val;
     else TRY(rb_call(sc, val, "to_s", 0, NULL, &s));
     TRY(rb_string_view(sc, s, &p, &len));
-    if (len > 0) TRY(rb_io_write_all_fd(sc, io->fd, p, len, NULL));
-    if (len == 0 || p[len - 1] != '\n') TRY(rb_io_write_all_fd(sc, io->fd, "\n", 1, NULL));
+    needs_nl = (len == 0 || p[len - 1] != '\n');
+    if (len > 0) TRY(io_write_handle_str(sc, io, io->fd, io->nonreg, s, NULL));
+    if (needs_nl) {
+        int64_t n = 0;
+        TRY(io_nogvl_write(sc, io, io->fd, io->nonreg, "\n", 1, &n));
+    }
     return RB_OK;
 }
 
@@ -633,7 +776,7 @@ static rb_status io_eof_p(rb_handle_scope *sc, rb_handle self, uint32_t argc,
     if (io->rpos < io->rlen) return rb_make_bool(sc, 0, out);
     if (io->eof) return rb_make_bool(sc, 1, out);
     int n = 0;
-    if (io_fill_buf(sc, io, &n) < 0) return RB_EXCEPTION;
+    TRY(io_fill_buf(sc, io, &n));
     return rb_make_bool(sc, n == 0, out);
 }
 
@@ -771,7 +914,8 @@ static rb_status io_cls_write(rb_handle_scope *sc, rb_handle self, uint32_t argc
         int e = errno; (void)RB_CLOSE(fd); return rb_io_raise_errno(sc, e, path);
     }
     size_t written = 0;
-    rb_status st = rb_io_write_all_fd(sc, fd, dp, dlen, &written);
+    (void)dp; (void)dlen;
+    rb_status st = io_write_handle_str(sc, NULL, fd, 0, data_h, &written);
     if (RB_CLOSE(fd) < 0 && st == RB_OK) return rb_io_raise_errno(sc, errno, path);
     if (st != RB_OK) return st;
     return rb_make_integer(sc, (int64_t)written, out);
@@ -805,6 +949,41 @@ static rb_status io_cls_pipe(rb_handle_scope *sc, rb_handle self, uint32_t argc,
     return rb_make_array(sc, 2, pair, out);
 }
 
+#ifndef _WIN32
+typedef struct {
+    struct pollfd *pfds;
+    nfds_t nfds;
+    int timeout_ms;
+    int ret;
+    int err;
+} io_poll_req;
+
+static void *io_poll_nogvl_fn(void *arg) {
+    io_poll_req *req = (io_poll_req *)arg;
+    int pr;
+    do { pr = poll(req->pfds, req->nfds, req->timeout_ms); }
+    while (pr < 0 && errno == EINTR);
+    req->ret = pr;
+    req->err = (pr < 0) ? errno : 0;
+    return NULL;
+}
+#else
+typedef struct {
+    HANDLE ev;
+    DWORD ms;
+} io_win_wait_req;
+
+static void *io_win_wait_nogvl_fn(void *arg) {
+    io_win_wait_req *req = (io_win_wait_req *)arg;
+    (void)WaitForSingleObject(req->ev, req->ms);
+    return NULL;
+}
+static void io_win_event_unblock(void *arg) {
+    HANDLE ev = *(HANDLE *)arg;
+    if (ev) (void)SetEvent(ev);
+}
+#endif
+
 static rb_status io_cls_select(rb_handle_scope *sc, rb_handle self, uint32_t argc,
                                const rb_handle *args, rb_handle *out, void *ctx) {
     (void)self; (void)ctx;
@@ -834,18 +1013,37 @@ static rb_status io_cls_select(rb_handle_scope *sc, rb_handle self, uint32_t arg
     int ready = 0;
 #ifndef _WIN32
     size_t total = rcnt + wcnt;
+    int wfd[2] = { -1, -1 };
+    int has_wake = (timeout_ms != 0) && io_make_wake_pipe(wfd);
     if (total == 0) {
-        if (timeout_ms > 0) (void)poll(NULL, 0, timeout_ms);
+        if (timeout_ms > 0) {
+            struct pollfd wp = { has_wake ? wfd[0] : -1, POLLIN, 0 };
+            io_poll_req req = { has_wake ? &wp : NULL, has_wake ? 1u : 0u, timeout_ms, 0, 0 };
+            rb_status st = rb_nogvl(sc, io_poll_nogvl_fn, &req,
+                                    has_wake ? io_pipe_unblock : NULL,
+                                    has_wake ? &wfd[1] : NULL, NULL);
+            if (has_wake) { (void)close(wfd[0]); (void)close(wfd[1]); }
+            if (st != RB_OK) return st;
+        } else if (has_wake) {
+            (void)close(wfd[0]); (void)close(wfd[1]);
+        }
         return rb_make_nil(sc, out);
     }
-    struct pollfd *pfds = (struct pollfd *)calloc(total, sizeof(*pfds));
-    if (!pfds) return RB_OOM;
+    struct pollfd *pfds = (struct pollfd *)calloc(total + (has_wake ? 1u : 0u), sizeof(*pfds));
+    if (!pfds) {
+        if (has_wake) { (void)close(wfd[0]); (void)close(wfd[1]); }
+        return RB_OOM;
+    }
     int pre_ready = 0;
     for (size_t i = 0; i < rcnt; ++i) {
         rb_handle item; rb_io_data *io = NULL;
         rb_status st = rb_array_get(sc, args[0], i, &item);
         if (st == RB_OK) st = get_open_io(sc, item, &io);
-        if (st != RB_OK) { free(pfds); return st; }
+        if (st != RB_OK) {
+            free(pfds);
+            if (has_wake) { (void)close(wfd[0]); (void)close(wfd[1]); }
+            return st;
+        }
         pfds[i].fd = io->fd;
         pfds[i].events = POLLIN;
         if (io->rpos < io->rlen) pre_ready = 1;
@@ -854,28 +1052,45 @@ static rb_status io_cls_select(rb_handle_scope *sc, rb_handle self, uint32_t arg
         rb_handle item; rb_io_data *io = NULL;
         rb_status st = rb_array_get(sc, args[1], i, &item);
         if (st == RB_OK) st = get_open_io(sc, item, &io);
-        if (st != RB_OK) { free(pfds); return st; }
+        if (st != RB_OK) {
+            free(pfds);
+            if (has_wake) { (void)close(wfd[0]); (void)close(wfd[1]); }
+            return st;
+        }
         pfds[rcnt + i].fd = io->fd;
         pfds[rcnt + i].events = POLLOUT;
     }
-    int pr;
-    do { pr = poll(pfds, (nfds_t)total, pre_ready ? 0 : timeout_ms); }
-    while (pr < 0 && errno == EINTR);
-    if (pr < 0) { int e = errno; free(pfds); return rb_io_raise_errno(sc, e, NULL); }
+    if (has_wake) {
+        pfds[total].fd = wfd[0];
+        pfds[total].events = POLLIN;
+    }
+    io_poll_req req = {
+        pfds, (nfds_t)(total + (has_wake && !pre_ready ? 1u : 0u)),
+        pre_ready ? 0 : timeout_ms, 0, 0
+    };
+    rb_status nst = rb_nogvl(sc, io_poll_nogvl_fn, &req,
+                             (has_wake && !pre_ready) ? io_pipe_unblock : NULL,
+                             (has_wake && !pre_ready) ? &wfd[1] : NULL, NULL);
+    if (has_wake) { (void)close(wfd[0]); (void)close(wfd[1]); }
+    if (nst != RB_OK) { free(pfds); return nst; }
+    if (req.ret < 0) { int e = req.err; free(pfds); return rb_io_raise_errno(sc, e, NULL); }
     for (size_t i = 0; i < rcnt; ++i) {
         rb_handle item; rb_io_data *io = NULL;
-        TRY(rb_array_get(sc, args[0], i, &item));
-        TRY(get_open_io(sc, item, &io));
+        rb_status st = rb_array_get(sc, args[0], i, &item);
+        if (st == RB_OK) st = get_open_io(sc, item, &io);
+        if (st != RB_OK) { free(pfds); return st; }
         if (io->rpos < io->rlen || (pfds[i].revents & (POLLIN | POLLHUP | POLLERR))) {
-            TRY(rb_array_push(sc, r_out, item));
+            st = rb_array_push(sc, r_out, item);
+            if (st != RB_OK) { free(pfds); return st; }
             ++ready;
         }
     }
     for (size_t i = 0; i < wcnt; ++i) {
         if (pfds[rcnt + i].revents & (POLLOUT | POLLERR)) {
             rb_handle item;
-            TRY(rb_array_get(sc, args[1], i, &item));
-            TRY(rb_array_push(sc, w_out, item));
+            rb_status st = rb_array_get(sc, args[1], i, &item);
+            if (st == RB_OK) st = rb_array_push(sc, w_out, item);
+            if (st != RB_OK) { free(pfds); return st; }
             ++ready;
         }
     }
@@ -902,7 +1117,15 @@ static rb_status io_cls_select(rb_handle_scope *sc, rb_handle self, uint32_t arg
         TRY(get_open_io(sc, item, &io));
         TRY(rb_array_push(sc, w_out, item)); ++ready;
     }
-    if (!ready && timeout_ms > 0) Sleep((DWORD)timeout_ms);
+    if (!ready && timeout_ms > 0) {
+        HANDLE ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+        if (ev) {
+            io_win_wait_req wreq = { ev, (DWORD)timeout_ms };
+            rb_status wst = rb_nogvl(sc, io_win_wait_nogvl_fn, &wreq, io_win_event_unblock, &ev, NULL);
+            (void)CloseHandle(ev);
+            if (wst != RB_OK) return wst;
+        }
+    }
 #endif
     if (!ready) return rb_make_nil(sc, out);
     rb_handle tri[3] = { r_out, w_out, e_out };

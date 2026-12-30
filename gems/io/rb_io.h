@@ -20,6 +20,7 @@ typedef struct rb_io_data {
     int autoclose;
     int sync;
     int eof;
+    int nonreg;
     int64_t lineno;
     unsigned char rbuf[4096];
     size_t rpos, rlen;

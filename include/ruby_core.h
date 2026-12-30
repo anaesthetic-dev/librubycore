@@ -170,4 +170,12 @@ rb_status rb_keyword_get(rb_handle_scope *, const char *name, rb_handle *out, in
 rb_status rb_wrap_data(rb_handle_scope *, rb_handle klass, const rb_data_type *, void *payload,
                        const rb_handle *reference, rb_handle *out);
 rb_status rb_get_data(rb_handle_scope *, rb_handle, const rb_data_type *, void **payload, rb_handle *reference);
+
+/* Release the GVL to run a blocking C operation without accessing Ruby objects.
+ * The optional unblock callback may be called from another thread while the
+ * internal scheduler lock is held; it must not block or reenter the VM. */
+typedef void *(*rb_nogvl_fn)(void *arg);
+typedef void (*rb_unblock_fn)(void *arg);
+rb_status rb_nogvl(rb_handle_scope *, rb_nogvl_fn fn, void *arg,
+                   rb_unblock_fn unblock, void *unblock_arg, void **result_out);
 #endif

@@ -31,15 +31,18 @@ jobs:
       - uses: ruby/setup-ruby@v1
         with:
           ruby-version: '4.1'
-      - name: Build Core and measurement tools
+      - name: Build Core, Standard CLI, and measurement tools
         run: |
           nice -n 10 cmake -S . -B build/nes -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DRB_ENABLE_JIT=ON -DRB_JIT_TEMPLATES=OFF -DRB_BUILD_TOOLS=ON
           nice -n 10 cmake --build build/nes --target ruby-core rubyc ruby-steady -j2
+          nice -n 10 cmake -S . -B build/nes-std -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DRB_ENABLE_JIT=ON -DRB_JIT_TEMPLATES=OFF -DRB_GEM_PROFILE=standard -DRB_BUILD_TESTS=OFF
+          nice -n 10 cmake --build build/nes-std --target ruby-std -j2
       - name: Verify and measure full NES and CPU component
         run: |
           nice -n 10 python3 -B benchmarks/optcarrot.py --source build/optcarrot \
-            --build build/nes --out optcarrot.json | tee optcarrot.md
+            --build build/nes --std-build build/nes-std --out optcarrot.json | tee optcarrot.md
           sed -n '/^## Optcarrot/,$p' optcarrot.md >> "$GITHUB_STEP_SUMMARY"
         shell: bash
       - uses: actions/upload-artifact@v4

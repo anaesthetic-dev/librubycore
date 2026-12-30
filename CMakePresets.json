@@ -11,20 +11,23 @@
     {"name":"asan","inherits":"test","cacheVariables":{"CMAKE_C_COMPILER":"clang","RB_ENABLE_ASAN":"ON"}},
     {"name":"tools","inherits":"release","cacheVariables":{"RB_BUILD_TOOLS":"ON"}},
     {"name":"standard","inherits":"release","cacheVariables":{"RB_GEM_PROFILE":"standard"}},
-    {"name":"standard-test","inherits":"test","cacheVariables":{"RB_GEM_PROFILE":"standard"}}
+    {"name":"standard-test","inherits":"test","cacheVariables":{"RB_GEM_PROFILE":"standard"}},
+    {"name":"standard-asan","inherits":"asan","cacheVariables":{"RB_GEM_PROFILE":"standard"}}
   ],
   "buildPresets": [
     {"name":"release","configurePreset":"release"}, {"name":"default","configurePreset":"default"},
     {"name":"test","configurePreset":"test"}, {"name":"test-general","configurePreset":"test-general"},
     {"name":"test-wide","configurePreset":"test-wide"}, {"name":"asan","configurePreset":"asan"},
     {"name":"tools","configurePreset":"tools"},
-    {"name":"standard","configurePreset":"standard"}, {"name":"standard-test","configurePreset":"standard-test"}
+    {"name":"standard","configurePreset":"standard"}, {"name":"standard-test","configurePreset":"standard-test"},
+    {"name":"standard-asan","configurePreset":"standard-asan"}
   ],
   "testPresets": [
     {"name":"test","configurePreset":"test","output":{"outputOnFailure":true}},
     {"name":"test-general","configurePreset":"test-general","output":{"outputOnFailure":true}},
     {"name":"test-wide","configurePreset":"test-wide","output":{"outputOnFailure":true}},
     {"name":"asan","configurePreset":"asan","output":{"outputOnFailure":true}},
-    {"name":"standard-test","configurePreset":"standard-test","output":{"outputOnFailure":true}}
+    {"name":"standard-test","configurePreset":"standard-test","output":{"outputOnFailure":true}},
+    {"name":"standard-asan","configurePreset":"standard-asan","output":{"outputOnFailure":true}}
   ]
 }

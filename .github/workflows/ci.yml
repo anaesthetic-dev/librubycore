@@ -20,6 +20,8 @@ jobs:
         include:
           - { runner: ubuntu-latest, cc: gcc, preset: test, arch: X64 }
           - { runner: ubuntu-latest, cc: clang, preset: asan, arch: X64 }
+          - { runner: ubuntu-latest, cc: gcc, preset: standard-test, arch: X64 }
+          - { runner: ubuntu-latest, cc: clang, preset: standard-asan, arch: X64 }
           - { runner: ubuntu-latest, cc: gcc, preset: test-general, arch: X64 }
           - { runner: ubuntu-latest, cc: gcc, preset: test-wide, arch: X64 }
           - { runner: ubuntu-24.04-arm, cc: gcc, preset: test, arch: ARM64 }
@@ -56,6 +58,17 @@ jobs:
           file build/cross/ruby-core.exe | grep 'PE32+'
           test ! -e build/cross/generated/rb_prelude_data.c
           test -z "$(git status --porcelain --untracked-files=all)"
+      - if: matrix.runner == 'ubuntu-latest' && matrix.preset == 'standard-asan'
+        name: Clang ThreadSanitizer (Thread + IO)
+        run: |
+          cmake -S . -B build/tsan -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_C_COMPILER=clang -DRB_GEM_PROFILE=standard -DRB_ENABLE_JIT=OFF \
+            -DRB_BUILD_TESTS=ON -DRB_BUILD_TOOLS=OFF \
+            -DCMAKE_C_FLAGS="-fsanitize=thread -fno-omit-frame-pointer" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=thread"
+          cmake --build build/tsan --target stdlib-thread-test stdlib-io-test --parallel 4
+          build/tsan/stdlib-thread-test
+          build/tsan/stdlib-io-test
 
   windows:
     name: Windows x64 / ${{ matrix.cc }} / ${{ matrix.preset }}
@@ -65,7 +78,9 @@ jobs:
       matrix:
         include:
           - { cc: gcc, preset: test }
+          - { cc: gcc, preset: standard-test }
           - { cc: cl, preset: test }
+          - { cc: cl, preset: standard-test }
           - { cc: clang, preset: asan }
     steps:
       - uses: actions/checkout@v4
@@ -80,12 +95,14 @@ jobs:
           set -eu
           test "$RUNNER_ARCH" = X64
           gcc --version
-          cmake --preset test -DCMAKE_C_COMPILER=gcc
-          cmake --build --preset test --parallel 4
-          ctest --preset test
-          cmake --preset test-wide -DCMAKE_C_COMPILER=gcc
-          cmake --build --preset test-wide --parallel 4
-          ctest --preset test-wide
+          cmake --preset ${{ matrix.preset }} -DCMAKE_C_COMPILER=gcc
+          cmake --build --preset ${{ matrix.preset }} --parallel 4
+          ctest --preset ${{ matrix.preset }}
+          if [ "${{ matrix.preset }}" = "test" ]; then
+            cmake --preset test-wide -DCMAKE_C_COMPILER=gcc
+            cmake --build --preset test-wide --parallel 4
+            ctest --preset test-wide
+          fi
       - if: matrix.cc != 'gcc'
         uses: ilammy/msvc-dev-cmd@v1
         with:

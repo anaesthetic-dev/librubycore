@@ -1660,6 +1660,11 @@ bad_region:
     return vm_error(s, RB_CORE_RUNTIME_ERROR, "invalid exception region");
 }
 
+static RB_NOINLINE rb_status vm_poll_slow(rb_state *s) {
+    rb_gc_poll(s);
+    return rb_thread_check_interrupts(s);
+}
+
 static RB_NOINLINE rb_step vm_exec_general(rb_state *s, int single, uint32_t limit) {
     rb_fiber *f = s->current;
     rb_frame *r;
@@ -1675,7 +1680,10 @@ static RB_NOINLINE rb_step vm_exec_general(rb_state *s, int single, uint32_t lim
         !f->request.argc && !f->request.lookup_origin));
     r = &f->frames[f->frame_count - 1];
     if (r->flags & RB_F_BUILTIN) {
-        if (!single) { rb_gc_poll(s); ++s->instructions; }
+        if (!single) {
+            ++s->instructions;
+            if (RB_UNLIKELY(vm_poll_slow(s) != RB_OK)) return raised(s);
+        }
         return rb_builtin_step(s, f->frame_count - 1);
     }
     code = r->code; base = r->base; countdown = 1;
@@ -1683,7 +1691,7 @@ static RB_NOINLINE rb_step vm_exec_general(rb_state *s, int single, uint32_t lim
 dispatch:
     if (!single) {
         if (!--countdown) {
-            rb_gc_poll(s);
+            if (RB_UNLIKELY(vm_poll_slow(s) != RB_OK)) return raised(s);
             countdown = s->flags & RB_STRESS ? 1u : 64u;
         }
         ++s->instructions;
@@ -2623,7 +2631,8 @@ static RB_NOINLINE int vm_run_builtin(rb_state *s, uint32_t limit, rb_step *out)
         rb_frame *r = &f->frames[f->frame_count - 1];
         rb_step bstep;
         if (!(r->flags & RB_F_BUILTIN)) return 1;
-        rb_gc_poll(s); ++s->instructions;
+        ++s->instructions;
+        if (RB_UNLIKELY(vm_poll_slow(s) != RB_OK)) { *out = raised(s); return 0; }
         bstep = rb_builtin_step(s, f->frame_count - 1);
         if (bstep == RB_STEP_DISPATCH && s->current == f && f->frame_count > limit)
             continue;
@@ -2862,7 +2871,7 @@ static rb_step vm_run_loop(rb_state *s, uint32_t limit) {
                 r->pc = VM_PC_LOGICAL(); \
                 return failed(s, RB_OOM); \
             } \
-            if (RB_UNLIKELY(((uint32_t)_bres & RB_JIT_RET_POLL) || \
+            if (RB_UNLIKELY(((uint32_t)_bres & RB_JIT_RET_POLL) || rb_thread_has_interrupt(s) || \
                 (_crossed && (s->gc.phase != RB_GC_IDLE || s->gc.debt >= s->gc.threshold)))) \
                 VM_POLL_SOON(); \
         } \
@@ -2878,13 +2887,13 @@ static rb_step vm_run_loop(rb_state *s, uint32_t limit) {
     if ((t) < pc) { \
         if (RB_JIT_X64 && s->jit_mode) VM_NATIVE_LOOP(t,1); \
         else RB_JIT_LOOP(s, code, (uint32_t)((t) - code->words) << 2); \
-        if (RB_UNLIKELY(s->gc.phase != RB_GC_IDLE || rb_gc_observed || s->gc.debt >= s->gc.threshold)) \
+        if (RB_UNLIKELY(s->gc.phase != RB_GC_IDLE || rb_gc_observed || s->gc.debt >= s->gc.threshold || rb_thread_has_interrupt(s))) \
             VM_POLL_SOON(); \
     } \
 } while (0)
 #else
 #define VM_BACKEDGE(t) do { \
-    if (RB_UNLIKELY(s->gc.phase != RB_GC_IDLE || rb_gc_observed)) { \
+    if (RB_UNLIKELY(s->gc.phase != RB_GC_IDLE || rb_gc_observed || rb_thread_has_interrupt(s))) { \
         if ((t) < pc) VM_POLL_SOON(); \
     } \
 } while (0)
@@ -2924,10 +2933,10 @@ reload_frame: {
         return vm_exec_general(s, 0, limit);
     if (RB_LIKELY(!rb_gc_observed && s->gc.phase == RB_GC_IDLE &&
         !(s->flags & (RB_STRESS | RB_BOOT)) &&
-        s->gc.debt < s->gc.threshold)) {
+        s->gc.debt < s->gc.threshold && !rb_thread_has_interrupt(s))) {
         s->gc.metrics.last_step = 0;
-    } else {
-        rb_gc_poll(s);
+    } else if (RB_UNLIKELY(vm_poll_slow(s) != RB_OK)) {
+        return raised(s);
     }
     rb_sync_quick_epoch(s);
     regs = f->values + r->base;
@@ -2954,10 +2963,10 @@ enter_simple: {
     code = r->code;
     if (RB_LIKELY(!rb_gc_observed && s->gc.phase == RB_GC_IDLE &&
         !(s->flags & (RB_STRESS | RB_BOOT)) &&
-        s->gc.debt < s->gc.threshold)) {
+        s->gc.debt < s->gc.threshold && !rb_thread_has_interrupt(s))) {
         s->gc.metrics.last_step = 0;
-    } else {
-        rb_gc_poll(s);
+    } else if (RB_UNLIKELY(vm_poll_slow(s) != RB_OK)) {
+        return raised(s);
     }
     rb_sync_quick_epoch(s);
     regs = f->values + r->base;
@@ -2983,7 +2992,8 @@ resume_unwound: {
     cd_base = RB_UNLIKELY(s->flags & RB_STRESS) ? 2 : 65;
     cd = (cd_base << 2) | (int32_t)(vm_quick_bit(s, r, code, 1u) | 1u);
     pc = code->words + (r->pc >> 2);
-    if (RB_UNLIKELY(s->gc.phase != RB_GC_IDLE || s->gc.debt >= s->gc.threshold || rb_gc_observed))
+    if (RB_UNLIKELY(s->gc.phase != RB_GC_IDLE || s->gc.debt >= s->gc.threshold ||
+                    rb_gc_observed || rb_thread_has_interrupt(s)))
         VM_POLL_SOON();
     VM_NEXT();
 }
@@ -3037,11 +3047,11 @@ do_poll:
     s->instructions += (uint64_t)(cd_base - ((cd & ~3) / 4) - 1);
     if (RB_LIKELY(!rb_gc_observed && s->gc.phase == RB_GC_IDLE &&
         !(s->flags & (RB_STRESS | RB_BOOT)) &&
-        s->gc.debt < s->gc.threshold)) {
+        s->gc.debt < s->gc.threshold && !rb_thread_has_interrupt(s))) {
         s->gc.metrics.last_step = 0;
     } else {
         r->pc = VM_PC_LOGICAL();
-        rb_gc_poll(s);
+        if (RB_UNLIKELY(vm_poll_slow(s) != RB_OK)) return raised(s);
     }
     rb_sync_quick_epoch(s);
     {
@@ -4917,7 +4927,8 @@ reload_frame:
         !f->request.argc && !f->request.lookup_origin);
     r = &f->frames[f->frame_count - 1];
     if (r->flags & RB_F_BUILTIN) {
-        rb_gc_poll(s); ++s->instructions;
+        ++s->instructions;
+        if (RB_UNLIKELY(vm_poll_slow(s) != RB_OK)) return raised(s);
         return rb_builtin_step(s, f->frame_count - 1);
     }
     code = r->code;
@@ -4925,10 +4936,10 @@ reload_frame:
         return vm_exec_general(s, 0, limit);
     if (!rb_gc_observed && s->gc.phase == RB_GC_IDLE &&
         !(s->flags & (RB_STRESS | RB_BOOT)) &&
-        s->gc.debt < s->gc.threshold) {
+        s->gc.debt < s->gc.threshold && !rb_thread_has_interrupt(s)) {
         s->gc.metrics.last_step = 0;
-    } else {
-        rb_gc_poll(s);
+    } else if (RB_UNLIKELY(vm_poll_slow(s) != RB_OK)) {
+        return raised(s);
     }
     base = r->base;
     regs = f->values + base;
@@ -4945,11 +4956,11 @@ dispatch:
     if (!--countdown) {
         if (!rb_gc_observed && s->gc.phase == RB_GC_IDLE &&
             !(s->flags & (RB_STRESS | RB_BOOT)) &&
-            s->gc.debt < s->gc.threshold) {
+            s->gc.debt < s->gc.threshold && !rb_thread_has_interrupt(s)) {
             s->gc.metrics.last_step = 0;
         } else {
             r->pc = ip << 2;
-            rb_gc_poll(s);
+            if (RB_UNLIKELY(vm_poll_slow(s) != RB_OK)) return raised(s);
         }
         countdown = s->flags & RB_STRESS ? 1u : 64u;
     }
@@ -5382,7 +5393,7 @@ rb_status rb_run(rb_state *s, uint32_t boundary, rb_value *out) {
             int looped=t.kind>=RB_X_LOOP_BREAK && t.kind<=RB_X_LOOP_RESCUE_NEXT;
             if (t.kind==RB_X_RAISE && t.value!=s->core[RB_CORE_OOM] && rb_type(t.value,RB_T_EXCEPTION)) {
                 rb_exception *e=(rb_exception *)rb_header_of(t.value);
-                if (e->backtrace==RB_NIL && !capture_trace(s,e)) {step=failed(s,RB_OOM);continue;}
+                if (e->backtrace==RB_NIL && !(e->h.flags & RB_EXC_THREAD_KILL) && !capture_trace(s,e)) {step=failed(s,RB_OOM);continue;}
             }
             if (looped && (t.target.fiber!=f->identity || t.target.invocation!=r.invocation || r.handler==RB_NO_INDEX)) {
                 step=failed(s,rb_fail(s,RB_CORE_RUNTIME_ERROR,"inactive loop target")); continue;
@@ -5409,7 +5420,8 @@ rb_status rb_run(rb_state *s, uint32_t boundary, rb_value *out) {
                     } else f->frames[f->frame_count-1].handler=h.next;
                     continue;
                 }
-                if (u->stage == RB_REGION_BODY && t.kind == RB_X_RAISE && (h.kind & RB_H_RESCUE)) {
+                if (u->stage == RB_REGION_BODY && t.kind == RB_X_RAISE && (h.kind & RB_H_RESCUE) &&
+                    !(rb_type(t.value, RB_T_EXCEPTION) && (rb_header_of(t.value)->flags & RB_EXC_THREAD_KILL))) {
                     u->stage = RB_REGION_MATCH; u->pending = t;
                     rb_root_store(s, &u->pending.value, t.value);
                     rb_gc_store(s, &f->h, &f->handled_exception, t.value);

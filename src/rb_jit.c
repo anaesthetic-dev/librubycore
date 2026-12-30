@@ -1919,7 +1919,7 @@ static RB_JIT_COMPILER void jit_compile_call(rb_state *s, const rb_frame *r, rb_
  * caller's remaining instruction budget before returning to the VM. */
 static inline int native_ready(const rb_state *s) {
     return !rb_gc_observed && s->gc.phase == RB_GC_IDLE && s->gc.debt < s->gc.threshold &&
-        !(s->flags & (RB_STRESS | RB_BOOT)) &&
+        !(s->flags & (RB_STRESS | RB_BOOT)) && !rb_thread_has_interrupt(s) &&
         s->active_quick_epoch == s->lookup_epoch && s->lookup_epoch != UINT64_MAX &&
         s->next_identity <= UINT64_MAX - 512;
 }
@@ -2430,7 +2430,8 @@ RB_NOINLINE RB_NO_UBSAN_FN uint64_t rb_jit_run(rb_state *s, const rb_frame *r, u
             loop->retry = after(site->hits, RB_JIT_HOT << (loop->misses - MISS_LIMIT));
         } else if (reason != RB_JIT_SIDE) loop->retry = after(site->hits, RB_JIT_HOT);
     }
-    return (uint64_t)steps << 32 | ((header >> 2) + relative);
+    return ((uint64_t)steps << 32) | ((header >> 2) + relative) |
+           (reason == RB_JIT_POLL && rb_thread_has_interrupt(s) ? RB_JIT_RET_POLL : 0u);
 }
 
 /* ============================================================================
@@ -2450,7 +2451,7 @@ static inline int sf_oom_or_defer(rb_jit_sf_ctx *ctx, rb_value saved_err) {
 static inline int sf_alloc_status(rb_state *s) {
     rb_jit_cache *cache = (rb_jit_cache *)s->jit;
     if (RB_UNLIKELY(s->gc.phase != RB_GC_IDLE || s->gc.debt >= s->gc.threshold ||
-                    (cache && cache->deferred_unmap)))
+                    (cache && cache->deferred_unmap) || rb_thread_has_interrupt(s)))
         return 2;
     return 1;
 }

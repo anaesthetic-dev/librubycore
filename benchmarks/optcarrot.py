@@ -58,7 +58,7 @@ def syntax_probe(lib, build):
     return errors
 
 
-def runtime_probe(build):
+def runtime_probe(build, exe="ruby-core"):
     # Check APIs used after parsing, even when require stops in the first file.
     checks = {
         "File.binread": ('File.binread("probe.nes").bytesize', 16 + 0x4000 + 0x2000),
@@ -73,7 +73,7 @@ def runtime_probe(build):
     }
     results = {}
     for name, (expression, expected) in checks.items():
-        result = run([build / "ruby-core", "-e", expression], allow_error=True)
+        result = run([build / exe, "-e", expression], allow_error=True)
         if not result.returncode and result.stdout.strip() != str(expected):
             raise RuntimeError(f"Incorrect result from {name}: {result.stdout}")
         results[name] = result.stderr.strip() if result.returncode else "ok"
@@ -93,7 +93,7 @@ def cpu_run(build, expected, mode, profile=False):
     return float(stats["cpu_ms"]), int(stats["vm_steps"])
 
 
-def benchmark(args, lib, build, ruby, data):
+def benchmark(args, lib, build, std_build, ruby, data):
     engines = {"CRuby": [ruby, "--disable-gems", "--disable-yjit", "--disable-zjit"]}
     for name in ("YJIT", "ZJIT"):
         cmd = [ruby, "--disable-gems", "--" + name.lower()]
@@ -108,6 +108,8 @@ def benchmark(args, lib, build, ruby, data):
         raise RuntimeError(f"Upstream CPU checksum changed: {expected}")
     data["compile_errors"] = syntax_probe(lib, build)
     data["runtime"] = runtime_probe(build)
+    if std_build:
+        data["runtime_std"] = runtime_probe(std_build, exe="ruby-std")
     print("Headless source errors:", len(data["compile_errors"]), flush=True)
 
     # Always load the real, unmodified emulator. Do not give a failed load a time.
@@ -189,6 +191,11 @@ def report(data):
     print("\n### Independent Core API checks\n")
     for name, status in data["runtime"].items():
         print(f"- `{name}` — {status}")
+    if "runtime_std" in data:
+        ok_cnt = sum(1 for v in data["runtime_std"].values() if v == "ok")
+        print(f"\n### Standard profile API checks (`ruby-std`: {ok_cnt}/{len(data['runtime_std'])} ok)\n")
+        for name, status in data["runtime_std"].items():
+            print(f"- `{name}` — {status}")
 
 
 def main():
@@ -196,6 +203,7 @@ def main():
     parser.add_argument("--revision", action="version", version=REVISION)
     parser.add_argument("--source", required=True, type=Path)
     parser.add_argument("--build", required=True, type=Path)
+    parser.add_argument("--std-build", type=Path, default=None)
     parser.add_argument("--ruby", default="ruby")
     parser.add_argument("--rounds", type=int, default=5)
     parser.add_argument("--frames", type=int, default=60)
@@ -206,6 +214,7 @@ def main():
     if min(args.rounds, args.frames, args.slices) <= 0:
         parser.error("rounds, frames and slices must be positive")
     src, build, out = args.source.resolve(), args.build.resolve(), args.out.resolve()
+    std_build = args.std_build.resolve() if args.std_build else None
     ruby = shutil.which(args.ruby)
     if not ruby:
         parser.error("CRuby executable not found")
@@ -219,7 +228,7 @@ def main():
     with tempfile.TemporaryDirectory() as temp:
         try:
             os.chdir(temp)
-            benchmark(args, src / "lib", build, ruby, data)
+            benchmark(args, src / "lib", build, std_build, ruby, data)
         finally:
             os.chdir(cwd)
             out.write_text(json.dumps(data, indent=2) + "\n")

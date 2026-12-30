@@ -127,6 +127,7 @@ rb_value rb_fiber_new(rb_state *s, rb_value entry) {
     child->request.receiver=child->request.selector=child->request.block=RB_NIL;
     child->request.keywords=RB_UNDEF; child->request.destination=child->resumer_destination=RB_NO_INDEX;
     child->identity=++s->next_identity; child->status=RB_FIBER_NEW;
+    child->owner_thread = s->active_thread ? s->active_thread->thread_id : 1u;
     rb_gc_store(s,&child->h,&child->entry_proc,entry); return rb_heap_value(child);
 }
 rb_step rb_fiber_yield_values(rb_state *s, uint32_t base, uint32_t argc, uint32_t slot, int array) {
@@ -179,6 +180,8 @@ rb_step rb_fiber_builtin(rb_state *s, rb_index frame, unsigned builtin) {
         if (s->api_depth) goto foreign;
         if (!rb_type(self, RB_T_FIBER)) goto receiver;
         child = (rb_fiber *)rb_header_of(self);
+        if (child->owner_thread != (s->active_thread ? s->active_thread->thread_id : 1u))
+            return fiber_error(s, RB_CORE_FIBER_ERROR, "fiber called across threads");
         if (child->status == RB_FIBER_DEAD)
             return fiber_error(s, RB_CORE_FIBER_ERROR, "dead fiber called");
         if (child == f || child == s->main_fiber || child->resumer ||
