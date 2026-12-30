@@ -219,7 +219,7 @@ The cold window includes JIT compilation during the first invocation. Source par
 ## Optcarrot on GitHub Actions
 
 The [Optcarrot workflow](../.github/workflows/optcarrot.yml) runs on pushes to
-`bench/optcarrot`. Native CI and Phase 4 qualification still run on this branch.
+`phase-4`. Native CI and Phase 4 qualification still run on this branch.
 The separate Phase 3 speed workflow skips it. The job checks out the pinned
 [Optcarrot library](https://github.com/mame/optcarrot/tree/c215378a27b2dce8d8e5d98a3ed75e0354c5a840/lib)
 and generates a small silent NROM cartridge in a temporary directory.
@@ -267,7 +267,7 @@ nice -n 10 python3 -B benchmarks/optcarrot.py --source build/optcarrot \
 
 ## Compare speed on GitHub Actions
 
-Pushes to `phase-4-experimental` or `bench/**` run the [Phase 4 JIT workflow](../.github/workflows/jit-bench.yml). The same workflow accepts a manual candidate and baseline. The default baseline is `2bf7eac` (4.8.7). A full run uses five independent jobs.
+Pushes to `phase-4` or `bench/**` run the [Phase 4 JIT workflow](../.github/workflows/jit-bench.yml). The same workflow accepts a manual candidate and baseline. The default baseline is `2bf7eac` (4.8.7). A full run uses five independent jobs.
 
 1. Debian with GCC 14 measures Release stripped CLIs against 450,000 B for `plain` and 600,000 B for `direct` and `dual`.
 2. Ubuntu 24.04 runs the active GC poll trace, Release LTO CTests, CRT boot checks and all 42,000 differential programs in both JIT builds.

@@ -2,7 +2,7 @@ name: Phase 4 JIT Benchmark & Qualification
 
 on:
   push:
-    branches: ['phase-4-experimental', 'bench/**']
+    branches: ['phase-4', 'bench/**']
   workflow_dispatch:
     inputs:
       baseline:

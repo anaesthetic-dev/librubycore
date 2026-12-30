@@ -145,6 +145,8 @@ Phase 3 initially prototyped a partial Windows x64 Assembly slice (`win64_slice.
 
 ## Phase 4 — native foundations and a low-memory JIT
 
+Development and qualification now run on `phase-4`. This branch includes the experimental JIT work and the Optcarrot benchmark.
+
 Stages 4.0–4.2 shipped in `800dcae`. Stage 4.3 added optional site profiling in `bbf7397`. Stage 4.4 introduced opt-in native integer loops on Linux x86-64 in `d99062f`. Stage 4.5 specialized those loops using observed branches and a bounded code cache in `f680624`. Stage 4.6 consolidated the JIT modules and added guarded native calls, object loops and batched iterators in `3548f44`. The C interpreter remains the default executor and the reference for differential tests.
 
 ### 4.0 — native extensions and built-ins
