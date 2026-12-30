@@ -1942,7 +1942,7 @@ static RB_NOINLINE rb_frame *vm_push_other_class(rb_state *s, rb_frame *r,
     const rb_call_cache *cache;
     rb_method *body;
     if ((site->flags & ~1u) || s->gc.phase==RB_GC_SWEEP) return NULL;
-    cache=rb_call_site_slot(s,code,r->pc-4,ordinal,klass,site->flags,code->constants[site->selector]);
+    cache=rb_call_site_slot(s,r,ordinal*sizeof(rb_site),klass,site->flags,code->constants[site->selector]);
     if (!cache || !(body=cache->body) || cache->entry->visibility || !body->code ||
         !(body->code->h.flags & RB_CODE_SIMPLE_PARAMETERS) || body->code->simple_arity!=site->argc)
         return NULL;

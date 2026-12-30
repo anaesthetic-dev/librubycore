@@ -3844,7 +3844,7 @@ static int sf_symbol_send(rb_jit_sf_ctx *ctx, rb_value recv, uint32_t packed, rb
         s->gc.debt >= s->gc.threshold || (code->words[ip] & 255u) != OP_SEND)
         return 0;
     rb_class *klass = rb_header_of(recv)->klass;
-    const rb_call_cache *outer = rb_call_site_slot(s, code, ip << 2, ordinal, klass,
+    const rb_call_cache *outer = rb_call_site_probe(s, code, code->cref, ip << 2, ordinal, klass,
                                                    sp->flags & 1u, code->constants[sp->selector]);
     if (!outer || !outer->body || outer->body->code ||
         (outer->entry->visibility && !(outer->entry->visibility == 1 && (sp->flags & 1u))))
