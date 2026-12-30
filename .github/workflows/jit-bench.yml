@@ -8,7 +8,7 @@ on:
       baseline:
         description: Baseline commit, branch, or tag for A/B comparison
         type: string
-        default: '06d4445'
+        default: '2f16c19'
       candidate:
         description: Candidate commit, branch, or tag (blank uses workflow ref HEAD)
         type: string
@@ -210,7 +210,7 @@ jobs:
     timeout-minutes: 60
     env:
       MODE: ${{ inputs.mode || 'full' }}
-      BASELINE: ${{ inputs.baseline || '06d4445' }}
+      BASELINE: ${{ inputs.baseline || '2f16c19' }}
       CANDIDATE: ${{ inputs.candidate || github.sha }}
       REQ_ROUNDS: ${{ inputs.rounds || '0' }}
     steps:

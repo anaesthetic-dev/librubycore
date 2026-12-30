@@ -1723,6 +1723,27 @@ static void fast_keywords_super_enum(void) {
     rb_close(a);
     rb_close(b);
 
+    /* Verify Fiber#alive? leaf, fast builtin dispatch/resume/yield, shape transition cache
+     * across many child shapes, and caller self_ivars invalidation when a callee mutates shape. */
+    {
+        const char *fb_src =
+            "f = Fiber.new { |n| s = 0; while n > 0; s = s + n; n = Fiber.yield(s); end; s }; "
+            "i = 1; t = 0; while i <= 120; t = t + (f.alive? ? 1 : 0) + f.resume(i); i = i + 1; end; "
+            "t = t + f.resume(0) + (f.alive? ? 1000 : 0); "
+            "class ShapeBox; def initialize(k); @a = k; end; "
+            "def mutate; @b = @a + 1; @c = @b + 2; end; "
+            "def read_after; x = @a; mutate; y = @a + (@b || 0) + (@c || 0); x + y; end; "
+            "def pub(v, add: 1); v + add; end; end; "
+            "sb = ShapeBox.new(1); st = 0; j = 0; "
+            "while j < 100; b = ShapeBox.new(j); st = st + b.read_after + b.public_send(:pub, j, add: 3); j = j + 1; end; "
+            "t + st";
+        rb_state *fa = open_vm(0), *fb = open_vm(RB_JIT_DIRECT);
+        int64_t expected = eval(fa, fb_src);
+        check_execution(fa, fb, fb_src, expected);
+        rb_close(fa);
+        rb_close(fb);
+    }
+
     /* Tight heap_limit OOM during **opts copy inside super and send. */
     rb_state *lim = open_vm(RB_JIT_DIRECT);
     CHECK(eval(lim, "class B; def f(x, **kw); kw; end; end; "

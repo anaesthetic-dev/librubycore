@@ -2359,6 +2359,7 @@ static int sf_ivar_set(rb_jit_sf_ctx *ctx, uint32_t kidx, rb_value val) {
                 if (cur) --cur->references;
                 table->shape = ns;
                 ctx->self_ivars = NULL;
+                ++ctx->shape_writes;
                 rb_gc_barrier_value_fast(s, &table->h, name);
             }
             rb_gc_store_fast(s, &table->h, rb_shape_slot(table, ic->slot), val);
@@ -2378,8 +2379,10 @@ slow_set:
             return 0;
         }
         rb_table *after_tab = owner->ivars;
-        if (!after_tab || !(after_tab->h.flags & RB_TABLE_SHAPED) || after_tab->shape != old_shape)
+        if (!after_tab || !(after_tab->h.flags & RB_TABLE_SHAPED) || after_tab->shape != old_shape) {
             ctx->self_ivars = NULL;
+            ++ctx->shape_writes;
+        }
 #if RB_IVAR_SHAPES
         if (table && after_tab == table && (table->h.flags & RB_TABLE_SHAPED) && table->shape) {
             rb_shape *ns = table->shape;
@@ -2910,7 +2913,7 @@ static RB_NOINLINE int sf_call_unwind(rb_jit_sf_ctx *ctx, const rb_code *caller,
 
 static inline uint32_t sf_edge_set(const rb_code *caller, const rb_class *klass, uint32_t packed) {
     uint32_t h = (uint32_t)((uintptr_t)caller >> 5) ^ packed ^ (klass->cache_id * 17u);
-    return (h ^ (h >> 6)) & (RB_JIT_SF_EDGES - 2u);
+    return (h ^ (h >> 7)) & (RB_JIT_SF_EDGES - 2u);
 }
 
 static RB_NOINLINE int sf_edges_alloc(rb_state *s, rb_jit_cache *cache) {
@@ -3105,17 +3108,19 @@ static RB_NOINLINE int sf_call_slow(rb_jit_sf_ctx *ctx, rb_value recv, uint32_t 
     return 1;
 }
 
-/* Hot native-to-native call dispatcher backed by a 2-way 128-entry
+enum { SF_SLOW_PROFILE = 1u, SF_SLOW_EVICT = 2u };
+
+/* Hot native-to-native call dispatcher backed by a 2-way 256-entry
  * edge cache. Keeps all cold lookup, promotion, and unwind logic out of line. */
 static RB_NO_UBSAN_FN int sf_call_ruby(rb_jit_sf_ctx *ctx, rb_value recv, uint32_t packed, rb_value *dst) {
+    if (RB_UNLIKELY(!rb_is_heap(recv))) return 0;
+    rb_header *rh = rb_header_of(recv);
     rb_state *s = ctx->s;
-    if (RB_UNLIKELY(!rb_is_heap(recv) || rb_type(recv, RB_T_CLASS) ||
-                    ctx->depth >= RB_JIT_SF_MAX_DEPTH || ctx->identities >= 32768u ||
-                    s->gc.debt >= s->gc.threshold))
+    if (RB_UNLIKELY(rh->type == RB_T_CLASS || ctx->depth >= RB_JIT_SF_MAX_DEPTH ||
+                    ctx->identities >= 32768u || s->gc.debt >= s->gc.threshold))
         return 0;
     assert(s->gc.phase == RB_GC_IDLE);
     const rb_code *ccode = ctx->code;
-    rb_header *rh = rb_header_of(recv);
     const rb_class *klass = rh->klass;
     uint32_t eset = sf_edge_set(ccode, klass, packed);
     rb_jit_sf_edge *edges = ctx->sf_edges;
@@ -3138,7 +3143,7 @@ static RB_NO_UBSAN_FN int sf_call_ruby(rb_jit_sf_ctx *ctx, rb_value recv, uint32
         ++ctx->identities;
         ctx->call_steps += 2u;
         ++ctx->nested_inlined;
-        if (RB_UNLIKELY(s->jit_enabled)) rb_jit_record(s, e->target, RB_JIT_ENTRY);
+        if (RB_UNLIKELY(ctx->slow_flags & SF_SLOW_PROFILE)) rb_jit_record(s, e->target, RB_JIT_ENTRY);
         *dst = *rb_shape_slot(tab, e->ivar_slot);
         return 1;
     }
@@ -3151,52 +3156,50 @@ static RB_NO_UBSAN_FN int sf_call_ruby(rb_jit_sf_ctx *ctx, rb_value recv, uint32
         return 0;
     f->value_count = callee_base + nslot;
     rb_value *callee_regs = f->values + callee_base;
-    uint32_t argc = e->argc;
-    const rb_value *src_args = ctx->regs + e->args_off;
-    if (argc) {
-        callee_regs[0] = src_args[0];
-        if (argc > 1) {
-            callee_regs[1] = src_args[1];
-            if (argc > 2) {
-                callee_regs[2] = src_args[2];
-                if (argc > 3) callee_regs[3] = src_args[3];
-            }
-        }
-    }
     {
-        rb_value * restrict p = callee_regs + argc;
-        const rb_value * restrict q = e->init_regs + argc;
-        uint32_t rem = nslot - argc;
-        if (RB_LIKELY(rem <= 16u)) {
-            if (rem) {
-                memcpy(p, q, 32);
-                if (rem > 4u) {
-                    memcpy(p + 4, q + 4, 32);
-                    if (rem > 8u) {
-                        memcpy(p + 8, q + 8, 32);
-                        if (rem > 12u) memcpy(p + 12, q + 12, 32);
+        const rb_value * restrict init = e->init_regs;
+        if (RB_LIKELY(nslot <= 16u)) {
+            if (RB_LIKELY(nslot)) {
+                memcpy(callee_regs, init, 32);
+                if (nslot > 4u) {
+                    memcpy(callee_regs + 4, init + 4, 32);
+                    if (nslot > 8u) {
+                        memcpy(callee_regs + 8, init + 8, 32);
+                        if (nslot > 12u) memcpy(callee_regs + 12, init + 12, 32);
                     }
                 }
             }
         } else {
-            const rb_value *end = callee_regs + nslot;
-            while (p < end) { memcpy(p, q, 32); p += 4; q += 4; }
+            for (uint32_t k = 0; k < nslot; k += 4u) memcpy(callee_regs + k, init + k, 32);
+        }
+    }
+    {
+        uint32_t argc = e->argc;
+        if (argc) {
+            const rb_value *src_args = ctx->regs + e->args_off;
+            callee_regs[0] = src_args[0];
+            if (argc > 1) {
+                callee_regs[1] = src_args[1];
+                if (argc > 2) {
+                    callee_regs[2] = src_args[2];
+                    if (argc > 3) callee_regs[3] = src_args[3];
+                }
+            }
         }
     }
     if (e->seed_self) callee_regs[e->seed_self - 1u] = recv;
 
     rb_code *target = e->target;
-    uint32_t fin_reg = e->finish_reg, cstart = e->cstart, eslot = e->slot;
+    uint32_t meta = (uint32_t)e->finish_reg | ((uint32_t)e->slot << 8) |
+                    ((uint32_t)(e->call_flags & 128u) << 17);
     const rb_code *saved_code = ctx->code;
-    const rb_value *saved_constants = ctx->constants;
     rb_value *saved_regs = ctx->regs;
     rb_table *saved_ivars = ctx->self_ivars;
-    const rb_shape *saved_shape = saved_ivars ? saved_ivars->shape : NULL;
     rb_value saved_self = ctx->self;
+    uint32_t saved_sw = ctx->shape_writes;
     uint32_t saved_tmax = ctx->tail_max;
-    uint32_t id_delta = ++ctx->identities;
-    uint64_t prev_nested = RB_UNLIKELY(s->jit_enabled) ? ctx->nested_hits : 0;
-    uint8_t has_tail = (uint8_t)(e->call_flags & 128u);
+    uint32_t id_delta = (uint32_t)(++ctx->identities);
+    uint32_t prev_nested = RB_UNLIKELY(ctx->slow_flags & SF_SLOW_PROFILE) ? ctx->nested_hits : 0u;
 
     ctx->code = target;
     ctx->constants = target->constants;
@@ -3205,7 +3208,7 @@ static RB_NO_UBSAN_FN int sf_call_ruby(rb_jit_sf_ctx *ctx, rb_value recv, uint32
     rb_table *t = rh->ivars;
     ctx->self_ivars = (e->shape && t && (t->h.flags & RB_TABLE_SHAPED) && t->shape == e->shape)
         ? t : NULL;
-    ctx->tail_max = RB_UNLIKELY(has_tail) ? sf_tail_budget(s, f, ctx, nslot) : 0u;
+    ctx->tail_max = RB_UNLIKELY(meta & (128u << 17)) ? sf_tail_budget(s, f, ctx, nslot) : 0u;
     ++ctx->depth;
 
     typedef uint64_t (*native_sf)(rb_value *, rb_jit_sf_ctx *);
@@ -3217,32 +3220,36 @@ static RB_NO_UBSAN_FN int sf_call_ruby(rb_jit_sf_ctx *ctx, rb_value recv, uint32
     rb_value final_self = ctx->self;
     ctx->tail_max = saved_tmax;
     ctx->code = saved_code;
-    ctx->constants = saved_constants;
+    ctx->constants = saved_code->constants;
     ctx->regs = saved_regs;
     ctx->self = saved_self;
-    ctx->self_ivars = (saved_ivars && (saved_ivars->h.flags & RB_TABLE_SHAPED) &&
-                       saved_ivars->shape == saved_shape) ? saved_ivars : NULL;
+    ctx->self_ivars = RB_LIKELY(ctx->shape_writes == saved_sw) ? saved_ivars : NULL;
 
     uint32_t creason = (uint32_t)(res >> 16) & 0xffffu;
     if (RB_LIKELY(creason == RB_JIT_DONE && !ctx->unwind_len && !ctx->tail_depth)) {
+        uint32_t fin_reg = meta & 255u;
         if (RB_UNLIKELY(fin_reg == 255u)) {
             uint32_t crel = (uint32_t)res & 0xffffu;
-            fin_reg = (target->words[cstart + crel] >> 8) & 255u;
+            fin_reg = (target->words[(target->seed_pc >> 2) + crel] >> 8) & 255u;
         }
         *dst = callee_regs[fin_reg];
-        f->value_count = callee_base;
+        ctx->f->value_count = callee_base;
         ctx->call_steps += ((uint32_t)(res >> 32) & 0xffffu) + 1u;
         ++ctx->nested_hits;
-        rb_jit_cache *cache = (rb_jit_cache *)s->jit;
-        if (RB_UNLIKELY(cache->committed >= (s->jit_limit >> 1)))
-            cache->loops[eslot - 1u].last_use = ++cache->clock;
-        if (RB_UNLIKELY(s->jit_enabled)) {
-            uint64_t hops = has_tail ? (ctx->nested_hits - prev_nested) : 1u;
-            for (uint64_t k = 0; k < hops; ++k) rb_jit_record(s, target, RB_JIT_ENTRY);
+        if (RB_UNLIKELY(ctx->slow_flags)) {
+            rb_state *rs = ctx->s;
+            if (ctx->slow_flags & SF_SLOW_EVICT) {
+                rb_jit_cache *cache = (rb_jit_cache *)rs->jit;
+                cache->loops[((meta >> 8) & 0xffffu) - 1u].last_use = ++cache->clock;
+            }
+            if (ctx->slow_flags & SF_SLOW_PROFILE) {
+                uint64_t hops = (meta & (128u << 17)) ? (uint64_t)(ctx->nested_hits - prev_nested) : 1u;
+                for (uint64_t k = 0; k < hops; ++k) rb_jit_record(rs, target, RB_JIT_ENTRY);
+            }
         }
         return 1;
     }
-    uint64_t inv = s->next_identity + id_delta + ctx->reader_hits + ctx->builtin_sends;
+    uint64_t inv = ctx->s->next_identity + id_delta + ctx->reader_hits + ctx->builtin_sends;
     return sf_call_unwind(ctx, saved_code, target, packed, recv, final_self, dst, saved_regs, callee_base, inv, res);
 }
 
@@ -4816,6 +4823,9 @@ static RB_NO_UBSAN_FN uint64_t execute_safepoint(rb_state *s, const rb_frame *r,
     ctx->reader_key = reader_key;
     ctx->depth = 0;
     ctx->promoting = 0;
+    ctx->shape_writes = 0;
+    ctx->slow_flags = (uint8_t)((s->jit_enabled ? SF_SLOW_PROFILE : 0u) |
+        (cache->committed >= (s->jit_limit >> 1) ? SF_SLOW_EVICT : 0u));
     ctx->tail_depth = 0;
     ctx->tail_max = (meta->flags & SF_META_TAIL) ? sf_tail_budget(s, f, ctx, code->register_count) : 0u;
     ctx->unwind_len = 0;

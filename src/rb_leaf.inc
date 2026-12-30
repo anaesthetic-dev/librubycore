@@ -329,6 +329,11 @@ int rb_string_add_quick(rb_state *s, rb_value self, rb_value other, uint32_t fla
 int rb_leaf_call(rb_state *s, unsigned id, rb_value self, uint32_t args,
                  rb_leaf_args call, rb_value *out, uint32_t *effects) {
     const rb_value *argv; uint32_t argc=call.argc; uint8_t arities;
+    if (id==B_FIBER_ALIVE && !argc && !(call.flags & RB_ARGS_TEXT) && rb_type(self,RB_T_FIBER)) {
+        *effects=0;
+        *out=((const rb_fiber *)rb_header_of(self))->status==RB_FIBER_DEAD ? RB_FALSE : RB_TRUE;
+        return 1;
+    }
     if (id>=B_CORE_LAST || argc>3) return 0;
     arities=leaves[id].arities;
     if (!(arities & (1u<<argc)) || ((call.flags & RB_ARGS_TEXT) && !(arities & LEAF_TEXT))) return 0;

@@ -95,6 +95,12 @@ static rb_shape *shape_alloc_chunk(rb_state *s) {
     return chunk;
 }
 
+static inline uint32_t shape_trans_slot(const rb_shape *parent, rb_value name) {
+    uint32_t pid = parent ? (uint32_t)parent->id : 0u;
+    uint32_t k = (uint32_t)(name >> 3) ^ (uint32_t)(name >> 27);
+    return (pid * 37u ^ k) & 255u;
+}
+
 /* A vacant descriptor has no table or child referring to it. Its stale
  * contents are ignored, so the registry never roots a Symbol or a table. */
 static rb_shape *shape_transition(rb_state *s, rb_shape *parent, rb_value name) {
@@ -104,6 +110,16 @@ static rb_shape *shape_transition(rb_state *s, rb_shape *parent, rb_value name) 
         rb_shape *h=rb_shape_by_id(s,hint);
         if (h && h->references && h->parent==parent && h->name==name) return h;
     }
+    uint32_t tslot=shape_trans_slot(parent,name);
+    uint16_t tid=s->shape_trans_cache[tslot];
+    if (tid) {
+        rb_shape *h=rb_shape_by_id(s,tid);
+        if (h && h->references && h->parent==parent && h->name==name) {
+            if (parent) parent->child_hint=tid;
+            else s->root_shape_hint=tid;
+            return h;
+        }
+    }
     for (uint32_t c=0; c<s->shape_chunk_count; ++c) {
         rb_shape *chunk=s->shape_chunks[c];
         for (uint32_t i=0; i<RB_SHAPE_CHUNK; ++i) {
@@ -112,6 +128,7 @@ static rb_shape *shape_transition(rb_state *s, rb_shape *parent, rb_value name) 
                 if (shape->parent==parent && shape->name==name) {
                     if (parent) parent->child_hint=shape->id;
                     else s->root_shape_hint=shape->id;
+                    s->shape_trans_cache[tslot]=shape->id;
                     return shape;
                 }
             } else if (!vacant) vacant=shape;
@@ -136,6 +153,7 @@ static void shape_append(rb_state *s, rb_table *table, rb_shape *shape, rb_value
     }
     if (parent) parent->child_hint=idx;
     else s->root_shape_hint=idx;
+    s->shape_trans_cache[shape_trans_slot(parent,name)]=idx;
     ++shape->references;
     rb_shape_release(s,parent);
     rb_gc_store_fast(s,&table->h,rb_shape_slot(table,slot),value);

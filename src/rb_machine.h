@@ -519,6 +519,7 @@ struct rb_state {
     void *pools[8];
     struct rb_slab *slabs;
     uint16_t shape_chunk_count, root_shape_hint;
+    uint16_t shape_trans_cache[256]; /* Weak (parent, name) -> shape id transition cache. */
     uint8_t fast_alloc;
 #if RB_ENABLE_JIT
     uint8_t jit_enabled, jit_mode;

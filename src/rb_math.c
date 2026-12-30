@@ -8,11 +8,14 @@ typedef struct math_op {
     double (*unary)(double);
     double (*binary)(double,double);
 } math_op;
+/* Wrap dllimport C99 math functions so static table initializers stay constant on MSVC /MD. */
+static double math_hypot(double x, double y) { return hypot(x, y); }
+static double math_cbrt(double x) { return cbrt(x); }
 static math_op ops[]={
     {"sqrt",sqrt,NULL},{"sin",sin,NULL},{"cos",cos,NULL},{"tan",tan,NULL},
     {"asin",asin,NULL},{"acos",acos,NULL},{"atan",atan,NULL},{"atan2",NULL,atan2},
     {"exp",exp,NULL},{"log",log,NULL},{"log2",log2,NULL},{"log10",log10,NULL},
-    {"hypot",NULL,hypot},{"cbrt",cbrt,NULL},{"sinh",sinh,NULL},{"cosh",cosh,NULL},
+    {"hypot",NULL,math_hypot},{"cbrt",math_cbrt,NULL},{"sinh",sinh,NULL},{"cosh",cosh,NULL},
     {"tanh",tanh,NULL}
 };
 static rb_status math_call(rb_handle_scope *sc,rb_handle self,uint32_t argc,

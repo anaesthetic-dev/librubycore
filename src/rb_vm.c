@@ -2868,8 +2868,31 @@ reload_frame: {
         !f->request.argc && !f->request.lookup_origin);
     r = &f->frames[f->frame_count - 1];
     if (RB_UNLIKELY(r->flags & RB_F_BUILTIN)) {
+        rb_step bstep;
         rb_gc_poll(s); ++s->instructions;
-        return rb_builtin_step(s, f->frame_count - 1);
+        bstep = rb_builtin_step(s, f->frame_count - 1);
+        if (bstep == RB_STEP_DISPATCH && s->current == f && f->frame_count > limit)
+            goto reload_frame;
+        if (bstep == RB_STEP_SWITCH && limit == 0 && !s->api_depth &&
+            s->current->transfer.kind == RB_X_NONE && s->current->frame_count > 0)
+            goto reload_frame;
+        if (bstep == RB_STEP_TRANSFER && s->current == f && f->frame_count > limit + 1) {
+            rb_frame br = f->frames[f->frame_count - 1];
+            if (f->transfer.kind == RB_X_RETURN &&
+                f->transfer.target.fiber == f->identity &&
+                f->transfer.target.invocation == br.invocation &&
+                (br.flags & (RB_F_BUILTIN | RB_F_CONSTRUCT | RB_F_HASH_ITERATION)) == RB_F_BUILTIN &&
+                br.handler == RB_NO_INDEX) {
+                rb_value rv = f->transfer.value;
+                f->value_count = br.base;
+                f->cont_count = br.unwind_base;
+                --f->frame_count;
+                if (br.destination != RB_NO_INDEX) rb_call_store(s, f, br.destination, rv);
+                clear_transfer(f);
+                goto reload_frame;
+            }
+        }
+        return bstep;
     }
     code = r->code;
     if (RB_UNLIKELY(!(code->h.flags & RB_CODE_SEALED) || !(code->flags & C_WORD_MASK)))
@@ -5443,7 +5466,8 @@ rb_status rb_run(rb_state *s, uint32_t boundary, rb_value *out) {
                 f->values[r.base+r.argc] = RB_UNDEF; clear_transfer(f);
                 f->continuations[r.continuation].stage=RB_INDEX_RESULT; step=RB_STEP_DISPATCH; continue;
             }
-            rb_close_upvalues(s, f->frame_count-1);
+            if (RB_UNLIKELY(f->open_upvalues && !(r.flags & (RB_F_BUILTIN | RB_F_LAZY_ENV))))
+                rb_close_upvalues(s, f->frame_count-1);
             /* A return crossing a code invocation is arriving control in every
              * caller, even if its destination is that caller's own serial. */
             if (t.kind==RB_X_METHOD_RETURN) f->transfer.kind=RB_X_RETURN;

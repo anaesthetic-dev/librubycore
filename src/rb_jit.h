@@ -123,14 +123,14 @@ typedef struct rb_jit_sf_ctx {
     uint32_t call_steps;
     uint32_t helper_calls;
     uint32_t nested_hits, nested_inlined;
-    uint32_t tail_depth, tail_max, tail_info;
+    uint32_t tail_depth, tail_max, tail_info, shape_writes;
     uint16_t reader_key, unwind_len, unwind_reason;
-    uint8_t depth, promoting;
+    uint8_t depth, promoting, slow_flags;
     rb_jit_sf_tail tail[RB_JIT_SF_MAX_TAIL];
     rb_jit_sf_unwind unwind[RB_JIT_SF_MAX_DEPTH];
 } rb_jit_sf_ctx;
 
-enum { RB_JIT_SF_EDGES = 128 };
+enum { RB_JIT_SF_EDGES = 256 };
 typedef struct rb_jit_sf_edge {
     const rb_code *caller;
     const rb_class *klass;

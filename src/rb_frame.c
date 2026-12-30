@@ -1623,6 +1623,64 @@ static RB_NOINLINE void quicken_class_new(rb_state *s, const rb_frame *caller, u
     code->words[ip]=(code->orig_words[ip]&~255u)|RB_Q_CLASS_NEW;
 }
 #endif
+static RB_NOINLINE int push_builtin_fast(rb_state *s, rb_fiber *f, rb_method *body, rb_ancestor *origin,
+                                         rb_value receiver, uint32_t flags, uint32_t args, uint32_t argc,
+                                         rb_value kw_val, uint32_t destination) {
+    unsigned id=body->builtin_id;
+    uint32_t base, slots, i;
+    rb_frame *r;
+    rb_cont *c;
+    if (RB_UNLIKELY(s->gc.phase==RB_GC_SWEEP || !f->frame_count || s->next_identity==UINT64_MAX ||
+                    (flags & (2u|RB_ARGS_TEXT|RB_TEXT_CHAIN))))
+        return 0;
+    if (kw_val!=RB_UNDEF) {
+        int transport=id==B_CALL || id==B_NEW || id==B_EXCEPTION_BUILD || id==B_FIBER_RESUME ||
+            id==B_TO_ENUM || id==B_SEND || id==B_PUBLIC_SEND || id==B_MISSING_DRIVER || id==B_PROC_PARAMETERS;
+        if (kw_val!=RB_NIL && !rb_type(kw_val,RB_T_HASH)) return 0;
+        if (!transport && rb_keyword_count(kw_val)) return 0;
+    }
+    slots=argc+8u;
+    base=f->value_count;
+    if (RB_UNLIKELY(slots<argc || f->frame_count>=f->frame_capacity || f->cont_count>=f->cont_capacity ||
+                    slots>f->value_capacity-base))
+        return 0;
+    r=&f->frames[f->frame_count];
+    memset(r,0,sizeof(*r));
+    r->invocation=++s->next_identity;
+    r->previous=f->frame_count-1;
+    r->base=r->arg_base=base;
+    r->nslot=slots;
+    r->flags=RB_F_BUILTIN;
+    r->handler=RB_NO_INDEX;
+    r->destination=destination;
+    r->unwind_base=r->continuation=f->cont_count;
+    r->self=receiver;
+    r->block=RB_NIL;
+    r->keywords=kw_val;
+    r->argc=argc;
+    r->call_flags=flags;
+    r->method=body;
+    r->lookup_origin=origin;
+    c=&f->continuations[f->cont_count];
+    memset(c,0,sizeof(*c));
+    c->pending.value=RB_NIL;
+    for (i=0;i<argc;++i) f->values[base+i]=f->values[args+i];
+    for (;i<slots;++i) f->values[base+i]=RB_NIL;
+    ++f->cont_count; ++f->frame_count; f->value_count+=slots;
+    RB_PROFILE(RB_PROF_BUILTIN,id);
+    if (RB_UNLIKELY(rb_gc_marking(s))) {
+        rb_gc_link(s,&f->h,&body->h);
+        rb_gc_link(s,&f->h,(rb_header *)origin);
+        rb_gc_shade_value(s,receiver);
+        if (rb_is_heap(kw_val)) rb_gc_shade(s,rb_header_of(kw_val));
+        for (i=0;i<argc;++i) {
+            rb_value v=f->values[base+i];
+            if (rb_is_heap(v) || rb_is_symbol(v)) rb_gc_shade_value(s,v);
+        }
+    }
+    return 1;
+}
+
 int rb_fast_send_site(rb_state *s, const rb_frame *caller, uint32_t ordinal,
                       rb_value receiver, uint32_t args, uint32_t destination) {
     rb_fiber *f=s->current;
@@ -1699,7 +1757,10 @@ int rb_fast_send_site(rb_state *s, const rb_frame *caller, uint32_t ordinal,
             if (!(proc->flags & RB_PROC_LAMBDA)) return 0;
             kw=rb_fast_push_kw(s,f,proc->code,proc->env,proc->cref,NULL,NULL,proc->self,
                                flags & ~RB_ARGS_KEYWORDS,args,pos,kw_val,destination,1,1);
-        } else return 0;
+        } else {
+            kw=push_builtin_fast(s,f,body,cache->origin,receiver,
+                                 flags & ~RB_ARGS_KEYWORDS,args,pos,kw_val,destination);
+        }
         if (kw>0) RB_CACHE_EVENT(s,RB_CACHE_HIT);
         return kw;
     }
@@ -1731,11 +1792,16 @@ int rb_fast_send_site(rb_state *s, const rb_frame *caller, uint32_t ordinal,
             }
 #endif
             RB_CACHE_EVENT(s,RB_CACHE_HIT);
+            return fast;
         }
-        return fast;
-#else
-        return 0;
+        if (fast<0) return fast;
 #endif
+        if (!(flags & (2u|RB_ARGS_TEXT|RB_TEXT_CHAIN)) &&
+            push_builtin_fast(s,f,body,cache->origin,receiver,flags,args,site.argc,RB_UNDEF,destination)) {
+            RB_CACHE_EVENT(s,RB_CACHE_HIT);
+            return 1;
+        }
+        return 0;
     }
     if (flags&RB_ARGS_TEXT) return 0;
     if (flags&2u) {
