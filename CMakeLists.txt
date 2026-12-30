@@ -266,7 +266,7 @@ if(RB_BUILD_TESTS)
       endif()
       if(WIN32 AND NOT RB_ENABLE_ASAN AND RB_CALL_CACHE_SIZE STREQUAL "${rb_default_call_cache_size}" AND NOT RB_CODE_FORCE_WIDE)
         add_test(NAME boot-winheap COMMAND "${CMAKE_COMMAND}" "-DMEASURE=$<TARGET_FILE:ruby-measure-control>"
-          -P "${PROJECT_SOURCE_DIR}/cmake/check_boot.cmake")
+          "-DPROFILE=${RB_GEM_PROFILE}" -P "${PROJECT_SOURCE_DIR}/cmake/check_boot.cmake")
       endif()
     endif()
   endif()

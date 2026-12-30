@@ -79,7 +79,7 @@ static rb_status arr_new_impl(rb_handle_scope *sc, uint32_t argc,
         for (int64_t i = 0; i < count; ++i) TRY(rb_array_push(sc, res, def));
     } else {
         for (int64_t i = 0; i < count; ++i) {
-            rb_handle_scope inner; rb_handle idx, v; rb_status st;
+            rb_handle_scope inner; rb_handle idx, v = {0}; rb_status st;
             TRY(rb_scope_open(sc->state, &inner));
             st = rb_make_integer(&inner, i, &idx);
             if (st == RB_OK) st = rb_yield(&inner, 1, &idx, &v);
@@ -173,7 +173,7 @@ static rb_status arr_fill(rb_handle_scope *sc, rb_handle self, uint32_t argc,
             if (!has_blk) {
                 TRY(rb_array_set(sc, self, i, val));
             } else {
-                rb_handle_scope inner; rb_handle idx, v; rb_status st;
+                rb_handle_scope inner; rb_handle idx, v = {0}; rb_status st;
                 TRY(rb_scope_open(sc->state, &inner));
                 st = rb_make_integer(&inner, (int64_t)i, &idx);
                 if (st == RB_OK) st = rb_yield(&inner, 1, &idx, &v);
@@ -193,8 +193,8 @@ static rb_status arr_join_impl(rb_handle_scope *sc, rb_handle self, const char *
     TRY(rb_array_length(sc, self, &len));
     TRY(rb_make_string(sc, "", 0, &acc));
     for (size_t i = 0; i < len; ++i) {
-        rb_handle_scope inner; rb_handle elem, s; rb_status st;
-        const char *ep; size_t elen;
+        rb_handle_scope inner; rb_handle elem, s = {0}; rb_status st;
+        const char *ep = NULL; size_t elen = 0;
         if (i > 0 && slen > 0) TRY(rb_string_append(sc, acc, sep, slen));
         TRY(rb_scope_open(sc->state, &inner));
         st = rb_array_get(&inner, self, i, &elem);
@@ -445,7 +445,7 @@ static rb_status arr_reverse(rb_handle_scope *sc, rb_handle self, uint32_t argc,
     if (bang) {
         TRY(check_not_frozen(sc, self));
         for (size_t i = 0; i < len / 2; ++i) {
-            rb_handle_scope inner; rb_handle a, b; rb_status st;
+            rb_handle_scope inner; rb_handle a, b = {0}; rb_status st;
             TRY(rb_scope_open(sc->state, &inner));
             st = rb_array_get(&inner, self, i, &a);
             if (st == RB_OK) st = rb_array_get(&inner, self, len - 1 - i, &b);
@@ -489,7 +489,7 @@ static rb_status arr_compact(rb_handle_scope *sc, rb_handle self, uint32_t argc,
         TRY(check_not_frozen(sc, self));
         size_t w = 0;
         for (size_t i = 0; i < len; ++i) {
-            rb_handle_scope inner; rb_handle v; rb_type_tag tag; rb_status st;
+            rb_handle_scope inner; rb_handle v; rb_type_tag tag = RB_TYPE_NIL; rb_status st;
             TRY(rb_scope_open(sc->state, &inner));
             st = rb_array_get(&inner, self, i, &v);
             if (st == RB_OK) st = rb_value_type(&inner, v, &tag);
@@ -508,7 +508,7 @@ static rb_status arr_compact(rb_handle_scope *sc, rb_handle self, uint32_t argc,
     rb_handle res;
     TRY(rb_make_array_cap(sc, len, &res));
     for (size_t i = 0; i < len; ++i) {
-        rb_handle_scope inner; rb_handle v; rb_type_tag tag; rb_status st;
+        rb_handle_scope inner; rb_handle v; rb_type_tag tag = RB_TYPE_NIL; rb_status st;
         TRY(rb_scope_open(sc->state, &inner));
         st = rb_array_get(&inner, self, i, &v);
         if (st == RB_OK) st = rb_value_type(&inner, v, &tag);
@@ -570,7 +570,7 @@ static rb_status arr_index(rb_handle_scope *sc, rb_handle self, uint32_t argc,
     TRY(rb_array_length(sc, self, &len));
     for (size_t k = 0; k < len; ++k) {
         size_t i = rev ? (len - 1 - k) : k;
-        rb_handle_scope inner; rb_handle v, r; int hit = 0; rb_status st;
+        rb_handle_scope inner; rb_handle v, r = {0}; int hit = 0; rb_status st;
         TRY(rb_scope_open(sc->state, &inner));
         st = rb_array_get(&inner, self, i, &v);
         if (st == RB_OK) {
@@ -636,7 +636,7 @@ static rb_status arr_select_reject(rb_handle_scope *sc, rb_handle self, uint32_t
     if (inplace) {
         size_t w = 0;
         for (size_t i = 0; i < len; ++i) {
-            rb_handle_scope inner; rb_handle v, r; int keep = 0; rb_status st;
+            rb_handle_scope inner; rb_handle v, r = {0}; int keep = 0; rb_status st;
             TRY(rb_scope_open(sc->state, &inner));
             st = rb_array_get(&inner, self, i, &v);
             if (st == RB_OK) st = rb_yield(&inner, 1, &v, &r);
@@ -658,7 +658,7 @@ static rb_status arr_select_reject(rb_handle_scope *sc, rb_handle self, uint32_t
     rb_handle res;
     TRY(rb_make_array_cap(sc, len, &res));
     for (size_t i = 0; i < len; ++i) {
-        rb_handle_scope inner; rb_handle v, r; int keep = 0; rb_status st;
+        rb_handle_scope inner; rb_handle v, r = {0}; int keep = 0; rb_status st;
         TRY(rb_scope_open(sc->state, &inner));
         st = rb_array_get(&inner, self, i, &v);
         if (st == RB_OK) st = rb_yield(&inner, 1, &v, &r);
@@ -685,7 +685,7 @@ static rb_status arr_pred(rb_handle_scope *sc, rb_handle self, uint32_t argc,
     TRY(rb_block_given(sc, &has_blk));
     TRY(rb_array_length(sc, self, &len));
     for (size_t i = 0; i < len; ++i) {
-        rb_handle_scope inner; rb_handle v, r; int truth = 0; rb_status st;
+        rb_handle_scope inner; rb_handle v, r = {0}; int truth = 0; rb_status st;
         TRY(rb_scope_open(sc->state, &inner));
         st = rb_array_get(&inner, self, i, &v);
         if (st == RB_OK) {
@@ -713,7 +713,7 @@ static rb_status arr_count(rb_handle_scope *sc, rb_handle self, uint32_t argc,
     TRY(rb_array_length(sc, self, &len));
     if (argc == 0 && !has_blk) return rb_make_integer(sc, (int64_t)len, out);
     for (size_t i = 0; i < len; ++i) {
-        rb_handle_scope inner; rb_handle v, r; int hit = 0; rb_status st;
+        rb_handle_scope inner; rb_handle v, r = {0}; int hit = 0; rb_status st;
         TRY(rb_scope_open(sc->state, &inner));
         st = rb_array_get(&inner, self, i, &v);
         if (st == RB_OK) {
@@ -731,7 +731,7 @@ static rb_status arr_flatten_rec(rb_handle_scope *sc, rb_handle src, rb_handle d
     size_t len = 0;
     TRY(rb_array_length(sc, src, &len));
     for (size_t i = 0; i < len; ++i) {
-        rb_handle_scope inner; rb_handle v; rb_type_tag tag; rb_status st;
+        rb_handle_scope inner; rb_handle v; rb_type_tag tag = RB_TYPE_NIL; rb_status st;
         TRY(rb_scope_open(sc->state, &inner));
         st = rb_array_get(&inner, src, i, &v);
         if (st == RB_OK) st = rb_value_type(&inner, v, &tag);
@@ -821,7 +821,7 @@ static rb_status mergesort_arr(rb_handle_scope *sc, rb_handle arr, rb_handle tmp
     TRY(mergesort_arr(sc, arr, tmp, mid, hi, has_blk));
     size_t i = lo, j = mid, k = lo;
     while (i < mid && j < hi) {
-        rb_handle_scope inner; rb_handle a, b; int cmp = 0; rb_status st;
+        rb_handle_scope inner; rb_handle a, b = {0}; int cmp = 0; rb_status st;
         TRY(rb_scope_open(sc->state, &inner));
         st = rb_array_get(&inner, arr, i, &a);
         if (st == RB_OK) st = rb_array_get(&inner, arr, j, &b);

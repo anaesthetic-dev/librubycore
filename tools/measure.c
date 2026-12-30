@@ -270,7 +270,7 @@ static void settle(rb_state *s, tracker *t) {
     CHECK(s->gc.phase==RB_GC_IDLE);
 }
 static void snapshot(rb_state *s, tracker *t, const char *phase) {
-    rb_header *h; size_t count[RB_T_ANCESTOR+1]={0}, headers=0; heap_totals heap=heap_usage(t);
+    rb_header *h; rb_header *heads[]={s->gc.objects,s->gc.old}; size_t count[RB_T_COUNT]={0}, headers=0; heap_totals heap=heap_usage(t);
     CHECK(t->requested==s->gc.allocated_bytes && s->gc.phase==RB_GC_IDLE);
     if (t->private_heap) CHECK(heap.committed>=t->requested && heap.reserved>=heap.committed);
     printf("memory phase=%s requested=%zu requested_peak=%zu usable=%zu usable_peak=%zu live_blocks=%zu allocations=%zu resizes=%zu\n",
@@ -278,8 +278,8 @@ static void snapshot(rb_state *s, tracker *t, const char *phase) {
     if (t->private_heap) printf("heap phase=%s busy_data=%zu busy_overhead=%zu committed=%zu allocator_inclusive=%zu reserved=%zu mappings=%zu observed_commit_peak=%zu observed_reserve_peak=%zu transient_requested_peak=%zu transient_usable_peak=%zu\n",
         phase,heap.busy,heap.overhead,heap.committed,heap.committed+sizeof(*t),heap.reserved,heap.mappings,t->peak_committed,t->peak_reserved,
         t->transient_requested,t->transient_usable);
-    for (h=s->gc.objects;h;h=h->alloc_next) {
-        CHECK(h->type<=RB_T_ANCESTOR); ++count[h->type]; headers+=h->bytes;
+    for (unsigned gen=0;gen<2;++gen) for (h=heads[gen];h;h=h->alloc_next) {
+        CHECK(h->type<RB_T_COUNT); ++count[h->type]; headers+=h->bytes;
         if (h->type==RB_T_FIBER) {
             rb_fiber *f=(rb_fiber *)h;
             printf("stack phase=%s role=%s status=%u values=%u/%u frames=%u/%u continuations=%u/%u capacity_bytes=%zu\n",
@@ -295,7 +295,7 @@ static void snapshot(rb_state *s, tracker *t, const char *phase) {
     {
         uint32_t i,live=0,owners=0;
         for (i=0;i<s->value_count;++i) if (s->value_slots[i].object) ++live;
-        for (h=s->gc.objects;h;h=h->alloc_next) if (h->value_token) ++owners;
+        for (unsigned gen=0;gen<2;++gen) for (h=heads[gen];h;h=h->alloc_next) if (h->value_token) ++owners;
         CHECK(live==owners);
         printf("value_slots phase=%s live=%u count=%u capacity=%u retained_bytes=%zu\n",
             phase,live,s->value_count,s->value_capacity,(size_t)s->value_capacity*sizeof(*s->value_slots));
