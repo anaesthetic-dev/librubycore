@@ -1,0 +1,38 @@
+name: Standard bulk comparison
+on:
+  push:
+    branches: ['phase-4']
+    paths: ['gems/**', 'include/ruby_gem.h', 'include/ruby_core.h', 'src/rb_api.c', 'benchmarks/gem-bulk.py', '.github/workflows/gem-bulk.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  bulk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 1b652dcc0a2330ebd3f65c09020316a024507523
+          path: build/baseline
+          persist-credentials: false
+      - name: Build both revisions with the same toolchain
+        run: |
+          for src in build/baseline .; do
+            nice -n 10 cmake -S "$src" -B "$src/build/bulk" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+              -DRB_ENABLE_JIT=ON -DRB_JIT_TEMPLATES=OFF -DRB_GEM_PROFILE=standard \
+              -DRB_BUILD_TESTS=OFF -DRB_BUILD_TOOLS=ON
+            nice -n 10 cmake --build "$src/build/bulk" --target ruby-steady ruby-steady-profile -j2
+          done
+      - name: Compare five alternating pairs per case
+        run: nice -n 10 python3 -B benchmarks/gem-bulk.py build/baseline/build/bulk build/bulk | tee -a "$GITHUB_STEP_SUMMARY"
+        shell: bash
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gem-bulk
+          path: gem-bulk.json
