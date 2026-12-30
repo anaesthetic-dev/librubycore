@@ -294,6 +294,10 @@ void rb_jit_invalidate(rb_state *s) {
             ((rb_jit_cache *)s->jit)->loops[i].retry = RB_JIT_HOT;
         } else if ((site->pc & 3u) == RB_JIT_CALL) {
             code->jit_rejected = 0;
+#if RB_JIT_X64
+            if (code->ic_count>RB_JIT_SEND_HINTS)
+                memset(rb_jit_call_tail(code),0,rb_jit_call_tail_size(code->ic_count));
+#endif
         }
     }
 }
@@ -2071,8 +2075,13 @@ RB_NOINLINE uint32_t rb_jit_call(rb_state *s, const rb_frame *r, uint32_t pc, ui
         jit_compile_call(s, r, site, loop, word);
         if (!loop->entry) {
             unsigned ordinal = word >> 24;
-            if (loop->retry == UINT32_MAX && ordinal < RB_JIT_SEND_HINTS && !s->jit_enabled)
-                r->code->jit_rejected |= 1u << ordinal;
+            if (loop->retry == UINT32_MAX && !s->jit_enabled) {
+                if (ordinal<RB_JIT_SEND_HINTS) r->code->jit_rejected |= 1u<<ordinal;
+                else if (ordinal<caller->ic_count) {
+                    unsigned bit=ordinal-RB_JIT_SEND_HINTS;
+                    rb_jit_call_tail(caller)[bit>>3] |= (uint8_t)(1u<<(bit&7u));
+                }
+            }
             return 0;
         }
     }

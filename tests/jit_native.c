@@ -2250,6 +2250,37 @@ static rb_status jit_test_gem_init(rb_handle_scope *sc) {
                                  1, 1, RB_LEAF_READ_ONLY, RB_LEAF_RET_ANY_VAL);
 }
 
+static void large_send_hints(void) {
+    /* Put the hot send beyond both the inline hints and the first spill byte.
+     * Skipped sites are distinct even when they share a selector. */
+    rb_state *s=open_vm(RB_JIT_DIRECT);
+    const char *warm=
+        "def format_int(x); (x.to_s+'!').bytesize; end; "
+        "def later(n); if n<0; "
+        "n.to_s; n.to_s; n.to_s; n.to_s; n.to_s; n.to_s; n.to_s; n.to_s; n.to_s; n.to_s; "
+        "n.to_s; n.to_s; n.to_s; n.to_s; n.to_s; n.to_s; n.to_s; n.to_s; n.to_s; n.to_s; "
+        "end; format_int(n); end; "
+        "def repeat(n); i=0; t=0; while i<n; t=later(i); i+=1; end; t; end; repeat(600)";
+    check_result(s,warm,4);
+    const rb_code *caller=NULL;
+    unsigned ordinal=0;
+    for (unsigned i=0;i<RB_JIT_CAPACITY;++i) {
+        const rb_jit_site *site=&s->jit->sites[i];
+        if (!site->code || (site->pc&3u)!=RB_JIT_CALL) continue;
+        unsigned k=site->code->words[site->pc>>2]>>24;
+        if (k>=RB_JIT_SEND_HINTS+8 && !rb_jit_call_ready(site->code,k)) {
+            caller=site->code;
+            ordinal=k;
+            break;
+        }
+    }
+    CHECK(caller && rb_jit_call_ready(caller,ordinal-1) && rb_jit_call_ready(caller,ordinal-8));
+    CHECK(eval(s,"def format_int(x); x+1; end; 1")==1);
+    CHECK(rb_jit_call_ready(caller,ordinal));
+    CHECK(eval(s,"repeat(500)")==500);
+    rb_close(s);
+}
+
 static void range_map_frames(void) {
     static const char src[] =
         "r=(-20...220).map {|i| x=i*2; x+3}; r.length + r[0] + r[239]";
@@ -2397,6 +2428,7 @@ int main(int argc, char **argv) {
         safepoint_regions();
         nested_calls_and_tail();
         fast_keywords_super_enum();
+        large_send_hints();
         range_map_frames();
         symbol_sends();
         leaf_and_return_ops();

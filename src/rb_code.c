@@ -1,5 +1,26 @@
 #include "rb_internal.h"
 
+/* All three quickening paths must initialize the same allocation, including
+ * the optional rejection bits. An IC miss is never a language-level OOM. */
+RB_NOINLINE int rb_prepare_sites(rb_state *s, rb_code *code, uint32_t ordinal) {
+    if (!code->ics) {
+        uint32_t count=code->metadata_bytes/(uint32_t)sizeof(rb_site);
+        rb_value saved=s->pending_error;
+        if (count>256u) count=256u;
+        if (ordinal>=count) return 0;
+        size_t size=rb_site_bytes(count);
+        code->ics=rb_mem(s,NULL,0,size);
+        if (!code->ics) { s->pending_error=saved; return 0; }
+        memset(code->ics,0,size);
+        code->ic_count=(uint16_t)count;
+        code->ic_epoch=s->quick_epoch;
+    } else if (code->ic_epoch!=s->quick_epoch) {
+        memset(code->ics,0,(size_t)code->ic_count*sizeof(*code->ics));
+        code->ic_epoch=s->quick_epoch;
+    }
+    return ordinal<code->ic_count;
+}
+
 /* A logical PC addresses the opcode, never an operand or the end marker. */
 static int entry(const rb_code *c, uint32_t pc) { return !(pc&3u) && pc<c->word_count; }
 

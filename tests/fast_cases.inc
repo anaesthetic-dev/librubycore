@@ -1,3 +1,5 @@
+FAST_CASE("class Switch; def read; if @v; @v; else; 42; end; end; def set(v); @v=v; read; end; end; "
+          "s=Switch.new; s.read==42 && s.set(false)==42 && s.set(0)==0 && s.set('x')=='x' && s.set(nil)==42")
 FAST_CASE("a=(-8...15).map {|x| tmp=x if x==0; [x,tmp]}; gc; "
           "a.length==23 && a[8]==[0,0] && a[9]==[1,nil] && a[-1]==[14,nil] && (5..3).map {|n| n}==[]")
 FAST_CASE("a=(1..25).collect {|i| next 9 if i==12; 'x'+i.to_s}; gc; "

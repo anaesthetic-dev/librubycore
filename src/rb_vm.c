@@ -2135,23 +2135,7 @@ static RB_NOINLINE uint32_t vm_quicken_fixnum(rb_state *s, const rb_frame *r, rb
             if (fop == RB_FOP_MOD && rb_is_fixnum(right)) {
                 int64_t d = rb_fixnum_get(right);
                 if (d >= 2 && (uint64_t)d <= UINT32_MAX) {
-                    if (!code->ics) {
-                        uint32_t count = code->metadata_bytes / (uint32_t)sizeof(rb_site);
-                        rb_value saved = s->pending_error;
-                        if (count > 256u) count = 256u;
-                        if (sc < count) {
-                            code->ics = rb_mem(s, NULL, 0, (size_t)count * sizeof(*code->ics));
-                            if (code->ics) {
-                                memset(code->ics, 0, (size_t)count * sizeof(*code->ics));
-                                code->ic_count = (uint16_t)count;
-                                code->ic_epoch = s->quick_epoch;
-                            } else s->pending_error = saved;
-                        }
-                    } else if (code->ic_epoch != s->quick_epoch) {
-                        memset(code->ics, 0, (size_t)code->ic_count * sizeof(*code->ics));
-                        code->ic_epoch = s->quick_epoch;
-                    }
-                    if (code->ics && sc < code->ic_count) {
+                    if (rb_prepare_sites(s, code, sc)) {
                         uint32_t du = (uint32_t)d;
                         code->ics[sc].mod_magic = UINT64_C(0xFFFFFFFFFFFFFFFF) / du + 1u;
                         code->ics[sc].mod_rhs = right;
@@ -4567,6 +4551,16 @@ L_op_ivar_get: {
         } else value = RB_UNDEF;
     } else value = rb_ivar_pair_get(s, table, name);
     value = c ? (value == RB_UNDEF ? RB_FALSE : RB_TRUE) : (value == RB_UNDEF ? RB_NIL : value);
+    /* A forward predicate on the value just read needs no second dispatch.
+     * Keep the destination live for joins, and never cross a poll or backedge. */
+    if ((*pc & 65535u) == (OP_BRANCH_FALSE | (a << 8)) && cd >= 8 && VM_DIRECT()) {
+        const uint32_t *target = code->words + ((*pc >> 16) & 255u);
+        if (target > pc) {
+            cd -= 4;
+            RB_PROFILE(RB_PROF_OPCODE, OP_BRANCH_FALSE);
+            pc = rb_truthy(value) ? pc + 1 : target;
+        }
+    }
     VM_STORE_NEXT(a, value);
 }
 

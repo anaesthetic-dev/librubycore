@@ -128,6 +128,8 @@ static void run_suite(rb_handle_scope *sc) {
                    "class Reading; def a; 10; end; end; t+saved.call+x.a+y.old_a", 1819);
     expect_int(sc, "class EmptyReader; attr_reader :absent; end; o=EmptyReader.new; "
                    "begin; o.absent(1); 0; rescue ArgumentError; o.absent.nil? ? 1 : 0; end", 1);
+    expect_int(sc, "module NamedField; attr_accessor :num; end; class NamedRecord; "
+                   "include NamedField; end; rec=NamedRecord.new; rec.num=42; rec.num", 42);
     expect_int(sc, "module FunctionsTest; module_function; def four; 4; end; end; FunctionsTest.four", 4);
     expect_int(sc, "class CallbackTest; def compute(a: 2); yield a; end; end; "
                    "obj=CallbackTest.new; m=obj.method(:compute); "

@@ -296,7 +296,7 @@ def report(data):
     if "nes_phases_ms" in data:
         p = data["nes_jit"]
         print(f"\nStandard direct preflight {p['native_pct']:.2f}% of {p['vm_steps']} VM steps native, "
-              f"{p['side_exits']} loop exits, {p['safepoint_calls']} helpers, {p['committed']} committed bytes")
+              f"{p['side_exits']} side exits, {p['safepoint_calls']} helpers, {p['committed']} committed bytes")
         print("\n### Full NES · separate phase probes · median ms inside Ruby")
         print("|Engine|Require|Construct/reset|Frames|Checksum/dispose|\n|---|---:|---:|---:|---:|")
         for name, rows in data["nes_phases_ms"].items():

@@ -1549,21 +1549,7 @@ static RB_NOINLINE void quicken_site(rb_state *s, const rb_frame *caller, uint32
             (flags & ~(3u|RB_CALL_LITERAL)) || !(body->code->h.flags & RB_CODE_SIMPLE_PARAMETERS) ||
             pos!=simple_arity(body->code)) return;
         if (!quicken_prepare(s,code)) return;
-        if (!code->ics) {
-            uint32_t count=code->metadata_bytes/(uint32_t)sizeof(rb_site);
-            rb_value saved=s->pending_error;
-            if (count>256u) count=256u;
-            if (ordinal>=count) return;
-            code->ics=rb_mem(s,NULL,0,(size_t)count*sizeof(*code->ics));
-            if (!code->ics) { s->pending_error=saved; return; }
-            memset(code->ics,0,(size_t)count*sizeof(*code->ics));
-            code->ic_count=(uint16_t)count;
-            code->ic_epoch=s->quick_epoch;
-        } else if (code->ic_epoch!=s->quick_epoch) {
-            memset(code->ics,0,(size_t)code->ic_count*sizeof(*code->ics));
-            code->ic_epoch=s->quick_epoch;
-        }
-        if (ordinal>=code->ic_count) return;
+        if (!rb_prepare_sites(s,code,ordinal)) return;
         if (code->words[ip] == ((code->orig_words[ip]&~255u)|RB_Q_SEND_RUBY) && code->ics[ordinal].klass) return;
         klass->flags |= RB_CLASS_CACHED;
         code->ics[ordinal]=(rb_site_ic){{{klass,body,origin,body->code}}};
@@ -1657,21 +1643,7 @@ static RB_NOINLINE void quicken_class_new(rb_state *s, const rb_frame *caller, u
         !init->method || !init->method->code || !(init->method->code->h.flags & RB_CODE_SIMPLE_PARAMETERS) ||
         site.argc!=simple_arity(init->method->code)) return;
     if (!quicken_prepare(s,code)) return;
-    if (!code->ics) {
-        uint32_t count=code->metadata_bytes/(uint32_t)sizeof(rb_site);
-        rb_value saved=s->pending_error;
-        if (count>256u) count=256u;
-        if (ordinal>=count) return;
-        code->ics=rb_mem(s,NULL,0,(size_t)count*sizeof(*code->ics));
-        if (!code->ics) { s->pending_error=saved; return; }
-        memset(code->ics,0,(size_t)count*sizeof(*code->ics));
-        code->ic_count=(uint16_t)count;
-        code->ic_epoch=s->quick_epoch;
-    } else if (code->ic_epoch!=s->quick_epoch) {
-        memset(code->ics,0,(size_t)code->ic_count*sizeof(*code->ics));
-        code->ic_epoch=s->quick_epoch;
-    }
-    if (ordinal>=code->ic_count) return;
+    if (!rb_prepare_sites(s,code,ordinal)) return;
     if (cur==RB_Q_CLASS_NEW && code->ics[ordinal].klass) return;
     klass->flags |= RB_CLASS_CACHED;
     code->ics[ordinal]=(rb_site_ic){{{klass,init->method,init->origin,init->method->code}}};

@@ -597,7 +597,7 @@ void rb_object_free(rb_state *s, rb_header *h) {
         FREE(v->local_names, rb_code_storage(v,v->local_count,8,C_SPARE_LOCALS));
         FREE(v->handlers, rb_code_storage(v,v->handler_count,sizeof(rb_handler),C_SPARE_HANDLERS));
         FREE(v->metadata, rb_code_storage(v,v->metadata_bytes,1,C_SPARE_METADATA));
-        FREE(v->ics, (size_t)v->ic_count * sizeof(*v->ics));
+        FREE(v->ics, rb_site_bytes(v->ic_count));
         FREE(v->orig_words, (size_t)(v->word_count >> 2) * sizeof(*v->orig_words));
         FREE(v->init_regs, (size_t)(v->register_count + 3u) * sizeof(*v->init_regs)); break; }
     case RB_T_ENV: { rb_env *v = (rb_env *)h;

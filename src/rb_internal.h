@@ -261,6 +261,15 @@ void *rb_mem(rb_state *s, void *old, size_t before, size_t after);
 #define RB_JIT_METHOD(s,code) ((void)0)
 #define RB_JIT_LOOP(s,code,pc) ((void)0)
 #endif
+/* The interpreter and native tiers share the same weak site table. */
+static inline size_t rb_site_bytes(unsigned count) {
+    size_t size=(size_t)count*sizeof(rb_site_ic);
+#if RB_ENABLE_JIT && RB_JIT_X64
+    size+=rb_jit_call_tail_size(count);
+#endif
+    return size;
+}
+int rb_prepare_sites(rb_state *s, rb_code *code, uint32_t ordinal);
 void rb_pool_drain(rb_state *s);
 rb_header *rb_object_new(rb_state *s, uint8_t type, size_t bytes, unsigned klass);
 rb_header *rb_object_alloc(rb_state *s, uint8_t type, size_t bytes, size_t zero_bytes, unsigned klass);

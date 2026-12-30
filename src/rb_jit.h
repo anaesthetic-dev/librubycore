@@ -248,10 +248,20 @@ enum { RB_JIT_DONE, RB_JIT_GUARD, RB_JIT_OVERFLOW, RB_JIT_POLL, RB_JIT_SIDE, RB_
 #define RB_JIT_RET_UNWOUND UINT32_C(0x20000000)
 #define RB_JIT_RET_MASK    UINT32_C(0x1fffffff)
 
-/* Only cache decisions which already last until lookup invalidation.
- * Larger ordinals keep using the normal site table. Never alias two sends. */
+/* The first twelve sites fit in rb_code. Larger methods keep one bit per
+ * additional ordinal immediately after the weak ICs. A rejected call graph
+ * is still eligible for safepoint compilation in the callee. */
+static inline size_t rb_jit_call_tail_size(unsigned count) {
+    return count>RB_JIT_SEND_HINTS ? (count-RB_JIT_SEND_HINTS+7u)/8u : 0;
+}
+static inline uint8_t *rb_jit_call_tail(const rb_code *code) {
+    return (uint8_t *)(code->ics+code->ic_count);
+}
 static inline int rb_jit_call_ready(const rb_code *code, unsigned ordinal) {
-    return ordinal >= RB_JIT_SEND_HINTS || !(code->jit_rejected & (1u << ordinal));
+    if (ordinal<RB_JIT_SEND_HINTS) return !(code->jit_rejected & (1u<<ordinal));
+    if (ordinal>=code->ic_count) return 1;
+    unsigned bit=ordinal-RB_JIT_SEND_HINTS;
+    return !(rb_jit_call_tail(code)[bit>>3] & (1u<<(bit&7u)));
 }
 
 static inline int rb_jit_body_ready(rb_state *s, const rb_code *code) {

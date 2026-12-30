@@ -88,7 +88,8 @@ static rb_status define_reader(rb_handle_scope *sc, rb_handle owner, rb_value se
     rb_handle keep;
     rb_value klass;
     RB_TRY(rb_handle_get(sc,owner,&klass));
-    if (!rb_type(klass,RB_T_CLASS)) return rb_gem_raise(sc,"TypeError","expected class or module");
+    if (!rb_type(klass,RB_T_CLASS) && !rb_type(klass,RB_T_MODULE))
+        return rb_gem_raise(sc,"TypeError","expected class or module");
     if (rb_header_of(klass)->flags & RB_OBJ_FROZEN)
         return rb_gem_raise(sc,"FrozenError","frozen namespace");
     rb_code *code=(rb_code *)rb_object_new(s,RB_T_CODE,sizeof(*code),RB_CORE_COUNT);
