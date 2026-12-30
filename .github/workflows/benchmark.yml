@@ -26,7 +26,7 @@ on:
         default: gcc
   # Opt in from a feature branch before this file reaches the default branch.
   push:
-    branches: ['bench/**']
+    branches: ['bench/**', '!bench/optcarrot']
 
 permissions:
   contents: read

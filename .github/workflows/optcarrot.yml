@@ -1,0 +1,49 @@
+name: Optcarrot headless
+on:
+  push:
+    branches: ['bench/optcarrot']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: optcarrot-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  optcarrot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: upstream
+        run: echo "revision=$(python3 -B benchmarks/optcarrot.py --revision)" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          repository: mame/optcarrot
+          ref: ${{ steps.upstream.outputs.revision }}
+          path: build/optcarrot
+          sparse-checkout: lib
+          persist-credentials: false
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '4.1'
+      - name: Build Core and measurement tools
+        run: |
+          nice -n 10 cmake -S . -B build/nes -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DRB_ENABLE_JIT=ON -DRB_JIT_TEMPLATES=OFF -DRB_BUILD_TOOLS=ON
+          nice -n 10 cmake --build build/nes --target ruby-core rubyc ruby-steady -j2
+      - name: Verify and measure full NES and CPU component
+        run: |
+          nice -n 10 python3 -B benchmarks/optcarrot.py --source build/optcarrot \
+            --build build/nes --out optcarrot.json | tee optcarrot.md
+          sed -n '/^## Optcarrot/,$p' optcarrot.md >> "$GITHUB_STEP_SUMMARY"
+        shell: bash
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: optcarrot
+          path: optcarrot.json
