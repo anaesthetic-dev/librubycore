@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Measure the headless Optcarrot NES and its isolated CPU separately."""
 import argparse
+from collections import Counter
 import json
 import os
 from pathlib import Path
@@ -141,6 +142,22 @@ def dispatch_probe(build, expected, ref, rounds):
     return samples
 
 
+def sample_nes(exe, lib, checksum):
+    result = run([exe, "-I", lib, "full.rb"], mode="idle")
+    if int(result.stdout.splitlines()[0]) != checksum:
+        raise RuntimeError("NES sample checksum mismatch")
+    lines = result.stdout.splitlines()
+    mappings = [line.split(None, 5) for line in lines[lines.index("maps_begin")+1:lines.index("maps_end")]]
+    base = int(next(m[0].split("-")[0] for m in mappings if m[-1] == str(exe) and int(m[2], 16) == 0), 16)
+    pcs = [int(line[4:], 16) - base for line in lines if line.startswith("rip=")]
+    if not pcs:
+        raise RuntimeError("Empty SIGPROF report")
+    symbols = subprocess.run(["addr2line", "-f", "-e", exe], timeout=30, text=True, check=True,
+                             input="".join(f"{max(pc, 0):x}\n" for pc in pcs), capture_output=True)
+    counts = Counter(symbols.stdout.splitlines()[::2])
+    return {"samples": len(pcs), "symbols": dict(counts.most_common())}
+
+
 def benchmark(args, lib, build, std_build, ruby, data):
     engines = {"CRuby": [ruby, "--disable-gems", "--disable-yjit", "--disable-zjit"]}
     for name in ("YJIT", "ZJIT"):
@@ -181,13 +198,15 @@ def benchmark(args, lib, build, std_build, ruby, data):
             break
         if int(result.stdout) != checksum:
             raise RuntimeError(f"NES checksum mismatch on {exe.name} {mode}: {result.stdout}")
+        if args.baseline:
+            commands["previous " + mode] = [args.baseline_std / "ruby-std", "-I", lib, "full.rb"]
         commands[mode] = full
 
     times = data["nes_wall_ms"] = {name: [] for name in commands}
     for i in range(args.rounds):
         for name in list(commands)[::(-1 if i % 2 else 1)]:
             start = time.perf_counter()
-            result = run(commands[name], mode=name)
+            result = run(commands[name], mode=name.removeprefix("previous "))
             elapsed = time.perf_counter() - start
             if int(result.stdout) != checksum:
                 raise RuntimeError(f"NES checksum mismatch on {name}: {result.stdout}")
@@ -200,18 +219,27 @@ def benchmark(args, lib, build, std_build, ruby, data):
         if actual != expected:
             raise RuntimeError(f"CPU mismatch on {mode}: {actual} != {expected}")
     data["jit"] = cpu_run(build, expected, "direct", profile=True)
-    times = data["cpu_ms"] = {name: [] for name in [*engines, "idle", "direct"]}
+    if args.baseline:
+        data["previous_jit"] = cpu_run(args.baseline, expected, "direct", profile=True)
+    times = data["cpu_ms"] = {name: [] for name in engines}
+    for mode in ("idle", "direct"):
+        if args.baseline:
+            times["previous " + mode] = []
+        times[mode] = []
     for i in range(args.rounds):
         for name in list(times)[::(-1 if i % 2 else 1)]:
             if name in engines:
                 ms = float(run(engines[name] + ["-e", STEADY, str(expected)]).stdout)
             else:
-                ms, steps = cpu_run(build, expected, name)
-                if steps != data["jit"]["vm_steps"]:
+                prev = name.startswith("previous ")
+                ms, steps = cpu_run(args.baseline if prev else build, expected, name.removeprefix("previous "))
+                if steps != data["previous_jit" if prev else "jit"]["vm_steps"]:
                     raise RuntimeError(f"CPU instruction count mismatch on {name}: {steps}")
             times[name].append(ms)
     if args.dispatch_probe:
         data["dispatch_probe"] = dispatch_probe(build, expected, ref, args.rounds)
+    if std_build and os.environ.get("RB_STEADY_SAMPLE_US"):
+        data["nes_profile"] = sample_nes(std_build / "ruby-std-sample", lib, checksum)
 
 
 def report(data):
@@ -231,6 +259,14 @@ def report(data):
     print("|Engine|ms|\n|---|---:|")
     for name, samples in data["cpu_ms"].items():
         print(f"|{name}|{statistics.median(samples):.2f}|")
+    if "previous_jit" in data:
+        print("\n### Paired times against previous build")
+        print("|Workload|Mode|Median change|Wins|\n|---|---|---:|---:|")
+        for label, key in (("NES", "nes_wall_ms"), ("CPU", "cpu_ms")):
+            for mode in ("idle", "direct"):
+                ratios = [x / y for x, y in zip(data[key][mode], data[key]["previous " + mode])]
+                delta = statistics.median(ratios) - 1
+                print(f"|{label}|{mode}|{delta:+.2%}|{sum(x < 1 for x in ratios)}/{len(ratios)}|")
     if "dispatch_probe" in data:
         print("\n### Diagnostic CPU copies · shared opcode case · thread ms")
         print("|Call variant|CRuby|Core idle|")
@@ -240,6 +276,11 @@ def report(data):
     j = data["jit"]
     print(f"\nCore {j['vm_steps']} steps, direct {j['native_pct']:.2f}% native, "
           f"{j['code_bytes']} code bytes, {j['committed']} committed bytes")
+    if "nes_profile" in data:
+        p = data["nes_profile"]
+        print(f"\n### Full NES · Standard idle · {p['samples']} SIGPROF samples\n")
+        for sym, count in list(p["symbols"].items())[:20]:
+            print(f"- `{sym}` {count / p['samples']:.1%}")
     print("\n### Headless library compile errors\n")
     for path, error in data["compile_errors"].items():
         url = f"https://github.com/mame/optcarrot/blob/{REVISION}/lib/{path}#L{error['line']}"
@@ -260,6 +301,8 @@ def main():
     parser.add_argument("--source", required=True, type=Path)
     parser.add_argument("--build", required=True, type=Path)
     parser.add_argument("--std-build", type=Path, default=None)
+    parser.add_argument("--baseline", type=Path)
+    parser.add_argument("--baseline-std", type=Path)
     parser.add_argument("--ruby", default="ruby")
     parser.add_argument("--rounds", type=int, default=5)
     parser.add_argument("--frames", type=int, default=60)
@@ -268,6 +311,11 @@ def main():
     parser.add_argument("--require-full", action="store_true")
     parser.add_argument("--out", required=True, type=Path)
     args = parser.parse_args()
+    if args.baseline or args.baseline_std:
+        if not (args.baseline and args.baseline_std and args.std_build):
+            parser.error("paired runs need --baseline, --baseline-std and --std-build")
+        args.baseline = args.baseline.resolve()
+        args.baseline_std = args.baseline_std.resolve()
     if min(args.rounds, args.frames, args.slices) <= 0:
         parser.error("rounds, frames and slices must be positive")
     src, build, out = args.source.resolve(), args.build.resolve(), args.out.resolve()

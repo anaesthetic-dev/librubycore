@@ -6,6 +6,11 @@
 #include "jit_profile.h"
 #endif
 #include <stdlib.h>
+#ifdef RB_SAMPLE_CPU
+void rb_sample_begin(void);
+void rb_sample_end(void);
+void rb_sample_report(void);
+#endif
 
 static int print_string(rb_handle_scope *scope, rb_handle value, FILE *stream) {
     char small[512], *buffer=small;
@@ -50,8 +55,14 @@ int main(int argc, char **argv) {
 #if RB_ENABLE_JIT
     int report_jit = jit_profile_start(s);
 #endif
+#ifdef RB_SAMPLE_CPU
+    rb_sample_begin();
+#endif
     status=from_file ? rb_eval_file(&scope,argv[first],&result) :
         rb_eval_named(&scope,argv[first+1],strlen(argv[first+1]),"-e",1,NULL,&result);
+#ifdef RB_SAMPLE_CPU
+    rb_sample_end();
+#endif
     if (status==RB_OK && rb_get_integer(&scope,result,&integer)==RB_OK) printf("%" PRId64 "\n",integer);
     else if (status==RB_OK && rb_get_float(&scope,result,&floating)==RB_OK) printf("%.17g\n",floating);
     else {
@@ -62,6 +73,9 @@ int main(int argc, char **argv) {
     }
 #if RB_ENABLE_JIT
     if (report_jit) jit_profile_report(s);
+#endif
+#ifdef RB_SAMPLE_CPU
+    rb_sample_report();
 #endif
     rb_scope_close(&scope); rb_close(s);
     return status==RB_OK ? 0 : 1;
