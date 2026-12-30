@@ -250,6 +250,20 @@ to succeed. It checks the full checksum independently for each mode before
 timing and after every run. A crash, timeout, missing API or mismatch fails
 the job. The Core-only API report is informational.
 
+For an A/B run, pass `--baseline build/previous --baseline-std build/previous-std`
+with matching Core and Standard Release builds. Actions builds revision
+`9918513` on the same runner and reverses engine order on alternate rounds.
+The change is the median of the per-round candidate/baseline ratios minus one.
+A win means a shorter elapsed time for the full NES or less thread CPU time
+for the isolated CPU. VM step equality is checked within each revision because
+bytecode generation can change between revisions.
+
+On Linux x86-64, setting `RB_STEADY_SAMPLE_US=500` adds a separate Standard
+idle run after all timings. It checks the same 60-frame checksum, resolves
+instruction pointers with `addr2line` and stores the full symbol histogram
+under `nes_profile` in the JSON artifact. Unresolved samples count toward
+the total. Build the `ruby-std-sample` target with tooling enabled for this run.
+
 The optional `--dispatch-probe` measures five temporary CPU variants after
 the official timings. Each introduces the same opcode case and table read.
 `splat` retains the packed send, `indexed` passes individual table elements,
@@ -271,8 +285,8 @@ nice -n 10 cmake -S . -B build/nes -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DRB_ENABLE_JIT=ON -DRB_JIT_TEMPLATES=OFF -DRB_BUILD_TOOLS=ON
 nice -n 10 cmake --build build/nes --target ruby-core rubyc ruby-steady -j2
 nice -n 10 cmake -S . -B build/nes-std -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DRB_ENABLE_JIT=ON -DRB_JIT_TEMPLATES=OFF -DRB_GEM_PROFILE=standard -DRB_BUILD_TESTS=OFF
-nice -n 10 cmake --build build/nes-std --target ruby-std -j2
+  -DRB_ENABLE_JIT=ON -DRB_JIT_TEMPLATES=OFF -DRB_GEM_PROFILE=standard -DRB_BUILD_TESTS=OFF -DRB_BUILD_TOOLS=ON
+nice -n 10 cmake --build build/nes-std --target ruby-std ruby-std-sample -j2
 nice -n 10 python3 -B benchmarks/optcarrot.py --source build/optcarrot \
   --build build/nes --std-build build/nes-std --require-full --dispatch-probe --out build/optcarrot.json
 ```

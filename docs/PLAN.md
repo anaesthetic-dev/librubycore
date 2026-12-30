@@ -255,7 +255,7 @@ The [seventh experiment (Phase 4.8.7)](BENCHMARKS.md#phase-487-generic-sf_op_lea
 
 The [Phase 4.8.8 ORM experiment](BENCHMARKS.md#phase-488-polymorphic-constructors-and-keyword-dispatch) extends native calls through constructors, explicit `super`, keyword binding and shared ivar layouts. A compiled loop can request compilation of a conditional callee after four observed visits. The regression fixture calls that method only 60 times, below the standalone threshold of 64. A separate 40-class workload measures scaling without changing the original seven-workload mean.
 
-Use the [isolated Optcarrot CPU](BENCHMARKS.md#optcarrot-compatibility-and-cpu-baseline) to profile nested post-test loops and dynamic sends. Keep the full Standard run as a separate end-to-end acceptance test with `--require-full`.
+Track the [isolated Optcarrot CPU](BENCHMARKS.md#optcarrot-compatibility-and-cpu-baseline) separately from the full Standard run. Both compare the same source against a pinned build, with `--require-full` enforcing the end-to-end checksum. Measure the cost of each native call and wide-object access alongside completed iterations.
 
 Keep the 4.7 JIT footprint ceilings of 600,000 B on Debian GCC 14 and 640,000 B on Ubuntu Actions. Continue measuring against the same workloads, with the following open experiments.
 
@@ -278,6 +278,8 @@ The shared gem header propagates statuses without changing the embedding ABI. Ex
 ### 5.7 — headless Optcarrot
 
 The [Optcarrot workflow](../.github/workflows/optcarrot.yml) exercises the pinned, unmodified Ruby library in Standard. Loading uses parallel assignment, splatted arrays and word lists. Dispatch uses captured Method descriptors and generated accessors. The emulated PPU uses matrix transposition, slice replacement and in-place rotation. See the [compatibility boundaries](COMPATIBILITY.md) and [measurement protocol](../benchmarks/README.md#optcarrot-on-github-actions).
+
+The interpreter and JIT now share guarded Symbol dispatch and verified slot hints for objects that outgrow inline shapes. The compiler avoids copying a lone splat and removes the unused exception wrapper from simple post-test loops. The remaining performance work includes reducing helper calls in long native regions and identifying the dominant costs in the full machine independently of the isolated CPU.
 
 ### Remaining compatibility work
 

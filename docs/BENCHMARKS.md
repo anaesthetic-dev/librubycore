@@ -60,7 +60,86 @@ Compare candidate timings with the uninstrumented drivers.
 
 ### Optcarrot compatibility and CPU baseline
 
-#### Full Standard run
+#### Paired Optcarrot qualification
+
+[Actions run 52841365293](https://github.com/anaesthetic-dev/librubycore/actions/runs/52841365293)
+built `9918513` and `44c605f` on one Ubuntu 24.04 x86-64 runner.
+The [driver](../benchmarks/README.md#optcarrot-on-github-actions) ran
+the same pinned Optcarrot library and generated cartridge for both
+revisions. All nine Standard API checks passed. All engines matched
+`738376415` for the full NES and `47235604` for the isolated CPU.
+
+| Workload | Mode | 9918513 ms | 44c605f ms | Paired change | Wins |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Full NES, 60 frames | Standard idle | 4,047.71 | 2,457.85 | −40.56% | 5/5 |
+| Full NES, 60 frames | Standard direct | 4,193.91 | 2,556.40 | −39.40% | 5/5 |
+| Isolated CPU, eight slices | Core idle | 65.27 | 21.31 | −67.36% | 5/5 |
+| Isolated CPU, eight slices | Core direct | 69.40 | 14.35 | −79.33% | 5/5 |
+
+The times are medians. Percentage changes use the median of five paired
+ratios, with engine order reversed on alternating rounds. Full NES wall
+time includes startup, loading, reset, rendering, checksum and shutdown.
+The isolated test measures thread CPU time after two warmups.
+
+| Engine on the same runner | Full NES wall ms | Frames/s | Isolated CPU ms |
+| --- | ---: | ---: | ---: |
+| CRuby 4.1.0 interpreter | 1,379.98 | 43.48 | 30.88 |
+| CRuby 4.1.0 YJIT | 496.20 | 120.92 | 13.62 |
+| CRuby 4.1.0 ZJIT | 502.71 | 119.35 | 17.70 |
+| librubycore idle | 2,457.85 | 24.41 | 21.31 |
+| librubycore direct | 2,556.40 | 23.47 | 14.35 |
+
+On the isolated CPU, direct beat the interpreter and ZJIT in five pairs
+each and trailed YJIT in all five. Native regions accounted for 99.52% of
+VM steps including warmups, up from 0.99%. This measures bytecode work
+credited to the JIT, including its helpers. It does not measure CPU time
+or full-machine coverage. The timed step count fell from 5,458,807 to
+5,061,726 and agreed between idle and direct within each revision.
+Generated code grew from 6,976 B on two pages to 11,534 B on three pages
+(12,288 B committed). These figures exclude JIT metadata.
+
+On the full NES, direct took 5.59% longer than idle by paired ratio,
+and idle still took 1.76 times the CRuby interpreter's wall time.
+A separate Standard idle run collected 2,385 SIGPROF samples.
+`vm_run_loop` had 40.0%, `push_code` 7.5% and
+`rb_quick_push_ruby_plain` 5.2%. Inlining shifts samples into the
+caller. Measure the full-machine call paths before estimating any
+additional speedup.
+
+For the same revision, [Native CI](https://github.com/anaesthetic-dev/librubycore/actions/runs/52841365530)
+passed all 12 active jobs. [JIT qualification](https://github.com/anaesthetic-dev/librubycore/actions/runs/52841365319)
+passed the 13-mode compile matrix, sanitizers, Release tests and the
+42,000-program differential corpus on direct and dual.
+The [Debian GCC 14 size checks](https://github.com/anaesthetic-dev/librubycore/actions/runs/52841365319/job/163577811673)
+measured stripped Core binaries of 445,320 B (plain), 588,712 B (direct)
+and 596,904 B (dual). Standard measured 662,696 B (plain) and 810,216 B
+(direct). Release builds use `-Oz` for the bytecode compiler, image code
+and x86-64 emitter when supported. VM dispatch and native helper code
+keep their existing optimization settings.
+
+#### Measured dispatch changes
+
+The [dispatch-only comparison](https://github.com/anaesthetic-dev/librubycore/actions/runs/52760787869)
+tested `087ace2` against `9918513`. In idle mode, a single borrowed splat
+and cached Symbol dispatch cut isolated CPU time by 46.39% and full NES
+wall time by 4.25% (5/5 wins in both). Across 5,628 separate full-machine
+SIGPROF samples, `rb_table_get` accounted for 14.9%, `rb_intern` for 7.1%
+and `rb_table_set` for 6.6%. The next change added checked slot hints for
+objects that outgrow their shapes and a weak cache for repeated names.
+
+With the [slot and name changes](https://github.com/anaesthetic-dev/librubycore/actions/runs/52839192744)
+in `333a605`, idle won 5/5 pairs against the original revision, saving
+34.92% on the full machine and 59.08% in isolation. Only 1.04% of isolated
+CPU instructions ran in native regions. An instruction trace showed that
+the loop in `CPU#run` exited at the `ENTER` of a bare `begin` on every
+native entry. Once the compiler reused its empty region as the post-test
+loop, the next guard stalled at a method returning a seeded constant.
+[Handling both cases](https://github.com/anaesthetic-dev/librubycore/actions/runs/52840573793)
+in `467930b` brought isolated coverage to 99.52% and cut direct CPU time
+by 75.30% against `9918513`. Each comparison used its own runner. Compare
+paired ratios within a run and avoid subtracting times across runners.
+
+#### Original full Standard run
 
 [Actions run 52757199775](https://github.com/anaesthetic-dev/librubycore/actions/runs/52757199775)
 tested `883e5cd` on Ubuntu 24.04 x86-64 against CRuby 4.1.0. The
@@ -82,18 +161,17 @@ Medians over five rounds. Full runs launch Standard in a new process.
 The isolated column uses Core after two warmups. Idle took 3.60 times
 CRuby interpreter wall time in the full test and 3.13 times its thread
 CPU time in isolation. Direct took 4.9% longer than idle for the full run.
-Only the isolated test measures native coverage. It still reports 0.99%
-of 5,458,807 steps and 6,976 generated bytes on two pages. Profile the
-dynamic sends and memory bus before attributing the full gap to them.
+The isolated test reported 0.99% native coverage over 5,458,807 steps
+and 6,976 generated bytes on two pages. This run preceded the changes
+above.
 
-A candidate for a controlled dispatch experiment is the inner
+The controlled dispatch experiment started with the inner
 [`CPU#run`](https://github.com/mame/optcarrot/blob/c215378a27b2dce8d8e5d98a3ed75e0354c5a840/lib/optcarrot/cpu.rb#L940)
-call `send(*DISPATCH[@opcode])`. The compiler packs positional splats
-into an Array. The VM copies the elements into a rooted argument window
-and dispatches `send`, which requests another call for the actual
-selector. Packed sites skip ordinary call quickening. The read and
-write handlers issue further dynamic sends. Measure each cost separately
-and keep the original workload unchanged as the end-to-end control.
+call `send(*DISPATCH[@opcode])`. At this revision the compiler
+packed positional splats into an Array. The VM copied the elements into
+a rooted argument window and dispatched `send`, which requested another
+call for the actual selector. Packed sites skipped ordinary quickening.
+Read and write handlers issued further dynamic sends.
 
 #### Dynamic dispatch diagnostic
 
