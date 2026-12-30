@@ -253,6 +253,8 @@ The [seventh experiment (Phase 4.8.7)](BENCHMARKS.md#phase-487-generic-sf_op_lea
 
 The [Phase 4.8.8 ORM experiment](BENCHMARKS.md#phase-488-polymorphic-constructors-and-keyword-dispatch) extends native calls through constructors, explicit `super`, keyword binding and shared ivar layouts. A compiled loop can request compilation of a conditional callee after four observed visits. The regression fixture calls that method only 60 times, below the standalone threshold of 64. A separate 40-class workload measures scaling without changing the original seven-workload mean.
 
+Use the [isolated Optcarrot CPU](BENCHMARKS.md#optcarrot-compatibility-and-cpu-baseline) to profile nested post-test loops and dynamic dispatch through splatted arguments. Keep the isolated result separate from NES frame throughput. The full emulator also tracks compatibility work for Phase 5. Use `--require-full` once Core can run the unmodified headless library.
+
 Keep the 4.7 JIT footprint ceilings of 600,000 B on Debian GCC 14 and 640,000 B on Ubuntu Actions. Continue measuring against the same workloads, with the following open experiments.
 
 - **Interprocedural calls.** Measure bounded inlining of small methods and `OP_YIELD` blocks in `records`. Compare inline receiver checks for polymorphic recursion in `ast_eval` against the current C dispatcher. Preserve the fallback frame, step and identity checks.

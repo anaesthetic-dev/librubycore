@@ -216,6 +216,55 @@ nice -n 10 python3 -B benchmarks/jit-real.py --candidate build/both --previous b
 
 The cold window includes JIT compilation during the first invocation. Source parsing and Proc setup happen before timing in both modes. The JSON includes binary and input hashes, each timing round and separate diagnostic runs. Compare `body_side_exits` only across versions that distinguish `body_finishes` and `body_polls`. The `sf_resumes` counter records the first productive window after a pause. Use [the recovery criterion](../docs/PLAN.md#adaptive-jit-research-hypothesis) to assess timing.
 
+## Optcarrot on GitHub Actions
+
+The [Optcarrot workflow](../.github/workflows/optcarrot.yml) runs on pushes to
+`bench/optcarrot`. Native CI and Phase 4 qualification still run on this branch.
+The separate Phase 3 speed workflow skips it. The job checks out the pinned
+[Optcarrot library](https://github.com/mame/optcarrot/tree/c215378a27b2dce8d8e5d98a3ed75e0354c5a840/lib)
+and generates a small silent NROM cartridge in a temporary directory.
+It requires neither SDL2 nor an external game. The job summary links source
+diagnostics to the upstream revision. Download the `optcarrot` artifact for
+raw timings, checksums, JIT counters and individual Core API checks.
+
+The driver runs two experiments, alternating engine order over five rounds.
+
+* **Full NES** runs the upstream `NES` in `--headless` mode for 60 frames.
+  Wall time includes process launch, loading, reset, emulation, verification
+  and disposal. The last 256 × 240 pixels and all CPU RAM give checksum
+  `738376415`. Only engines that finish get a time. Cartridge contents,
+  startup and timing differ from the upstream game benchmarks.
+* **Isolated CPU** runs eight fixed clock budgets with no interrupts, input,
+  PPU or APU. [The fixture builder](optcarrot/prepare.rb) imports the original
+  `CPU#run`, dispatch table and methods used by the cartridge. It supplies
+  a minimal bus, reset state and inert devices. The same generated Ruby runs
+  on every engine. Upstream `CPU.new` independently checks the final registers,
+  flags, clocks and 2 KiB of RAM (checksum `47235604`). Report thread CPU
+  milliseconds after two warmups. Reset and checksum work are timed.
+  The driver checks VM step parity and collects native coverage separately.
+
+Core's host loader can open Ruby sources even while the Ruby-level `File`
+class is missing. The workflow probes `File.binread` and other APIs separately
+so earlier parser failures cannot hide them. An upstream syntax error that
+also reproduces during `require` is reported as a compatibility blocker.
+Use `--require-full` to fail the job on this blocker as well. A crash, timeout,
+unexpected failure of the full harness or incorrect checksum fails the run.
+
+To reproduce on a Linux x86-64 runner with Git, Python 3.9+ and CRuby 4.1,
+use an empty checkout destination and the same commands as Actions.
+
+```sh
+ref=$(python3 -B benchmarks/optcarrot.py --revision)
+git clone --filter=blob:none --no-checkout https://github.com/mame/optcarrot.git build/optcarrot
+git -C build/optcarrot sparse-checkout set lib
+git -C build/optcarrot checkout --detach "$ref"
+nice -n 10 cmake -S . -B build/nes -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DRB_ENABLE_JIT=ON -DRB_JIT_TEMPLATES=OFF -DRB_BUILD_TOOLS=ON
+nice -n 10 cmake --build build/nes --target ruby-core rubyc ruby-steady -j2
+nice -n 10 python3 -B benchmarks/optcarrot.py --source build/optcarrot \
+  --build build/nes --out build/optcarrot.json
+```
+
 ## Compare speed on GitHub Actions
 
 Pushes to `phase-4-experimental` or `bench/**` run the [Phase 4 JIT workflow](../.github/workflows/jit-bench.yml). The same workflow accepts a manual candidate and baseline. The default baseline is `2bf7eac` (4.8.7). A full run uses five independent jobs.

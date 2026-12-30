@@ -28,6 +28,41 @@ SIGPROF samples of each workload. It uses GNU `readelf` and `addr2line` to
 resolve sampled instruction pointers to source lines and inline frames.
 Compare candidate timings with the uninstrumented drivers.
 
+### Optcarrot compatibility and CPU baseline
+
+[Actions run 52712772803](https://github.com/anaesthetic-dev/librubycore/actions/runs/52712772803)
+tested `3d43dc2` against [Optcarrot 0.9.0](https://github.com/mame/optcarrot/tree/c215378a27b2dce8d8e5d98a3ed75e0354c5a840)
+on Ubuntu 24.04 x86-64 with CRuby 4.1.0 and Core Release LTO. The
+[benchmark contract](../benchmarks/README.md#optcarrot-on-github-actions)
+describes the generated cartridge and separate timing windows. Values are
+medians of five rounds on this runner.
+
+| Engine | Full NES, 60 frames, wall ms | Isolated CPU, eight clock budgets, thread ms |
+| --- | ---: | ---: |
+| CRuby interpreter | 1,890.39 | 35.00 |
+| CRuby YJIT | 630.41 | 14.63 |
+| CRuby ZJIT | 627.98 | 21.19 |
+| Core idle | blocked | 85.18 |
+| Core direct | blocked | 87.96 |
+
+All three CRuby modes produced full-frame and RAM checksum `738376415`.
+Core stops at the parallel assignment in
+[`NES#initialize`](https://github.com/mame/optcarrot/blob/c215378a27b2dce8d8e5d98a3ed75e0354c5a840/lib/optcarrot/nes.rb#L12)
+before loading the cartridge. Of 12 source files with syntax errors, seven
+first stop at multiple assignment. Other first failures involve `%w`, a
+splat inside an Array literal, and unary `!` or `~`. The independent runtime
+probes also fail on `File.binread`, `File.basename`, `File.extname`, bound
+methods, `Integer#[]`, `String#bytes`, `Array#fill`, `Array#*` and `Array#slice!`.
+These checks identify early blockers and do not exhaust the library's API use.
+
+All five modes produced CPU checksum `47235604` against the upstream CPU.
+Core executed 5,458,807 VM steps per invocation in both modes. Direct used
+6,976 bytes of generated code in 8,192 committed bytes and executed 0.99%
+of steps natively. It took 3.3% longer than idle by median and lost all
+five pairs. The dispatch loop combines nested post-test loops with
+`send(*DISPATCH[@opcode])` and further dynamic sends in instruction handlers.
+Per-site profiles are needed to attribute the performance gap.
+
 ### Phase 4.8.8 polymorphic constructors and keyword dispatch
 
 [Actions run 52709434844](https://github.com/anaesthetic-dev/librubycore/actions/runs/52709434844) compared `ba2cb5b` with Phase 4.8.7 (`2bf7eac`) on an AMD EPYC 9V74, Ubuntu 24.04, GCC 13.3 Release LTO. The table reports median thread CPU milliseconds per call over ten rounds. Each process ran two warmups. The CRuby 4.1.0 columns use the interpreter, YJIT and ZJIT on the same host. Native coverage estimates the fraction of VM steps executed in compiled regions, including warmups.
