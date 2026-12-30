@@ -28,6 +28,61 @@ SIGPROF samples of each workload. It uses GNU `readelf` and `addr2line` to
 resolve sampled instruction pointers to source lines and inline frames.
 Compare candidate timings with the uninstrumented drivers.
 
+### Phase 4.8.6 diagnostic telemetry, zero-trip loop profitability and multi-send rebuild (GitHub Actions Linux x86-64)
+
+Commit [`f6561b7`](https://github.com/anaesthetic-dev/librubycore/actions/runs/52662351092) adds diagnostic-only per-site JIT telemetry (`RB_JIT_DIAG=1` on `ruby-steady-sample`, 0 B in Release), adaptive pausing for short zero-trip loop side-exit prefixes (`RB_JIT_LOOP_FEEDBACK=1`, `< 32` steps, `trips == 0`, `nested == 0`), multi-send cold-branch rebuild (`RB_JIT_RETRY_MULTI = 255` in `rb_jit_sf_meta.retry_send`) with resume accounting (`sf_resumes`), high-sample SIGPROF attribution separating `[JIT RX]` anonymous executable pages from `[libc]`, ELF section/`nm` subsystem reporting, and a 2,000-program `adaptive` differential corpus (total **38,000** programs).
+
+#### Same-commit adaptive policy A/B (`B` vs `B0`, `f6561b7` on AMD EPYC 9V45, 10 rounds)
+
+Two Release LTO binaries built from the same commit (`B`: `RB_JIT_LOOP_FEEDBACK=1`, `B0`: `RB_JIT_LOOP_FEEDBACK=0`, identical `621,048 B` stripped CLI) rotated across 10 rounds:
+
+| Workload | `B0` (ms) | `B` (ms) | Delta | Wins | Loop entries (`B0 → B`) | Side exits (`B0 → B`) | `sf_pauses` (`B0 → B`) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `ast_eval` | 1.608 | 1.590 | −1.13% | 6/10 | 2,180 → 2,180 | 219 → 219 | 3 → 3 |
+| `middleware_stack` | 4.242 | 4.264 | +0.51% | 3/10 | 0 → 0 | 0 → 0 | 0 → 0 |
+| `model_hydrate` | 2.574 | 2.523 | −1.98% | 10/10 | 27 → 27 | 0 → 0 | 49 → 49 |
+| `json_tree` | 1.176 | 1.161 | −1.28% | 7/10 | 6 → 6 | 17,416 → 17,416 | 37 → 37 |
+| `event_fiber` | 6.034 | 5.953 | −1.34% | 9/10 | **19,934 → 624** | **19,136 → 603** | **36 → 75** |
+| `gc_churn` | 10.280 | 10.103 | −1.72% | 9/10 | 3,020 → 3,020 | 2,397 → 2,397 | 187 → 187 |
+| `records` | 10.356 | 10.327 | −0.28% | 5/10 | 0 → 0 | 17,408 → 17,408 | 1,151 → 1,151 |
+
+Same-commit geometric mean: `B / B0 = 0.990×` (`−1.04%`). On `event_fiber`, loop entries fell **−96.9%** (`19,934 → 624`) and zero-trip side exits fell **−96.8%** (`19,136 → 603`, winning 9/10 rounds), with zero counter changes on any productive workload.
+
+#### Real dynamic Ruby workloads (`f6561b7` vs `e10a206` & CRuby 4.1.0, AMD EPYC 9V45, 10 rounds)
+
+| Workload | `e10a206` | Idle | Direct | Delta / Wins | CRuby 4.1 | YJIT 4.1 | ZJIT 4.1 | Direct / ZJIT | Native | Direct RSS | ZJIT RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `ast_eval` | 1.671 | 2.033 | 1.568 | **−6.19%** (10/10) | 3.426 | 1.910 | 1.562 | 1.004× | 85.5% | 1,444 | 12,680 |
+| `middleware_stack` | 4.193 | 4.181 | 4.232 | +0.92% (1/10) | 5.548 | 5.465 | 5.517 | 0.767× | 2.5% | 1,512 | 16,520 |
+| `model_hydrate` | 2.571 | 2.483 | 2.553 | −0.70% (7/10) | 3.246 | 3.076 | 2.915 | 0.876× | 0.7% | 2,360 | 14,660 |
+| `json_tree` | 1.148 | 1.377 | 1.141 | −0.62% (6/10) | 2.170 | 1.552 | 1.395 | 0.818× | 54.4% | 1,424 | 13,700 |
+| `event_fiber` | 5.970 | 5.817 | 5.914 | −0.94% (6/10) | 7.835 | 6.995 | 6.370 | 0.928× | 0.6% | 1,336 | 24,484 |
+| `gc_churn` | 10.184 | 9.539 | 10.108 | −0.75% (8/10) | 16.247 | 15.060 | 14.216 | 0.711× | 5.7% | 2,696 | 13,680 |
+| `records` | 10.278 | 11.067 | 10.352 | +0.71% (4/10) | 34.192 | 22.061 | 14.450 | 0.716× | 50.6% | 1,424 | 13,440 |
+
+Geometric means across all seven workloads (`six-dynamic` excludes `records`):
+- `direct / e10a206`: **0.989×** (`0.986×` six-dynamic)
+- `direct / idle`: **0.944×** (`0.946×` six-dynamic); `direct / plain`: **0.943×** (`0.944×` six-dynamic)
+- `direct / CRuby 4.1.0`: **0.574×** (7/7 wins; `0.639×` six-dynamic)
+- `direct / YJIT 4.1.0`: **0.723×** (7/7 wins; `0.777×` six-dynamic)
+- `direct / ZJIT 4.1.0`: **0.825×** (6/7 wins + virtual tie `1.004×` on `ast_eval`; `0.845×` six-dynamic)
+- Median private peak RSS: **1,444 KiB** (`direct`) vs **13,700 KiB** (`ZJIT 4.1.0`, **9.5× less RAM**), `12,688 KiB` (`YJIT 4.1.0`) and `13,476 KiB` (`CRuby 4.1.0`).
+
+`RB_JIT_RETRY_MULTI` automatically rebuilt `ast_eval.rb:112` to version 2 (`1,491 B`) after its colder arm quickened, cutting `ast_eval` side exits by **−85.9%** (`1,554 → 219`, `1,505 → 170` at line 112), raising native steps from `83.5%` to `85.5%`, and cutting CPU **−6.19%** (10/10 wins, matching ZJIT 4.1.0 at `1.004×`). LuaJIT 2.1 controls remained flat/slightly faster: primary `0.839×` `-jon`, objects `0.860×` `-jon` (`1.002×` `e10a206`), iterators `0.691×` `-jon` (`0.994×` `e10a206`).
+
+#### High-sample SIGPROF (`2,795–3,574` samples/workload), `RB_JIT_DIAG` and ELF size breakdown (`f6561b7`)
+
+- **Binary budget (Ubuntu 24.04 GCC 13.3.0 Release LTO):** stripped `direct`/`dual` **`621,048 B`** (`+0 B` vs `e10a206`; `.text` `512,582 B` `+176 B`, `.rodata` `34,420 B` `+0 B`), `plain` `461,304 B`, CRT boot heap `129,040 B` usable (`0` live blocks). Unstripped `.text`/`.rodata` subsystem groups: `core_other` `216,236 B`, `jit` `104,647 B` (legacy `jit_compile_loop` `10,976 B`, `jit_compile_call` `7,487 B`, `call_analyze` `5,050 B`, `rb_jit_iter` `3,087 B` = `~26.6 KiB` consolidation headroom for Phase 4.8.10), `vm` `89,671 B`, `dispatch_frame` `35,618 B`, `hash_keys` `35,463 B`, `gc_alloc` `31,291 B`, `compiler` `9,592 B`.
+- **Key per-workload bottlenecks identified by SIGPROF + `RB_JIT_DIAG` for Phases 4.8.7–4.8.9:**
+  - `ast_eval` (`3,057` samples): `sf_call_ruby` **32.8%** (`175,956` call entries, `1,648,048` reg slots copied), `[JIT RX]` 10.2%, `rb_hash_probe_quick` 8.3%, `sf_class_new` 6.1%, `vm_run_loop` 4.0%, `[libc]` 3.3%.
+  - `records` (`3,037` samples): `vm_run_loop` 29.5%, `rb_quick_push_ruby_blk` 8.5%, `[JIT RX]` 8.1%, `execute_safepoint` 7.8%, `gc_minor` 6.5%, `rb_fast_push_sblock` 6.3%, `rb_string_alloc` 5.8%, `rb_jit_body`+`rb_jit_body_ready` 5.9% — `records.rb:5` exits `17,408` times at `OP_YIELD` (`1,088` pauses), while `records.rb:21` & `:29` finish `255,739` native block entries (`783,436` helper calls).
+  - `json_tree` (`3,071` samples): `vm_run_loop` 21.5%, `gc_minor` 8.9%, `rb_string_alloc` 7.7%, `execute_safepoint` 7.1%, `[JIT RX]` 3.9% — `json_tree.rb:29` exits `8,357` times at `OP_SEND` (line 43), `:52` exits `2,529` times at `OP_PROC`, `:57`/`:69` exit `6,530` times at `RB_Q_SEND_RUBY`.
+  - `gc_churn` (`2,795` samples): `vm_run_loop` 32.3%, `gc_minor` 17.5%, `rb_string_alloc` 10.9%, `rb_gc_step` 4.0% — `gc_churn.rb:108` exits `2,366` times at `OP_SEND` (`Integer#to_s`, line 109), `:105` rejects on nested `OP_LOOP_ENTER`.
+  - `middleware_stack` (`2,988` samples): `vm_run_loop` 20.9%, `gc_minor` 8.9%, `[libc]` 6.5% — hot bodies blocked by unquickened `OP_SEND` (`waits=19`, lines 35/120/124/130/144), `OP_RETURN` (line 46) and `OP_ARG_CONVERT` (line 98).
+  - `model_hydrate` (`2,939` samples): `vm_run_loop` 27.6%, `rb_fast_send_site` 5.9%, `gc_minor` 5.7% — blocked by `OP_SUPER` (lines 46–49), unquickened `OP_SEND` (line 77) and polymorphic `RB_Q_CLASS_NEW` (line 66).
+  - `event_fiber` (`3,574` samples): `vm_run_loop` 26.0%, `rb_fast_send_site` 4.9%, `[libc]` 4.3% — `event_fiber.rb:6` exits at `OP_SEND` (line 13), `:84` rejects on `OP_ENTER`, `:67`/`:41`/`:79` wait on unquickened `OP_SEND`.
+- **Qualification (`52662351092` & `52662351094`):** **8/8** Native CI (Linux x64/ARM64/wide/general/ASan + Windows MSVC/GCC/Clang-ASan), **38,000/38,000** differential corpus on both `direct` and `dual` (`adaptive` sha256 `5710772e4c69ae7c4ee24fd56f8cb7cf60c8b7397aac86745668ee2dd28215cd`), 12-mode `-Werror` matrix, standalone Clang UBSan, and Clang ASan+UBSan+LSan (`0` leaks) all green.
+
 ### Phase 4.8 keyword calls, fast builtins, subclass inline shapes and JIT overhead removal (GitHub Actions Linux x86-64)
 
 Two consecutive verified Release LTO optimization rounds on `phase-4-experimental` ran end-to-end on GitHub Actions `ubuntu-24.04` 4-vCPU runners (GCC 13.3.0 Release LTO, CRuby 4.1.0 with `+YJIT` and `+ZJIT`, LuaJIT 2.1.1703358377) via [`.github/workflows/jit-bench.yml`](../.github/workflows/jit-bench.yml):

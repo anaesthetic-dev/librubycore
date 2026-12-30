@@ -160,12 +160,13 @@ The optional [generator](jit-corpus.py) writes distinct single-line Ruby program
 | `allocating` | 2,000 | Array growth across warmup, inlined field arithmetic, receiver class and shape changes, Float fallback and recovery |
 | `decisions` | 2,000 | Reordered `case` arms, subclasses, changes to `===`, mixed Float arithmetic and keyword defaults with absent, false and nil values |
 | `nested` | 2,000 | Polymorphic recursive AST evaluation, self-tail recursion (chains, subclasses, shapes, body-local reset, backtraces), Hash `key?`+`[]` reuse, polymorphic `+`/`== nil` overrides and optional-default constructors |
+| `adaptive` | 2,000 | Short zero-trip loop prefixes ending in unquickened sends (`to_s`) and `A → B → A` phased loops switching between zero-trip and native backedge arms |
 
 The [C test driver](../tests/jit_native.c) runs each program in fresh states under the interpreter and every native backend included in the build. The ordinary CTest suite needs only C.
 
 ```sh
 nice -n 10 cmake --build build/both --target jit-native-test -j2
-for suite in loops calls iterators real allocating decisions nested; do
+for suite in loops calls iterators real allocating decisions nested adaptive; do
   nice -n 10 python3 -B benchmarks/jit-corpus.py --suite "$suite" --seed 0x4747 --out "build/both/$suite.txt" || exit 1
   nice -n 10 build/both/jit-native-test --corpus < "build/both/$suite.txt" || exit 1
 done
@@ -216,9 +217,9 @@ The cold window includes JIT compilation during the first invocation. Source par
 For Phase 4 JIT qualification and CRuby/LuaJIT benchmarking, pushes to
 `phase-4-experimental` or `bench/**` (and manual **Actions → Phase 4 JIT Benchmark & Qualification → Run workflow**) run
 [`.github/workflows/jit-bench.yml`](../.github/workflows/jit-bench.yml) across three parallel `ubuntu-24.04` jobs:
-1. Release LTO `plain`/`direct`/`dual` builds, CTests, CRT boot-heap/footprint checks, and the 36,000-program differential corpus (`direct` and `dual`).
-2. 13-mode `-Wall -Wextra -Werror` compile matrix (including strict `-std=c11` and call caches `0/1/2/4/8/16`), standalone Clang UBSan with active native JIT (`+ nested` corpus), and Clang ASan+UBSan+LSan.
-3. Same-host Release LTO A/B benchmarks against `baseline`, CRuby 4.1.0 (`interpreter`, `yjit`, `zjit` via `ruby/setup-ruby`), LuaJIT 2.1 (`-joff`/`-jon` across primary/objects/iterators), `--private-memory` peaks, and SIGPROF profiles, uploaded as workflow artifacts.
+1. Release LTO `plain`/`direct`/`dual` builds, CTests, CRT boot-heap/footprint checks, and the **38,000-program** differential corpus (`direct` and `dual`).
+2. 12-mode `-Wall -Wextra -Werror` compile matrix (including strict `-std=c11` and call caches `0/1/2/4/8/16`), standalone Clang UBSan with active native JIT (`+ nested` corpus), and Clang ASan+UBSan+LSan.
+3. Same-host Release LTO ELF section/`nm` size reports, same-commit adaptive policy A/B (`RB_JIT_LOOP_FEEDBACK=1` vs `0`), A/B benchmarks against `baseline`, CRuby 4.1.0 (`interpreter`, `yjit`, `zjit` via `ruby/setup-ruby`), LuaJIT 2.1 (`-joff`/`-jon` across primary/objects/iterators), `--private-memory` peaks, high-sample SIGPROF profiles (`[JIT RX]` vs `[libc]`) and per-site `RB_JIT_DIAG` reports, uploaded as workflow artifacts.
 
 For Phase 3 steady/CLI comparisons, open **Actions → Compare speed → Run workflow** after
 [the workflow](../.github/workflows/benchmark.yml) reaches the default branch.
