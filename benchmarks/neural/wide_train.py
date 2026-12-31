@@ -17,7 +17,7 @@ NA=len(ACTIONS)
 WIDTH=176
 
 
-def dataset(rows):
+def dataset(rows,decode=int):
     """One graph per program. Pad measured plans, never impute missing timings."""
     n=len(rows)
     nodes=max(len(r["x"]) for r in rows)
@@ -35,7 +35,7 @@ def dataset(rows):
         for a,b in r["edges"]:
             edges[i,a,b]+=1
         for p,(plan,samples) in enumerate(r["costs"].items()):
-            labels[i,p,:k]=torch.tensor(list(map(int,plan)))
+            labels[i,p,:k]=torch.tensor(list(map(decode,plan)))
             a,b=statistics.mean(samples[:2]),statistics.mean(samples[2:])
             cost[i,p]=max(-.85,min(.85,.5*(a+b)+.2*abs(a-b)))
             known[i,p]=True
@@ -44,12 +44,12 @@ def dataset(rows):
 
 class Graph(nn.Module):
     """Learn additive log-CPU contributions in a two-hop call context."""
-    def __init__(self):
+    def __init__(self,outputs=NA):
         super().__init__()
         self.embed=nn.Linear(FEATURES,WIDTH)
         self.layers=nn.ModuleList(nn.Sequential(nn.Linear(WIDTH*3,WIDTH),nn.SiLU(),
             nn.Linear(WIDTH,2*WIDTH),nn.SiLU(),nn.Linear(2*WIDTH,WIDTH)) for _ in range(2))
-        self.head=nn.Sequential(nn.Linear(WIDTH,WIDTH),nn.SiLU(),nn.Linear(WIDTH,NA))
+        self.head=nn.Sequential(nn.Linear(WIDTH,WIDTH),nn.SiLU(),nn.Linear(WIDTH,outputs))
 
     def forward(self,x,edges):
         h=self.embed(x)

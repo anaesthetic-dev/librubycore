@@ -199,7 +199,7 @@ typedef struct rb_jit_cache {
     unsigned nn_mode, nn_other, nn_matched, nn_admission;
     unsigned nn_wakes, nn_lean_emits;
     uint64_t nn_path, nn_steps, nn_calls, nn_exits;
-    unsigned nn_visits;
+    unsigned nn_visits, nn_debug;
     char nn_plan[32];
 #endif
 } rb_jit_cache;
@@ -559,6 +559,9 @@ typedef struct {
 _Static_assert(sizeof(rb_jit_sf_op) == 24, "compact safepoint IR op");
 
 enum { SF_VARR_MAX = 8, SF_VARR_ALIASES = 4 };
+#if RB_JIT_NEURAL
+enum { SF_PLAN_INLINE=1, SF_PLAN_TYPES=2, SF_PLAN_ESCAPE=4, SF_PLAN_REGS=8 };
+#endif
 typedef struct {
     rb_jit_sf_op ops[RB_JIT_SF_INSNS];
     uint8_t label[RB_JIT_SF_INSNS + 1];
@@ -570,6 +573,10 @@ typedef struct {
     uint8_t reader_pc;
     uint8_t varr_count, varr_ip, varr_end, varr_nalias;
     uint8_t varr_alias[SF_VARR_ALIASES];
+#if RB_JIT_NEURAL
+    uint8_t plan, tag_elided, arrays_elided, argument_reader;
+    uint8_t tag_pc[RB_JIT_SF_INSNS];
+#endif
     uint8_t has_tail, tail_argc, tail_args, tail_seed_self, tail_locals, tail_fin_steps;
 #ifdef RB_JIT_DIAG
     uint32_t diag_reject_reason, diag_reject_pc, diag_reject_op;

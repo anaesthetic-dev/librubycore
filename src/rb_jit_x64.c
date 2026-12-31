@@ -1009,6 +1009,10 @@ typedef struct {
     uint8_t pending[RB_JIT_SF_INSNS], fail_kind[RB_JIT_SF_INSNS];
     unsigned size, count, failed, guard_tests;
     uint8_t *data;
+#if RB_JIT_NEURAL
+    const rb_jit_sf_ir *allocation;
+    unsigned next, used, slots[4], assigned, reused;
+#endif
     relocation relocs[SF_MAX_RELOCS];
 } sf_buffer;
 
@@ -1049,8 +1053,56 @@ static int sf_resolve(sf_buffer *b) {
     return 1;
 }
 
+#if RB_JIT_NEURAL
+/* Only these templates use rax/rcx/rdx exclusively as scratch. Write through
+ * on every definition so guard exits and GC always see precise roots. */
+static int sf_local_op(const rb_jit_sf_op *ins) {
+    unsigned k=ins->op;
+    return k==OP_MOVE || k==OP_SELF || k==SF_OP_CONST_IMM || k==SF_OP_CONST_TBL ||
+           k==SF_OP_VLOAD || k==SF_OP_VNOP || ((k==OP_GET || k==OP_SET) && !ins->b) ||
+           (k>=RB_Q_FIX_ADD && k<=RB_Q_FIX_GE) || k==RB_Q_FIX_MOD_K ||
+           k==RB_Q_FIX_DIV_POW2 || k==RB_Q_FIX_MOD_POW2;
+}
+
+static int sf_read_soon(const rb_jit_sf_ir *ir, unsigned next, unsigned slot) {
+    for (unsigned j=next;j<ir->length && j<next+8;j+=ir->ops[j].width) {
+        const rb_jit_sf_op *ins=&ir->ops[j];
+        if (ir->label[j] || !sf_local_op(ins)) break;
+        unsigned k=ins->op;
+        if (k==SF_OP_VNOP) continue;
+        if ((k==OP_MOVE && ins->b==slot) || (k==OP_GET && ins->c==slot) ||
+            (k==OP_SET && ins->a==slot)) return 1;
+        if (((k>=RB_Q_FIX_ADD && k<=RB_Q_FIX_GE) || k==RB_Q_FIX_MOD_K) &&
+            (ins->b==slot || (!(ins->opt & SF_OPT_C_IMM) && ins->c==slot))) return 1;
+        if ((k==RB_Q_FIX_DIV_POW2 || k==RB_Q_FIX_MOD_POW2) && ins->b==slot) return 1;
+        if ((k==OP_SET ? ins->c : ins->dst)==slot) break;
+    }
+    return 0;
+}
+#endif
+
 /* [r12 + slot*8]: r12 = regs (f->values + r->base). */
 static RB_NOINLINE void sf_reg_mem(sf_buffer *b, unsigned op, unsigned reg, unsigned slot) {
+#if RB_JIT_NEURAL
+    if (b->allocation) {
+        assert(reg<3 && (op==0x89 || op==0x8b));
+        for (unsigned j=0;j<4;++j) {
+            if (b->slots[j]!=slot+1) continue;
+            if (op==0x8b) {
+                SF_PUT(b,0x4c,0x89,0xc0 | (j<<3) | reg); /* r8..r11 -> scratch */
+                ++b->reused;
+                return;
+            }
+            b->slots[j]=0;
+        }
+        if (op==0x89 && sf_read_soon(b->allocation,b->next,slot)) {
+            unsigned j=b->used++ & 3u;
+            SF_PUT(b,0x49,0x89,0xc0 | (reg<<3) | j);
+            b->slots[j]=slot+1;
+            ++b->assigned;
+        }
+    }
+#endif
     unsigned d = slot * 8u;
     uint8_t rex = (uint8_t)(0x49u | ((reg >> 3) << 2));
     if (d < 128) SF_PUT(b, rex, op, (uint8_t)(0x44u | ((reg & 7u) << 3)), 0x24, (uint8_t)d);
@@ -1135,10 +1187,16 @@ static void sf_emit_reader(sf_buffer *b, const rb_jit_inline_method *m,
             SF_PUT(b, 0x48, 0xc7, 0xc0 + reg);
             sf_u32(b, (uint32_t)t->value);
         } else {
-            assert(t->kind == RB_JIT_TERM_FIELD);
-            unsigned off = (unsigned)offsetof(rb_table, shaped_values) + 8u * t->slot;
-            if (off < 128) SF_PUT(b, 0x48, 0x8b, 0x42 + 8 * reg, (uint8_t)off);
-            else { SF_PUT(b, 0x48, 0x8b, 0x82 + 8 * reg); sf_u32(b, off); }
+#if RB_JIT_NEURAL
+            if (t->kind == RB_JIT_TERM_ARG) sf_reg_mem(b,0x8b,reg,ins->a);
+            else
+#endif
+            {
+                assert(t->kind == RB_JIT_TERM_FIELD);
+                unsigned off = (unsigned)offsetof(rb_table, shaped_values) + 8u * t->slot;
+                if (off < 128) SF_PUT(b, 0x48, 0x8b, 0x42 + 8 * reg, (uint8_t)off);
+                else { SF_PUT(b, 0x48, 0x8b, 0x82 + 8 * reg); sf_u32(b, off); }
+            }
             if (m->n > 1) {
                 SF_PUT(b, 0xf6, 0xc0 + reg, 1);
                 sf_jump(b, JE, fail);
@@ -1257,6 +1315,13 @@ int rb_jit_arch_emit_safepoint(const rb_jit_sf_ir *ir, uint8_t *out_code, rb_jit
     for (unsigned i = 0; i < ir->length; ) {
         const rb_jit_sf_op *ins = &ir->ops[i];
         unsigned op = ins->op, fail = SF_L_FAIL + i;
+#if RB_JIT_NEURAL
+        if (ir->plan & SF_PLAN_REGS) {
+            b->allocation=sf_local_op(ins) ? ir : NULL;
+            if (ir->label[i] || !b->allocation) memset(b->slots,0,sizeof(b->slots));
+            b->next=i+ins->width;
+        }
+#endif
         if (ir->label[i]) {
             sf_add_steps(b, pending);
             pending = 0;
@@ -2350,6 +2415,9 @@ int rb_jit_arch_emit_safepoint(const rb_jit_sf_ir *ir, uint8_t *out_code, rb_jit
         i += ins->width;
     }
 
+#if RB_JIT_NEURAL
+    b->allocation=NULL;
+#endif
     /* Fallthrough at ir->length (loop exit to OP_LOOP_LEAVE or body end). */
     sf_add_steps(b, pending);
     sf_bind(b, ir->length);
@@ -2445,6 +2513,10 @@ int rb_jit_arch_emit_safepoint(const rb_jit_sf_ir *ir, uint8_t *out_code, rb_jit
     SF_PUT(b, 0x41, 0x5f, 0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c, 0x5b, 0xc3);
     if (!sf_resolve(b)) return 0;
     *stats = (rb_jit_emit_stats){b->size, b->guard_tests, 0, 0};
+#if RB_JIT_NEURAL
+    stats->combined=b->assigned;
+    stats->forwarded=b->reused;
+#endif
     return 1;
 }
 

@@ -69,11 +69,11 @@ t
 """)
 
 
-def trace(build, path, row):
+def trace(build, path, row, prefix="wide-"):
     path.write_text(row["source"])
     check = row["checksum"] = int(run([build/"ruby-core",path]).stdout)
     idle,_ = measure(build,path,check,row["count"],"idle")
-    metrics,text = measure(build,path,check,row["count"],"wide-trace")
+    metrics,text = measure(build,path,check,row["count"],prefix+"trace")
     row["steps"] = idle["vm_steps"]
     if metrics["vm_steps"]!=row["steps"]:
         raise ValueError("trace steps differ")
@@ -122,11 +122,11 @@ def timed(build, path, row, policy):
     return m
 
 
-def qualify(build, path, row, previous, rounds=4):
-    trace(build,path,row)
+def qualify(build, path, row, previous, rounds=4, prefix="wide-", propose=plans):
+    trace(build,path,row,prefix)
     if "x" not in row:
         return
-    candidates = plans(row,previous)
+    candidates = propose(row,previous)
     base = candidates[0]
     samples = {p:[] for p in candidates}
     rng = random.Random(SEED*7+row["index"])
@@ -136,7 +136,7 @@ def qualify(build, path, row, previous, rounds=4):
         else:
             rng.shuffle(candidates)
         for p in candidates:
-            m = timed(build,path,row,"wide-"+p)
+            m = timed(build,path,row,prefix+p)
             if m["nn_path"]==row["path"] and m["nn_visits"]==len(p):
                 samples[p].append(m["cpu_ms"])
     if len(samples[base])!=rounds:
@@ -171,7 +171,7 @@ def records(root,goal,split):
                 yield row
 
 
-def collect(build,root,goal,previous):
+def collect(build,root,goal,previous,generate=program,evaluate=qualify):
     replay=root/"replay"
     replay.mkdir(exist_ok=True)
     files=sorted(replay.glob("batch-*.json"))
@@ -186,9 +186,9 @@ def collect(build,root,goal,previous):
                 return
             batch=[]
             for i in range(j,min(j+20,goal)):
-                row=program(i)
+                row=generate(i)
                 try:
-                    qualify(build,path,row,prior)
+                    evaluate(build,path,row,prior)
                 except Exception as exc:
                     save(root/"failure.json",dict(row,reason=str(exc)))
                     raise

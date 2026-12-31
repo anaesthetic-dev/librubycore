@@ -12,10 +12,10 @@ from wide import ACTIONS, FEATURES, predict
 SHAPES = {"small":(FEATURES,64,32,len(ACTIONS)), "big":(FEATURES,128,64,len(ACTIONS))}
 
 
-def export(root,legacy,models):
-    lines = [legacy.read_text(),"#define RB_NN_WIDE 1"]
+def export(root,legacy,models,shapes=SHAPES,macro="RB_NN_WIDE",name_out="wide"):
+    lines = [legacy.read_text(),f"#define {macro} 1"]
     sizes = {}
-    for name,dims in SHAPES.items():
+    for name,dims in shapes.items():
         layers = models[name]
         assert len(layers)==3
         sizes[name]=0
@@ -27,10 +27,10 @@ def export(root,legacy,models):
             lines.extend([f"static const int8_t {name}_w{j}[] = {{{','.join(map(str,flat))}}};",
                           f"static const int32_t {name}_b{j}[] = {{{','.join(map(str,b))}}};"])
             sizes[name]+=n*m+4*m
-    save(root/"models.json",models)
-    tmp=root/"wide.tmp"
+    save(root/f"{name_out}_models.json" if name_out!="wide" else root/"models.json",models)
+    tmp=root/f"{name_out}.tmp"
     tmp.write_text("\n".join(lines)+"\n")
-    tmp.replace(root/"wide.h")
+    tmp.replace(root/f"{name_out}.h")
     return sizes
 
 

@@ -4,14 +4,20 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 root=$(realpath -m "${1:?provide the state directory}")
 goal=${2:-180000}
+lab=${WIDE_EXPERIMENT:-wide}
+case "$lab" in
+    wide) model=models.json ;;
+    plan) model=plan_models.json ;;
+    *) exit 2 ;;
+esac
 [[ $goal =~ ^[0-9]+$ && $goal -ge 200 ]] || exit 2
 mkdir -p "$root/replay"
-[[ -s "$root/legacy.h" ]] || { echo 'Copy the frozen 316 B adaptive policy to legacy.h first'; exit 2; }
+[[ -s "$root/legacy.h" ]] || { echo "Missing $root/legacy.h (use the frozen predecessor header)"; exit 2; }
 if [[ ${WIDE_WORKER:-0} != 1 ]]; then
     export WIDE_WORKER=1 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
     nohup setsid nice -n 10 timeout -k 30s 12570s bash benchmarks/neural/wide_session.sh \
         "$root" "$goal" >>"$root/session.log" 2>&1 </dev/null &
-    echo "Monitor with python3 -B benchmarks/neural/wide_status.py '$root' --watch"
+    echo "Monitor with python3 -B benchmarks/neural/${lab}_status.py '$root' --watch"
     exit
 fi
 exec 9>"$root/session.lock"
@@ -28,6 +34,10 @@ build=$(mktemp -d)
 trap 'rm -rf -- "$build"' EXIT
 # A new studio may mount the persistent volume at a different path.
 (sha256sum src/*.[ch] src/*.inc tools/steady.c benchmarks/neural/{cases,lab,wide,wide_train,wide_live,wide_export}.py
+ if [[ $lab = plan ]]; then
+     sha256sum benchmarks/neural/plan{,_train,_live,_verify}.py
+     grep -q '^#define RB_NN_WIDE 1' "$root/legacy.h" || { echo "Expected a frozen V4 header" >&2; exit 2; }
+ fi
  sha256sum <"$root/legacy.h") >"$build/manifest"
 if [[ -e "$root/manifest" ]]; then
     cmp "$build/manifest" "$root/manifest" || { echo 'Use a fresh directory for a changed experiment'; exit 1; }
@@ -48,16 +58,16 @@ for ((n=200;n<=goal;)); do
     printf -v gen '%s/gen-%06d' "$root" "$n"
     if [[ ! -s "$gen/live.json" ]]; then
         stopping && break
-        python3 -Bu benchmarks/neural/wide.py "$build/base" "$root" "$n" \
-            ${previous:+--previous "$previous/models.json"}
+        python3 -Bu "benchmarks/neural/$lab.py" "$build/base" "$root" "$n" \
+            ${previous:+--previous "$previous/$model"}
         stopping && break
-        "$py" -Bu benchmarks/neural/wide_train.py "$root" "$n" \
+        "$py" -Bu "benchmarks/neural/${lab}_train.py" "$root" "$n" \
             ${previous:+--previous "$previous/state.pt"}
         stopping && break
-        cp "$gen/wide.h" "$build/policy.h"
+        cp "$gen/$lab.h" "$build/policy.h"
         cmake --build "$build" --target ruby-steady -j2 >>"$root/build.log"
-        python3 -Bu benchmarks/neural/wide_live.py "$build" "$root" "$n"
-        python3 -B benchmarks/neural/wide_status.py "$root"
+        python3 -Bu "benchmarks/neural/${lab}_live.py" "$build" "$root" "$n"
+        python3 -B "benchmarks/neural/${lab}_status.py" "$root"
     fi
     previous=$gen
     if (( n==200 )); then n=500; else n=$((n+500)); fi
