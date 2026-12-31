@@ -110,3 +110,41 @@ restarts still require independent qualification.
 The current controller selects safepoint retry behavior. Further research
 includes joint call-site decisions, explicit online exploration budgets,
 admission, eviction and inlining policies, and verified IR search.
+
+## Coupled decisions on a four-CPU studio
+
+Use a fresh checkout and state directory for this experiment. Keep the
+original single-worker campaign on its original source snapshot. When
+the reference has a session lock file, set the optional guard below.
+
+```sh
+export RB_LAB_REFERENCE="$HOME/training/run01"
+RB_LAB_JOINT=1 bash benchmarks/neural/session.sh "$HOME/training/run02" 180000
+tail -f "$HOME/training/run02/session.log"
+```
+
+The guard refuses to start while the reference holds its lock. The new
+collector pins up to four discovery processes to separate logical CPUs.
+It screens all three choices per site, including all nine combinations
+for two sites. Each candidate must match the interpreter checksum and VM
+steps and reach every requested site. Graphs outside the one-to-two-site
+range are ineligible. The optional neural build accepts a second
+`RB_NEURAL_PARTNER=key:action` with a distinct primary target.
+
+All workers exit before qualification on one CPU. Training programs
+with two sites replay six combinations in four paired rounds, reversing
+order every other round. One site varies across all three choices with
+the other held at baseline or at the screening proposal. Only serial
+measurements supply labels. A conditional example requires the pair to
+beat baseline and both isolated changes by over 3% with at least three
+wins in four rounds against each. The validation and test splits retain
+the full factorial replay. Neither supplies training examples.
+
+`int8` still scores a single intervention. The promotion gate uses
+`joint_int8` on validation, selecting a recorded plan from the first
+feature vector at each site. This estimates static decisions. Measuring
+the deployed adaptive model and its inference overhead remains a
+separate step. To measure discovery scaling, run `campaign.py` with
+`--workers 1` and `--workers 4` in separate fresh directories using the
+same binaries, seed and first 1,000 programs. Compare the sum of
+`screen` seconds separately from end-to-end checkpoint time.
