@@ -775,3 +775,124 @@ override flags fixed. These diagnostics exclude residual inference and
 are selected probes. They do not select a checkpoint or train the model.
 `--features` zeroes one input at a time with the original horizon and
 V5 choice fixed. This tests sensitivity, not causal attribution.
+
+## V8. One student with selective inference
+
+V8 asks whether one pass can reproduce the V5 and V7 controller and whether
+skipping even that pass saves CPU. The teacher is frozen at the V7 cut at
+18,000 programs. All policies remain opt-in on the neural branch. The default
+JIT, machine-code emitter and proof obligations are unchanged.
+
+### One output for admission
+
+The first 48 observations feed the original quantized 64 and 32 unit hidden
+layers. The 16 compile scores use the original V5 weights. One new output
+compares waiting with the best legal compile action. Its inputs are the
+32 hidden activations and 16 extra observations available at admission.
+They include indicators for remaining spans up to 16, 32, 64, 128 and 256,
+a known short horizon, nesting, the enclosing loop distance and estimates
+of work. The VM needs no logits from a prior inference. A missing or large
+bound masks out waiting. Ties favor the lowest legal action.
+
+This preserves the 16 compile scores exactly for the same input. In a pilot,
+fine-tuning all layers changed 80 of 260 validation actions, including 48
+substitutions between compile masks. Training the wait output alone brought
+the count to 11 on the same pilot. Those cases informed the design. Use
+fresh programs for evidence of generalization.
+
+The model uses 6,132 bytes including INT32 biases. The lab links older
+policies as controls and shares their frozen tables. V8 adds a 48-byte
+weight row, a four-byte bias and a routing tree to that build. A standalone
+policy would keep the shared trunk, 16 compile rows and the replacement
+wait row. These byte counts exclude executable code and unrelated controls.
+
+### Learning when to consult
+
+`fused.py` measures one admission change at a time against the original
+V5 anchor. The previous selective student can suggest a missed opportunity
+or a costly intervention for a fresh eight-pair check. Only training rows
+receive these repeat checks. V8 uses the same bounded replay pools as V7.
+
+`fused_train.py` reconstructs the two frozen networks from the control
+header. The student first fits the V7 admission decision and then gives
+extra weight to corrections confirmed by fresh timings. It trains 48 weights
+and one bias with quantization-aware rounding. The exported student uses an
+exponential average with decay 0.97 per update. The optimizer states, weights,
+average and RNG are checkpointed after every epoch. No graph teacher is
+retrained and the VM never changes weights during a measurement.
+
+A deterministic program split reserves about 20% of the training programs
+for leaf calibration. They do not fit the student or propose tree splits.
+The tree learns to predict its action, with extra weight on separating wait
+from compile. It has at most five comparisons, 63 four-byte nodes and 252
+bytes of storage. A direct leaf requires all of the following.
+
+* At least eight fit sites with 94% agreement with the full student.
+* At least four calibration sites with 95% agreement.
+* Less than 300 ns of estimated admission error per calibration site,
+  using absolute median CPU differences from available pairs.
+
+The cost estimate omits unmeasured outcomes and substitutions between
+compile masks. The 300 ns threshold is a conservative experiment setting.
+Only live timings establish net savings. The VM checks the legality of
+the action at each use. Ineligible or uncertain leaves consult the student.
+A direct leaf still pays for observing the site and walking the tree.
+Waiting retains the bounded retry and wakes on reuse as in V7.
+
+### Measuring V8
+
+Eight serial rounds per program alternate randomized orders and their
+reverse. Each row includes compilation and inference. The first 40 validation
+programs repeat. Starting at 500, a separate panel contains the newest 40
+validation programs. The cumulative dashboard pools only the disjoint
+recent panels, across successive policies. It does not estimate a single
+checkpoint on a final test set.
+
+| Policy | What executes |
+| --- | --- |
+| `v8-full` | One fused network at every eligible decision site |
+| `v8-model` | The calibrated tree, followed by at most one inference |
+| `v8-shadow` | The same routed decisions as `v8-model`, always paying for inference |
+
+The paired fusion comparison uses `v8-full` against `v7-model`. It includes
+changes in admission decisions. The selector comparison uses `v8-model`
+against `v8-full` and includes any changed plans. The shadow comparison
+isolates the avoided consultation at fixed routed decisions. The harness
+checks the visit, direct, wait, wake, code byte, native step and exit counts
+against shadow on every round. It checks Ruby results and VM steps against
+the interpreter for all policies. A separate verifier compares all 17
+integer scores and the router with Python on 1,026 vectors.
+
+The ordinary native test suite checks specific baseline compilation schedules.
+Run it without a learned admission override. For learned policies use
+`check_fused.py` with the CI fixture and the differential `--corpus` mode.
+The fixture also checks a delayed caller waking on reuse. This schedule
+can avoid the retry required by the ordinary JIT test.
+
+### Running V8
+
+Copy the reference once into an independent state directory. Run the
+following on the CPU host with the same source snapshot on each restart.
+
+```sh
+export TRAIN_PYTHON=/path/to/python-with-torch
+export RB_LAB_REFERENCE="$HOME/training/run07"
+state="$HOME/training/run08"
+mkdir -p "$state"
+cp "$RB_LAB_REFERENCE/gen-018000/residual.h" "$state/legacy.h"
+bash benchmarks/neural/fused_session.sh "$state" 180000
+python3 -B benchmarks/neural/fused_status.py "$state" --watch
+python3 -B benchmarks/neural/fused_status.py "$state" --explain --cut 500
+python3 -B benchmarks/neural/fused_status.py "$state" --case 168 --site 0 --features
+```
+
+The worker holds both session locks and checks the source and reference
+manifest on restart. Relaunch the session command on an active host to
+resume. Only the completed live comparison closes the cut. The replay
+checkpoints every 20 programs. The stop marker and time limit match V7.
+
+The read-only explanation shows the source line, observed inputs, path
+through the tree, calibration counts, the action, emitted bytes and guards.
+For skipped calls it reconstructs the full student offline. Feature ablation
+holds eligibility fixed and shows sensitivity. A timing delta refers to the
+whole program. It cannot establish the cost of an individual leaf.
