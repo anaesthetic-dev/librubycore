@@ -30,9 +30,11 @@ The source snapshot and persistent binaries must match the replay manifest.
 Use a new state directory after compiler or generator changes. The launcher
 caches the two measurement executables in `bin/`. Keep this directory private
 and use only trusted sources, binaries, checkpoints and headers.
-To stop at a collection boundary, send TERM to the Python collection
-worker. To stop the whole session, terminate the timeout process group
-after checking its PID. Incomplete batches are replayed at restart.
+To pause cleanly, create an empty `replay/STOP` file in the state directory.
+The collector finishes its current batch before the launcher releases the
+temporary build. Remove the file before resuming. Avoid killing the shell
+alone because its cleanup trap removes binaries that the child still needs.
+Incomplete batches are replayed at restart.
 
 The collector commits one JSON batch every 20 programs or 180 seconds.
 A rejected execution stops collection with a reproducer in `failure.json`.
@@ -40,7 +42,7 @@ Each generation writes PyTorch state every five epochs, including the optimizer
 and RNG, then exports a C header, 1,026 verification vectors and a report.
 The last completed report determines the restart point.
 
-## What is measured
+## Single-site feedback experiment
 
 * The templates use 20 families, including calls, fields, mixed types,
   allocations and phase changes. Validation and test families are held
@@ -107,15 +109,17 @@ vectors. These are initial diagnostics. The 5% speed target, 1% runtime
 adaptation budget, whole-program holdouts and stability across studio
 restarts still require independent qualification.
 
-The current controller selects safepoint retry behavior. Further research
-includes joint call-site decisions, explicit online exploration budgets,
-admission, eviction and inlining policies, and verified IR search.
+The single-site run was paused at 75,480 programs. In a retrospective
+check of the 74,000 report (587 validation programs), selecting an action
+on the first two rounds with a 3% margin appeared to save 3.57% of CPU.
+Applying those same choices to the last two rounds cost 0.51% extra.
+The admission experiment separates discovery and confirmation.
 
-## Coupled decisions on a four-CPU studio
+## Joint admission on a four-CPU studio
 
-Use a fresh checkout and state directory for this experiment. Keep the
-original single-worker campaign on its original source snapshot. When
-the reference has a session lock file, set the optional guard below.
+Use a fresh checkout and state directory. Keep the original single-worker
+campaign on its original source snapshot. If the reference has a session
+lock file, the optional guard below prevents overlapping runs.
 
 ```sh
 export RB_LAB_REFERENCE="$HOME/training/run01"
@@ -123,28 +127,49 @@ RB_LAB_JOINT=1 bash benchmarks/neural/session.sh "$HOME/training/run02" 180000
 tail -f "$HOME/training/run02/session.log"
 ```
 
-The guard refuses to start while the reference holds its lock. The new
-collector pins up to four discovery processes to separate logical CPUs.
-It screens all three choices per site, including all nine combinations
-for two sites. Each candidate must match the interpreter checksum and VM
-steps and reach every requested site. Graphs outside the one-to-two-site
-range are ineligible. The optional neural build accepts a second
-`RB_NEURAL_PARTNER=key:action` with a distinct primary target.
+The admission controller runs before the first safepoint compiler analysis
+for a method body or a loop. Its three choices are the existing behavior
+(`base`), deferring the first attempt by 512 visits (`delay`) or by 4,096
+visits (`defer`). A site may be deferred once before retirement. Explicit
+callee promotion, recompilation and the existing safety checks remain
+under VM control. This decision concerns safepoint compilation only.
 
-All workers exit before qualification on one CPU. Training programs
-with two sites replay six combinations in four paired rounds, reversing
-order every other round. One site varies across all three choices with
-the other held at baseline or at the screening proposal. Only serial
-measurements supply labels. A conditional example requires the pair to
-beat baseline and both isolated changes by over 3% with at least three
-wins in four rounds against each. The validation and test splits retain
-the full factorial replay. Neither supplies training examples.
+The twelve inputs summarize the bytecode, live site hits, code-cache
+occupancy, and a logarithmic estimate of the current Fixnum comparison
+distance in a loop or its immediate caller. The distance is a hint and
+does not establish a trip count. The model receives neither the workload
+family nor its future invocation count. For a trained admission header,
+use `RB_JIT=direct RB_NEURAL=admit-model`. Feedback headers use `model`.
+Checkpoints and headers belong to one experiment only.
 
-`int8` still scores a single intervention. The promotion gate uses
-`joint_int8` on validation, selecting a recorded plan from the first
-feature vector at each site. This estimates static decisions. Measuring
-the deployed adaptive model and its inference overhead remains a
-separate step. To measure discovery scaling, run `campaign.py` with
-`--workers 1` and `--workers 4` in separate fresh directories using the
-same binaries, seed and first 1,000 programs. Compare the sum of
-`screen` seconds separately from end-to-end checkpoint time.
+### Measurement and validation
+
+* Each family rotates through short (81–124 iterations), medium (125–899),
+  long (900–2,199) and reused (81–2,199 repeated eight times in one VM)
+  workloads. Timings include JIT compilation during execution. The process
+  startup and initial Ruby source compilation are excluded.
+* Up to four pinned workers screen all three choices at one site or all
+  nine combinations at two sites. Each intervention must match the
+  interpreter checksum and VM steps and reach every requested site.
+  Graphs outside this range are ineligible. A replay can use
+  `RB_NEURAL=admit-delay`, `RB_NEURAL_TARGET=key` and optionally
+  `RB_NEURAL_PARTNER=other_key:defer`. Parallel timings supply no labels.
+* Workers exit before qualification on one CPU. Every plan gets eight
+  serial measurements, with randomized order reversed in adjacent rounds.
+  The first four select a proposal. The last four evaluate that exact
+  proposal. Both halves must show over 3% median improvement and at least
+  three wins against the baseline. Otherwise the label defaults to base.
+  The critic receives marginal costs with the other site held at its
+  confirmed decision. Both nodes of a pair are training targets.
+* Reports score a complete plan per validation program. `cpu_ratio` uses
+  the confirmation half. `discovery_ratio` covers the first half.
+  `retested` evaluates the fastest proposal from discovery on the other
+  half. `span_rule` defers for 4,096 visits when the encoded distance is
+  positive and at most 80. The INT8 candidate must beat base, both fixed
+  delays, that rule and any previous champion by 0.5% in both halves.
+  Lifetime breakdowns reveal regressions on reused code. Only the training
+  split supplies gradients. Test families remain outside selection.
+* These are static replay estimates using first-visit features. A policy
+  can change the features of later sites. Verify the exported model in a
+  fresh build including inference overhead before claiming a JIT speedup.
+  Rotating validation windows share programs and are correlated.
