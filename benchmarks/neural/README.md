@@ -648,3 +648,130 @@ visit. Compare only the first 48 features. For compiled sites the UI reports
 integer margins relative to the best legal compilation. The gate's margin
 determines whether to wait. A zero margin favors compilation. Read
 `debug.json` for the two raw vectors, changed context and repeated interventions.
+
+## V7 residual admission over frozen V5
+
+V7 tests whether a small model can improve **when** the VM compiles a region.
+In the V6 lab, the seven cuts from 6,000 through 9,000 yielded 280 different
+recent validation programs. V5 saved 7.87% CPU relative to the normal JIT
+and V6 saved 6.05%. For short programs the savings were 22.17% and 15.69%.
+Longer programs showed a smaller advantage for V6. These are exploratory
+observations across checkpoints on one machine. V7 reuses the same generator
+and validation families, so comparisons on them remain exploratory.
+
+### Runtime contract
+
+V5 computes its ordinary 17 scores on the original 48 inputs. If it chooses
+a compilation plan, V7 can keep that plan or wait. If V5 waits, V7 may admit
+the best eligible V5 compilation plan. The compiler still checks every
+transformation. An override cannot invent a new combination of passes.
+The normal V5 deadline, wake on reuse, backoffs and invalidation rules
+remain in force. V6's experimental corrective recompilation is disabled.
+
+The residual can look up to three callers away for a loop comparison. Its
+horizon H is the absolute Fixnum comparison distance plus one when the
+encoded span is at most 80. Unknown and longer horizons preserve V5 without
+a second network call. H is a hint bounded to 1–512. A non-unit stride,
+conditional break or repeated invocation can make the actual work differ
+substantially. The model never receives a benchmark count or a future
+observation.
+
+| Model | Use | Size |
+|---|---|---:|
+| Frozen V5 | Admission and eligible compilation plan | 6,116 B |
+| INT8 residual, 64 → 16 → 8 → 3 | Estimated cost and relative advantage | 1,284 B |
+| Combined policies | Weights and INT32 biases | 7,400 B |
+| EMA graph teacher | Offline only | 478,195 parameters |
+
+The 16 additional inputs describe the best compilation bits, whether V5
+waited, its margin, span, distance, caller depth and work estimates. The
+runtime evaluates the three integer outputs as follows.
+
+| Output | Interpretation |
+|---|---|
+| C | Extra compilation CPU in ns for compiling now versus waiting |
+| R | Estimated execution CPU saved per visit, in units of 1/128 ns |
+| G | Estimated log of total wait CPU divided by total compile CPU, scaled by 65,536 |
+
+Compile now instead of waiting only if `H * R - 128 * C > 128000` and
+`G >= 984`. Switch from compilation to waiting only if the first expression
+is below −128,000 and G is at most −984. These initial thresholds require
+agreement on more than 1 µs of absolute benefit and roughly 1.5% relative
+benefit. The comparison uses signed 64-bit arithmetic. Ties and disagreement
+keep V5. The packed byte counts exclude inference code, offline checkpoints,
+other controls in the comparison executable and the existing JIT code cache.
+
+### Learning from paired interventions
+
+The collector executes V5 and changes one fresh-site admission at a time.
+The plan digits in `v7-0100` are binary override flags, indexed by visit.
+Subsequent V5 decisions respond to the resulting runtime state. The effect
+measured is therefore a **whole-program** change. Each trial records four
+thread CPU measurements per round in ns, in the order V5 total, V5
+compilation, alternative total and alternative compilation. Four rounds
+share a randomized control with reversed order on alternate rounds.
+Checksum, VM step and ordered site checks protect the comparison. A clipped
+override or a different site sequence discards the trial.
+
+The compile-cost target uses the difference between both compilation
+totals. The execution target subtracts those totals from CPU time and
+divides the saving by H. The relative target measures the log ratio directly.
+Robust medians and clipping limit extreme values. The relative target is zero
+when fewer than three quarters of pairs agree on direction.
+
+Training can select one apparent error per program, including a mistaken
+override by the previous model. A fresh eight-pair test supersedes the
+original samples even when it refutes the change. Seven wins and over 1%
+median savings in both halves double the training weight. V7 inherits the
+256 ordinary and 192 confirmed replay slots from V6. Only eligible training
+programs with measured pairs enter the optimizer. Validation and test
+families stay out of replay. Test programs do not receive intervention search.
+
+The graph teacher fits the three measured targets. Its exponential moving
+average uses decay 0.98 per update. The local quantization-aware student
+fits the smoothed teacher and measurements with weights 0.65 and 0.35.
+The exported student uses decay 0.95. Both online networks, both averages,
+the optimizer states and the shuffle RNG share the atomic epoch checkpoint.
+The VM runs fixed weights until the next build. The lab checks every exported
+integer prediction against the QAT model and 1,026 vectors against both the
+portable and automatically selected C kernels.
+
+### Running V7
+
+The reference header is the V6 cut at 10,000 including its frozen V5
+reference. Use an independent state directory and copy the header once.
+The serial runner checks its manifest on resume and locks both runs.
+
+```sh
+export TRAIN_PYTHON=/path/to/python-with-torch
+export RB_LAB_REFERENCE="$HOME/training/run06"
+state="$HOME/training/run07"
+mkdir -p "$state"
+cp "$RB_LAB_REFERENCE/gen-010000/split.h" "$state/legacy.h"
+bash benchmarks/neural/residual_session.sh "$state" 180000
+python3 -B benchmarks/neural/residual_status.py "$state" --watch
+python3 -B benchmarks/neural/residual_status.py "$state" --explain --cut 200
+python3 -B benchmarks/neural/residual_status.py "$state" --case 168 --site 0 --features
+```
+
+Relaunch the session command on an active host after a shutdown. Checkpoints
+cover every 20 programs and every epoch. Only a finished live comparison
+closes a cut. The time limit and stop marker work as in V6.
+
+Eight interleaved rounds compare the normal JIT, manual rule, V5, V6,
+`v7-shadow` and `v7-model`. Shadow computes and counts proposals while
+executing V5. This isolates the overhead of asking the residual. The
+nanoseconds shown on the dashboard are for the additional network alone.
+The percentage table includes inference and compilation. Direct V7/V5
+comparisons use the median of the paired CPU ratios per program and the
+geometric mean across programs. Dividing two independently summarized
+columns can give a different number. The history line pools only distinct
+recent panels across student generations. The 40 fixed cases repeat.
+
+Separate logged runs record scores, horizon, source location, chosen actions
+and teacher agreement when inputs match. Per panel, up to 12 overrides and
+four held decisions receive eight extra paired measurements with other
+override flags fixed. These diagnostics exclude residual inference and
+are selected probes. They do not select a checkpoint or train the model.
+`--features` zeroes one input at a time with the original horizon and
+V5 choice fixed. This tests sensitivity, not causal attribution.
