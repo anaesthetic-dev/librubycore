@@ -237,3 +237,54 @@ The checker validates checksums, VM steps and policy activation and saves
 the raw CPU samples in `live.json`. The monitor labels the last live result
 with its own generation even as newer replay reports arrive. Validation
 results do not establish generalization to the held-out test families.
+
+## Reuse-aware admission and code generation
+
+Start a separate replay to compare three execution strategies. Keep
+`RB_LAB_ADAPT=1` set for collection, training and `check_large.py`.
+This mode needs its own binaries, headers and checkpoint directory.
+The default runtime and the original admission experiment remain available.
+
+```sh
+export RB_LAB_JOINT=1 RB_LAB_ADAPT=1 RB_LAB_TEACHER_FROM=1000
+export RB_LAB_REFERENCE="$HOME/training/run02"
+state="$HOME/training/run03"
+bash benchmarks/neural/session.sh "$state" 180000
+python3 -B benchmarks/neural/status.py "$state" --watch
+```
+
+| Action | Effect on the first safepoint compilation attempt |
+|---|---|
+| `base` | Follow the ordinary JIT policy. |
+| `lean` | Retain structural and safety checks and emit guarded operations without forward fact propagation or local array scalar replacement. |
+| `watch` | Defer for up to 4,096 visits. A subsequent loop entry or a changed caller invocation cancels the wait. |
+
+The runtime checks reuse only during a policy-imposed wait. The next taken
+backedge allows a watched loop to compile. An unpublished method site
+uses the low 32 bits of the caller invocation in the otherwise unused
+`last_use` field. A collision may prolong the wait up to the original
+deadline. The JIT never uses the hint to prove any Ruby semantics.
+Retirement resets the history. Rebuilds, guard retries and forced callee
+promotion retain their own rules. `nn_wakes` counts cancelled waits and
+`nn_lean_emits` counts actual lightweight publications.
+
+Use `RB_NEURAL=adapt-model` with an adaptive header, or force an arm with
+`adapt-watch` or `adapt-lean` in the experimental build. The adaptive
+replay measures the previous fixed deadline as a paired control on the
+same short-span sites. The monitor labels those two rules *Espera fija*
+and *Detectar reuso*. On other sites both rules select the default so the
+same baseline measurement supplies both scores. *Solo ligero* forces the
+lightweight compiler wherever eligible. Test these controls separately
+from the trained students.
+
+The large teachers also fit relative log CPU costs using a smooth L1
+penalty. The target puts 75% weight on the worse timing half, clips
+log ratios and charges 0.01 per non-default decision. At inference, the
+difference between plan and baseline log probabilities, multiplied by
+−0.075, estimates that adjusted cost. A forecast saving below 1.5%
+leaves the teacher on the baseline. *Prevision global* is this model
+estimate. The replay rows show measured confirmation costs for the
+chosen plans. The student still consumes only the current site's twelve
+features. It learns marginal decision probabilities, and its chosen wait
+can react to reuse in the VM. The forecast gate applies to the teachers
+only. Only the live rows include the cost of running student inference.
