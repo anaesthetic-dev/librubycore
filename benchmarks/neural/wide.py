@@ -154,8 +154,9 @@ def predict(layers,x):
         x = [bias+sum(a*t for a,t in zip(v,x)) for v,bias in zip(w,b)]
         if k!=2:
             x = [min(127,max(0,(a+128)//256)) for a in x]
-    return max(legal, key=x.__getitem__)
-
+    # Match torch.argmax and the ascending, strict-greater C scan on ties.
+    # Keep the original exploration order in options() for seeded mutations.
+    return max(legal, key=lambda action: (x[action], -action))
 
 
 

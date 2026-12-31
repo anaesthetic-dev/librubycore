@@ -42,7 +42,7 @@ _Static_assert(!(RB_JIT_CAPACITY & (RB_JIT_CAPACITY - 1)), "power of two");
  * safety checks, guard exits, publication and invalidation. */
 enum { NN_BASE, NN_KEEP, NN_PAUSE, NN_TRACE, NN_MODEL };
 enum { NN_DELAY=NN_KEEP, NN_DEFER=NN_PAUSE };
-enum { NN_WIDE=4, NN_RULE=5, NN_PLAN, NN_SMALL, NN_BIG };
+enum { NN_WIDE=4, NN_RULE=5, NN_PLAN, NN_SMALL, NN_BIG, NN_BOUNDED, NN_NO_WATCH };
 enum { NN_FACTS=3, NN_CALL=4, NN_SOON=5 };
 #ifdef RB_NEURAL_WEIGHTS
 #include RB_NEURAL_WEIGHTS
@@ -136,6 +136,8 @@ static void neural_init(rb_jit_cache *cache) {
 #ifdef RB_NN_WIDE
         else if (!strcmp(mode,"small")) cache->nn_mode=NN_SMALL;
         else if (!strcmp(mode,"big")) cache->nn_mode=NN_BIG;
+        else if (!strcmp(mode,"big-bound")) cache->nn_mode=NN_BOUNDED;
+        else if (!strcmp(mode,"big-nowatch")) cache->nn_mode=NN_NO_WATCH;
 #endif
         else if (*mode && strlen(mode)<=sizeof(cache->nn_plan) &&
                  strspn(mode,"012345")==strlen(mode)) {
@@ -321,8 +323,12 @@ static unsigned neural_wide_admit(rb_state *s, const rb_frame *r, rb_jit_site *s
         x[32+bucket]=nn_clip(x[32+bucket]+8u);
     }
 #ifdef RB_NN_WIDE
-    if (c->nn_mode==NN_SMALL || c->nn_mode==NN_BIG) {
-        unsigned action=rb_neural_wide(x,c->nn_mode==NN_BIG);
+    if (c->nn_mode>=NN_SMALL && c->nn_mode<=NN_NO_WATCH) {
+        unsigned action=rb_neural_wide(x,c->nn_mode!=NN_SMALL);
+        /* Diagnostic policies only. Keep short and unknown spans unchanged
+         * in the bounded arm. Never interpret a distance hint as proof. */
+        if (action==NN_PAUSE && (c->nn_mode==NN_NO_WATCH ||
+            (c->nn_mode==NN_BOUNDED && x[8]>80))) action=NN_BASE;
         ++c->nn_counts[action];
         return action;
     }

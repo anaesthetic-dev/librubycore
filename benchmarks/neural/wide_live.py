@@ -15,13 +15,13 @@ from wide_export import verify
 POLICIES = ("base","wide-rule","adapt-model","wide-small","wide-big")
 
 
-def compare(build, row, path):
+def compare(build, row, path, policies=POLICIES, rounds=4, seed=4983):
     path.write_text(row["source"])
-    rng=random.Random(4983+row["index"])
-    times={p:[] for p in POLICIES}
+    rng=random.Random(seed+row["index"])
+    times={p:[] for p in policies}
     counts={}
-    order=list(POLICIES)
-    for i in range(4):
+    order=list(policies)
+    for i in range(rounds):
         if i%2:
             order.reverse()
         else:
@@ -30,7 +30,7 @@ def compare(build, row, path):
             m=timed(build,path,row,p)
             if p!="base":
                 hits=[m["nn_"+key] for key in ACTIONS]
-                if not sum(hits):
+                if not sum(hits) or (p=="wide-big-nowatch" and m["nn_watch"]):
                     raise ValueError(f"no active policy for {p} on {row['index']}")
                 if i==0:
                     counts[p]=hits
@@ -38,9 +38,9 @@ def compare(build, row, path):
     return dict(index=row["index"],lifetime=row["lifetime"],times=times,counts=counts)
 
 
-def summarize(rows):
+def summarize(rows,policies=POLICIES):
     result={}
-    for p in POLICIES[1:]:
+    for p in policies[1:]:
         values=[]
         buckets=collections.defaultdict(list)
         counts=[0]*len(ACTIONS)
