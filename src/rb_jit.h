@@ -80,8 +80,14 @@ typedef struct rb_jit_loop {
         uint16_t handler;
         uint16_t retry_send; /* Unpublished body only, one-based relative word. */
     };
-    uint8_t versions, misses, weight, cost_us, kind;
-    uint8_t sf_samples, sf_work, sf_penalty;
+    uint8_t versions, misses, weight, cost_us;
+#if RB_JIT_NEURAL && RB_JIT_X64
+    uint8_t kind:3, nn_state:4;
+    uint8_t sf_samples, sf_work;
+    uint8_t sf_penalty:2, nn_left:6;
+#else
+    uint8_t kind, sf_samples, sf_work, sf_penalty;
+#endif
 } rb_jit_loop;
 
 typedef struct rb_jit_helpers rb_jit_helpers;
@@ -186,6 +192,10 @@ typedef struct rb_jit_cache {
     uint8_t in_jit, deferred_release, deferred_unmap, sf_edges_used;
 #if RB_JIT_X64 && defined(RB_JIT_DIAG)
     struct rb_jit_diag *diag;
+#endif
+#if RB_JIT_NEURAL && RB_JIT_X64
+    uint64_t nn_target, nn_counts[3];
+    unsigned nn_mode;
 #endif
 } rb_jit_cache;
 

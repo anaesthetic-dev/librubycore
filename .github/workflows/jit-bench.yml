@@ -2,7 +2,7 @@ name: Phase 4 JIT Benchmark & Qualification
 
 on:
   push:
-    branches: ['phase-4', 'bench/**']
+    branches: ['phase-4', 'phase-4-neural', 'bench/**']
   workflow_dispatch:
     inputs:
       baseline:
@@ -710,3 +710,30 @@ jobs:
           name: jit-bench-${{ github.run_id }}-${{ github.run_attempt }}
           path: results/
           retention-days: 14
+
+  neural-pilot:
+    if: github.ref_name == 'phase-4-neural'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.candidate || github.sha }}
+          persist-credentials: false
+      - name: Verify integer inference, policy replay and differential semantics
+        run: |
+          set -euo pipefail
+          python3 -B benchmarks/neural/fixture.py build/fixture
+          nice -n 10 cmake -S . -B build/neural -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DRB_ENABLE_LTO=OFF -DRB_ENABLE_JIT=ON -DRB_JIT_NEURAL=ON \
+            -DRB_NEURAL_WEIGHTS="$PWD/build/fixture/policy.h" -DRB_BUILD_TOOLS=ON
+          nice -n 10 cmake --build build/neural --target ruby-core ruby-steady jit-native-test -j2
+          nice -n 10 python3 -B benchmarks/neural/verify.py build/neural build/fixture/vectors.json
+          for n in 7 20; do
+            nice -n 10 python3 -B benchmarks/neural/lab.py --goal "$n" --state build/neural-data \
+              --build build/neural --model
+          done
+          for suite in loops calls iterators real allocating decisions nested adaptive leaves orm; do
+            python3 -B benchmarks/jit-corpus.py --suite "$suite" --out build/neural/cases.txt
+            RB_NEURAL=model nice -n 10 build/neural/jit-native-test --corpus < build/neural/cases.txt
+          done

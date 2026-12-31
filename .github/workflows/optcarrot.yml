@@ -1,7 +1,7 @@
 name: Optcarrot headless
 on:
   push:
-    branches: ['phase-4']
+    branches: ['phase-4', 'phase-4-neural']
   workflow_dispatch:
 
 permissions:

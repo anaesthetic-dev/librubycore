@@ -36,6 +36,109 @@ _Static_assert(!(RB_JIT_CAPACITY & (RB_JIT_CAPACITY - 1)), "power of two");
  * 1. Profiling, cache lifecycle, eviction and W^X publication
  * ============================================================================ */
 
+#if RB_JIT_NEURAL && RB_JIT_X64
+#include <stdio.h>
+/* An action only affects the next sampling interval. The VM still owns all
+ * safety checks, guard exits, publication and invalidation. */
+enum { NN_BASE, NN_KEEP, NN_PAUSE, NN_TRACE, NN_MODEL };
+#ifdef RB_NEURAL_WEIGHTS
+#include RB_NEURAL_WEIGHTS
+_Static_assert(sizeof(nn_w1)+sizeof(nn_w2)+sizeof(nn_b1)+sizeof(nn_b2)<=32768,
+               "neural weight budget");
+unsigned rb_neural_predict(const uint8_t x[12]) {
+    int32_t scores[3] = {nn_b2[0],nn_b2[1],nn_b2[2]};
+    for (unsigned i=0;i<16;++i) {
+        int32_t h=nn_b1[i];
+        for (unsigned j=0;j<12;++j) h+=nn_w1[i][j]*(int32_t)x[j];
+        if (h<=0) continue;
+        h=(h+32)/64;
+        if (h>127) h=127;
+        for (unsigned j=0;j<3;++j) scores[j]+=nn_w2[j][i]*h;
+    }
+    unsigned best=scores[1]>scores[0] ? 1u : 0u;
+    return scores[2]>scores[best] ? 2u : best;
+}
+#endif
+
+static void neural_init(rb_jit_cache *cache) {
+    const char *mode=getenv("RB_NEURAL"), *key=getenv("RB_NEURAL_TARGET");
+    if (!mode) return;
+    if (!strcmp(mode,"trace")) cache->nn_mode=NN_TRACE;
+    if (!strcmp(mode,"keep")) cache->nn_mode=NN_KEEP;
+    if (!strcmp(mode,"pause")) cache->nn_mode=NN_PAUSE;
+#ifdef RB_NEURAL_WEIGHTS
+    if (!strcmp(mode,"model")) cache->nn_mode=NN_MODEL;
+#endif
+    if (key) {
+        char *end;
+        cache->nn_target=strtoull(key,&end,10);
+        if (!cache->nn_target || *end) cache->nn_mode=NN_BASE;
+    }
+}
+
+/* A replay key within one fixed program and build. Never used as an IC
+ * identity. Only the original words participate, independent of quickening. */
+static uint64_t neural_key(const rb_code *code, uint32_t pc) {
+    const uint32_t *w=code->orig_words ? code->orig_words : code->words;
+    uint64_t hash=1469598103934665603ULL ^ code->site_base;
+    for (uint32_t i=0;i<code->word_count/4;++i)
+        hash=(hash^w[i])*1099511628211ULL;
+    return (hash^pc)|UINT64_C(0x8000000000000000);
+}
+static uint8_t nn_clip(unsigned v) { return v>127 ? 127 : (uint8_t)v; }
+
+static unsigned neural_decide(rb_jit_cache *cache, rb_jit_site *site, rb_jit_loop *loop,
+                              unsigned reason, unsigned trips, unsigned steps,
+                              unsigned helpers, unsigned nested) {
+    /* Revisit decisions after 64 eligible samples. Guard and poll exits
+     * always take precedence. A change in completion kind ends a window. */
+    unsigned phase=trips ? 1u : reason==RB_JIT_DONE ? 2u : 3u;
+    if (loop->nn_left && ((unsigned)loop->nn_state>>2)==phase) {
+        --loop->nn_left;
+        return loop->nn_state&3u;
+    }
+    const rb_code *code=site->code;
+    uint8_t x[12]={nn_clip(loop->weight), nn_clip(code->register_count),
+        nn_clip(loop->size/32), nn_clip(steps), nn_clip(helpers), nn_clip(nested),
+        nn_clip(trips), (uint8_t)(phase*32), nn_clip(loop->cost_us),
+        nn_clip(cache->committed/4096), nn_clip(loop->misses),
+        (uint8_t)(loop->kind==RB_JIT_K_SF_LOOP ? 64 : 0)};
+    unsigned action=cache->nn_mode;
+    if (action==NN_TRACE || cache->nn_target) {
+        uint64_t id=neural_key(code,site->pc);
+        if (cache->nn_target && cache->nn_target!=id) action=NN_BASE;
+        if (action==NN_TRACE) {
+            if (!loop->nn_state) {
+                fprintf(stderr,"nn_site %llu %u %u", (unsigned long long)id,
+                        code->site_base,site->pc);
+                for (unsigned i=0;i<12;++i) fprintf(stderr," %u",x[i]);
+                fputc('\n',stderr);
+                /* Only inspect valid weak call ICs. No address escapes the VM. */
+                const rb_state *s=cache->sf_ctx.s;
+                if (code->ic_epoch==s->quick_epoch && code->quick_epoch==s->lookup_epoch) {
+                    for (unsigned i=0;i<code->word_count/4;++i) {
+                        uint32_t w=code->words[i], k=w>>24;
+                        if ((w&255u)!=RB_Q_SEND_RUBY || k>=code->ic_count) continue;
+                        const rb_site_ic *ic=&code->ics[k];
+                        if (ic->klass && ic->target)
+                            fprintf(stderr,"nn_call %llu %u %llu\n",(unsigned long long)id,
+                                    i,(unsigned long long)neural_key(ic->target,RB_JIT_BODY));
+                    }
+                }
+            }
+            action=NN_BASE;
+        }
+    }
+#ifdef RB_NEURAL_WEIGHTS
+    if (action==NN_MODEL) action=rb_neural_predict(x);
+#endif
+    ++cache->nn_counts[action];
+    loop->nn_state=(uint8_t)((phase<<2)|action);
+    loop->nn_left=63;
+    return action;
+}
+#endif
+
 static RB_NOINLINE rb_jit_profile *profile_new(rb_state *s) {
     rb_value pending = s->pending_error;
     uint64_t debt = s->gc.debt;
@@ -51,6 +154,9 @@ static RB_NOINLINE rb_jit_profile *profile_new(rb_state *s) {
     memset(profile, 0, bytes);
 #if RB_JIT_X64 && defined(RB_JIT_DIAG)
     if (s->jit_mode) ((rb_jit_cache *)profile)->diag = (rb_jit_diag *)calloc(1, sizeof(rb_jit_diag));
+#endif
+#if RB_JIT_NEURAL && RB_JIT_X64
+    if (s->jit_mode) neural_init((rb_jit_cache *)profile);
 #endif
     s->jit = profile;
     return profile;
@@ -5924,6 +6030,22 @@ static void sf_feedback(rb_jit_cache *cache, rb_jit_site *site, rb_jit_loop *loo
         sf_edges_drop_slot(cache, (uint16_t)(1u + (loop - cache->loops)));
         return;
     }
+#if RB_JIT_NEURAL
+    if (cache->nn_mode && (reason==RB_JIT_DONE || reason==RB_JIT_SIDE)) {
+        unsigned action=neural_decide(cache,site,loop,reason,trips,steps,helpers,nested);
+        if (action!=NN_BASE) {
+            loop->misses=loop->sf_samples=loop->sf_work=loop->sf_penalty=0;
+            if (action==NN_PAUSE) {
+                loop->retry=sf_retry(site,RB_JIT_HOT*8);
+                loop->nn_left=0;
+                sf_edges_drop_slot(cache,(uint16_t)(1u+(loop-cache->loops)));
+                ++cache->sf_pauses;
+                ++cache->backoffs;
+            }
+            return;
+        }
+    }
+#endif
     loop->misses = 0;
     unsigned cost = helpers * HELPER_COST +
         (loop->kind == RB_JIT_K_SF_LOOP && !trips && reason == RB_JIT_SIDE ? LOOP_EXIT_COST : 0u);
