@@ -200,6 +200,7 @@ typedef struct rb_jit_cache {
     unsigned nn_wakes, nn_lean_emits;
     uint64_t nn_path, nn_steps, nn_calls, nn_exits;
     unsigned nn_visits, nn_debug, nn_clipped, nn_reviews, nn_revisions;
+    unsigned nn_changes, nn_eligible, nn_proposals;
     char nn_plan[32];
 #endif
 } rb_jit_cache;

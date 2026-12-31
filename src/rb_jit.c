@@ -45,7 +45,7 @@ _Static_assert(!(RB_JIT_CAPACITY & (RB_JIT_CAPACITY - 1)), "power of two");
  * safety checks, guard exits, publication and invalidation. */
 enum { NN_BASE, NN_KEEP, NN_PAUSE, NN_TRACE, NN_MODEL };
 enum { NN_DELAY=NN_KEEP, NN_DEFER=NN_PAUSE };
-enum { NN_WIDE=4, NN_V5=5, NN_V6=6 };
+enum { NN_WIDE=4, NN_V5=5, NN_V6=6, NN_V7=7 };
 /* Only V6 admission uses these values. The feedback-only policy owns the
  * same packed bits in its mutually exclusive mode. */
 enum { NN_ARMED=3, NN_REVIEW=4 };
@@ -139,6 +139,11 @@ _Static_assert(sizeof(plan_w1)+sizeof(plan_w2)+sizeof(plan_w3)+
                sizeof(plan_b1)+sizeof(plan_b2)+sizeof(plan_b3)==6116,"joint policy dimensions");
 /* One joint action, with bytecode eligibility and reuse enforced independently
  * of the prediction. Keep the integer margins for the optional debugger. */
+static unsigned neural_compile_mask(const uint8_t x[48]) {
+    return SF_PLAN_TYPES | SF_PLAN_REGS | (x[11] && x[3] ? SF_PLAN_INLINE : 0) |
+           (x[37] ? SF_PLAN_ESCAPE : 0);
+}
+
 unsigned rb_neural_plan(const uint8_t x[48], int32_t scores[17], unsigned scalar) {
     void (*layer)(uint8_t *,const uint8_t *,unsigned,unsigned,const int8_t *,const int32_t *)=neural_layer;
 #ifdef NN_HAS_VNNI
@@ -149,14 +154,13 @@ unsigned rb_neural_plan(const uint8_t x[48], int32_t scores[17], unsigned scalar
     uint8_t h[64], y[32];
     layer(h,x,48,64,plan_w1,plan_b1);
     layer(y,h,64,32,plan_w2,plan_b2);
-    unsigned best=0;
+    unsigned best=0, allowed=neural_compile_mask(x);
+    if (x[8] && x[8]<=80) allowed|=16u;
     for (unsigned i=0;i<17;++i) {
         int32_t v=plan_b3[i];
         for (unsigned j=0;j<32;++j) v+=plan_w3[i*32+j]*(int32_t)y[j];
         scores[i]=v;
-        if ((i==16 && (!x[8] || x[8]>80)) ||
-            ((i & SF_PLAN_INLINE) && (!x[11] || !x[3])) ||
-            ((i & SF_PLAN_ESCAPE) && !x[37])) continue;
+        if (i & ~allowed) continue;
         if (v>scores[best]) best=i;
     }
     return best;
@@ -220,6 +224,23 @@ unsigned rb_neural_opt(const uint8_t x[64], int32_t out[16], unsigned scalar) {
 static void neural_init(rb_jit_cache *cache) {
     const char *mode=getenv("RB_NEURAL"), *key=getenv("RB_NEURAL_TARGET");
     if (!mode) return;
+#ifdef RB_NN_V5
+    if (!strncmp(mode,"v7-",3)) {
+        mode+=3;
+        if (!strncmp(mode,"log-",4)) { cache->nn_debug=1; mode+=4; }
+        if (!strcmp(mode,"trace")) cache->nn_mode=NN_TRACE;
+#ifdef RB_NN_V7
+        else if (!strcmp(mode,"model")) cache->nn_mode=NN_V5_MODEL;
+        else if (!strcmp(mode,"shadow")) cache->nn_mode=NN_STATIC;
+#endif
+        else if (*mode && strlen(mode)<=sizeof(cache->nn_plan) && strspn(mode,"01")==strlen(mode)) {
+            memcpy(cache->nn_plan,mode,strlen(mode));
+            cache->nn_mode=NN_V5_PLAN;
+        }
+        if (cache->nn_mode) cache->nn_admission=NN_V7;
+        return;
+    }
+#endif
     if (!strncmp(mode,"v5-",3) || !strncmp(mode,"v6-",3)) {
         cache->nn_admission=mode[1]=='6' ? NN_V6 : NN_V5;
         mode+=3;
@@ -374,6 +395,128 @@ static uint8_t neural_scale(uint64_t value) {
     return value>15 ? 127 : nn_clip(bits*8+(unsigned)value);
 }
 
+#ifdef RB_NN_V5
+/* V7 only changes admission. Keep the exact V5 action and reuse deadline
+ * unless both estimates support paying for an override. Costs are in ns
+ * and the execution saving is scaled by 128 visits. */
+enum { NN_MIN_GAIN=984, NN_MIN_NS=1000 };
+
+#ifdef RB_NN_V7
+_Static_assert(sizeof(res_w1)+sizeof(res_w2)+sizeof(res_w3)+
+               sizeof(res_b1)+sizeof(res_b2)+sizeof(res_b3)==1284,"residual bytes");
+
+unsigned rb_neural_override(const int32_t y[3], unsigned horizon, unsigned waiting) {
+    if (!horizon || horizon>512) return 0;
+    int64_t gain=(int64_t)y[1]*horizon-128*(int64_t)y[0];
+    return waiting ? (gain>128*NN_MIN_NS && y[2]>=NN_MIN_GAIN)
+                   : (gain< -128*NN_MIN_NS && y[2]<= -NN_MIN_GAIN);
+}
+
+unsigned rb_neural_residual(const uint8_t x[64], int32_t y[3], unsigned horizon, unsigned scalar) {
+    uint8_t a[16], b[8];
+#ifdef NN_HAS_VNNI
+    if (!scalar && __builtin_cpu_supports("avx512vnni"))
+        neural_vnni(a,x,64,16,res_w1,res_b1);
+    else
+        neural_layer(a,x,64,16,res_w1,res_b1);
+#else
+    (void)scalar;
+    neural_layer(a,x,64,16,res_w1,res_b1);
+#endif
+    neural_layer(b,a,16,8,res_w2,res_b2);
+    for (unsigned i=0;i<3;++i) {
+        y[i]=res_b3[i];
+        for (unsigned j=0;j<8;++j) y[i]+=res_w3[i*8+j]*(int32_t)b[j];
+    }
+    return rb_neural_override(y,horizon,x[52]!=0);
+}
+#endif
+
+/* The first 48 features and logits belong to the frozen policy. Only
+ * the residual can use an additional enclosing loop as its cost hint. */
+static unsigned neural_residual_admit(rb_state *s, const rb_frame *r, rb_jit_site *site,
+                                       unsigned start, uint64_t distance, unsigned visit,
+                                       uint8_t x[48], neural_decision *d) {
+    rb_jit_cache *c=(rb_jit_cache *)s->jit;
+    int32_t scores[17], y[3]={0};
+    unsigned anchor=rb_neural_plan(x,scores,0), compile=anchor;
+    unsigned depth=x[11] ? 0 : 1, span=x[8];
+    if (!span && !x[11]) {
+        const rb_fiber *f=s->current;
+        uint32_t parent=r->previous;
+        while (!span && depth<3 && parent<f->frame_count) {
+            const rb_frame *frame=&f->frames[parent];
+            if ((frame->flags & RB_F_BUILTIN) || frame->previous>=parent) break;
+            parent=frame->previous;
+            ++depth;
+            span=neural_span(f,&f->frames[parent],&distance)*8u;
+        }
+    }
+    unsigned horizon=span && span<=80 ? (unsigned)distance+1u : 0u;
+    int trace=c->nn_mode==NN_TRACE;
+    if (trace || c->nn_debug || horizon) {
+        if (anchor==16) {
+            unsigned mask=neural_compile_mask(x);
+            compile=0;
+            for (unsigned k=1;k<16;++k)
+                if (!(k & ~mask) && scores[k]>scores[compile]) compile=k;
+        }
+        uint8_t *v=d->x;
+        memcpy(v,x,48);
+        for (unsigned i=0;i<4;++i) v[48+i]=(compile & (1u<<i)) ? 64 : 0;
+        v[52]=anchor==16 ? 64 : 0;
+        int32_t margin=scores[compile]-scores[16];
+        v[53]=margin>0 ? neural_scale((unsigned)margin) : 0;
+        v[54]=margin<0 ? neural_scale((unsigned)-margin) : 0;
+        v[55]=nn_clip(span);
+        v[56]=nn_clip(horizon);
+        v[57]=nn_clip(horizon/4);
+        v[58]=(uint8_t)(span ? depth*32 : 0);
+        v[59]=neural_scale(horizon*x[0]);
+        v[60]=neural_scale(horizon*x[3]);
+        v[61]=neural_scale(horizon*x[6]);
+        v[62]=nn_clip(x[0]+x[3]/2u+x[4]/2u+x[6]/2u);
+        v[63]=neural_scale(horizon*x[39]);
+    }
+    unsigned change=0;
+    if (c->nn_mode==NN_V5_PLAN && visit<sizeof(c->nn_plan) && c->nn_plan[visit]=='1') {
+        if (horizon) change=1;
+        else ++c->nn_clipped;
+    }
+#ifdef RB_NN_V7
+    if (horizon && (c->nn_mode==NN_V5_MODEL || c->nn_mode==NN_STATIC)) {
+        change=rb_neural_residual(d->x,y,horizon,0);
+        /* Keep the shadow prediction observable even without debug logs. */
+        c->nn_proposals+=change;
+        if (c->nn_mode==NN_STATIC) change=0;
+    }
+#endif
+    unsigned plan=change ? (anchor==16 ? compile : 16) : anchor;
+    if (change) ++c->nn_changes;
+    if (horizon) ++c->nn_eligible;
+    if (trace) {
+        (void)neural_select(c,site,s,x,1);
+        --c->nn_counts[NN_BASE];
+    }
+    if (trace || c->nn_debug || c->nn_mode==NN_V5_PLAN) {
+        uint64_t key=neural_key(site->code,site->pc);
+        c->nn_path=(c->nn_path^key)*1099511628211ULL;
+        if (trace || c->nn_debug) {
+            const char *file;
+            size_t length;
+            int64_t line=rb_code_location(site->code,start<<2,&file,&length);
+            fprintf(stderr,"v7_site %u %llu %u %lld %u %u %u %u %d %d %d",visit,
+                    (unsigned long long)key,start<<2,(long long)line,plan,anchor,
+                    compile,horizon,y[0],y[1],y[2]);
+            for (unsigned i=0;i<64;++i) fprintf(stderr," %u",d->x[i]);
+            fputc('\n',stderr);
+        }
+    }
+    ++c->nn_counts[plan==16 ? NN_PAUSE : NN_BASE];
+    return plan==16 ? NN_PAUSE : NN_V5_TAG+plan;
+}
+#endif
+
 /* Only counters sampled before the current decision. No references to
  * later sites, an estimated run count from the harness, or past heap objects. */
 static unsigned neural_wide_admit(rb_state *s, const rb_frame *r, rb_jit_site *site,
@@ -434,6 +577,10 @@ static unsigned neural_wide_admit(rb_state *s, const rb_frame *r, rb_jit_site *s
             op==OP_MOVE ? 14 : 15;
         x[32+bucket]=nn_clip(x[32+bucket]+8u);
     }
+#ifdef RB_NN_V5
+    if (c->nn_admission==NN_V7)
+        return neural_residual_admit(s,r,site,start,distance,visit,x,d);
+#endif
     if (c->nn_admission==NN_V6) {
         memcpy(d->x,x,48);
         if (c->nn_mode==NN_TRACE) return neural_select(c,site,s,x,1);
@@ -6576,7 +6723,8 @@ static RB_JIT_COMPILER void jit_compile_safepoint(rb_state *s, const rb_frame *r
         else if (action!=NN_BASE) {
             if (cache->nn_admission>=NN_ADAPTIVE) {
                 loop->nn_state=NN_WATCHING;
-                loop->nn_left=v6 ? d.x[13]/32u : 0u;
+                loop->nn_left=v6 ? d.x[13]/32u :
+                              cache->nn_admission==NN_V7 ? d.x[58]/32u : 0u;
                 loop->last_use=rb_jit_owner(s->current,r,loop->nn_left);
             }
             if (v6 && cache->nn_debug) neural_report(cache,site,start_ip,&d,visit,16);
@@ -6718,12 +6866,13 @@ static RB_JIT_COMPILER void jit_compile_safepoint(rb_state *s, const rb_frame *r
 #endif
 #if RB_JIT_NEURAL
     if (cache->nn_debug && cache->nn_visits!=visit) {
+        unsigned version=cache->nn_admission==NN_V7 ? 7u : v6 ? 6u : 5u;
         int published=loop->entry && !loop->retry;
         uint64_t fingerprint=0;
         if (published)
             for (unsigned i=0;i<stats.size;++i)
                 fingerprint=(fingerprint^page_code[i])*1099511628211ULL;
-        fprintf(stderr,"v%u_emit %u %s %u %u %d %u %u %u %u %llu\n",v6?6u:5u,visit,
+        fprintf(stderr,"v%u_emit %u %s %u %u %d %u %u %u %u %llu\n",version,visit,
                 published ? "published" : status==ANALYZE_RETRY ? "retry" :
                 status!=ANALYZE_READY ? "unsupported" : "unpublished",
                 stats.size,stats.guard_tests,ir.argument_reader ? (int)(start_ip+ir.reader_pc)*4 : -1,
@@ -6738,7 +6887,7 @@ static RB_JIT_COMPILER void jit_compile_safepoint(rb_state *s, const rb_frame *r
                     size_t length;
                     uint32_t pc=(ir.start_ip+i)*4;
                     int64_t line=rb_code_location(code,pc,&file,&length);
-                    fprintf(stderr,"v%u_op %u %u %lld %s\n",v6?6u:5u,visit,pc,(long long)line,
+                    fprintf(stderr,"v%u_op %u %u %lld %s\n",version,visit,pc,(long long)line,
                             ir.tag_pc[i] ? "guard_removed" : op->op==OP_ARRAY ? "allocated" : op->op==SF_OP_VARRAY ?
                             "virtual" : "inlined");
                 }

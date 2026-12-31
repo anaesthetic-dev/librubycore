@@ -284,6 +284,8 @@ int main(int argc,char **argv) {
 #if RB_JIT_NEURAL && RB_JIT_X64
     if (s->jit_mode && s->jit) {
         const rb_jit_cache *c=(const rb_jit_cache *)s->jit;
+        printf("nn_changes=%u nn_eligible=%u nn_proposals=%u ",
+               c->nn_changes,c->nn_eligible,c->nn_proposals);
         printf("nn_clipped=%u nn_reviews=%u nn_revisions=%u ",
                c->nn_clipped,c->nn_reviews,c->nn_revisions);
         printf("nn_path=%llu nn_visits=%u nn_facts=%llu nn_call=%llu nn_soon=%llu ",

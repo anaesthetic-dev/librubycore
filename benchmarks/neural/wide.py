@@ -94,6 +94,7 @@ def trace(build, path, row, prefix="wide-"):
         signature = ((signature^node["key"])*1099511628211) % (1<<64)
     row.update(path=signature, x=[n["x"] for n in nodes],
                edges=[[positions[a],positions[b]] for a,_,b in edges if a in positions and b in positions])
+    return text
 
 
 def options(x):

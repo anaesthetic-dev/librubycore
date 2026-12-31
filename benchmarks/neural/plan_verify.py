@@ -8,18 +8,26 @@ import tempfile
 from plan import logits, options
 
 
-def verify(build, folder, v6=False):
-    if v6:
+def verify(build, folder, v6=False, *, v7=False):
+    if v7:
+        from residual import override
+        layers = json.loads((folder/"residual_models.json").read_text())["res"]
+    elif v6:
         import split
         layers = json.loads((folder/"split_models.json").read_text())
     else:
         layers = json.loads((folder/"plan_models.json").read_text())["plan"]
     rng = random.Random(5005)
-    width = 64 if v6 else 48
+    width = 64 if v6 or v7 else 48
     rows = [[0]*width,[127]*width] + [[rng.randrange(128) for _ in range(width)] for _ in range(1024)]
     text = []
     for i,x in enumerate(rows):
-        if v6:
+        if v7:
+            horizon = i % 514
+            x[52] = 64 if i%3 else 0
+            scores = logits(layers,x)
+            out = [int(override(scores,horizon,x[52]))]+scores
+        elif v6:
             x[48:52] = [64 if i & (1<<k) else 0 for k in range(4)]
             gate = logits(layers["gate"],x[:48])
             opt = logits(layers["opt"],x)
@@ -37,20 +45,42 @@ def verify(build, folder, v6=False):
 #include <stdint.h>
 #include <stdio.h>
 #include <time.h>
-#ifdef V6
+#ifdef V7
+enum { INPUT = 64, OUTPUT = 3 };
+extern unsigned rb_neural_residual(const uint8_t *,int32_t *,unsigned,unsigned);
+extern unsigned rb_neural_override(const int32_t *,unsigned,unsigned);
+static unsigned infer(const uint8_t *x, int32_t *s, unsigned scalar, unsigned i) {
+    return rb_neural_residual(x,s,i%514,scalar);
+}
+#elif defined(V6)
 enum { INPUT = 64, OUTPUT = 18 };
 extern unsigned rb_neural_gate(const uint8_t *, int32_t *, unsigned);
 extern unsigned rb_neural_opt(const uint8_t *, int32_t *, unsigned);
-static unsigned infer(const uint8_t *x, int32_t *s, unsigned scalar) {
+static unsigned infer(const uint8_t *x, int32_t *s, unsigned scalar, unsigned i) {
+    (void)i;
     unsigned wait = rb_neural_gate(x,s,scalar);
     return wait*16+rb_neural_opt(x,s+2,scalar);
 }
 #else
 enum { INPUT = 48, OUTPUT = 17 };
 extern unsigned rb_neural_plan(const uint8_t *, int32_t *, unsigned);
-#define infer rb_neural_plan
+static unsigned infer(const uint8_t *x, int32_t *s, unsigned scalar, unsigned i) {
+    (void)i;
+    return rb_neural_plan(x,s,scalar);
+}
 #endif
 int main(void) {
+#ifdef V7
+    /* Exactly 1 us is not enough. The relative threshold is inclusive.
+     * A missing or excessive horizon must always preserve the anchor. */
+    int32_t a[3]={0,1000,984}, b[3]={0,-1001,-984};
+    if (rb_neural_override(a,128,1) || !rb_neural_override(b,128,0)) return 3;
+    ++a[1];
+    if (!rb_neural_override(a,128,1) || rb_neural_override(a,128,0) ||
+        rb_neural_override(a,0,1) || rb_neural_override(a,513,1)) return 3;
+    --a[2];
+    if (rb_neural_override(a,128,1)) return 3;
+#endif
     uint8_t x[1026][INPUT];
     int32_t scores[OUTPUT];
     for (unsigned i=0;i<1026;++i) {
@@ -62,19 +92,19 @@ int main(void) {
         if (scanf("%d",&action)!=1) return 2;
         for (unsigned j=0;j<OUTPUT;++j) if (scanf("%d",&expect[j])!=1) return 2;
         for (unsigned scalar=0;scalar<=1;++scalar) {
-            if (infer(x[i],scores,scalar)!=(unsigned)action) return 1;
+            if (infer(x[i],scores,scalar,i)!=(unsigned)action) return 1;
             for (unsigned j=0;j<OUTPUT;++j) if (scores[j]!=expect[j]) return 1;
         }
     }
     for (unsigned scalar=0;scalar<=1;++scalar) {
         volatile unsigned sum=0;
         clock_t t=clock();
-        for (unsigned i=0;i<20000;++i) sum+=infer(x[i%1026],scores,scalar);
+        for (unsigned i=0;i<20000;++i) sum+=infer(x[i%1026],scores,scalar,i);
         printf("%.1f\n",1e9*(clock()-t)/CLOCKS_PER_SEC/20000.);
     }
     return 0;
 }
 """)
-        subprocess.run(["cc", "-O2", *(["-DV6"] if v6 else []), src, build/"librubycore.a", "-lm", "-pthread", "-o", exe], check=True)
+        subprocess.run(["cc", "-O2", *(["-DV7"] if v7 else ["-DV6"] if v6 else []), src, build/"librubycore.a", "-lm", "-pthread", "-o", exe], check=True)
         t = subprocess.run([exe], input="\n".join(text), text=True, capture_output=True, check=True)
     return dict(zip(("auto", "scalar"), map(float, t.stdout.split()), strict=True))

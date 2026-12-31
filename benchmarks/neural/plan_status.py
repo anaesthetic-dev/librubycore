@@ -218,7 +218,7 @@ def explain(folder, case, index, features):
     print("  Candidates come from multiple trials. Verify on other workloads.")
 
 
-def main():
+def main(show=display, inspect=explain):
     cli = argparse.ArgumentParser()
     cli.add_argument("root", type=Path)
     cli.add_argument("--watch", action="store_true")
@@ -239,7 +239,7 @@ def main():
             if not (folder/"live.json").exists():
                 raise SystemExit("Incomplete checkpoint")
         if folder and (args.explain or args.case is not None or args.site is not None or args.features):
-            explain(folder, args.case, args.site, args.features)
+            inspect(folder, args.case, args.site, args.features)
         else:
             active, tail = False, []
             if (root/"session.log").is_file():
@@ -252,7 +252,7 @@ def main():
                         fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
                     except BlockingIOError:
                         active = True
-            display(root, folder, active, tail)
+            show(root, folder, active, tail)
         if not args.watch:
             break
         time.sleep(5)

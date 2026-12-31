@@ -69,6 +69,9 @@ with tempfile.TemporaryDirectory() as temp:
         if (fixture/"split.h").exists():
             for c in (*DIGITS,"all","model","static"):
                 wide.timed(build,path,row,"v6-"+(c*32 if len(c)==1 else c))
+        if (fixture/"residual.h").exists():
+            for mode in ("v7-model","v7-shadow","v7-"+"1"*32):
+                wide.timed(build,path,row,mode)
         info = trace(build, path, row, "all")
         if num in (3, 4):
             assert not any(op["kind"] == "virtual" for s in info["sites"] if s["x"][11]
