@@ -78,11 +78,38 @@ static void neural_layer(uint8_t *out, const uint8_t *x, unsigned n, unsigned m,
     }
 }
 
-unsigned rb_neural_wide(const uint8_t x[48], unsigned big) {
+#if (defined(__GNUC__) && __GNUC__ >= 11) || (defined(__clang__) && __clang_major__ >= 14)
+#include <immintrin.h>
+#define NN_HAS_VNNI 1
+/* The first layer has 48 inputs, the second has 64 or 128. Mask the
+ * 48-byte rows on both sides. No load may cross the last row. */
+__attribute__((target("avx512f,avx512vnni")))
+static void neural_vnni(uint8_t *out, const uint8_t *x, unsigned n, unsigned m,
+                        const int8_t *w, const int32_t *bias) {
+    __mmask16 mask=n==48 ? 0xfff : 0xffff;
+    __m512i a=_mm512_maskz_loadu_epi32(mask,x);
+    __m512i b=n==128 ? _mm512_loadu_si512(x+64) : _mm512_setzero_si512();
+    for (unsigned i=0;i<m;++i,w+=n) {
+        __m512i dot=_mm512_dpbusd_epi32(_mm512_setzero_si512(),a,
+                                         _mm512_maskz_loadu_epi32(mask,w));
+        if (n==128) dot=_mm512_dpbusd_epi32(dot,b,_mm512_loadu_si512(w+64));
+        int32_t h=bias[i]+_mm512_reduce_add_epi32(dot);
+        out[i]=h<=0 ? 0 : (uint8_t)(h>=127*256 ? 127 : (h+128)/256);
+    }
+}
+#endif
+
+/* Bit zero selects the width and bit one forces the portable reference. */
+unsigned rb_neural_wide(const uint8_t x[48], unsigned variant) {
+    unsigned big=variant&1u;
+    void (*layer)(uint8_t *,const uint8_t *,unsigned,unsigned,const int8_t *,const int32_t *)=neural_layer;
+#ifdef NN_HAS_VNNI
+    if (!(variant&2u) && __builtin_cpu_supports("avx512vnni")) layer=neural_vnni;
+#endif
     uint8_t h[128], y[64];
     unsigned n=big ? 64 : 32;
-    neural_layer(h,x,48,n*2,big ? big_w1 : small_w1,big ? big_b1 : small_b1);
-    neural_layer(y,h,n*2,n,big ? big_w2 : small_w2,big ? big_b2 : small_b2);
+    layer(h,x,48,n*2,big ? big_w1 : small_w1,big ? big_b1 : small_b1);
+    layer(y,h,n*2,n,big ? big_w2 : small_w2,big ? big_b2 : small_b2);
     const int8_t *w=big ? big_w3 : small_w3;
     const int32_t *b=big ? big_b3 : small_b3;
     int32_t best=INT32_MIN;

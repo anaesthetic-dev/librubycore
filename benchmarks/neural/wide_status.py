@@ -62,6 +62,10 @@ def display(root):
             speed=live["cpu_ns"].get(k[5:])
             print(f"  {label:13}"+''.join(f"{v:9}" for v in live["anchor"][k]["actions"])+
                   (f"{speed:10.0f}" if speed else "         -"))
+        if "scalar_small" in live["cpu_ns"]:
+            ns=live["cpu_ns"]
+            print(f"  CPU per network (ns)     5720 B  {ns['scalar_small']:.0f} -> {ns['small']:.0f}"
+                  f"    15512 B  {ns['scalar_big']:.0f} -> {ns['big']:.0f}   (scalar -> auto)")
         print("  QAT vs float (different decisions)   "+"   ".join(
             f"{m['bytes']} B  {m['different_fp']}/{info['sites']}" for m in info["students"].values()))
         print(LINE)

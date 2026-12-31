@@ -57,9 +57,9 @@ int main(void) {
             x[i][j]=(uint8_t)v;
         }
         for (unsigned k=0;k<2;++k)
-            if (rb_neural_wide(x[i],k)!=a[k]) return 1;
+            if (rb_neural_wide(x[i],k)!=a[k] || rb_neural_wide(x[i],k+2)!=a[k]) return 1;
     }
-    for (unsigned k=0;k<2;++k) {
+    for (unsigned k=0;k<4;++k) {
         volatile unsigned sum=0;
         clock_t start=clock();
         for (unsigned i=0;i<20000;++i) sum+=rb_neural_wide(x[i%1026],k);
@@ -70,7 +70,7 @@ int main(void) {
 """)
         subprocess.run(["cc","-O2",code,build/"librubycore.a","-lm","-pthread","-o",exe],check=True)
         t=subprocess.run([exe],input=data,text=True,capture_output=True,check=True)
-    return dict(zip(SHAPES,map(float,t.stdout.split()),strict=True))
+    return dict(zip((*SHAPES,"scalar_small","scalar_big"),map(float,t.stdout.split()),strict=True))
 
 
 if __name__=="__main__":
