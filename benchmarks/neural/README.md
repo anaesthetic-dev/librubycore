@@ -396,3 +396,33 @@ the default automatically.
 The neural build selects AVX-512 VNNI for hidden-layer dot products on
 supported hosts. Both scalar and auto-selected paths must match all 1,026
 integer vectors. The dashboard times both paths separately.
+
+### Diagnosing missed opportunities
+
+At equal integer scores every predictor selects the lowest eligible action
+index, including when the legal action list is in exploration order. The
+14,000 checkpoint exposed a tie at score 151 between facts and soon. The
+Python replay now matches the C scan and PyTorch argmax. This correction
+preserves checkpoint tensors and keeps the validation assertion enabled.
+
+```sh
+python3 -B benchmarks/neural/wide_oracle.py "$state" 14000
+# Use a neural build compiled with gen-014000/wide.h.
+nice -n 10 python3 -B benchmarks/neural/wide_ablate.py build/neural "$state" 14000 "$state/ablation-14000.json"
+```
+
+The oracle reads all eligible validation programs through the specified cut
+and compares the measured plans to the manual rule. Each of two reversed
+pairs selects a winner for evaluation on the other pair. The cross estimate
+averages these held-out log costs. The optimistic estimate selects and scores
+on all four observations, favoring noise. Neither estimate includes inference
+or searches unmeasured plans. The oracle never reads test costs into its scores.
+
+Run the live ablation separately from training, with no concurrent timing.
+It uses eight paired rounds per program. The diagnostic policy
+`wide-big-nowatch` replaces every 4,096-visit wait with ordinary compilation.
+`wide-big-bound` does so only for encoded distances above 80. Both preserve
+the 128-visit action. Results show percent CPU savings overall, for long
+programs and for short programs, in that order. The ordinary model and the
+default runtime remain unchanged. The fixed and recent panels are validation
+samples and cannot establish out-of-sample production performance.
