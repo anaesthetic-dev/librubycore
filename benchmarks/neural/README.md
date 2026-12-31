@@ -538,3 +538,113 @@ Only the log modes print diagnostic events. Timed comparisons use separate
 processes without logging. CI uses deterministic fixture weights, exercises
 all 17 actions and checks differential semantics. Fixture decisions carry
 no performance claim.
+
+## V6 split admission, legal plans and runtime feedback
+
+V6 asks two separate questions. Is this region worth compiling now? Which
+extra passes can change its generated code? It reuses the V5 Ruby generator,
+family splits, semantics checks, four optimization bits and diagnostic panels.
+Only a Linux x86-64 build with `RB_JIT_NEURAL` enabled can run the experiment.
+The normal runtime has no dependency on Python, Torch or a trained model.
+
+| Decision | Information available | QAT layers | Packed weights and biases |
+|---|---|---|---:|
+| Compile or wait | 48 inputs before safepoint analysis | 48 → 16 → 8 → 2 | 1,016 B |
+| Choose a legal subset | 48 inputs plus 16 compiler observations | 64 → 64 → 32 → 16 | 7,104 B |
+
+The two INT8 students use 8,120 bytes in total including INT32 biases.
+That figure excludes inference code, the frozen comparison policies, JIT
+metadata and native pages. The 504,745-parameter GNN stays offline. It
+estimates whole-program costs from measured plans and directed call edges.
+Admission learns the teacher's wait score against its best legal compilation.
+The second student learns the conditional choice among compilation plans.
+Both also fit measured costs. During training the gate only sees the first
+48 inputs. No validation results seed search, replay or checkpoint selection.
+
+The span hint can come from an enclosing loop up to three callers away.
+Input 13 records the caller depth in units of 32. A wait requires a positive
+encoded span at most 80. It lasts at most 256 additional visits and can end
+early on a new loop entry or owner invocation. An intervening method call
+alone does not signal reuse. Unknown spans and tied gate logits compile.
+
+After successful normal analysis, four probes check a hot single-argument
+reader, extra type facts from aliases, bounded Array elimination, and register
+reuse. Inputs 48–51 encode their availability. The remaining inputs record
+counts and context including an existing reader, virtual arrays, tail calls,
+pending sends and self shape. The optimizer chooses only subsets of the
+available bits. Earlier rewrites and register displacement can still change
+the final effect. The debugger compares actual emission with plain compilation.
+A forced plan clipped by the compiler or changing the ordered site signature
+cannot supply a timing label. The compiler retains every semantic check.
+
+### Runtime correction
+
+`RB_NEURAL=v6-static` runs both networks without the new feedback rule.
+`RB_NEURAL=v6-model` also monitors transformed loops. Three consecutive guard
+failures without a completed iteration request ordinary recompilation. Eight
+consecutive side exits without progress give the interpreter a window of
+`RB_JIT_HOT` visits. Eight more request recompilation. Completed trips reset
+the streak. GC polls and OOM exits supply no evidence. Pending sends keep
+the last version available for ordinary quickening and phase recovery.
+
+The decision only schedules work at a later VM backedge. It shares the JIT's
+version cap and never replaces a page from a native helper. This is bounded
+runtime adaptation with fixed weights. Training and model export happen
+between cuts.
+
+### Search and replay
+
+Each cut freezes the previous students for search. The first cut uses a
+short-span wait rule and otherwise requests all available bits. The collector
+compares that incumbent, controls, neighboring sites and single-site edits
+in four interleaved rounds. For training programs only, a single edit needs
+at least three wins and over 1% median savings in each half to enter a fresh
+test. At most one per program gets eight new AB/BA pairs. Seven wins and
+the same half-sample thresholds add a ranking term for the teacher and
+students. `confirmed` records the site, both plans and all eight savings.
+These measurements are evidence from a selected search, not independent
+estimates of generalization.
+
+`memory.json` holds deterministic samples of up to 256 ordinary programs and
+192 confirmed cases from training. Each cut combines them with the initial
+200 programs and latest 2,400, deduplicating by program ID and restricting
+training to its own families. The dashboard counts extra older examples and
+confirmed pairs in the current training set. They can overlap.
+
+### Running and inspecting V6
+
+Use a fresh directory and a frozen V5 header. This example fixes the reference
+at 11,500 programs. Copy the header once. To resume, keep the same source,
+state directory and reference and rerun the session command.
+
+```sh
+export TRAIN_PYTHON=/path/to/python-with-torch
+export RB_LAB_REFERENCE="$HOME/training/run05"
+state="$HOME/training/run06"
+mkdir -p "$state"
+cp "$RB_LAB_REFERENCE/gen-011500/plan.h" "$state/legacy.h"
+bash benchmarks/neural/split_session.sh "$state" 180000
+python3 -B benchmarks/neural/plan_status.py "$state" --watch
+python3 -B benchmarks/neural/plan_status.py "$state" --explain --cut 200
+python3 -B benchmarks/neural/plan_status.py "$state" --case 168 --site 0 --features
+```
+
+The serial worker keeps the V5 checkpoint cadence, locks and stop marker.
+Each cut exports `split.h` and `split_models.json`. The live check verifies all
+18 integer logits in both C kernels against Python for 1,026 input vectors,
+then checks real decisions against the same exported weights. The displayed
+nanoseconds time **both** networks together. Normal execution can skip one
+or both. Timing includes admission, analysis, inference and runtime feedback
+in separate processes from logging. Compare the two V6 rows against the
+ordinary JIT, the manual rule, V5 with all extra passes and the frozen V5
+student on the same CPU. The 40 fixed and up to 40 recent validation cases
+are synthetic pipelines. They do not establish a speedup on arbitrary Ruby.
+
+`v6-trace` records reference inputs and compiler capabilities. Use
+`v6-log-model` for gate scores, optimizer scores, source locations, applied
+passes and review events. `v6-log-1a4w` forces a plan in fresh-site order.
+When admission waits, there is no measured post-analysis input for that
+visit. Compare only the first 48 features. For compiled sites the UI reports
+integer margins relative to the best legal compilation. The gate's margin
+determines whether to wait. A zero margin favors compilation. Read
+`debug.json` for the two raw vectors, changed context and repeated interventions.
