@@ -197,6 +197,7 @@ typedef struct rb_jit_cache {
     uint64_t nn_target, nn_counts[3];
     uint64_t nn_partner;
     unsigned nn_mode, nn_other, nn_matched, nn_admission;
+    unsigned nn_wakes, nn_lean_emits;
 #endif
 } rb_jit_cache;
 
@@ -275,7 +276,19 @@ static inline int rb_jit_call_ready(const rb_code *code, unsigned ordinal) {
     return !(rb_jit_call_tail(code)[bit>>3] & (1u<<(bit&7u)));
 }
 
-static inline int rb_jit_body_ready(rb_state *s, const rb_code *code) {
+#if RB_JIT_NEURAL
+enum { NN_CHECKED = 1, NN_WATCHING = 2, NN_LEAN_CODE = 3, NN_ADAPTIVE = 3 };
+
+/* Before publication last_use can hold the low bits of an invocation ID.
+ * A collision only postpones a probe until its bounded retry deadline. */
+static inline uint32_t rb_jit_owner(const rb_fiber *f, const rb_frame *r) {
+    return (uint32_t)(r->previous < f->frame_count ?
+                      f->frames[r->previous].invocation : r->invocation);
+}
+#endif
+
+static inline int rb_jit_body_ready(rb_state *s, const rb_code *code, const rb_frame *r) {
+    (void)r;
     uint16_t slot = code->jit_slot;
     if (slot >= RB_JIT_REJECTED_CALLEE) return 0;
     if (RB_LIKELY(slot && slot <= RB_JIT_CAPACITY)) {
@@ -289,6 +302,16 @@ static inline int rb_jit_body_ready(rb_state *s, const rb_code *code) {
              * that reaches the deadline, including a retry after eviction. */
             rb_jit_site *site = &c->profile.sites[slot - 1];
             if (retry && site->hits < retry - 1) {
+#if RB_JIT_NEURAL
+                rb_jit_loop *loop = &c->loops[slot - 1];
+                if (loop->nn_state == NN_WATCHING &&
+                    loop->last_use != rb_jit_owner(s->current, r)) {
+                    loop->nn_state = NN_CHECKED;
+                    loop->retry = 0;
+                    ++c->nn_wakes;
+                    return 1;
+                }
+#endif
                 ++site->hits;
                 return 0;
             }

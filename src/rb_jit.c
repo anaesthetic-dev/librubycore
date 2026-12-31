@@ -71,8 +71,14 @@ static void neural_init(rb_jit_cache *cache) {
         cache->nn_admission=1;
         mode+=6;
     }
-    const char *first=cache->nn_admission ? "delay" : "keep";
-    const char *second=cache->nn_admission ? "defer" : "pause";
+    else if (!strncmp(mode,"adapt-",6)) {
+        cache->nn_admission=NN_ADAPTIVE;
+        mode+=6;
+    }
+    const char *first=cache->nn_admission==NN_ADAPTIVE ? "lean" :
+                      cache->nn_admission ? "delay" : "keep";
+    const char *second=cache->nn_admission==NN_ADAPTIVE ? "watch" :
+                       cache->nn_admission ? "defer" : "pause";
     if (!strcmp(mode,"trace")) cache->nn_mode=NN_TRACE;
     if (!strcmp(mode,first)) cache->nn_mode=NN_KEEP;
     if (!strcmp(mode,second)) cache->nn_mode=NN_PAUSE;
@@ -2505,6 +2511,15 @@ RB_NOINLINE RB_NO_UBSAN_FN uint64_t rb_jit_run(rb_state *s, const rb_frame *r, u
     rb_jit_loop *loop = &cache->loops[site - cache->profile.sites];
     cache->clock += (unsigned)backedge;
     if (loop->retry == UINT32_MAX) return 0;
+#if RB_JIT_NEURAL
+    /* A new LOOP_ENTER is direct evidence of reuse, including a nested loop
+     * inside the same frame. Compile on its next taken backedge as usual. */
+    if (!backedge && loop->nn_state == NN_WATCHING) {
+        loop->retry = 0;
+        loop->nn_state = NN_CHECKED;
+        ++cache->nn_wakes;
+    }
+#endif
     int candidate = !loop->entry || loop->misses == REBUILD;
     uint32_t threshold = loop->retry ? loop->retry : RB_JIT_HOT;
     if (site->hits < threshold && (backedge || !loop->entry || loop->misses >= MISS_LIMIT ||
@@ -5369,7 +5384,7 @@ static int sf_probe_leaf(const rb_state *s, const rb_code *code, const rb_jit_sf
 #endif
 
 static RB_JIT_COMPILER int analyze_safepoint(rb_state *s, rb_jit_sf_ir *ir, const rb_frame *r,
-                             uint32_t start_ip, uint32_t end_ip, int mode) {
+                             uint32_t start_ip, uint32_t end_ip, int mode, int lean) {
     int is_loop = mode == 1, callee_mode = mode == 2;
     const rb_code *code = r->code;
     if (!(code->h.flags & RB_CODE_SEALED) || (code->flags & C_WORD_MASK) != C_COMPACT ||
@@ -5931,8 +5946,10 @@ static RB_JIT_COMPILER int analyze_safepoint(rb_state *s, rb_jit_sf_ir *ir, cons
             }
         }
     }
-    sf_propagate_facts(s, ir, code);
-    sf_scalar_replace_arrays(s, ir, code);
+    if (!lean) {
+        sf_propagate_facts(s, ir, code);
+        sf_scalar_replace_arrays(s, ir, code);
+    }
     return ANALYZE_READY;
 }
 
@@ -5971,16 +5988,28 @@ static RB_JIT_COMPILER void jit_compile_safepoint(rb_state *s, const rb_frame *r
     if (cache->nn_admission && cache->nn_mode && mode!=2 && !loop->entry && !loop->versions &&
         !loop->nn_state) {
         unsigned action=neural_admit(s,r,site,start_ip,end_ip,mode);
-        loop->nn_state=1;
-        if (action!=NN_BASE) {
+        loop->nn_state=NN_CHECKED;
+        if (cache->nn_admission==NN_ADAPTIVE && action==NN_DELAY) {
+            loop->nn_state=NN_LEAN_CODE;
+        } else if (action!=NN_BASE) {
+            if (cache->nn_admission==NN_ADAPTIVE) {
+                loop->nn_state=NN_WATCHING;
+                loop->last_use=rb_jit_owner(s->current,r);
+            }
             loop->retry=sf_retry(site,action==NN_DELAY ? 512u : 4096u);
             uint64_t now=cpu_ns();
             if (begin && now>=begin) cache->compile_ns+=now-begin;
             return;
         }
     }
+    /* Consume the initial policy before any fallback. A failed analysis or
+     * a later rebuild must always use the ordinary optimizer and deadlines. */
+    int lean = loop->nn_state == NN_LEAN_CODE;
+    if (lean || loop->nn_state == NN_WATCHING) loop->nn_state = NN_CHECKED;
+#else
+    const int lean = 0;
 #endif
-    int status = analyze_safepoint(s, &ir, r, start_ip, end_ip, mode);
+    int status = analyze_safepoint(s, &ir, r, start_ip, end_ip, mode, lean);
     /* Require progress through the rest of the basic block. Quickening
      * one arithmetic op before another unsupported send is not enough. */
     if (status == ANALYZE_READY && loop->entry &&
@@ -6023,6 +6052,9 @@ static RB_JIT_COMPILER void jit_compile_safepoint(rb_state *s, const rb_frame *r
             loop->kind = (uint8_t)(is_loop ? RB_JIT_K_SF_LOOP :
                                    (mode == 2 && ir.length <= RB_JIT_SF_MIN_WORK)
                                    ? RB_JIT_K_SF_CALLEE : RB_JIT_K_SF_BODY);
+#if RB_JIT_NEURAL
+            if (lean) ++cache->nn_lean_emits;
+#endif
             if (!is_loop) ++cache->body_compiled;
             if (was_paused) {
                 ++cache->sf_resumes;

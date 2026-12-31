@@ -4,7 +4,7 @@ import statistics
 import sys
 import tempfile
 
-from lab import ADMISSION, measure, records
+from lab import ADAPTIVE, ADMISSION, PREFIX, measure, records
 
 rows = list(records(Path(sys.argv[1])))
 assert [r["index"] for r in rows] == list(range(20))
@@ -41,13 +41,20 @@ for row in rows:
         valid &= row[field][proposal] < .97 and wins >= 3
     assert ",".join(row["joint_winner"]) == (proposal if valid else base)
 assert pairs > 0
+if ADAPTIVE:
+    def has(key, row):
+        return any(sample[key] for sample in row["rounds"][0].values())
+    assert any(has("nn_lean_emits", r) for r in rows)
+    assert any(has("nn_wakes", r) for r in rows if r["lifetime"]=="reused")
+    assert all(not has("nn_wakes", r) for r in rows if r["lifetime"]!="reused")
+    assert all(len(r["fixed_samples"]) in (0,8) for r in rows)
 if len(sys.argv) == 3:
     # The CI fixture opts into both feedback and admission for corpus tests.
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp)/"sample.rb"
         for row in rows:
             path.write_text(row["source"])
-            m, _ = measure(Path(sys.argv[2]),path,row["checksum"],row["count"],"admit-model")
+            m, _ = measure(Path(sys.argv[2]),path,row["checksum"],row["count"],PREFIX+"model")
             assert m["vm_steps"] == row["idle"]["vm_steps"]
             assert sum(m["nn_"+a] for a in ADMISSION) > 0
             assert not m["nn_keep"] and not m["nn_pause"]

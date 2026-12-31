@@ -2887,7 +2887,7 @@ static rb_step vm_run_loop(rb_state *s, uint32_t limit) {
         pc == code->words + (code->seed_pc >> 2) && \
         ((code->word_count - code->seed_pc) >= 4u * (RB_JIT_SF_MIN_WORK + 1u) || \
          code->jit_slot == RB_JIT_WANT_CALLEE) && \
-        (code->jit_hits >= RB_JIT_HOT ? rb_jit_body_ready(s, code) : ++code->jit_hits >= RB_JIT_HOT)) { \
+        (code->jit_hits >= RB_JIT_HOT ? rb_jit_body_ready(s, code, r) : ++code->jit_hits >= RB_JIT_HOT)) { \
         uint64_t _bres = rb_jit_body(s, r); \
         uint32_t _bsteps = (uint32_t)(_bres >> 32); \
         if (_bsteps) { \

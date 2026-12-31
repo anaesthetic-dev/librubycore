@@ -16,7 +16,9 @@ import time
 from cases import program
 
 ACTIONS = ("base", "keep", "pause")
-ADMISSION = ("base", "delay", "defer")
+ADAPTIVE = os.environ.get("RB_LAB_ADAPT") == "1"
+ADMISSION = ("base", "lean", "watch") if ADAPTIVE else ("base", "delay", "defer")
+PREFIX = "adapt-" if ADAPTIVE else "admit-"
 STOP = False
 
 

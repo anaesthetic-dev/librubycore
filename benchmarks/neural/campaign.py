@@ -19,13 +19,13 @@ class UnstableSite(Exception):
     pass
 
 
-def sample(build, path, record, plan):
+def sample(build, path, record, plan, prefix=lab.PREFIX):
     active = [(node["key"], action) for node, action in zip(record["nodes"], plan)
               if action != "base"]
     target, mode = active[0] if active else (None, "base")
     if len(active) == 2:
         target = (target, *active[1])
-    metrics, _ = measure(build, path, record["checksum"], record["count"], "admit-"+mode, target)
+    metrics, _ = measure(build, path, record["checksum"], record["count"], prefix+mode, target)
     if metrics["vm_steps"] != record["idle"]["vm_steps"]:
         raise ValueError(f"step mismatch for {plan}")
     if metrics["nn_matched"] != (1 << len(active))-1:
@@ -47,7 +47,7 @@ def screen(job):
         checksum = int(run([build/"ruby-core", path]).stdout)
         count = 8 if lifetime(i) == "reused" else 1
         plain, _ = measure(build, path, checksum, count, "idle")
-        traced, text = measure(build, path, checksum, count, "admit-trace")
+        traced, text = measure(build, path, checksum, count, lab.PREFIX+"trace")
         if traced["vm_steps"] != plain["vm_steps"]:
             raise ValueError("trace step mismatch")
         nodes, edges = graph(text)
@@ -102,6 +102,10 @@ def qualify(build, path, record, rounds):
     def single(k, action):
         return tuple(action if j == k else "base" for j in range(n))
     plans = list(itertools.product(ACTIONS, repeat=n))
+    # Paired ablation: apply the same span rule without wake-on-reuse.
+    fixed = tuple("defer" if 0<node["x"][8]<=80 else "base" for node in record["nodes"])
+    compare = lab.ADAPTIVE and fixed != base
+    fixed_samples = []
     samples = []
     for k in range(rounds):
         if k % 2 == 0:
@@ -109,7 +113,11 @@ def qualify(build, path, record, rounds):
         else:
             plans.reverse()
         try:
+            if compare and k%2==0:
+                fixed_samples.append(sample(build,path,record,fixed,"admit-"))
             samples.append({p:sample(build,path,record,p) for p in plans})
+            if compare and k%2==1:
+                fixed_samples.append(sample(build,path,record,fixed,"admit-"))
         except UnstableSite:
             return dict(record, status="unstable_site")
     # Freeze the proposal on the first half. Never search for a substitute
@@ -119,8 +127,13 @@ def qualify(build, path, record, rounds):
         return {p:statistics.median(row[p]["cpu_ms"]/row[base]["cpu_ms"] for row in block)
                 for p in plans}
     discovery, confirmation = costs(first), costs(second)
+    if lab.ADAPTIVE:
+        fixed_cost = [a["cpu_ms"]/b[base]["cpu_ms"] for a,b in zip(fixed_samples,samples)]
+        record["fixed_rule"] = [statistics.median(block) if block else 1.0
+                                for block in (fixed_cost[:rounds//2], fixed_cost[rounds//2:])]
+        record["fixed_samples"] = fixed_samples
     def propose(options):
-        return min(options,key=lambda p:(discovery[p],p.count("defer"),p.count("delay")))
+        return min(options,key=lambda p:(discovery[p],p.count(ACTIONS[2]),p.count(ACTIONS[1])))
     def confirmed(best):
         for block, ratios in ((first,discovery),(second,confirmation)):
             wins = sum(row[best]["cpu_ms"] < row[base]["cpu_ms"] for row in block)

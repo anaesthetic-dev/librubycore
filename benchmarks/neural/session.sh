@@ -5,6 +5,10 @@ cd "$(dirname "$0")/../.."
 state=$(realpath -m "${1:?supply an absolute state directory}")
 limit=${2:-180000}
 [[ $limit =~ ^[0-9]+$ && $limit -ge 1000 && $((limit%1000)) = 0 ]] || exit 2
+if [[ ${RB_LAB_ADAPT:-0} == 1 && ${RB_LAB_JOINT:-0} != 1 ]]; then
+  echo "RB_LAB_ADAPT requires RB_LAB_JOINT=1" >&2
+  exit 2
+fi
 teacher_from=${RB_LAB_TEACHER_FROM:-0}
 if [[ $teacher_from != 0 ]]; then
   [[ ${RB_LAB_JOINT:-0} == 1 && $teacher_from =~ ^[1-9][0-9]*000$ ]] || exit 2

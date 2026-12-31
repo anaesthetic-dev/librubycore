@@ -27,11 +27,19 @@ def table(folder, live_path=None):
         values = [score["cpu_ratio"]]+[score["by_lifetime"].get(k)
                    for k in ("short","medium","long","reused")]
         lines.append(f"  {label:16}"+''.join(f"{gain(v) if v is not None else '-':>10}" for v in values))
-    row("Manual rule",scores["span_rule"])
+    if "fixed_rule" in scores:
+        row("Fixed delay",scores["fixed_rule"])
+        row("Detect reuse",scores["span_rule"])
+        row("Lean only",scores["lean"])
+    else:
+        row("Manual rule",scores["span_rule"])
     row("INT8 original",scores["int8"])
     lines.append("  Teachers ~500k")
     for key,label in NAMES:
         row("  "+label,scores["large_"+key])
+    if "forecast_ratio" in scores["large_dense"]:
+        lines.append("  Overall forecast    " + "   ".join(
+            f"{name} {gain(scores['large_'+k]['forecast_ratio'])}" for k,name in NAMES))
     lines.append("  316 B INT8 students")
     for key,label in STUDENTS:
         row("  "+label,scores["int8_"+key])

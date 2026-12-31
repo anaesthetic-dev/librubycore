@@ -9,7 +9,7 @@ import random
 import statistics
 import tempfile
 
-from lab import measure, records, save
+from lab import ADMISSION, PREFIX, measure, records, save
 from verify import verify
 
 
@@ -35,7 +35,7 @@ def check(root, generation, builds):
             for k in range(4):
                 if k%2==0:
                     rng.shuffle(names)
-                    order = [(name,mode) for name in names for mode in ("base","admit-model")]
+                    order = [(name,mode) for name in names for mode in ("base",PREFIX+"model")]
                 else:
                     order.reverse()
                 row = {}
@@ -43,7 +43,7 @@ def check(root, generation, builds):
                     m,_ = measure(builds/name,path,r["checksum"],r["count"],mode)
                     if m["vm_steps"] != r["idle"]["vm_steps"]:
                         raise ValueError((r["index"],name,"steps"))
-                    if mode=="admit-model" and not (m["nn_base"]+m["nn_delay"]+m["nn_defer"]):
+                    if mode==PREFIX+"model" and not sum(m["nn_"+a] for a in ADMISSION):
                         raise ValueError((r["index"],name,"inactive policy"))
                     row.setdefault(name,{})[mode] = m["cpu_ms"]
                 samples.append(row)
@@ -55,7 +55,7 @@ def check(root, generation, builds):
         logs = []
         buckets = {}
         for r in results:
-            ratio = statistics.median(row[name]["admit-model"]/row[name]["base"]
+            ratio = statistics.median(row[name][PREFIX+"model"]/row[name]["base"]
                                       for row in r["samples"])
             logs.append(math.log(ratio))
             buckets.setdefault(r["lifetime"],[]).append(logs[-1])

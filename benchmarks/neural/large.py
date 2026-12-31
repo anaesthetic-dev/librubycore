@@ -13,7 +13,7 @@ import torch
 from torch import nn
 import torch.nn.functional as F
 
-from lab import ADMISSION, save
+from lab import ADMISSION, ADAPTIVE, save
 from train import Student, export, integer_predict, joint_score, pack
 
 TEACHERS = ("dense", "graph", "diffusion")
@@ -72,6 +72,21 @@ def targets(rows):
     return (-torch.tensor(values)/.075).softmax(-1)
 
 
+def plan_loss(logits, target):
+    loss = F.cross_entropy(logits,target)
+    if not ADAPTIVE:
+        return loss
+    # The temperature and log CPU objective give the logits units. Fit
+    # relative cost as well as rank so the default can win marginal ties.
+    # In a partially masked step the reference must be a feasible plan.
+    anchor = target.argmax(1,keepdim=True)
+    log_target = target.clamp_min(1e-20).log()
+    rel = logits-logits.gather(1,anchor)
+    actual = log_target-log_target.gather(1,anchor)
+    valid = target>0
+    return loss + 2*F.smooth_l1_loss(-.075*rel[valid],-.075*actual[valid],beta=.05)
+
+
 def context(z, t):
     return torch.cat((F.one_hot(z,4).float(), t.expand(-1,2,-1)),dim=-1)
 
@@ -114,7 +129,7 @@ class Teacher(nn.Module):
 
     def loss(self, data, y):
         if self.kind!="diffusion":
-            return F.cross_entropy(self(*data),y)
+            return plan_loss(self(*data),y)
         # Two-step absorbing-mask diffusion. At step one reveal exactly one
         # sampled action on a pair and learn the conditional for the other.
         x,valid,_ = data
@@ -127,7 +142,7 @@ class Teacher(nn.Module):
         allowed = compatible(z)
         logits = self(*data,z,t).masked_fill(~allowed,-1e4)
         conditional = y * allowed
-        return F.cross_entropy(logits,conditional/conditional.sum(-1,keepdim=True))
+        return plan_loss(logits,conditional/conditional.sum(-1,keepdim=True))
 
     def distribution(self, data):
         if self.kind!="diffusion":
@@ -162,7 +177,15 @@ def marginal(p):
 
 def score_teacher(prob, valid, rows):
     k = prob.argmax(1)
-    return joint_score(torch.stack((k//3,k%3),1)[valid], rows)
+    if ADAPTIVE:
+        # Estimate risk-adjusted log CPU time relative to the normal JIT.
+        logp = prob.clamp_min(1e-20).log()
+        delta = -.075*(logp.gather(1,k[:,None])-logp[:,:1]).flatten()
+        k = torch.where(delta < math.log(.985),k,0)
+    result = joint_score(torch.stack((k//3,k%3),1)[valid], rows)
+    if ADAPTIVE:
+        result["forecast_ratio"] = math.exp(float(torch.where(k!=0,delta,0.).mean()))
+    return result
 
 
 def step(loss, model, optimizer):
@@ -231,6 +254,9 @@ def tournament(root, generation, epochs, student_epochs):
     with torch.no_grad():
         targets_by_net = {"direct":marginal(y)[tr[1]]}
         scores = {k:original["scores"][k] for k in ("base","span_rule","gnn","denoise","int8")}
+        if ADAPTIVE:
+            scores["fixed_rule"] = original["scores"]["fixed_rule"]
+            scores["lean"] = original["scores"]["lean"]
         for k,net in teachers.items():
             prob = net.distribution(tr)
             targets_by_net[k] = marginal(.8*prob+.2*y)[tr[1]]
@@ -276,6 +302,9 @@ if __name__ == "__main__":
         manifest = directory/"manifest.json"
         def digest(p):
             return hashlib.sha256(p.read_bytes()).hexdigest()
+        dataset = json.loads((args.root/"replay/manifest.json").read_text())
+        if dataset.get("actions") != list(ADMISSION):
+            raise ValueError("wrong RB_LAB_ADAPT for replay")
         config = dict(epochs=args.epochs,student_epochs=args.student_epochs,
                       script=digest(Path(__file__)),replay=digest(args.root/"replay/manifest.json"))
         if not manifest.exists():

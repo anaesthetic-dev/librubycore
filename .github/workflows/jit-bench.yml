@@ -734,10 +734,16 @@ jobs:
               --build build/neural --model
             nice -n 10 python3 -B benchmarks/neural/campaign.py --goal "$n" --state build/joint-data \
               --build build/neural
+            RB_LAB_ADAPT=1 nice -n 10 python3 -B benchmarks/neural/campaign.py --goal "$n" \
+              --state build/adaptive-data --build build/neural
           done
           python3 -B benchmarks/neural/check_campaign.py build/joint-data build/neural
+          RB_LAB_ADAPT=1 python3 -B benchmarks/neural/check_campaign.py build/adaptive-data build/neural
           for suite in loops calls iterators real allocating decisions nested adaptive leaves orm; do
             python3 -B benchmarks/jit-corpus.py --suite "$suite" --out "build/neural/$suite.txt"
             RB_NEURAL=model nice -n 10 build/neural/jit-native-test --corpus < "build/neural/$suite.txt"
             RB_NEURAL=admit-model nice -n 10 build/neural/jit-native-test --corpus < "build/neural/$suite.txt"
+            for policy in adapt-model adapt-lean adapt-watch; do
+              RB_NEURAL="$policy" nice -n 10 build/neural/jit-native-test --corpus < "build/neural/$suite.txt"
+            done
           done
