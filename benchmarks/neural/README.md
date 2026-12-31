@@ -173,3 +173,67 @@ Checkpoints and headers belong to one experiment only.
   can change the features of later sites. Verify the exported model in a
   fresh build including inference overhead before claiming a JIT speedup.
   Rotating validation windows share programs and are correlated.
+
+## Offline teacher comparison and distillation
+
+On the training host, enable the teacher experiment for the joint collector
+with a cumulative starting generation in multiples of 1,000. Keep the same
+settings on restart. The ASCII monitor refreshes every five seconds. Ctrl-C
+stops only the monitor. Its headings distinguish replay estimates
+from live JIT measurements, with positive numbers for CPU savings.
+
+```sh
+state="$HOME/training/run02"
+RB_LAB_JOINT=1 RB_LAB_TEACHER_FROM=3000 bash benchmarks/neural/session.sh "$state" 180000
+python3 -B benchmarks/neural/status.py "$state" --watch
+```
+
+Training runs between collection intervals on CPU. The original models
+keep their checkpoints and reports. Each large experiment lives in
+`large/gen-NNNNNN/` with a checkpoint every five epochs including RNG
+and optimizer state. An interrupted generation resumes from that checkpoint.
+A completed one seeds the next. The manifest binds the code and settings to
+the replay. Use a new experiment directory when changing them.
+
+The comparison uses the same training programs, validation programs and
+joint action grids across models. The dense network sees both sites and
+their presence flags. The graph network also receives directed call edges.
+The diffusion variant uses the graph backbone and two masking steps. At
+evaluation it starts with both actions masked and integrates the possible
+first reveals. These models have 502,341, 501,609 and 502,489 parameters
+respectively. Each gets 15 epochs of minibatches of up to 256 programs.
+Equal update counts do not imply equal inference cost.
+
+Training targets use the two timing halves, penalizing disagreement between
+them. Each of the four small networks starts from the same initialization.
+The direct control learns action marginals from the measured joint costs.
+Each distilled student gets 80% teacher probabilities and 20% measured
+targets. All students get 60 full-batch epochs and use the same 316-byte
+integer format. Their single-site inputs discard some context that was
+available to the joint teachers. No teacher runs in the VM.
+
+### Verify a frozen generation
+
+Pause the collector before timing. Use the same compiler, flags and checkout
+as the replay. Run this on the Linux training host with absolute paths.
+
+```sh
+gen=3000
+folder=$(printf '%s/large/gen-%06d' "$state" "$gen")
+builds=$(mktemp -d)
+for model in direct dense graph diffusion; do
+  nice -n 10 cmake -S . -B "$builds/$model" -DCMAKE_BUILD_TYPE=Release \
+    -DRB_ENABLE_JIT=ON -DRB_JIT_NEURAL=ON -DRB_ENABLE_LTO=OFF \
+    -DRB_BUILD_TOOLS=ON -DRB_NEURAL_WEIGHTS="$folder/$model/policy.h"
+  nice -n 10 cmake --build "$builds/$model" --target ruby-steady -j2
+done
+nice -n 10 python3 -B benchmarks/neural/check_large.py "$state" "$gen" "$builds"
+```
+
+The checker verifies 1,026 vectors per model. It runs four paired rounds
+per validation program in fresh processes, reversing order on alternating
+rounds. Each student competes against the default policy in its own binary.
+The checker validates checksums, VM steps and policy activation and saves
+the raw CPU samples in `live.json`. The monitor labels the last live result
+with its own generation even as newer replay reports arrive. Validation
+results do not establish generalization to the held-out test families.
