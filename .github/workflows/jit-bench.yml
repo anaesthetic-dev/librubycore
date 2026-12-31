@@ -728,9 +728,10 @@ jobs:
           python3 -B benchmarks/neural/plan.py build/fixture
           python3 -B benchmarks/neural/split.py build/fixture
           python3 -B benchmarks/neural/residual.py build/fixture
+          python3 -B benchmarks/neural/fused.py build/fixture
           nice -n 10 cmake -S . -B build/neural -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DRB_ENABLE_LTO=OFF -DRB_ENABLE_JIT=ON -DRB_JIT_NEURAL=ON \
-            -DRB_NEURAL_WEIGHTS="$PWD/build/fixture/residual.h" -DRB_BUILD_TOOLS=ON
+            -DRB_NEURAL_WEIGHTS="$PWD/build/fixture/fused.h" -DRB_BUILD_TOOLS=ON
           nice -n 10 cmake --build build/neural --target ruby-core ruby-steady jit-native-test -j2
           nice -n 10 python3 -B benchmarks/neural/verify.py build/neural build/fixture/vectors.json
           nice -n 10 python3 -B benchmarks/neural/wide_export.py build/fixture --build build/neural
@@ -738,6 +739,7 @@ jobs:
           nice -n 10 python3 -B benchmarks/neural/check_plan.py build/neural build/fixture
           nice -n 10 python3 -B benchmarks/neural/check_split.py build/neural build/fixture
           nice -n 10 python3 -B benchmarks/neural/check_residual.py build/neural build/fixture
+          nice -n 10 python3 -B benchmarks/neural/check_fused.py build/neural build/fixture
           RB_NEURAL=v5-all nice -n 10 build/neural/jit-native-test
           RB_NEURAL=v6-all nice -n 10 build/neural/jit-native-test
           for n in 7 20; do
@@ -754,7 +756,7 @@ jobs:
             python3 -B benchmarks/jit-corpus.py --suite "$suite" --out "build/neural/$suite.txt"
             RB_NEURAL=model nice -n 10 build/neural/jit-native-test --corpus < "build/neural/$suite.txt"
             RB_NEURAL=admit-model nice -n 10 build/neural/jit-native-test --corpus < "build/neural/$suite.txt"
-            for policy in adapt-model adapt-lean adapt-watch wide-small wide-big wide-rule wide-33333333 wide-44444444 wide-55555555 v5-all v5-model v6-all v6-model v6-static v7-shadow v7-model v7-11111111111111111111111111111111; do
+            for policy in adapt-model adapt-lean adapt-watch wide-small wide-big wide-rule wide-33333333 wide-44444444 wide-55555555 v5-all v5-model v6-all v6-model v6-static v7-shadow v7-model v8-full v8-model v8-shadow v7-11111111111111111111111111111111; do
               RB_NEURAL="$policy" nice -n 10 build/neural/jit-native-test --corpus < "build/neural/$suite.txt"
             done
           done

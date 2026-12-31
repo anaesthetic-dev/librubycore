@@ -88,7 +88,7 @@ def gains(pairs):
     return [1-after/before for before,_,after,_ in pairs]
 
 
-def qualify(build,path,row,previous):
+def qualify(build,path,row,previous,propose=None):
     trace(build,path,row)
     if "x" not in row:
         return
@@ -104,7 +104,8 @@ def qualify(build,path,row,previous):
             continue
         improvement = gains(times)
         # Also confirm costly false positives by the previous student.
-        proposed = bool(previous and predict(previous["res"],row["x"][i],row["horizon"][i]))
+        proposed = bool(previous and (propose(previous,row,i) if propose else
+                        predict(previous["res"],row["x"][i],row["horizon"][i])))
         signed = [-v for v in improvement] if proposed else improvement
         if robust(signed,3):
             candidates.append((median(signed),i,proposed))

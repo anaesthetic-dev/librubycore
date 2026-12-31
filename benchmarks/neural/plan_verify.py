@@ -8,8 +8,11 @@ import tempfile
 from plan import logits, options
 
 
-def verify(build, folder, v6=False, *, v7=False):
-    if v7:
+def verify(build, folder, v6=False, *, v7=False, v8=False):
+    if v8:
+        import fused
+        model = json.loads((folder/"fused_models.json").read_text())
+    elif v7:
         from residual import override
         layers = json.loads((folder/"residual_models.json").read_text())["res"]
     elif v6:
@@ -18,11 +21,14 @@ def verify(build, folder, v6=False, *, v7=False):
     else:
         layers = json.loads((folder/"plan_models.json").read_text())["plan"]
     rng = random.Random(5005)
-    width = 64 if v6 or v7 else 48
+    width = 64 if v6 or v7 or v8 else 48
     rows = [[0]*width,[127]*width] + [[rng.randrange(128) for _ in range(width)] for _ in range(1024)]
     text = []
     for i,x in enumerate(rows):
-        if v7:
+        if v8:
+            scores = fused.scores(model,x)
+            out = [max(fused.options(x),key=scores.__getitem__),*scores,fused.route(model["tree"],x)]
+        elif v7:
             horizon = i % 514
             x[52] = 64 if i%3 else 0
             scores = logits(layers,x)
@@ -45,7 +51,15 @@ def verify(build, folder, v6=False, *, v7=False):
 #include <stdint.h>
 #include <stdio.h>
 #include <time.h>
-#ifdef V7
+#ifdef V8
+enum { INPUT = 64, OUTPUT = 17 };
+extern unsigned rb_neural_fused(const uint8_t *, int32_t *, unsigned);
+extern unsigned rb_neural_route(const uint8_t *);
+static unsigned infer(const uint8_t *x, int32_t *s, unsigned scalar, unsigned i) {
+    (void)i;
+    return rb_neural_fused(x,s,scalar);
+}
+#elif defined(V7)
 enum { INPUT = 64, OUTPUT = 3 };
 extern unsigned rb_neural_residual(const uint8_t *,int32_t *,unsigned,unsigned);
 extern unsigned rb_neural_override(const int32_t *,unsigned,unsigned);
@@ -91,6 +105,9 @@ int main(void) {
         }
         if (scanf("%d",&action)!=1) return 2;
         for (unsigned j=0;j<OUTPUT;++j) if (scanf("%d",&expect[j])!=1) return 2;
+#ifdef V8
+        if (scanf("%d",&v)!=1 || rb_neural_route(x[i])!=(unsigned)v) return 4;
+#endif
         for (unsigned scalar=0;scalar<=1;++scalar) {
             if (infer(x[i],scores,scalar,i)!=(unsigned)action) return 1;
             for (unsigned j=0;j<OUTPUT;++j) if (scores[j]!=expect[j]) return 1;
@@ -105,6 +122,6 @@ int main(void) {
     return 0;
 }
 """)
-        subprocess.run(["cc", "-O2", *(["-DV7"] if v7 else ["-DV6"] if v6 else []), src, build/"librubycore.a", "-lm", "-pthread", "-o", exe], check=True)
+        subprocess.run(["cc", "-O2", *(["-DV8"] if v8 else ["-DV7"] if v7 else ["-DV6"] if v6 else []), src, build/"librubycore.a", "-lm", "-pthread", "-o", exe], check=True)
         t = subprocess.run([exe], input="\n".join(text), text=True, capture_output=True, check=True)
     return dict(zip(("auto", "scalar"), map(float, t.stdout.split()), strict=True))

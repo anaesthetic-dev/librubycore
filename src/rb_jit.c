@@ -45,12 +45,12 @@ _Static_assert(!(RB_JIT_CAPACITY & (RB_JIT_CAPACITY - 1)), "power of two");
  * safety checks, guard exits, publication and invalidation. */
 enum { NN_BASE, NN_KEEP, NN_PAUSE, NN_TRACE, NN_MODEL };
 enum { NN_DELAY=NN_KEEP, NN_DEFER=NN_PAUSE };
-enum { NN_WIDE=4, NN_V5=5, NN_V6=6, NN_V7=7 };
+enum { NN_WIDE=4, NN_V5=5, NN_V6=6, NN_V7=7, NN_V8=8 };
 /* Only V6 admission uses these values. The feedback-only policy owns the
  * same packed bits in its mutually exclusive mode. */
 enum { NN_ARMED=3, NN_REVIEW=4 };
 enum { NN_RULE=5, NN_PLAN, NN_SMALL, NN_BIG, NN_BOUNDED, NN_NO_WATCH,
-       NN_V5_MODEL, NN_V5_ALL, NN_V5_PLAN, NN_STATIC, NN_V5_TAG=32 };
+       NN_V5_MODEL, NN_V5_ALL, NN_V5_PLAN, NN_STATIC, NN_SHADOW, NN_V5_TAG=32 };
 static const char nn_digits[]="0123456789abcdefw";
 enum { NN_FACTS=3, NN_CALL=4, NN_SOON=5 };
 #ifdef RB_NEURAL_WEIGHTS
@@ -90,7 +90,7 @@ static void neural_layer(uint8_t *out, const uint8_t *x, unsigned n, unsigned m,
 #if (defined(__GNUC__) && __GNUC__ >= 11) || (defined(__clang__) && __clang_major__ >= 14)
 #include <immintrin.h>
 #define NN_HAS_VNNI 1
-/* The first layer has 48 inputs, the second has 64 or 128. Mask the
+/* Layers use 48, 64 or 128 inputs. Mask the
  * 48-byte rows on both sides. No load may cross the last row. */
 __attribute__((target("avx512f,avx512vnni")))
 static void neural_vnni(uint8_t *out, const uint8_t *x, unsigned n, unsigned m,
@@ -144,7 +144,8 @@ static unsigned neural_compile_mask(const uint8_t x[48]) {
            (x[37] ? SF_PLAN_ESCAPE : 0);
 }
 
-unsigned rb_neural_plan(const uint8_t x[48], int32_t scores[17], unsigned scalar) {
+static unsigned neural_joint(const uint8_t *x, int32_t scores[17], unsigned scalar,
+                             unsigned span, const int8_t *wait, int32_t bias) {
     void (*layer)(uint8_t *,const uint8_t *,unsigned,unsigned,const int8_t *,const int32_t *)=neural_layer;
 #ifdef NN_HAS_VNNI
     if (!scalar && __builtin_cpu_supports("avx512vnni")) layer=neural_vnni;
@@ -155,16 +156,53 @@ unsigned rb_neural_plan(const uint8_t x[48], int32_t scores[17], unsigned scalar
     layer(h,x,48,64,plan_w1,plan_b1);
     layer(y,h,64,32,plan_w2,plan_b2);
     unsigned best=0, allowed=neural_compile_mask(x);
-    if (x[8] && x[8]<=80) allowed|=16u;
-    for (unsigned i=0;i<17;++i) {
+    for (unsigned i=0;i<16;++i) {
         int32_t v=plan_b3[i];
         for (unsigned j=0;j<32;++j) v+=plan_w3[i*32+j]*(int32_t)y[j];
         scores[i]=v;
         if (i & ~allowed) continue;
         if (v>scores[best]) best=i;
     }
-    return best;
+    const int8_t *row=wait ? wait : plan_w3+16*32;
+    for (unsigned j=0;j<32;++j) bias+=row[j]*(int32_t)y[j];
+    if (wait)
+        for (unsigned j=0;j<16;++j) bias+=wait[32+j]*(int32_t)x[48+j];
+    scores[16]=bias;
+    return span && span<=80 && bias>scores[best] ? 16 : best;
 }
+
+unsigned rb_neural_plan(const uint8_t x[48], int32_t scores[17], unsigned scalar) {
+    return neural_joint(x,scores,scalar,x[8],NULL,plan_b3[16]);
+}
+
+#ifdef RB_NN_V8
+/* The fused output preserves every compile logit. Only its wait row sees
+ * the additional horizon inputs. Neither teacher runs on this path. */
+_Static_assert(sizeof(fuse_wait)+sizeof(fuse_bias)==52,"joint V8 output");
+_Static_assert(sizeof(fuse_tree)<=252 && sizeof(fuse_tree)%4==0,"routing budget");
+enum { NN_CONSULT=17 };
+
+unsigned rb_neural_fused(const uint8_t x[64], int32_t scores[17], unsigned scalar) {
+    return neural_joint(x,scores,scalar,x[55],fuse_wait,fuse_bias);
+}
+
+/* A leaf can abstain. Check eligibility again here, even for a unanimous
+ * training leaf. Bad child indices or unsupported actions cost one inference. */
+unsigned rb_neural_route(const uint8_t x[64]) {
+    unsigned i=0;
+    for (unsigned depth=0;depth<=5 && i<sizeof(fuse_tree)/4;++depth) {
+        const uint8_t *p=fuse_tree+4*i;
+        if (p[0]==255) {
+            unsigned a=p[1];
+            if (a==16) return x[55] && x[55]<=80 ? 16 : NN_CONSULT;
+            return a<16 && !(a & ~neural_compile_mask(x)) ? a : NN_CONSULT;
+        }
+        if (p[0]>=64) break;
+        i=p[2+(x[p[0]]>p[1])];
+    }
+    return NN_CONSULT;
+}
+#endif
 #endif
 
 /* V6 admission runs before analysis. The second network cannot influence
@@ -225,6 +263,17 @@ static void neural_init(rb_jit_cache *cache) {
     const char *mode=getenv("RB_NEURAL"), *key=getenv("RB_NEURAL_TARGET");
     if (!mode) return;
 #ifdef RB_NN_V5
+#ifdef RB_NN_V8
+    if (!strncmp(mode,"v8-",3)) {
+        mode+=3;
+        if (!strncmp(mode,"log-",4)) { cache->nn_debug=1; mode+=4; }
+        if (!strcmp(mode,"model")) cache->nn_mode=NN_V5_MODEL;
+        else if (!strcmp(mode,"full")) cache->nn_mode=NN_STATIC;
+        else if (!strcmp(mode,"shadow")) cache->nn_mode=NN_SHADOW;
+        if (cache->nn_mode) cache->nn_admission=NN_V8;
+        return;
+    }
+#endif
     if (!strncmp(mode,"v7-",3)) {
         mode+=3;
         if (!strncmp(mode,"log-",4)) { cache->nn_debug=1; mode+=4; }
@@ -432,14 +481,9 @@ unsigned rb_neural_residual(const uint8_t x[64], int32_t y[3], unsigned horizon,
 }
 #endif
 
-/* The first 48 features and logits belong to the frozen policy. Only
- * the residual can use an additional enclosing loop as its cost hint. */
-static unsigned neural_residual_admit(rb_state *s, const rb_frame *r, rb_jit_site *site,
-                                       unsigned start, uint64_t distance, unsigned visit,
-                                       uint8_t x[48], neural_decision *d) {
-    rb_jit_cache *c=(rb_jit_cache *)s->jit;
-    int32_t scores[17], y[3]={0};
-    unsigned anchor=rb_neural_plan(x,scores,0), compile=anchor;
+/* Keep the first 48 inputs unchanged when looking up a nested bound. */
+static unsigned neural_context(const rb_state *s, const rb_frame *r, uint64_t distance,
+                               const uint8_t *x, uint8_t *v) {
     unsigned depth=x[11] ? 0 : 1, span=x[8];
     if (!span && !x[11]) {
         const rb_fiber *f=s->current;
@@ -453,6 +497,67 @@ static unsigned neural_residual_admit(rb_state *s, const rb_frame *r, rb_jit_sit
         }
     }
     unsigned horizon=span && span<=80 ? (unsigned)distance+1u : 0u;
+    const rb_jit_cache *cache=(const rb_jit_cache *)s->jit;
+    if (!horizon && cache->nn_admission==NN_V7 && !cache->nn_debug && cache->nn_mode!=NN_TRACE)
+        return 0;
+    memcpy(v,x,48);
+    v[55]=nn_clip(span);
+    v[56]=nn_clip(horizon);
+    v[57]=nn_clip(horizon/4);
+    v[58]=(uint8_t)(span ? depth*32 : 0);
+    v[59]=neural_scale(horizon*x[0]);
+    v[60]=neural_scale(horizon*x[3]);
+    v[61]=neural_scale(horizon*x[6]);
+    v[62]=nn_clip(x[0]+x[3]/2u+x[4]/2u+x[6]/2u);
+    v[63]=neural_scale(horizon*x[39]);
+    return horizon;
+}
+
+#ifdef RB_NN_V8
+static unsigned neural_fused_admit(rb_state *s, const rb_frame *r, rb_jit_site *site,
+                                    unsigned start, uint64_t distance, unsigned visit,
+                                    const uint8_t *x, neural_decision *d) {
+    rb_jit_cache *c=(rb_jit_cache *)s->jit;
+    uint8_t *v=d->x;
+    unsigned h=neural_context(s,r,distance,x,v);
+    /* Raw observations only. V5 scores and V7 decisions are offline targets. */
+    for (unsigned i=0;i<5;++i) v[48+i]=h && h<=(16u<<i) ? 64 : 0;
+    v[53]=h ? 64 : 0;
+    v[54]=v[58]>32 ? 64 : 0;
+    unsigned plan=c->nn_mode==NN_STATIC ? NN_CONSULT : rb_neural_route(v);
+    int consulted=plan==NN_CONSULT || c->nn_mode==NN_SHADOW;
+    int32_t scores[17];
+    if (plan!=NN_CONSULT) ++c->nn_direct;
+    if (consulted) {
+        ++c->nn_infers;
+        unsigned result=rb_neural_fused(v,scores,0);
+        if (plan==NN_CONSULT) plan=result;
+        else c->nn_proposals+=result!=plan; /* Shadow pays but keeps the routed action. */
+    }
+    if (c->nn_debug) {
+        uint64_t key=neural_key(site->code,site->pc);
+        const char *file;
+        size_t length;
+        int64_t line=rb_code_location(site->code,start<<2,&file,&length);
+        c->nn_path=(c->nn_path^key)*1099511628211ULL;
+        fprintf(stderr,"v8_site %u %llu %u %lld %u %u %d",visit,(unsigned long long)key,
+                start<<2,(long long)line,plan,h,consulted);
+        for (unsigned i=0;i<64;++i) fprintf(stderr," %u",v[i]);
+        if (consulted) for (unsigned i=0;i<17;++i) fprintf(stderr," %d",scores[i]);
+        fputc('\n',stderr);
+    }
+    ++c->nn_counts[plan==16 ? NN_PAUSE : NN_BASE];
+    return plan==16 ? NN_PAUSE : NN_V5_TAG+plan;
+}
+#endif
+
+static unsigned neural_residual_admit(rb_state *s, const rb_frame *r, rb_jit_site *site,
+                                       unsigned start, uint64_t distance, unsigned visit,
+                                       uint8_t x[48], neural_decision *d) {
+    rb_jit_cache *c=(rb_jit_cache *)s->jit;
+    int32_t scores[17], y[3]={0};
+    unsigned anchor=rb_neural_plan(x,scores,0), compile=anchor;
+    unsigned horizon=neural_context(s,r,distance,x,d->x);
     int trace=c->nn_mode==NN_TRACE;
     if (trace || c->nn_debug || horizon) {
         if (anchor==16) {
@@ -462,21 +567,11 @@ static unsigned neural_residual_admit(rb_state *s, const rb_frame *r, rb_jit_sit
                 if (!(k & ~mask) && scores[k]>scores[compile]) compile=k;
         }
         uint8_t *v=d->x;
-        memcpy(v,x,48);
         for (unsigned i=0;i<4;++i) v[48+i]=(compile & (1u<<i)) ? 64 : 0;
         v[52]=anchor==16 ? 64 : 0;
         int32_t margin=scores[compile]-scores[16];
         v[53]=margin>0 ? neural_scale((unsigned)margin) : 0;
         v[54]=margin<0 ? neural_scale((unsigned)-margin) : 0;
-        v[55]=nn_clip(span);
-        v[56]=nn_clip(horizon);
-        v[57]=nn_clip(horizon/4);
-        v[58]=(uint8_t)(span ? depth*32 : 0);
-        v[59]=neural_scale(horizon*x[0]);
-        v[60]=neural_scale(horizon*x[3]);
-        v[61]=neural_scale(horizon*x[6]);
-        v[62]=nn_clip(x[0]+x[3]/2u+x[4]/2u+x[6]/2u);
-        v[63]=neural_scale(horizon*x[39]);
     }
     unsigned change=0;
     if (c->nn_mode==NN_V5_PLAN && visit<sizeof(c->nn_plan) && c->nn_plan[visit]=='1') {
@@ -578,6 +673,10 @@ static unsigned neural_wide_admit(rb_state *s, const rb_frame *r, rb_jit_site *s
         x[32+bucket]=nn_clip(x[32+bucket]+8u);
     }
 #ifdef RB_NN_V5
+#ifdef RB_NN_V8
+    if (c->nn_admission==NN_V8)
+        return neural_fused_admit(s,r,site,start,distance,visit,x,d);
+#endif
     if (c->nn_admission==NN_V7)
         return neural_residual_admit(s,r,site,start,distance,visit,x,d);
 #endif
@@ -6724,7 +6823,7 @@ static RB_JIT_COMPILER void jit_compile_safepoint(rb_state *s, const rb_frame *r
             if (cache->nn_admission>=NN_ADAPTIVE) {
                 loop->nn_state=NN_WATCHING;
                 loop->nn_left=v6 ? d.x[13]/32u :
-                              cache->nn_admission==NN_V7 ? d.x[58]/32u : 0u;
+                              cache->nn_admission>=NN_V7 ? d.x[58]/32u : 0u;
                 loop->last_use=rb_jit_owner(s->current,r,loop->nn_left);
             }
             if (v6 && cache->nn_debug) neural_report(cache,site,start_ip,&d,visit,16);
@@ -6866,7 +6965,7 @@ static RB_JIT_COMPILER void jit_compile_safepoint(rb_state *s, const rb_frame *r
 #endif
 #if RB_JIT_NEURAL
     if (cache->nn_debug && cache->nn_visits!=visit) {
-        unsigned version=cache->nn_admission==NN_V7 ? 7u : v6 ? 6u : 5u;
+        unsigned version=cache->nn_admission>=NN_V7 ? cache->nn_admission : v6 ? 6u : 5u;
         int published=loop->entry && !loop->retry;
         uint64_t fingerprint=0;
         if (published)

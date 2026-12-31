@@ -11,6 +11,7 @@ case "$lab" in
     plan) model=plan_models.json ;;
     split) model=split_models.json; view=plan ;;
     residual) model=residual_models.json ;;
+    fused) model=fused_models.json ;;
     *) exit 2 ;;
 esac
 [[ $goal =~ ^[0-9]+$ && $goal -ge 200 ]] || exit 2
@@ -37,17 +38,21 @@ build=$(mktemp -d)
 trap 'rm -rf -- "$build"' EXIT
 # A new studio may mount the persistent volume at a different path.
 (sha256sum src/*.[ch] src/*.inc tools/steady.c benchmarks/neural/{cases,lab,wide,wide_train,wide_live,wide_export}.py
- if [[ $view = plan || $lab = residual ]]; then
+ if [[ $view = plan || $lab = residual || $lab = fused ]]; then
      sha256sum benchmarks/neural/plan{,_train,_live,_verify}.py
      grep -q '^#define RB_NN_WIDE 1' "$root/legacy.h" || { echo "Expected a frozen V4 header" >&2; exit 2; }
  fi
- if [[ $lab = split || $lab = residual ]]; then
+ if [[ $lab = split || $lab = residual || $lab = fused ]]; then
      sha256sum benchmarks/neural/split{,_train}.py
      grep -q '^#define RB_NN_V5 1' "$root/legacy.h" || { echo "Expected a frozen V5 header" >&2; exit 2; }
  fi
- if [[ $lab = residual ]]; then
+ if [[ $lab = residual || $lab = fused ]]; then
      sha256sum benchmarks/neural/residual{,_train,_live}.py
      grep -q '^#define RB_NN_V6 1' "$root/legacy.h" || { echo "Expected a frozen V6 header" >&2; exit 2; }
+ fi
+ if [[ $lab = fused ]]; then
+     sha256sum benchmarks/neural/fused{,_train,_live}.py
+     grep -q '^#define RB_NN_V7 1' "$root/legacy.h" || { echo "Expected a frozen V7 header" >&2; exit 2; }
  fi
  sha256sum <"$root/legacy.h") >"$build/manifest"
 if [[ -e "$root/manifest" ]]; then

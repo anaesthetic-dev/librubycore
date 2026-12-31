@@ -15,7 +15,7 @@ from wide_export import verify
 POLICIES = ("base","wide-rule","adapt-model","wide-small","wide-big")
 
 
-def compare(build, row, path, policies=POLICIES, rounds=4, seed=4983):
+def compare(build, row, path, policies=POLICIES, rounds=4, seed=4983, inspect=None):
     path.write_text(row["source"])
     rng=random.Random(seed+row["index"])
     times={p:[] for p in policies}
@@ -28,6 +28,8 @@ def compare(build, row, path, policies=POLICIES, rounds=4, seed=4983):
             rng.shuffle(order)
         for p in order:
             m=timed(build,path,row,p)
+            if inspect:
+                inspect(i,p,m)
             if p!="base":
                 hits=[m["nn_"+key] for key in ACTIONS]
                 if not sum(hits) or (p=="wide-big-nowatch" and m["nn_watch"]):

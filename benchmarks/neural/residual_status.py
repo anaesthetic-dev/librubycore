@@ -40,10 +40,10 @@ def history(root,done):
               f"wins {sum(r['wins'] for r in records)}/{n}")
 
 
-def display(root,folder,active,tail):
+def progress(root,folder,active,tail,version):
     done = int(folder.name[4:]) if folder else 0
     goal = next((int(m[1]) for s in reversed(tail) if (m:=re.search(r"goal=(\d+)",s))),0)
-    print("  LIBRUBYCORE  /  LAB V7  /", "RUNNING" if active else "STOPPED")
+    print(f"  LIBRUBYCORE  /  LAB V{version}  /", "RUNNING" if active else "STOPPED")
     if goal>done:
         batches = sorted(root.glob("replay/batch-*.json"))
         total = read(batches[-1])[-1]["index"]+1 if batches else 0
@@ -57,6 +57,24 @@ def display(root,folder,active,tail):
         print(f"  Checkpoint {goal:,} [{'#'*int(frac*20):.<20}] {frac:4.0%}  Total {total:,}    {stage}")
     if tail and (not active or tail[-1].startswith("epoch=")):
         print(" ",tail[-1][:76])
+    return done
+
+
+def panel(live,labels):
+    print(RULE)
+    print("  CPU savings vs default JIT including inference. Positive = less CPU.")
+    print("  Policy         40 fixed     Short    Medium      Long    Reused      Recent")
+    for key,label in labels.items():
+        a = live["anchor"][key]
+        recent = live["recent"].get(key)
+        vals = [a["cpu_ratio"]]+[a["by_lifetime"][k] for k in ("short","medium","long","reused")]
+        print(f"  {label:13}"+"".join(f"{percent(v):>10}" for v in vals)+
+              f"{percent(recent['cpu_ratio']) if recent else '-':>12}")
+    print(RULE)
+
+
+def display(root,folder,active,tail):
+    done = progress(root,folder,active,tail,7)
     if not folder:
         return
     live,info = read(folder/"live.json"),read(folder/"report.json")
@@ -65,16 +83,7 @@ def display(root,folder,active,tail):
     print(f"  Training {info['train']:,} paired programs   "
           f"Measured sites {info['trials']:,}   Retained {info['retained']}")
     print(f"  Confirmed errors {info['confirmed']}   Validation {info['valid']} programs")
-    print(RULE)
-    print("  CPU savings vs default JIT including inference. Positive = less CPU.")
-    print("  Policy         40 fixed     Short    Medium      Long    Reused      Recent")
-    for key,label in LABELS.items():
-        a = live["anchor"][key]
-        recent = live["recent"].get(key)
-        vals = [a["cpu_ratio"]]+[a["by_lifetime"][k] for k in ("short","medium","long","reused")]
-        print(f"  {label:13}"+"".join(f"{percent(v):>10}" for v in vals)+
-              f"{percent(recent['cpu_ratio']) if recent else '-':>12}")
-    print(RULE)
+    panel(live,LABELS)
     print("  Paired CPU time, V7 vs V5. Eight rounds per program.")
     for key,label in (("paired","Fixed"),("paired_recent","Recent")):
         if live[key]:

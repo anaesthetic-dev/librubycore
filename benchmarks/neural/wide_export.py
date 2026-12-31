@@ -12,7 +12,7 @@ from wide import ACTIONS, FEATURES, predict
 SHAPES = {"small":(FEATURES,64,32,len(ACTIONS)), "big":(FEATURES,128,64,len(ACTIONS))}
 
 
-def export(root,legacy,models,shapes=SHAPES,macro="RB_NN_WIDE",name_out="wide"):
+def export(root,legacy,models,shapes=SHAPES,macro="RB_NN_WIDE",name_out="wide", *, extra=(), shared=0):
     lines = [legacy.read_text(),f"#define {macro} 1"]
     sizes = {}
     for name,dims in shapes.items():
@@ -24,9 +24,13 @@ def export(root,legacy,models,shapes=SHAPES,macro="RB_NN_WIDE",name_out="wide"):
             assert len(w)==len(b)==m and all(len(v)==n for v in w)
             flat=[t for v in w for t in v]
             assert max(map(abs,flat))<=127 and max(map(abs,b))<=2**20
+            if j<=shared:
+                sizes[name]+=n*m+4*m
+                continue
             lines.extend([f"static const int8_t {name}_w{j}[] = {{{','.join(map(str,flat))}}};",
                           f"static const int32_t {name}_b{j}[] = {{{','.join(map(str,b))}}};"])
             sizes[name]+=n*m+4*m
+    lines.extend(extra)
     save(root/f"{name_out}_models.json" if name_out!="wide" else root/"models.json",models)
     tmp=root/f"{name_out}.tmp"
     tmp.write_text("\n".join(lines)+"\n")
