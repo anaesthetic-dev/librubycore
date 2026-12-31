@@ -194,10 +194,13 @@ typedef struct rb_jit_cache {
     struct rb_jit_diag *diag;
 #endif
 #if RB_JIT_NEURAL && RB_JIT_X64
-    uint64_t nn_target, nn_counts[3];
+    uint64_t nn_target, nn_counts[6];
     uint64_t nn_partner;
     unsigned nn_mode, nn_other, nn_matched, nn_admission;
     unsigned nn_wakes, nn_lean_emits;
+    uint64_t nn_path, nn_steps, nn_calls, nn_exits;
+    unsigned nn_visits;
+    char nn_plan[32];
 #endif
 } rb_jit_cache;
 
@@ -277,7 +280,7 @@ static inline int rb_jit_call_ready(const rb_code *code, unsigned ordinal) {
 }
 
 #if RB_JIT_NEURAL
-enum { NN_CHECKED = 1, NN_WATCHING = 2, NN_LEAN_CODE = 3, NN_ADAPTIVE = 3 };
+enum { NN_CHECKED = 1, NN_WATCHING = 2, NN_ADAPTIVE = 3 };
 
 /* Before publication last_use can hold the low bits of an invocation ID.
  * A collision only postpones a probe until its bounded retry deadline. */

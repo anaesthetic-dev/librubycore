@@ -59,7 +59,7 @@ def measure(build, path, expected, repeats, policy, target=None):
     return {k: float(v) if "." in v else int(v) for k, v in metrics.items()}, out.stderr
 
 
-def graph(trace):
+def graph(trace, width=12):
     nodes, edges = {}, []
     for line in trace.splitlines():
         fields = line.split()
@@ -67,7 +67,7 @@ def graph(trace):
             continue
         if fields[0] == "nn_site":
             key, base, pc, *features = map(int, fields[1:])
-            if len(features) != 12:
+            if len(features) != width:
                 raise ValueError("incompatible feature schema")
             nodes.setdefault(key, dict(key=key, pc=pc, base=base, x=features))
         if fields[0] == "nn_call":

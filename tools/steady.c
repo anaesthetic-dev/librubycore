@@ -284,14 +284,17 @@ int main(int argc,char **argv) {
 #if RB_JIT_NEURAL && RB_JIT_X64
     if (s->jit_mode && s->jit) {
         const rb_jit_cache *c=(const rb_jit_cache *)s->jit;
+        printf("nn_path=%llu nn_visits=%u nn_facts=%llu nn_call=%llu nn_soon=%llu ",
+            (unsigned long long)c->nn_path,c->nn_visits,(unsigned long long)c->nn_counts[3],
+            (unsigned long long)c->nn_counts[4],(unsigned long long)c->nn_counts[5]);
         printf("nn_base=%llu nn_keep=%llu nn_pause=%llu nn_matched=%u nn_delay=%llu nn_defer=%llu nn_lean=%llu nn_watch=%llu nn_wakes=%u nn_lean_emits=%u helpers=%llu exits=%llu native=%llu code_bytes=%u peak=%u compile_ns=%llu\n",
             (unsigned long long)c->nn_counts[0],
             c->nn_admission ? 0ULL : (unsigned long long)c->nn_counts[1],
             c->nn_admission ? 0ULL : (unsigned long long)c->nn_counts[2],c->nn_matched,
             c->nn_admission==1 ? (unsigned long long)c->nn_counts[1] : 0ULL,
             c->nn_admission==1 ? (unsigned long long)c->nn_counts[2] : 0ULL,
-            c->nn_admission==NN_ADAPTIVE ? (unsigned long long)c->nn_counts[1] : 0ULL,
-            c->nn_admission==NN_ADAPTIVE ? (unsigned long long)c->nn_counts[2] : 0ULL,
+            c->nn_admission>=NN_ADAPTIVE ? (unsigned long long)c->nn_counts[1] : 0ULL,
+            c->nn_admission>=NN_ADAPTIVE ? (unsigned long long)c->nn_counts[2] : 0ULL,
             c->nn_wakes,c->nn_lean_emits,(unsigned long long)c->safepoint_calls,
             (unsigned long long)(c->side_exits+c->guards+c->body_side_exits),
             (unsigned long long)(c->steps+c->call_steps+c->iter_steps+c->body_steps),
