@@ -288,3 +288,111 @@ chosen plans. The student still consumes only the current site's twelve
 features. It learns marginal decision probabilities, and its chosen wait
 can react to reuse in the VM. The forecast gate applies to the teachers
 only. Only the live rows include the cost of running student inference.
+
+## V4 multi-site experiment
+
+The 316-byte policy is a frozen V3 control. Each V4 student uses 48
+features, two hidden layers, six INT8 output rows and INT32 biases. The
+parameter count in bytes excludes inference code, scratch, the other
+models linked into the comparison binary and the offline teacher.
+
+| Policy | Topology | Parameter bytes |
+|---|---|---:|
+| V3 control | 12 → 16 → 3 | 316 |
+| Small | 48 → 64 → 32 → 6 | 5,720 |
+| Big | 48 → 128 → 64 → 6 | 15,512 |
+
+Start a fresh state directory from a trusted adaptive V3 checkpoint.
+Use a separate source snapshot on the training host. Set `TRAIN_PYTHON`
+to a CPU-capable Python with PyTorch. Keep the V3 session stopped while
+the V4 worker owns its lock.
+
+```sh
+export RB_LAB_REFERENCE="$HOME/training/run03"
+state="$HOME/training/run04"
+mkdir -p "$state"
+cp "$RB_LAB_REFERENCE/large/gen-009000/graph/policy.h" "$state/legacy.h"
+bash benchmarks/neural/wide_session.sh "$state" 180000
+python3 -B benchmarks/neural/wide_status.py "$state" --watch
+```
+
+Run the same launcher with the same directory to resume after a studio
+restart. A STOP file under `replay/` requests an orderly pause. The session
+checks its input manifest and holds an exclusive lock, writes replay batches
+of 20 programs and saves model, optimizer and RNG state every epoch. Completed
+live reports are the cut boundaries. The first cut is 200, the second 500,
+then one every 500 programs. The cumulative goal can span many sessions.
+The worker uses a single logical CPU for serial timing and one Torch thread.
+It limits builds to two parallel jobs.
+
+### Decisions and evidence
+
+A program generates a pipeline of three to nine Ruby methods with optional
+nested calls, a reader, a driver loop and changing arithmetic. Input families
+are assigned permanently to training, validation or locked test splits.
+Graph size depends on which sites actually reach the compiler. Replay accepts
+up to 32 distinct sites per program. The data include short, medium, long
+and repeated invocations. These are synthetic programs. Comparing V3 and V4
+requires running both policies on the same cases.
+
+| Digit | Decision at the first eligible safepoint compilation |
+|---|---|
+| 0 | Use the normal compiler. |
+| 1 | Skip fact propagation and scalar replacement. |
+| 2 | Watch for reuse, delaying at most 4,096 visits. |
+| 3 | Propagate facts and skip local array scalar replacement. |
+| 4 | Skip reader inlining and use the existing call analysis. |
+| 5 | Watch for reuse, delaying at most 128 visits. |
+
+The eligibility mask for 3 and 4 uses bytecode evidence. A selected action
+may have no effect if the corresponding transformation was already ineligible.
+All actions keep ordinary guards, exit, GC and retry handling. A model
+never supplies machine instructions or asserts a type. The deployment choice
+remains explicit via `RB_NEURAL=wide-small` or `wide-big` in a build with a
+generated `wide.h`. `wide-rule` uses the distance heuristic, `adapt-model`
+uses the frozen V3 header, and `wide-trace` records the graph. For replay,
+`wide-023` applies three decisions in trace order, defaulting to 0 beyond
+the plan. Discard any measurement whose observed key sequence fingerprint
+or number of decisions differs from the trace. Trace keys never enter model
+features.
+
+The initial 12 features are extended with finer distance information, code
+and frame properties, invocation, cache and GC history, changes in VM steps,
+helper calls and exits since the preceding decision, and opcode counts.
+Runtime history is per VM. Repeated invocations, sample families, program
+indices and final timings are never supplied as labels at inference.
+
+### Training and live validation
+
+Each program measures a bounded set of plans including uniform choices,
+the manual policy, mutations, and proposals from the preceding students.
+There are four paired rounds in alternating order. The teacher fits a
+risk-adjusted log CPU ratio over the measured plans only. A two-hop GNN
+with 475,910 parameters estimates additive site contributions in context.
+The students learn from both its masked distribution and measured plan
+costs. They observe local features only. Training retains the first 200
+programs and the latest 2,400, with test and validation families excluded.
+
+Quantization-aware training uses the same Q6 activations, Q8 weights, Q14
+biases and clipped half-up activation rounding as the C runtime. Each cut
+checks the exported integer decisions against training on validation inputs
+and checks 1,026 vectors per student against the C implementation. The
+dashboard also compares decisions with unrounded weights of the same
+trained networks. That comparison cannot measure the gain from QAT alone.
+
+The live comparison recompiles the policy header and times all modes in the
+same binary. Each of four rounds starts each policy in a fresh process.
+The result is the geometric mean across programs of median paired CPU ratios.
+The fixed panel uses eligible validation cases in the first 200 programs.
+Up to 40 most recent validation cases outside that panel appear separately.
+Positive values denote CPU savings relative to the ordinary JIT, including
+feature extraction, inference and JIT compilation. The action counts use
+the first round. An isolated nanosecond timer measures the network alone.
+Recorded plans use the initial trace features, so the live run also tests
+whether changing earlier decisions altered the history observed later.
+Results are saved under `gen-NNNNNN/live.json`. No measured policy replaces
+the default automatically.
+
+The neural build selects AVX-512 VNNI for hidden-layer dot products on
+supported hosts. Both scalar and auto-selected paths must match all 1,026
+integer vectors. The dashboard times both paths separately.
