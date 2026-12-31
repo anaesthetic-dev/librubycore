@@ -8,12 +8,13 @@ import sys
 import time
 
 from plan import BITS, DIGITS
-from plan_live import FEATURES, promising
+from plan_live import FEATURES, V6_FEATURES, promising
 from wide import LIVES
 
 RULE = "-"*79
 LABELS = {"wide-rule": "Manual rule", "wide-small": "V4 5720 B",
-          "v5-all": "Enable all", "v5-model": "V5 6116 B"}
+          "v5-all": "Enable all", "v5-model": "V5 6116 B",
+          "v6-static": "V6 fixed", "v6-model": "V6 adaptive"}
 NAMES = {1: "inline", 2: "types", 4: "escape", 8: "registers"}
 
 
@@ -43,7 +44,10 @@ def trials(details):
 
 def display(root, folder, active, tail):
     done = int(folder.name[4:]) if folder else 0
-    print("  LIBRUBYCORE  /  LAB V5  /", "RUNNING" if active else "STOPPED")
+    v6 = ((folder/"split_models.json").exists() if folder else
+          (root/"manifest").is_file() and "split.py" in (root/"manifest").read_text())
+    version = "V6" if v6 else "V5"
+    print(f"  LIBRUBYCORE  /  LAB {version}  /", "RUNNING" if active else "STOPPED")
     goal = next((int(m[1]) for s in reversed(tail) if (m := re.search(r"goal=(\d+)", s))), 0)
     if goal > done:
         batches = sorted(root.glob("replay/batch-*.json"))
@@ -58,11 +62,14 @@ def display(root, folder, active, tail):
     print(f"  Completed {done:,}    GNN {info['params']:,} parameters    INT8 {info['bytes']:,} B")
     print(f"  Training {info['train']:,}   Validation {info['valid']:,}   "
           f"Sites {info['sites']:,}   Edges {info['edges']:,}")
+    if v6:
+        print(f"  Extra replay cases {info['retained']}   Confirmed training errors {info['confirmed']}")
     print(RULE)
     print("  CPU vs default JIT including inference. Positive = less CPU.")
     print(f"  {live['n']} fixed cases per checkpoint. Recent cases measured separately.")
     print("  Policy          Overall     Short    Medium      Long    Reused      Recent")
-    for key, label in LABELS.items():
+    for key in live["anchor"]:
+        label = LABELS[key]
         v = live["anchor"][key]
         ratios = [v["cpu_ratio"]]+[v["by_lifetime"][k] for k in LIVES]
         recent = live["recent"].get(key)
@@ -70,10 +77,18 @@ def display(root, folder, active, tail):
         print(f"  {label:13}"+"".join(f"{(1-r)*100:+9.2f}%" for r in ratios)+f"{final:>12}")
     print(RULE)
     d = live["diagnostics"]
-    print("  V5 applied / requested across fixed and recent cases. Extra changes only.")
+    print(f"  {version} applied / requested across fixed and recent cases. Extra changes only.")
     print("  "+"    ".join(f"{NAMES[b]} {d.get('used_'+k,0)}/{d.get('asked_'+k,0)}" for b, k in BITS))
-    print(f"  Network {live['cpu_ns']['auto']:.0f} ns    Deferrals {d.get('deferred',0)}    "
-          f"GNN disagreements on identical inputs {d.get('disagree',0)}/{d.get('comparable',0)}")
+    ns = live["cpu_ns"]["auto"]
+    if v6:
+        print(f"  Both networks {ns:.0f} ns   Deferrals {d.get('deferred',0)}   "
+              f"Reviews {d['reviews']}   Recompiles {d['revisions']}")
+        print(f"  GNN disagreements on admission {d.get('gate_disagree',0)}/{d.get('gate_comparable',0)}"
+              f"   on optimization {d.get('opt_disagree',0)}/{d.get('opt_comparable',0)}")
+        print(f"  Requests matching default JIT code {d.get('identical',0)}")
+    else:
+        print(f"  Network {ns:.0f} ns    Deferrals {d.get('deferred',0)}    "
+              f"GNN disagreements on identical inputs {d.get('disagree',0)}/{d.get('comparable',0)}")
     ranked = trials(read(folder/"debug.json"))
     if ranked and ranked[0][0]:
         _, gain, index, site, alt = ranked[0]
@@ -126,10 +141,23 @@ def explain(folder, case, index, features):
     for op in s["ops"]:
         print(f"  {op['kind']:14} L{op['line']} PC {op['pc']}    {op['source']}")
     print("  Default JIT   ", code_stats(s["original"]))
-    print("  JIT with V5   ", code_stats(s))
+    v6 = "gate" in s
+    print("  JIT with V6   " if v6 else "  JIT with V5   ", code_stats(s))
+    if v6:
+        print(f"  INT32 admission    compile {s['gate'][0]}    wait {s['gate'][1]}")
+        if s["action"]==16:
+            print("  Deferred for up to 256 visits. Optimizer skipped.")
+        else:
+            print("  Extra options allowed by the compiler   ",
+                  action(sum(b for b,_ in BITS if b in s["legal"])))
+        for review in row["reviews"]:
+            if review["key"]==s["key"]:
+                cause = "guard failures" if review["reason"]==1 else "side exits"
+                print(f"  Review after {review['exits']} {cause} without completing an iteration.")
     print(f"  Guards removed by alias analysis {s.get('removed',0)}   "
           f"Register assignments {s.get('assigned',0)}")
-    same = s["reference_x"] == s["x"]
+    width = 48 if s["action"]==16 else len(s["x"])
+    same = s["reference_x"][:width] == s["x"][:width]
     if s["status"] == "published" and s["action"] and s["unchanged"]:
         print("  No visible local effect. Code matches the default JIT fingerprint.")
     elif s["status"] in ("unsupported", "unpublished", "retry"):
@@ -142,13 +170,16 @@ def explain(folder, case, index, features):
         print("  Both models agree on the action. Check the cost estimate.")
     print("  GNN teacher on the reference graph   ", action(s["teacher"]),
           "(same local input)" if same else "(local context changed)")
-    print("  INT32 scores. Highest eligible score wins. These are not probabilities.")
+    if v6:
+        print("  INT32 margin over the best eligible plan. A tie favors compilation.")
+    else:
+        print("  INT32 scores. Highest eligible score wins. These are not probabilities.")
     for a in sorted(s["legal"], key=lambda a: -s["scores"][a])[:4]:
         choice = "*" if s["action"] == a else " "
         print(f"   {choice} {DIGITS[a]} {action(a):36} {s['scores'][a]:8}")
     print("  Ineligible actions  ", "".join(c for a, c in enumerate(DIGITS) if a not in s["legal"]) or "-")
     if features:
-        for i, (label, v, ref) in enumerate(zip(FEATURES, s["x"], s["reference_x"])):
+        for i, (label, v, ref) in enumerate(zip(V6_FEATURES if v6 else FEATURES, s["x"][:width], s["reference_x"])):
             print(f"  x[{i:2}] {label:24} {v:3}   reference {ref:3}")
     changes = [t for t in row["interventions"] if t["site"] == index]
     if not changes:

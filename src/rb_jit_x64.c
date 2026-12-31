@@ -1079,6 +1079,18 @@ static int sf_read_soon(const rb_jit_sf_ir *ir, unsigned next, unsigned slot) {
     }
     return 0;
 }
+
+/* Match the write-through allocator's definition and read window. A later
+ * rewrite or displacement can still affect the actual number of forwards. */
+unsigned rb_jit_arch_reg_opportunities(const rb_jit_sf_ir *ir) {
+    unsigned n=0;
+    for (unsigned i=0;i<ir->length;i+=ir->ops[i].width) {
+        const rb_jit_sf_op *ins=&ir->ops[i];
+        if (sf_local_op(ins) && ins->op!=SF_OP_VNOP &&
+            sf_read_soon(ir,i+ins->width,ins->op==OP_SET ? ins->c : ins->dst)) ++n;
+    }
+    return n;
+}
 #endif
 
 /* [r12 + slot*8]: r12 = regs (f->values + r->base). */

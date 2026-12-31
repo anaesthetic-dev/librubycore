@@ -199,7 +199,7 @@ typedef struct rb_jit_cache {
     unsigned nn_mode, nn_other, nn_matched, nn_admission;
     unsigned nn_wakes, nn_lean_emits;
     uint64_t nn_path, nn_steps, nn_calls, nn_exits;
-    unsigned nn_visits, nn_debug;
+    unsigned nn_visits, nn_debug, nn_clipped, nn_reviews, nn_revisions;
     char nn_plan[32];
 #endif
 } rb_jit_cache;
@@ -284,7 +284,13 @@ enum { NN_CHECKED = 1, NN_WATCHING = 2, NN_ADAPTIVE = 3 };
 
 /* Before publication last_use can hold the low bits of an invocation ID.
  * A collision only postpones a probe until its bounded retry deadline. */
-static inline uint32_t rb_jit_owner(const rb_fiber *f, const rb_frame *r) {
+static inline uint32_t rb_jit_owner(const rb_fiber *f, const rb_frame *r, unsigned depth) {
+    /* A deferred inner method is owned by the invocation containing the
+     * observed loop, not by a new intermediate frame on every iteration. */
+    while (depth>1 && r->previous<f->frame_count) {
+        r=&f->frames[r->previous];
+        --depth;
+    }
     return (uint32_t)(r->previous < f->frame_count ?
                       f->frames[r->previous].invocation : r->invocation);
 }
@@ -308,7 +314,7 @@ static inline int rb_jit_body_ready(rb_state *s, const rb_code *code, const rb_f
 #if RB_JIT_NEURAL
                 rb_jit_loop *loop = &c->loops[slot - 1];
                 if (loop->nn_state == NN_WATCHING &&
-                    loop->last_use != rb_jit_owner(s->current, r)) {
+                    loop->last_use != rb_jit_owner(s->current, r, loop->nn_left)) {
                     loop->nn_state = NN_CHECKED;
                     loop->retry = 0;
                     ++c->nn_wakes;
@@ -560,7 +566,8 @@ _Static_assert(sizeof(rb_jit_sf_op) == 24, "compact safepoint IR op");
 
 enum { SF_VARR_MAX = 8, SF_VARR_ALIASES = 4 };
 #if RB_JIT_NEURAL
-enum { SF_PLAN_INLINE=1, SF_PLAN_TYPES=2, SF_PLAN_ESCAPE=4, SF_PLAN_REGS=8 };
+enum { SF_PLAN_INLINE=1, SF_PLAN_TYPES=2, SF_PLAN_ESCAPE=4, SF_PLAN_REGS=8,
+       SF_PLAN_PROBE=16 };
 #endif
 typedef struct {
     rb_jit_sf_op ops[RB_JIT_SF_INSNS];
@@ -629,6 +636,9 @@ void rb_jit_arch_unmap(void *page);
 int rb_jit_arch_emit_loop(rb_jit_region *body, unsigned mode, uint8_t *out_code,
                           rb_jit_emit_stats *stats);
 int rb_jit_arch_emit_call(rb_jit_call_ir *ir, uint8_t *out_code, rb_jit_emit_stats *stats);
+#if RB_JIT_NEURAL
+unsigned rb_jit_arch_reg_opportunities(const rb_jit_sf_ir *ir);
+#endif
 int rb_jit_arch_emit_safepoint(const rb_jit_sf_ir *ir, uint8_t *out_code, rb_jit_emit_stats *stats);
 size_t rb_jit_arch_buffer_bytes(void);
 

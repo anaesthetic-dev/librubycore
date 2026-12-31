@@ -81,6 +81,38 @@ def train_epoch(nets, optimizer, data, fitting):
         optimizer.step()
 
 
+def fit(folder, previous, nets, opts, step, data, nvalid):
+    """Resume an interrupted cut exactly, including optimizer and shuffle state."""
+    root = folder.parent
+    goal = int(folder.name[4:])
+    ntrain = len(data[0])
+    started = time.monotonic()
+    checkpoint = folder/"state.pt"
+    epoch = 0
+    if checkpoint.exists() or previous:
+        state = torch.load(checkpoint if checkpoint.exists() else previous,
+                           map_location="cpu", weights_only=True)
+        nets.load_state_dict(state["nets"])
+        for opt, saved in zip(opts, state["opts"]):
+            opt.load_state_dict(saved)
+        torch.set_rng_state(state["rng"])
+        if checkpoint.exists():
+            epoch = state["epoch"]
+    turns, epochs = (12, 28) if previous else (38, 88)
+    print(f"training={goal} programs={ntrain} valid={nvalid} resume_epoch={epoch}", flush=True)
+    for i in range(epoch, epochs):
+        if (root/"replay/STOP").exists():
+            return
+        step(nets, opts[int(i >= turns)], data, i < turns)
+        torch.save(dict(epoch=i+1, nets=nets.state_dict(), opts=[o.state_dict() for o in opts],
+                        rng=torch.get_rng_state()), folder/"state.tmp")
+        (folder/"state.tmp").replace(checkpoint)
+        if (i+1)%5 == 0:
+            print(f"epoch={i+1}/{epochs} time={time.monotonic()-started:.1f}", flush=True)
+    nets.eval()
+    return True
+
+
 def train(root, goal, previous):
     folder = root/f"gen-{goal:06}"
     folder.mkdir(exist_ok=True)
@@ -94,29 +126,8 @@ def train(root, goal, previous):
     nets = nn.ModuleDict({"teacher": Graph(NA*(1+2*RANK)), "plan": Local(SHAPE["plan"])})
     opts = [torch.optim.AdamW(nets[name].parameters(), lr=lr)
             for name, lr in (("teacher", .0008), ("plan", .003))]
-    checkpoint = folder/"state.pt"
-    epoch = 0
-    if checkpoint.exists() or previous:
-        state = torch.load(checkpoint if checkpoint.exists() else previous,
-                           map_location="cpu", weights_only=True)
-        nets.load_state_dict(state["nets"])
-        for opt, saved in zip(opts, state["opts"]):
-            opt.load_state_dict(saved)
-        torch.set_rng_state(state["rng"])
-        if checkpoint.exists():
-            epoch = state["epoch"]
-    turns, epochs = (12, 28) if previous else (38, 88)
-    print(f"training={goal} programs={len(rows)} valid={len(valid)} resume_epoch={epoch}", flush=True)
-    for i in range(epoch, epochs):
-        if (root/"replay/STOP").exists():
-            return
-        train_epoch(nets, opts[int(i >= turns)], data, i < turns)
-        torch.save(dict(epoch=i+1, nets=nets.state_dict(), opts=[o.state_dict() for o in opts],
-                        rng=torch.get_rng_state()), folder/"state.tmp")
-        (folder/"state.tmp").replace(checkpoint)
-        if (i+1)%5 == 0:
-            print(f"epoch={i+1}/{epochs} time={time.monotonic()-started:.1f}", flush=True)
-    nets.eval()
+    if not fit(folder, previous, nets, opts, train_epoch, data, len(valid)):
+        return
     with torch.no_grad():
         models = {"plan": nets["plan"].pack()}
         sizes = export(folder, root/"legacy.h", models, SHAPE, "RB_NN_V5", "plan")

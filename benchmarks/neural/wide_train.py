@@ -22,7 +22,7 @@ def dataset(rows,decode=int):
     n=len(rows)
     nodes=max(len(r["x"]) for r in rows)
     plans=max(len(r["costs"]) for r in rows)
-    x=torch.zeros(n,nodes,FEATURES)
+    x=torch.zeros(n,nodes,len(rows[0]["x"][0]))
     edges=torch.zeros(n,nodes,nodes)
     active=torch.zeros(n,nodes,dtype=torch.bool)
     labels=torch.zeros(n,plans,nodes,dtype=torch.long)
@@ -44,9 +44,9 @@ def dataset(rows,decode=int):
 
 class Graph(nn.Module):
     """Learn additive log-CPU contributions in a two-hop call context."""
-    def __init__(self,outputs=NA):
+    def __init__(self,outputs=NA,features=FEATURES):
         super().__init__()
-        self.embed=nn.Linear(FEATURES,WIDTH)
+        self.embed=nn.Linear(features,WIDTH)
         self.layers=nn.ModuleList(nn.Sequential(nn.Linear(WIDTH*3,WIDTH),nn.SiLU(),
             nn.Linear(WIDTH,2*WIDTH),nn.SiLU(),nn.Linear(2*WIDTH,WIDTH)) for _ in range(2))
         self.head=nn.Sequential(nn.Linear(WIDTH,WIDTH),nn.SiLU(),nn.Linear(WIDTH,outputs))

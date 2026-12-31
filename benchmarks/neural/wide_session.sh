@@ -5,9 +5,11 @@ cd "$(dirname "$0")/../.."
 root=$(realpath -m "${1:?provide the state directory}")
 goal=${2:-180000}
 lab=${WIDE_EXPERIMENT:-wide}
+view=$lab
 case "$lab" in
     wide) model=models.json ;;
     plan) model=plan_models.json ;;
+    split) model=split_models.json; view=plan ;;
     *) exit 2 ;;
 esac
 [[ $goal =~ ^[0-9]+$ && $goal -ge 200 ]] || exit 2
@@ -17,7 +19,7 @@ if [[ ${WIDE_WORKER:-0} != 1 ]]; then
     export WIDE_WORKER=1 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
     nohup setsid nice -n 10 timeout -k 30s 12570s bash benchmarks/neural/wide_session.sh \
         "$root" "$goal" >>"$root/session.log" 2>&1 </dev/null &
-    echo "Monitor with python3 -B benchmarks/neural/${lab}_status.py '$root' --watch"
+    echo "Monitor with python3 -B benchmarks/neural/${view}_status.py '$root' --watch"
     exit
 fi
 exec 9>"$root/session.lock"
@@ -34,9 +36,13 @@ build=$(mktemp -d)
 trap 'rm -rf -- "$build"' EXIT
 # A new studio may mount the persistent volume at a different path.
 (sha256sum src/*.[ch] src/*.inc tools/steady.c benchmarks/neural/{cases,lab,wide,wide_train,wide_live,wide_export}.py
- if [[ $lab = plan ]]; then
+ if [[ $view = plan ]]; then
      sha256sum benchmarks/neural/plan{,_train,_live,_verify}.py
      grep -q '^#define RB_NN_WIDE 1' "$root/legacy.h" || { echo "Expected a frozen V4 header" >&2; exit 2; }
+ fi
+ if [[ $lab = split ]]; then
+     sha256sum benchmarks/neural/split{,_train}.py
+     grep -q '^#define RB_NN_V5 1' "$root/legacy.h" || { echo "Expected a frozen V5 header" >&2; exit 2; }
  fi
  sha256sum <"$root/legacy.h") >"$build/manifest"
 if [[ -e "$root/manifest" ]]; then
@@ -66,8 +72,8 @@ for ((n=200;n<=goal;)); do
         stopping && break
         cp "$gen/$lab.h" "$build/policy.h"
         cmake --build "$build" --target ruby-steady -j2 >>"$root/build.log"
-        python3 -Bu "benchmarks/neural/${lab}_live.py" "$build" "$root" "$n"
-        python3 -B "benchmarks/neural/${lab}_status.py" "$root"
+        python3 -Bu "benchmarks/neural/${view}_live.py" "$build" "$root" "$n"
+        python3 -B "benchmarks/neural/${view}_status.py" "$root"
     fi
     previous=$gen
     if (( n==200 )); then n=500; else n=$((n+500)); fi

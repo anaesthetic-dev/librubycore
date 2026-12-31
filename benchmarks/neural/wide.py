@@ -81,6 +81,13 @@ def trace(build, path, row, prefix="wide-"):
     if len(nodes)!=metrics["nn_visits"] or not 1<=len(nodes)<=32:
         row["status"] = "ambiguous"
         return
+    if prefix == "v6-":
+        caps = [list(map(int, line.split()[1:])) for line in text.splitlines()
+                if line.startswith("v6_caps ")]
+        if len(caps) != len(nodes) or any(len(a)!=17 or a[0]!=i for i,a in enumerate(caps)):
+            raise ValueError("missing or out-of-order IR capabilities")
+        for node, cap in zip(nodes, caps):
+            node["x"].extend(cap[1:])
     positions = {n["key"]:i for i,n in enumerate(nodes)}
     signature = 0
     for node in nodes:
@@ -122,6 +129,11 @@ def timed(build, path, row, policy):
     return m
 
 
+def matches(metrics, row, plan):
+    return (metrics["nn_path"] == row["path"] and metrics["nn_visits"] == len(plan)
+            and not metrics.get("nn_clipped", 0))
+
+
 def qualify(build, path, row, previous, rounds=4, prefix="wide-", propose=plans):
     trace(build,path,row,prefix)
     if "x" not in row:
@@ -137,7 +149,7 @@ def qualify(build, path, row, previous, rounds=4, prefix="wide-", propose=plans)
             rng.shuffle(candidates)
         for p in candidates:
             m = timed(build,path,row,prefix+p)
-            if m["nn_path"]==row["path"] and m["nn_visits"]==len(p):
+            if matches(m, row, p):
                 samples[p].append(m["cpu_ms"])
     if len(samples[base])!=rounds:
         row["status"]="unstable"

@@ -8,14 +8,28 @@ import tempfile
 from plan import logits, options
 
 
-def verify(build, folder):
-    layers = json.loads((folder/"plan_models.json").read_text())["plan"]
+def verify(build, folder, v6=False):
+    if v6:
+        import split
+        layers = json.loads((folder/"split_models.json").read_text())
+    else:
+        layers = json.loads((folder/"plan_models.json").read_text())["plan"]
     rng = random.Random(5005)
-    rows = [[0]*48, [127]*48] + [[rng.randrange(128) for _ in range(48)] for _ in range(1024)]
+    width = 64 if v6 else 48
+    rows = [[0]*width,[127]*width] + [[rng.randrange(128) for _ in range(width)] for _ in range(1024)]
     text = []
-    for x in rows:
-        scores = logits(layers, x)
-        text.append(" ".join(map(str, x+[max(options(x), key=scores.__getitem__)]+scores)))
+    for i,x in enumerate(rows):
+        if v6:
+            x[48:52] = [64 if i & (1<<k) else 0 for k in range(4)]
+            gate = logits(layers["gate"],x[:48])
+            opt = logits(layers["opt"],x)
+            wait = int(0 < x[8] <= 80 and gate[1] > gate[0])
+            choice = max((a for a in split.options(x) if a<16),key=opt.__getitem__)
+            out = [choice + 16*wait] + gate + opt
+        else:
+            scores = logits(layers, x)
+            out = [max(options(x), key=scores.__getitem__)] + scores
+        text.append(" ".join(map(str, x+out)))
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(tmp)/"verify"
         src = Path(tmp)/"verify.c"
@@ -23,32 +37,44 @@ def verify(build, folder):
 #include <stdint.h>
 #include <stdio.h>
 #include <time.h>
+#ifdef V6
+enum { INPUT = 64, OUTPUT = 18 };
+extern unsigned rb_neural_gate(const uint8_t *, int32_t *, unsigned);
+extern unsigned rb_neural_opt(const uint8_t *, int32_t *, unsigned);
+static unsigned infer(const uint8_t *x, int32_t *s, unsigned scalar) {
+    unsigned wait = rb_neural_gate(x,s,scalar);
+    return wait*16+rb_neural_opt(x,s+2,scalar);
+}
+#else
+enum { INPUT = 48, OUTPUT = 17 };
 extern unsigned rb_neural_plan(const uint8_t *, int32_t *, unsigned);
+#define infer rb_neural_plan
+#endif
 int main(void) {
-    uint8_t x[1026][48];
-    int32_t scores[17];
+    uint8_t x[1026][INPUT];
+    int32_t scores[OUTPUT];
     for (unsigned i=0;i<1026;++i) {
-        int action, v, expect[17];
-        for (unsigned j=0;j<48;++j) {
+        int action, v, expect[OUTPUT];
+        for (unsigned j=0;j<INPUT;++j) {
             if (scanf("%d",&v)!=1 || v<0 || v>127) return 2;
             x[i][j]=(uint8_t)v;
         }
         if (scanf("%d",&action)!=1) return 2;
-        for (unsigned j=0;j<17;++j) if (scanf("%d",&expect[j])!=1) return 2;
+        for (unsigned j=0;j<OUTPUT;++j) if (scanf("%d",&expect[j])!=1) return 2;
         for (unsigned scalar=0;scalar<=1;++scalar) {
-            if (rb_neural_plan(x[i],scores,scalar)!=(unsigned)action) return 1;
-            for (unsigned j=0;j<17;++j) if (scores[j]!=expect[j]) return 1;
+            if (infer(x[i],scores,scalar)!=(unsigned)action) return 1;
+            for (unsigned j=0;j<OUTPUT;++j) if (scores[j]!=expect[j]) return 1;
         }
     }
     for (unsigned scalar=0;scalar<=1;++scalar) {
         volatile unsigned sum=0;
         clock_t t=clock();
-        for (unsigned i=0;i<20000;++i) sum+=rb_neural_plan(x[i%1026],scores,scalar);
+        for (unsigned i=0;i<20000;++i) sum+=infer(x[i%1026],scores,scalar);
         printf("%.1f\n",1e9*(clock()-t)/CLOCKS_PER_SEC/20000.);
     }
     return 0;
 }
 """)
-        subprocess.run(["cc", "-O2", src, build/"librubycore.a", "-lm", "-pthread", "-o", exe], check=True)
+        subprocess.run(["cc", "-O2", *(["-DV6"] if v6 else []), src, build/"librubycore.a", "-lm", "-pthread", "-o", exe], check=True)
         t = subprocess.run([exe], input="\n".join(text), text=True, capture_output=True, check=True)
     return dict(zip(("auto", "scalar"), map(float, t.stdout.split()), strict=True))
