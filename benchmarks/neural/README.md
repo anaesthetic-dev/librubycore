@@ -426,3 +426,115 @@ the 128-visit action. Results show percent CPU savings overall, for long
 programs and for short programs, in that order. The ordinary model and the
 default runtime remain unchanged. The fixed and recent panels are validation
 samples and cannot establish out-of-sample production performance.
+
+## V5 joint optimization and decision debugger
+
+V5 tests whether picking a combination of transformations for a hot region
+saves CPU after paying for inference. It runs only in the opt-in Linux x86-64
+neural build. Default builds keep the ordinary JIT. A neural action can
+request an optimization. The compiler still proves each precondition and
+retains the interpreter fallback.
+
+| Bit | Extra opportunity | Limits |
+|---|---|---|
+| 1 | Inline a monomorphic method with one argument and shaped field reads | One guarded reader per allocating loop. Uses the existing small arithmetic reader proof, class, shape and epoch checks. |
+| 2 | Reuse successful Fixnum checks through copies and direct locals | Value numbers expire at joins and unrecognized effects. |
+| 4 | Eliminate a short-lived Array before a region ends, including in a loop | A guard-free interval must end with no live alias. A temporary can also have a single proven consumer across the sealed body. Unknown operands, observed GC and heap limits prevent unsafe shortcuts. |
+| 8 | Forward recently defined slots through r8–r11 | Eight-word lookahead, straight-line templates only. Stores always reach the VM slots. Labels, helpers and unsupported templates invalidate the mapping. |
+
+Hex digits select any subset, including ordinary compilation with zero.
+The seventeenth action, `w`, requests a bounded wait using the V4 reuse
+detector. The student may wait only when the encoded remaining span is
+positive and at most 80. The online mask also filters reader and Array
+requests using loop, send and literal features. Eligibility does not imply
+that the bytecode, IC or liveness proof will succeed. Explicit experimental
+plans can force an attempt, while all compiler checks still apply.
+
+### Running a CPU session
+
+Use an immutable V4 checkpoint from a stopped worker. V5 needs its complete
+header so the same comparison binary includes a frozen V4 control. Use the
+same state path to resume. The example uses the V4 cut at 20,000 programs.
+
+```sh
+export TRAIN_PYTHON=/path/to/python-with-torch
+export RB_LAB_REFERENCE="$HOME/training/run04"
+state="$HOME/training/run05"
+mkdir -p "$state"
+cp "$RB_LAB_REFERENCE/gen-020000/wide.h" "$state/legacy.h"
+bash benchmarks/neural/plan_session.sh "$state" 180000
+python3 -B benchmarks/neural/plan_status.py "$state" --watch
+python3 -B benchmarks/neural/plan_status.py "$state" --explain
+python3 -B benchmarks/neural/plan_status.py "$state" --cut 200 --case 14 --site 0 --features
+```
+
+The V4 runner provides the time limit, exclusive locks, input manifest,
+20-program batches and 200/500/1,000/... cut schedule. V5 saves network,
+optimizer and RNG state after every epoch. A stop request uses
+`touch "$state/replay/STOP"`. Remove that marker before resuming.
+Only a completed `live.json` closes a cut. Relaunch in an active studio
+after a shutdown. Generated headers, weights and replay stay on that host.
+
+### What learns
+
+* The collector holds out families and samples whole-program plans, including
+  controls, individual passes, combinations, ablations and changes to both
+  ends of observed calls. The previous student proposes new candidates.
+  Four paired timings use shuffled and reversed order. Checksum or VM step
+  mismatches stop collection. Changed ordered site signatures discard a label.
+* The 501,929-parameter offline GNN fits measured log CPU ratios. It scores
+  each joint action and adds rank-four directed interactions between chosen
+  actions at caller and callee. Three parallel conditional updates refine the
+  teacher preferences. These are estimates of cost, not measured optima.
+* The local student distills the graph preferences and fits measured plans.
+  Its 48 → 64 → 32 → 17 network takes 6,116 bytes of INT8 weights and INT32
+  biases. This excludes the comparison models, compiler, scratch and teacher.
+  At runtime it only sees information available at that decision. It performs
+  one inference for a fresh eligible site and leaves retries to the VM.
+  Training and weight updates stay offline. Each cut checks every score and
+  the masked winner on 1,026 vectors in both portable and automatic kernels.
+* The live screen compares ordinary JIT, the V4 manual rule, frozen V4 small,
+  all four passes and V5 with inference included. Positive savings mean less
+  CPU. The summary uses the geometric mean of median paired ratios. The fixed
+  panel and up to 40 recent validation programs are separate. The locked test
+  families never select a model. Synthetic validation does not establish a
+  speedup in real applications.
+
+### Reading a decision
+
+`--explain` selects a measured site. Use `--case`, `--site` and `--cut`
+to revisit one decision. The dashboard only reads saved artifacts. Ruby line
+numbers account for the wrapper inserted by `ruby-steady`. PCs are byte
+offsets inside the compiled body. The diagnostic compares the emitted
+fingerprint, size, guards, virtual arrays and register reads with ordinary
+compilation. Counts refer to static compiler changes at initial admission.
+They are not dynamic counts of objects saved. The report identifies
+teacher/student disagreement separately from changed runtime inputs.
+
+For each of the two worst cases per panel, the debugger freezes the realized
+plan and changes one decision at a time. Alternatives include the manual
+choice, teacher, runner-up and individual bit flips, up to three distinct
+alternatives per site. Replays require the same ordered signature, checksum
+and steps. Equal emitted fingerprints are marked separately. Eight AB/BA
+pairs exclude inference and logging. A candidate must win at least seven
+pairs with over 1% median savings in both halves. The strongest qualifying
+candidate per case gets 12 fresh pairs in the opposite starting order.
+A repeat requires 10 wins and the same half-sample threshold. This is a
+diagnostic screen with multiple comparisons. Confirm on independent workloads
+before changing defaults. Effects include any downstream execution changes.
+
+Each cut keeps `debug.json` with raw scores, masks, source snippets, emitter
+events, timings and alternatives, `critic.json` with reference predictions,
+`report.json` with training diagnostics and `live.json` with end-to-end CPU
+samples. Feature sensitivity measures the change in the integer score gap
+when one encoded input is set to zero with eligibility fixed. A positive
+value supports the selected action against that alternative. Correlated
+inputs and unlikely feature combinations limit causal interpretation.
+
+For direct inspection with a V5 header use `RB_NEURAL=v5-log-model` or
+`RB_NEURAL=v5-log-1a4w` on a direct JIT run. The latter binds digits to
+fresh sites in visit order. `v5-log-all` requests all four passes.
+Only the log modes print diagnostic events. Timed comparisons use separate
+processes without logging. CI uses deterministic fixture weights, exercises
+all 17 actions and checks differential semantics. Fixture decisions carry
+no performance claim.
