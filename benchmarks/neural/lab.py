@@ -16,6 +16,7 @@ import time
 from cases import program
 
 ACTIONS = ("base", "keep", "pause")
+ADMISSION = ("base", "delay", "defer")
 STOP = False
 
 
@@ -151,7 +152,7 @@ def collect(args, prepare=None, qualify=None):
                               for p in [args.build/"ruby-core", args.build/"ruby-steady",
                                         Path(__file__), Path(__file__).with_name("cases.py")]})
     if prepare:
-        manifest.update(schema=2, workers=args.workers)
+        manifest.update(schema=3, workers=args.workers, actions=list(ADMISSION))
         for name in ("campaign.py", "train.py"):
             manifest["binaries"][name] = hashlib.sha256(Path(__file__).with_name(name).read_bytes()).hexdigest()
     meta = root / "manifest.json"
@@ -168,9 +169,12 @@ def collect(args, prepare=None, qualify=None):
         if len(history)>=1000:
             break
     i = history[-1]["index"]+1 if history else 0
+    # A stop file lets the owner pause after an atomic batch without
+    # tearing down the launcher's temporary build under a running worker.
+    stop_file = root/"STOP"
     print(f"resume={i} goal={args.goal}", flush=True)
     with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
-        while i < args.goal and not STOP and time.monotonic()-start < args.seconds:
+        while i < args.goal and not STOP and not stop_file.exists() and time.monotonic()-start < args.seconds:
             before = time.monotonic()
             batch = []
             if prepare:
@@ -191,7 +195,7 @@ def collect(args, prepare=None, qualify=None):
                     if STOP:
                         break
                     save(root/"failure.json", dict(index=i, reason=str(exc), family=family,
-                                                 source=program(i,args.seed,family)[2]))
+                                                 source=program(i,args.seed,family,admission=bool(prepare))[2]))
                     if batch:
                         save(root/f"batch-{i-len(batch):07}.json",batch)
                     raise

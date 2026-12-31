@@ -11,7 +11,8 @@ import tempfile
 import time
 
 import lab
-from lab import ACTIONS, graph, measure, program, run
+from cases import lifetime
+from lab import ADMISSION as ACTIONS, graph, measure, program, run
 
 
 class UnstableSite(Exception):
@@ -24,7 +25,7 @@ def sample(build, path, record, plan):
     target, mode = active[0] if active else (None, "base")
     if len(active) == 2:
         target = (target, *active[1])
-    metrics, _ = measure(build, path, record["checksum"], record["count"], mode, target)
+    metrics, _ = measure(build, path, record["checksum"], record["count"], "admit-"+mode, target)
     if metrics["vm_steps"] != record["idle"]["vm_steps"]:
         raise ValueError(f"step mismatch for {plan}")
     if metrics["nn_matched"] != (1 << len(active))-1:
@@ -39,21 +40,20 @@ def pin(queue):
 def screen(job):
     build, seed, i, family = job
     cpu = min(os.sched_getaffinity(0))
-    split, family, source = program(i, seed, family)
+    split, family, source = program(i, seed, family, admission=True)
     with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
         path = Path(tmp)/"sample.rb"
         path.write_text(source)
         checksum = int(run([build/"ruby-core", path]).stdout)
-        warm, _ = measure(build, path, checksum, 2, "idle")
-        count = min(60, max(4, round(4/max(warm["cpu_ms"], .01))))
+        count = 8 if lifetime(i) == "reused" else 1
         plain, _ = measure(build, path, checksum, count, "idle")
-        traced, text = measure(build, path, checksum, count, "trace")
+        traced, text = measure(build, path, checksum, count, "admit-trace")
         if traced["vm_steps"] != plain["vm_steps"]:
             raise ValueError("trace step mismatch")
         nodes, edges = graph(text)
         record = dict(index=i, seed=seed, split=split, family=family, source=source,
                       checksum=checksum, count=count, nodes=nodes, edges=edges,
-                      idle=plain, trace=traced, cpu=cpu)
+                      idle=plain, trace=traced, cpu=cpu, lifetime=lifetime(i))
         if not 1 <= len(nodes) <= 2:
             return dict(record, status="ineligible")
         candidates = list(itertools.product(ACTIONS, repeat=len(nodes)))
@@ -82,7 +82,7 @@ def prepare(args, history, start, end, root):
             except Exception as exc:
                 _, seed, i, family = job
                 lab.save(root/"failure.json", dict(index=i, phase="screen", reason=str(exc),
-                                                   source=program(i,seed,family)[2]))
+                                                   source=program(i,seed,family,admission=True)[2]))
                 raise
     queue.close()
     # All discovery workers have exited before the first qualifying measurement.
@@ -101,16 +101,7 @@ def qualify(build, path, record, rounds):
     base = ("base",)*n
     def single(k, action):
         return tuple(action if j == k else "base" for j in range(n))
-    plans = [single(target, act) for act in ACTIONS]
-    if n == 2:
-        if record["split"] == "train":
-            # Retest the best two-site proposal against both isolated changes.
-            pairs = [p for p in itertools.product(ACTIONS[1:], repeat=2)]
-            pair = min(pairs, key=lambda p: record["screen"][",".join(p)])
-            plans.extend(tuple(action if j == target else pair[j] for j in range(2))
-                         for action in ACTIONS)
-        else:
-            plans = list(itertools.product(ACTIONS, repeat=2))
+    plans = list(itertools.product(ACTIONS, repeat=n))
     samples = []
     for k in range(rounds):
         if k % 2 == 0:
@@ -121,26 +112,28 @@ def qualify(build, path, record, rounds):
             samples.append({p:sample(build,path,record,p) for p in plans})
         except UnstableSite:
             return dict(record, status="unstable_site")
-    ratios = {p:statistics.median(row[p]["cpu_ms"]/row[base]["cpu_ms"] for row in samples)
-              for p in plans}
-    def winner(options):
-        best = min(options,key=ratios.get)
-        wins = sum(row[best]["cpu_ms"] < row[base]["cpu_ms"] for row in samples)
-        return best if ratios[best] < .97 and wins*4 >= rounds*3 else base
+    # Freeze the proposal on the first half. Never search for a substitute
+    # if the independent confirmation half rejects it.
+    first, second = samples[:rounds//2], samples[rounds//2:]
+    def costs(block):
+        return {p:statistics.median(row[p]["cpu_ms"]/row[base]["cpu_ms"] for row in block)
+                for p in plans}
+    discovery, confirmation = costs(first), costs(second)
+    def propose(options):
+        return min(options,key=lambda p:(discovery[p],p.count("defer"),p.count("delay")))
+    def confirmed(best):
+        for block, ratios in ((first,discovery),(second,confirmation)):
+            wins = sum(row[best]["cpu_ms"] < row[base]["cpu_ms"] for row in block)
+            if ratios[best] >= .97 or wins*4 < len(block)*3:
+                return base
+        return best
     isolated = [single(target,a) for a in ACTIONS]
-    # Teach the marginal cost with the partner held fixed only if the pair
-    # reproducibly improves on both single interventions and the baseline.
-    best = winner(plans)
-    if n == 2 and record["split"] == "train" and "base" not in best:
-        singles = [single(k,best[k]) for k in range(2)]
-        if all(ratios[best] < .97*ratios[s] and
-               4*sum(row[best]["cpu_ms"] < row[s]["cpu_ms"] for row in samples) >= 3*rounds
-               for s in singles):
-            fixed = [tuple(a if j == target else best[j] for j in range(2)) for a in ACTIONS]
-            record["conditional"] = {p[target]:ratios[p]/ratios[fixed[0]] for p in fixed}
-    return dict(record, status="ok", target=target, winner=winner(isolated)[target],
-                ratios={p[target]:ratios[p] for p in isolated}, random_action=rng.choice(ACTIONS),
-                joint_winner=best, joint_ratios={",".join(p):r for p,r in ratios.items()},
+    proposal = propose(plans)
+    return dict(record, status="ok", target=target, winner=confirmed(propose(isolated))[target],
+                ratios={p[target]:confirmation[p] for p in isolated}, random_action=rng.choice(ACTIONS),
+                proposal=proposal, joint_winner=confirmed(proposal),
+                discovery={",".join(p):r for p,r in discovery.items()},
+                joint_ratios={",".join(p):r for p,r in confirmation.items()},
                 rounds=[{",".join(p):m for p,m in row.items()} for row in samples])
 
 
@@ -151,10 +144,10 @@ if __name__ == "__main__":
     parser.add_argument("--goal", type=int, default=1000)
     parser.add_argument("--workers", type=int, choices=range(1,5), default=4)
     parser.add_argument("--seed", type=int, default=4701)
-    parser.add_argument("--rounds", type=int, default=4)
+    parser.add_argument("--rounds", type=int, default=8)
     parser.add_argument("--seconds", type=int, default=12000)
     parser.set_defaults(model=False)
     args = parser.parse_args()
-    if not (0 < args.seconds <= 12600 and args.goal > 0 and args.rounds >= 2):
+    if not (0 < args.seconds <= 12600 and args.goal > 0 and args.rounds >= 8 and args.rounds % 4 == 0):
         parser.error("invalid limits")
     lab.collect(args, prepare, qualify)

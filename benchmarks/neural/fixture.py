@@ -9,6 +9,7 @@ dst.mkdir(parents=True, exist_ok=True)
 rng = random.Random(43023)
 params = {}
 with (dst/"policy.h").open("w") as out:
+    print("#define RB_NN_ADMISSION_MODEL 2 /* Test both entry points. */", file=out)
     for i, n, k in [(1,16,12),(2,3,16)]:
         for key, v, spec in [
             (f"nn_w{i}", [[rng.randint(-127,127) for _ in range(k)] for _ in range(n)],

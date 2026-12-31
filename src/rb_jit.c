@@ -38,11 +38,15 @@ _Static_assert(!(RB_JIT_CAPACITY & (RB_JIT_CAPACITY - 1)), "power of two");
 
 #if RB_JIT_NEURAL && RB_JIT_X64
 #include <stdio.h>
-/* An action only affects the next sampling interval. The VM still owns all
+/* A policy can defer admission or adjust the next sampling interval. The VM owns all
  * safety checks, guard exits, publication and invalidation. */
 enum { NN_BASE, NN_KEEP, NN_PAUSE, NN_TRACE, NN_MODEL };
+enum { NN_DELAY=NN_KEEP, NN_DEFER=NN_PAUSE };
 #ifdef RB_NEURAL_WEIGHTS
 #include RB_NEURAL_WEIGHTS
+#ifndef RB_NN_ADMISSION_MODEL
+#define RB_NN_ADMISSION_MODEL 0 /* Legacy feedback weights. */
+#endif
 _Static_assert(sizeof(nn_w1)+sizeof(nn_w2)+sizeof(nn_b1)+sizeof(nn_b2)<=32768,
                "neural weight budget");
 unsigned rb_neural_predict(const uint8_t x[12]) {
@@ -63,11 +67,18 @@ unsigned rb_neural_predict(const uint8_t x[12]) {
 static void neural_init(rb_jit_cache *cache) {
     const char *mode=getenv("RB_NEURAL"), *key=getenv("RB_NEURAL_TARGET");
     if (!mode) return;
+    if (!strncmp(mode,"admit-",6)) {
+        cache->nn_admission=1;
+        mode+=6;
+    }
+    const char *first=cache->nn_admission ? "delay" : "keep";
+    const char *second=cache->nn_admission ? "defer" : "pause";
     if (!strcmp(mode,"trace")) cache->nn_mode=NN_TRACE;
-    if (!strcmp(mode,"keep")) cache->nn_mode=NN_KEEP;
-    if (!strcmp(mode,"pause")) cache->nn_mode=NN_PAUSE;
+    if (!strcmp(mode,first)) cache->nn_mode=NN_KEEP;
+    if (!strcmp(mode,second)) cache->nn_mode=NN_PAUSE;
 #ifdef RB_NEURAL_WEIGHTS
-    if (!strcmp(mode,"model")) cache->nn_mode=NN_MODEL;
+    if (!strcmp(mode,"model") && (RB_NN_ADMISSION_MODEL==2 ||
+        cache->nn_admission==RB_NN_ADMISSION_MODEL)) cache->nn_mode=NN_MODEL;
 #endif
     if (key) {
         char *end;
@@ -77,10 +88,10 @@ static void neural_init(rb_jit_cache *cache) {
         if (partner && (cache->nn_mode==NN_KEEP || cache->nn_mode==NN_PAUSE)) {
             cache->nn_partner=strtoull(partner,&end,10);
             if (!cache->nn_partner || cache->nn_partner==cache->nn_target ||
-                (*end!=':' || (strcmp(end+1,"keep") && strcmp(end+1,"pause")))) {
+                (*end!=':' || (strcmp(end+1,first) && strcmp(end+1,second)))) {
                 cache->nn_mode=NN_BASE;
             } else {
-                cache->nn_other=!strcmp(end+1,"keep") ? NN_KEEP : NN_PAUSE;
+                cache->nn_other=!strcmp(end+1,first) ? NN_KEEP : NN_PAUSE;
             }
         }
     }
@@ -97,22 +108,9 @@ static uint64_t neural_key(const rb_code *code, uint32_t pc) {
 }
 static uint8_t nn_clip(unsigned v) { return v>127 ? 127 : (uint8_t)v; }
 
-static unsigned neural_decide(rb_jit_cache *cache, rb_jit_site *site, rb_jit_loop *loop,
-                              unsigned reason, unsigned trips, unsigned steps,
-                              unsigned helpers, unsigned nested) {
-    /* Revisit decisions after 64 eligible samples. Guard and poll exits
-     * always take precedence. A change in completion kind ends a window. */
-    unsigned phase=trips ? 1u : reason==RB_JIT_DONE ? 2u : 3u;
-    if (loop->nn_left && ((unsigned)loop->nn_state>>2)==phase) {
-        --loop->nn_left;
-        return loop->nn_state&3u;
-    }
+static unsigned neural_select(rb_jit_cache *cache, const rb_jit_site *site,
+                              const rb_state *s, const uint8_t x[12], int initial) {
     const rb_code *code=site->code;
-    uint8_t x[12]={nn_clip(loop->weight), nn_clip(code->register_count),
-        nn_clip(loop->size/32), nn_clip(steps), nn_clip(helpers), nn_clip(nested),
-        nn_clip(trips), (uint8_t)(phase*32), nn_clip(loop->cost_us),
-        nn_clip(cache->committed/4096), nn_clip(loop->misses),
-        (uint8_t)(loop->kind==RB_JIT_K_SF_LOOP ? 64 : 0)};
     unsigned action=cache->nn_mode;
     if (action==NN_TRACE || cache->nn_target) {
         uint64_t id=neural_key(code,site->pc);
@@ -121,13 +119,12 @@ static unsigned neural_decide(rb_jit_cache *cache, rb_jit_site *site, rb_jit_loo
         if (action==NN_KEEP || action==NN_PAUSE)
             cache->nn_matched|=id==cache->nn_partner ? 2u : 1u;
         if (action==NN_TRACE) {
-            if (!loop->nn_state) {
+            if (initial) {
                 fprintf(stderr,"nn_site %llu %u %u", (unsigned long long)id,
                         code->site_base,site->pc);
                 for (unsigned i=0;i<12;++i) fprintf(stderr," %u",x[i]);
                 fputc('\n',stderr);
                 /* Only inspect valid weak call ICs. No address escapes the VM. */
-                const rb_state *s=cache->sf_ctx.s;
                 if (code->ic_epoch==s->quick_epoch && code->quick_epoch==s->lookup_epoch) {
                     for (unsigned i=0;i<code->word_count/4;++i) {
                         uint32_t w=code->words[i], k=w>>24;
@@ -146,6 +143,74 @@ static unsigned neural_decide(rb_jit_cache *cache, rb_jit_site *site, rb_jit_loo
     if (action==NN_MODEL) action=rb_neural_predict(x);
 #endif
     ++cache->nn_counts[action];
+    return action;
+}
+
+/* Features are available before analyzing the first safepoint candidate.
+ * A comparison distance is a hint only. It never proves a trip count. */
+static unsigned neural_span(const rb_fiber *f, const rb_frame *r) {
+    const rb_code *code=r->code;
+    if (!code || (code->flags & C_WORD_MASK)!=C_COMPACT ||
+        r->handler>=code->handler_count || r->base>f->value_count ||
+        r->nslot>f->value_count-r->base) return 0;
+    const rb_handler *h=&code->handlers[r->handler];
+    if (h->kind!=RB_H_LOOP || h->end_pc>code->word_count ||
+        h->end_pc<h->start_pc || h->end_pc-h->start_pc<8) return 0;
+    uint32_t w=code->words[(h->end_pc>>2)-2], op=w&255u;
+    unsigned a=(w>>8)&255u, b=(w>>16)&255u;
+    if ((op!=RB_Q_FIX_LT_BF && op!=RB_Q_FIX_GT_BF) || a>=r->nslot || b>=r->nslot)
+        return 0;
+    const rb_value *regs=f->values+r->base;
+    rb_value x=regs[a], y=regs[b];
+    if (!rb_is_fixnum(x) || !rb_is_fixnum(y)) return 0;
+    uint64_t d=(int64_t)x<(int64_t)y ? y-x : x-y;
+    unsigned span=1;
+    while (d>1) { ++span; d>>=1; }
+    return span;
+}
+
+static unsigned neural_admit(rb_state *s, const rb_frame *r, rb_jit_site *site,
+                             uint32_t start, uint32_t end, int mode) {
+    rb_jit_cache *cache=(rb_jit_cache *)s->jit;
+    const rb_code *code=site->code;
+    if ((code->flags & C_WORD_MASK)!=C_COMPACT || start>=end ||
+        end>code->word_count/4 || end-start>RB_JIT_SF_INSNS) return NN_BASE;
+    unsigned calls=0, sends=0, fields=0, allocs=0, branches=0, span=0;
+    for (uint32_t i=start;i<end;++i) {
+        uint32_t w=code->words[i], op=w&255u;
+        calls+=op==RB_Q_SEND_RUBY;
+        sends+=op==OP_SEND;
+        fields+=op==OP_IVAR_GET || op==OP_IVAR_SET;
+        allocs+=op==OP_ARRAY || op==OP_HASH || op==OP_TEXT_JOIN;
+        branches+=op==OP_BRANCH_TRUE || op==OP_BRANCH_FALSE;
+    }
+    if (mode==1) span=neural_span(s->current,r);
+    else if (r->previous<s->current->frame_count)
+        span=neural_span(s->current,&s->current->frames[r->previous]);
+    uint8_t x[12]={nn_clip(end-start),nn_clip(code->register_count),nn_clip(site->hits/4),
+        nn_clip(calls*16),nn_clip(sends*16),nn_clip(fields*8),nn_clip(allocs*16),
+        nn_clip(branches*16),nn_clip(span*8),nn_clip(cache->committed/4096),
+        nn_clip(code->ic_count*4),(uint8_t)(mode*48)};
+    return neural_select(cache,site,s,x,1);
+}
+
+static unsigned neural_decide(rb_jit_cache *cache, rb_jit_site *site, rb_jit_loop *loop,
+                              unsigned reason, unsigned trips, unsigned steps,
+                              unsigned helpers, unsigned nested) {
+    /* Revisit decisions after 64 eligible samples. Guard and poll exits
+     * always take precedence. A change in completion kind ends a window. */
+    unsigned phase=trips ? 1u : reason==RB_JIT_DONE ? 2u : 3u;
+    if (loop->nn_left && ((unsigned)loop->nn_state>>2)==phase) {
+        --loop->nn_left;
+        return loop->nn_state&3u;
+    }
+    const rb_code *code=site->code;
+    uint8_t x[12]={nn_clip(loop->weight), nn_clip(code->register_count),
+        nn_clip(loop->size/32), nn_clip(steps), nn_clip(helpers), nn_clip(nested),
+        nn_clip(trips), (uint8_t)(phase*32), nn_clip(loop->cost_us),
+        nn_clip(cache->committed/4096), nn_clip(loop->misses),
+        (uint8_t)(loop->kind==RB_JIT_K_SF_LOOP ? 64 : 0)};
+    unsigned action=neural_select(cache,site,cache->sf_ctx.s,x,!loop->nn_state);
     loop->nn_state=(uint8_t)((phase<<2)|action);
     loop->nn_left=63;
     return action;
@@ -5900,6 +5965,21 @@ static RB_JIT_COMPILER void jit_compile_safepoint(rb_state *s, const rb_frame *r
     uint32_t end_ip = is_loop
         ? (r->handler < code->handler_count ? (code->handlers[r->handler].entry_pc >> 2) : 0u)
         : (code->word_count >> 2);
+#if RB_JIT_NEURAL
+    /* Defer at most once per fresh site. Never delay a rebuild or overwrite
+     * the deadline after a guard failure, VM poll or rejected analysis. */
+    if (cache->nn_admission && cache->nn_mode && mode!=2 && !loop->entry && !loop->versions &&
+        !loop->nn_state) {
+        unsigned action=neural_admit(s,r,site,start_ip,end_ip,mode);
+        loop->nn_state=1;
+        if (action!=NN_BASE) {
+            loop->retry=sf_retry(site,action==NN_DELAY ? 512u : 4096u);
+            uint64_t now=cpu_ns();
+            if (begin && now>=begin) cache->compile_ns+=now-begin;
+            return;
+        }
+    }
+#endif
     int status = analyze_safepoint(s, &ir, r, start_ip, end_ip, mode);
     /* Require progress through the rest of the basic block. Quickening
      * one arithmetic op before another unsupported send is not enough. */
@@ -6044,7 +6124,7 @@ static void sf_feedback(rb_jit_cache *cache, rb_jit_site *site, rb_jit_loop *loo
         return;
     }
 #if RB_JIT_NEURAL
-    if (cache->nn_mode && (reason==RB_JIT_DONE || reason==RB_JIT_SIDE)) {
+    if (!cache->nn_admission && cache->nn_mode && (reason==RB_JIT_DONE || reason==RB_JIT_SIDE)) {
         unsigned action=neural_decide(cache,site,loop,reason,trips,steps,helpers,nested);
         if (action!=NN_BASE) {
             loop->misses=loop->sf_samples=loop->sf_work=loop->sf_penalty=0;

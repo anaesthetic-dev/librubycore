@@ -49,6 +49,7 @@ fi
 for ((n=1000;n<=limit;n+=1000)); do
   printf -v dir '%s/gen-%06d' "$state" "$n"
   [[ -s "$dir/report.json" ]] && continue
+  [[ ! -e "$state/replay/STOP" ]] || break
   (( SECONDS < 12200 )) || break
   python3 -B "benchmarks/neural/$collector.py" --state "$state/replay" --build "$build" \
     --goal "$n" --seconds "$((12300-SECONDS))"

@@ -27,12 +27,25 @@ FAMILIES = {
 NAMES = tuple(FAMILIES)
 
 
-def program(index, seed, family=None):
+def lifetime(index):
+    return ("short", "medium", "long", "reused")[(index // len(NAMES) + index % len(NAMES)) % 4]
+
+
+def program(index, seed, family=None, *, admission=False):
     rng = random.Random((seed << 32) + index)
     name = family or NAMES[index % len(NAMES)]
     split = ("validation" if name in ("nested", "phase", "mask", "rotate") else
              "test" if name in ("mixed", "optional", "stages", "coercion") else "train")
     n = rng.randrange(900, 2200)
+    if admission:
+        # Balance cold lifetimes across families and reuse a subset eight times.
+        length = lifetime(index)
+        if length == "short":
+            n = rng.randrange(81,125)
+        elif length == "medium":
+            n = rng.randrange(125,900)
+        elif length == "reused":
+            n = rng.randrange(81,2200)
     a, b = rng.randrange(2, 23), rng.randrange(1, 97)
     expr = FAMILIES[name]
     for _ in range(rng.randrange(1, 5)):
