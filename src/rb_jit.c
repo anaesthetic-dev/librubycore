@@ -73,6 +73,16 @@ static void neural_init(rb_jit_cache *cache) {
         char *end;
         cache->nn_target=strtoull(key,&end,10);
         if (!cache->nn_target || *end) cache->nn_mode=NN_BASE;
+        const char *partner=getenv("RB_NEURAL_PARTNER");
+        if (partner && (cache->nn_mode==NN_KEEP || cache->nn_mode==NN_PAUSE)) {
+            cache->nn_partner=strtoull(partner,&end,10);
+            if (!cache->nn_partner || cache->nn_partner==cache->nn_target ||
+                (*end!=':' || (strcmp(end+1,"keep") && strcmp(end+1,"pause")))) {
+                cache->nn_mode=NN_BASE;
+            } else {
+                cache->nn_other=!strcmp(end+1,"keep") ? NN_KEEP : NN_PAUSE;
+            }
+        }
     }
 }
 
@@ -107,6 +117,9 @@ static unsigned neural_decide(rb_jit_cache *cache, rb_jit_site *site, rb_jit_loo
     if (action==NN_TRACE || cache->nn_target) {
         uint64_t id=neural_key(code,site->pc);
         if (cache->nn_target && cache->nn_target!=id) action=NN_BASE;
+        if (id==cache->nn_partner) action=cache->nn_other;
+        if (action==NN_KEEP || action==NN_PAUSE)
+            cache->nn_matched|=id==cache->nn_partner ? 2u : 1u;
         if (action==NN_TRACE) {
             if (!loop->nn_state) {
                 fprintf(stderr,"nn_site %llu %u %u", (unsigned long long)id,

@@ -24,9 +24,11 @@ def examples(history, split):
         targets.append(len(feats)+r["target"])
         feats.extend(n["x"] for n in r["nodes"])
         edges.extend((index[a], index[b]) for a, _, b in r["edges"] if a in index and b in index)
-        actions.append(ACTIONS.index(r["winner"]))
+        ratios = r.get("conditional", r["ratios"])
+        label = r["joint_winner"][r["target"]] if "conditional" in r else r["winner"]
+        actions.append(ACTIONS.index(label))
         random_actions.append(ACTIONS.index(r["random_action"]))
-        rewards.append([math.log(r["ratios"][a]) for a in ACTIONS])
+        rewards.append([math.log(ratios[a]) for a in ACTIONS])
     if not targets:
         raise RuntimeError("missing eligible " + split + " programs")
     return (torch.tensor(feats).float()/64, torch.tensor(edges, dtype=torch.long).reshape(-1,2),
@@ -88,6 +90,21 @@ def score(data, picks):
     log = data[4].gather(1,picks[:,None]).flatten()
     return dict(cpu_ratio=math.exp(float(log.mean())), count=len(picks),
                 changes=int((picks!=0).sum()), losses=int((log>math.log(1.03)).sum()))
+
+
+def joint_score(weights, rows):
+    # Use only the recorded first decision per site. This is a static replay,
+    # not a timing claim for the adaptive C model.
+    x = torch.tensor([node["x"] for r in rows for node in r["nodes"]]).float()/64
+    actions = iter(integer_predict(weights,x).tolist())
+    logs = []
+    changes = 0
+    for r in rows:
+        plan = [ACTIONS[next(actions)] for _ in r["nodes"]]
+        changes += any(a != "base" for a in plan)
+        logs.append(math.log(r["joint_ratios"][",".join(plan)]))
+    return dict(cpu_ratio=math.exp(sum(logs)/len(logs)), count=len(logs), changes=changes,
+                losses=sum(v>math.log(1.03) for v in logs))
 
 
 def pack(student):
@@ -193,6 +210,10 @@ def train(root, generation, epochs):
             scores[name]=score(va,(logits if critic is None else logits-critic).argmax(1))
         x = va[0][va[2]]
         scores["int8"]=score(va,integer_predict(q,x))
+        joint = [r for r in history if r["split"] == "validation" and r["status"] == "ok"
+                 and "joint_ratios" in r]
+        if joint:
+            scores["joint_int8"] = joint_score(q,joint)
         champion = root/"champion.json"
         best = dict(generation=0,cpu_ratio=1.)
         if champion.exists():
@@ -201,9 +222,9 @@ def train(root, generation, epochs):
                 old = torch.load(root/f"gen-{best['generation']:06}"/"state.pt",weights_only=True)
                 prev = Student()
                 prev.load_state_dict({k[2:]:v for k,v in old["nets"].items() if k.startswith("2.")})
-                scores["previous"]=score(va,integer_predict(pack(prev),x))
+                scores["previous"]=joint_score(pack(prev),joint) if joint else score(va,integer_predict(pack(prev),x))
                 best["cpu_ratio"]=scores["previous"]["cpu_ratio"]
-        candidate = scores["int8"]
+        candidate = scores.get("joint_int8", scores["int8"])
         if candidate["cpu_ratio"] < min(1.,best["cpu_ratio"])*.995:
             best = dict(generation=generation,cpu_ratio=candidate["cpu_ratio"])
         save(champion,best)

@@ -37,6 +37,9 @@ def run(cmd, mode="idle", policy="base", target=None):
     env = {k: v for k, v in os.environ.items() if not k.startswith(("RB_JIT", "RB_NEURAL"))}
     env.update(RB_JIT=mode, RB_NEURAL=policy)
     if target is not None:
+        if isinstance(target, tuple):
+            target, key, other = target
+            env["RB_NEURAL_PARTNER"] = f"{key}:{other}"
         env["RB_NEURAL_TARGET"] = str(target)
     out = subprocess.run(cmd, text=True, capture_output=True, timeout=5, env=env)
     if out.returncode:
@@ -135,7 +138,7 @@ def next_family(history, seed, i):
         weights=[.02+statistics.mean(losses[k]) for k in sorted(losses)])[0]
 
 
-def collect(args):
+def collect(args, prepare=None, qualify=None):
     root = args.state.resolve()
     root.mkdir(parents=True, exist_ok=True)
     lock = (root / "lab.lock").open("a")
@@ -147,6 +150,10 @@ def collect(args):
                     binaries={p.name: hashlib.sha256(p.read_bytes()).hexdigest()
                               for p in [args.build/"ruby-core", args.build/"ruby-steady",
                                         Path(__file__), Path(__file__).with_name("cases.py")]})
+    if prepare:
+        manifest.update(schema=2, workers=args.workers)
+        for name in ("campaign.py", "train.py"):
+            manifest["binaries"][name] = hashlib.sha256(Path(__file__).with_name(name).read_bytes()).hexdigest()
     meta = root / "manifest.json"
     if meta.exists() and json.loads(meta.read_text()) != manifest:
         raise SystemExit("incompatible binaries, data generator or seed: choose a new state directory")
@@ -166,13 +173,20 @@ def collect(args):
         while i < args.goal and not STOP and time.monotonic()-start < args.seconds:
             before = time.monotonic()
             batch = []
+            if prepare:
+                pending = prepare(args, history, i, min(i+20,args.goal), root)
+                affinity = os.sched_getaffinity(0)
+                os.sched_setaffinity(0, {min(affinity)})
             while len(batch) < 20 and i < args.goal and not STOP:
                 if time.monotonic()-before >= 180 or time.monotonic()-start >= args.seconds:
                     break
                 family = next_family(history, args.seed, i)
                 try:
-                    row = duel(args.build, Path(tmp)/"sample.rb", i, args.seed, args.rounds,
-                               family, args.model)
+                    if qualify:
+                        row = qualify(args.build, Path(tmp)/"sample.rb", pending[len(batch)], args.rounds)
+                    else:
+                        row = duel(args.build, Path(tmp)/"sample.rb", i, args.seed, args.rounds,
+                                   family, args.model)
                 except (subprocess.TimeoutExpired, RuntimeError, ValueError, KeyError) as exc:
                     if STOP:
                         break
@@ -183,6 +197,8 @@ def collect(args):
                     raise
                 batch.append(row)
                 i += 1
+            if prepare:
+                os.sched_setaffinity(0, affinity)
             if batch:
                 save(root/f"batch-{i-len(batch):07}.json", batch)
                 history = (history+batch)[-1000:]

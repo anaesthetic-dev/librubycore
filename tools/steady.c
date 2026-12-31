@@ -284,9 +284,9 @@ int main(int argc,char **argv) {
 #if RB_JIT_NEURAL && RB_JIT_X64
     if (s->jit_mode && s->jit) {
         const rb_jit_cache *c=(const rb_jit_cache *)s->jit;
-        printf("nn_base=%llu nn_keep=%llu nn_pause=%llu helpers=%llu exits=%llu native=%llu code_bytes=%u peak=%u compile_ns=%llu\n",
+        printf("nn_base=%llu nn_keep=%llu nn_pause=%llu nn_matched=%u helpers=%llu exits=%llu native=%llu code_bytes=%u peak=%u compile_ns=%llu\n",
             (unsigned long long)c->nn_counts[0],(unsigned long long)c->nn_counts[1],
-            (unsigned long long)c->nn_counts[2],(unsigned long long)c->safepoint_calls,
+            (unsigned long long)c->nn_counts[2],c->nn_matched,(unsigned long long)c->safepoint_calls,
             (unsigned long long)(c->side_exits+c->guards+c->body_side_exits),
             (unsigned long long)(c->steps+c->call_steps+c->iter_steps+c->body_steps),
             c->used,c->peak,(unsigned long long)c->compile_ns);

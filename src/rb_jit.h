@@ -195,7 +195,8 @@ typedef struct rb_jit_cache {
 #endif
 #if RB_JIT_NEURAL && RB_JIT_X64
     uint64_t nn_target, nn_counts[3];
-    unsigned nn_mode;
+    uint64_t nn_partner;
+    unsigned nn_mode, nn_other, nn_matched;
 #endif
 } rb_jit_cache;
 
