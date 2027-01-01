@@ -37,10 +37,10 @@ Optional Ruby sources in the gem directory are compiled by our host C frontend. 
 
 ## Verification
 
-The Standard tests cover allocation refusal, aliasing, transfers, cyclic arrays, binary strings, IO buffering, interruption and mutex ownership. Native CI runs the Standard suites under Clang ASan and with UBSan plus the direct JIT on Linux x64. TSan covers IO and threads separately. Windows checks the allocator-inclusive boot budget for each profile. See [bulk measurements](BENCHMARKS.md#standard-bulk-operations).
+The Standard tests cover allocation refusal, aliasing, transfers, cyclic arrays, binary strings, IO buffering, interruption and mutex ownership. Native CI runs the Standard suites under Clang ASan and with UBSan plus the direct JIT on Linux x64. TSan covers IO and threads separately. Windows checks the allocator-inclusive boot budget for each profile. See [bulk measurements](history/BENCHMARKS.md#standard-bulk-operations).
 
 ## Standard reflection and collection helpers
 
 Standard has two private optimizations for the shipped gems. The reflection gem seals a class or module attribute reader as `OP_IVAR_GET` followed by `OP_FINISH`. Its constant table keeps the field Symbol live across aliases and method capture. The writer stays a C method. The numeric gem supplies a read-only primitive for single-bit `Integer#[]` on two immediate integers. It returns a value directly without opening a handle scope. Other inputs use the ordinary callback. These internal hooks leave the public handle API unchanged.
 
-The [reflection gem](../gems/reflection/) registers native method capture, attribute readers and writers, constant lookup, Struct construction, clock and byte matching helpers. Its optional Ruby unit supplies higher-level collection methods and formatting. CMake builds that unit with the host frontend, so Standard cross builds need a host tool or a gem image. The [compatibility ledger](COMPATIBILITY.md#headless-library-subset) lists supported forms.
+The [reflection gem](../gems/reflection/) registers native method capture, attribute readers and writers, constant lookup, Struct construction, clock and byte matching helpers. Its optional Ruby unit supplies higher-level collection methods and formatting. CMake builds that unit with the host frontend, so Standard cross builds need a host tool or a gem image. The [compatibility ledger](COMPATIBILITY.md#standard-library-coverage) lists supported forms.

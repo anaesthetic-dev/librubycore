@@ -1,6 +1,15 @@
-# Ruby 3.4 compatibility ledger
+# Ruby 3.4 compatibility
 
-Target: MRI Ruby 3.4.x core language; pinned observations below use **3.4.1**. This is a subset, not a percentage-complete Ruby, a CRuby extension ABI, or a full standard library. “Covered” means specific supported forms have executable fixtures. The C and Ruby sources are project-authored.
+librubycore implements part of the Ruby 3.4 language. The reference
+observations below use CRuby 3.4.1. Each covered entry refers to specific
+tested behavior. The project uses its own [C API](EMBEDDING.md) and does
+not support the CRuby extension ABI.
+
+Library availability depends on the [build profile](GEMS.md). See the
+[Standard additions](#standard-library-coverage) below the table for
+methods used by the headless Optcarrot benchmark.
+
+## Language and runtime
 
 | Area | Covered today | Pending / known limits |
 |---|---|---|
@@ -16,11 +25,11 @@ Target: MRI Ruby 3.4.x core language; pinned observations below use **3.4.1**. T
 | Native extensions | Public C11 handles, method and constant definition, built-in Math functions for Integer and Float, typed native payloads | Full Math coercion, CRuby extension ABI, dynamic shared libraries |
 | Libraries | Named globals, unqualified constant assignment, `require`, `require_relative`, `load`, `autoload`, `autoload?`, `LoadError`, `$LOAD_PATH` and `$LOADED_FEATURES`, compiled `.rbc` files | See [loader limitations](LOADING.md). Package resolution, `to_path` conversions, full Kernel reflection and qualified constant assignment remain open |
 | Other runtime surface | Opaque runtime values, public C handles, Standard Thread, Mutex, ConditionVariable, Queue and SizedQueue with serialized Ruby execution | Full thread semantics and Ractors remain open, tracing, finalizers and weak references need lifetime/observability contracts. Stdlib packages/gems and CRuby native extensions are separate scope |
-| Engines | Closed-loop C interpreter (`vm_run_loop`) with general dispatch reference (`vm_exec_general`), supporting GCC/Clang extensions and portable C11 fallback on MSVC | Threaded/tail-call dispatch, per-site ICs, quickening and optional JIT |
+| Engines | Closed-loop C interpreter (`vm_run_loop`) with general dispatch reference (`vm_exec_general`), supporting GCC/Clang extensions and portable C11 fallback on MSVC | Experimental JIT limited to Linux x86-64 |
 
 [Standard](GEMS.md) adds Array construction, slicing, filling, concatenation and repetition, String byte access and other selected methods. Recursive Array joins and unbounded flattening of cyclic arrays raise `ArgumentError`. Native join and flatten traversals have a 256-array nesting limit and return `RB_LIMIT` beyond it.
 
-### Headless library subset
+## Standard library coverage
 
 - The compiler supports parallel assignment statements with local, constant, global and instance-variable targets, a named rest target, and simple setter and index targets. It reuses the parameter unpacking operations. Nested assignment patterns and arbitrary receiver expressions remain open. Array literals accept splats. Basic `%w` and `%i` lists accept whitespace-delimited words. Nested delimiters and escaped separators remain incomplete.
 - Standard supports `!` and integer `~`, `Object#method` and `public_method`, bound `call`, `[]`, `===`, `owner`, `name` and `receiver`. Existing methods retain their captured body across redefinition. Dynamic responders through `method_missing`, full visibility and hook behavior, method equality, arity and unbinding remain incomplete.
@@ -45,7 +54,7 @@ The step 5 review pinned several MRI 3.4.1 behaviors. The multiple-yield packet 
 
 **Historical, unreplayed ledger:** the selected legacy tree reported **3,436/3,453** matching observations for the 3.4.1 default parser and **2,562/2,804** for `parse.y`. The underlying per-case transcripts and the full comparison harness were not available in the migration inputs. The final optional-only group contributed 426/428 and 423/428 respectively. Seventeen default-parser differences concern shadow locals; legacy `parse.y` observations also record duplicate underscore formal behavior. A missing observation is not a passing or failing Ruby result. Do not use either fraction as a measure of overall conformance.
 
-The repository retains the complete C suite (26 test translation units and their fixture includes), all 41 file-backed examples, and the ten surviving optional reference scripts. These are distinct evidence sets. The C tests run with no installed Ruby and include target-side OOM, suspended native/Binding graphs and post-failure recovery. The host generator separately fault-tests compilation and image loading. Reference scripts observe MRI; they do not turn a historical transcript into a fresh project differential result.
+The repository retains the complete C suite (test translation units and their fixture includes), all 41 file-backed examples, and the ten surviving optional reference scripts. These are distinct evidence sets. The C tests run with no installed Ruby and include target-side OOM, suspended native/Binding graphs and post-failure recovery. The host generator separately fault-tests compilation and image loading. Reference scripts observe MRI; they do not turn a historical transcript into a fresh project differential result.
 
 All ten scripts passed on Windows x64 with both MRI 3.4.1 parsers during Phase 0. This replay isolated three differences **between the parsers**. For bare `super` in the first of two optional defaults, Prism forwards two `nil` slots; `parse.y` forwards no arguments. For `sink(...)` evaluated in a forwarding method's Binding, Prism raises `SyntaxError`; `parse.y` forwards the keyword argument. A `next` in `ensure` can preserve a pending break/return/raise under Prism but replace it under `parse.y`, including after Fiber suspension. The reference scripts check the observed values for each parser; the interpreter fixtures retain the default-parser expectations.
 

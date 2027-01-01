@@ -1,11 +1,15 @@
-# Benchmark contract
+# Running benchmarks
 
-This is tooling; it does not change the runtime, preload, C ABI, or Windows
-experiments. The primary corpus is **numeric_while, numeric, calls, records**.
-It covers a small piece of the language, not CRuby compatibility. Track
-language semantics, standard library/gem coverage, and C API and binary ABI
-compatibility separately. Similarly, benchmarks against LuaJIT with JIT off
-do not predict performance against its native compilation mode.
+For a short overview, see [performance and footprint](../docs/BENCHMARKS.md).
+The four shared workloads are `numeric_while`, `numeric`, `calls` and
+`records`. They cover a limited set of operations. Record the engine,
+JIT mode and measurement window with each result.
+
+[Native loops](#native-loop-comparison-on-linux) ·
+[Objects and iterators](#objects-and-iterators-on-linux) ·
+[Optcarrot](#optcarrot-on-github-actions) ·
+[GitHub Actions](#compare-speed-on-github-actions) ·
+[Standard libraries](#standard-bulk-operations)
 
 ## LuaJIT with and without tracing on Linux
 
@@ -214,7 +218,7 @@ nice -n 10 python3 -B benchmarks/jit-real.py --candidate build/both --previous b
 nice -n 10 python3 -B benchmarks/jit-real.py --candidate build/both --previous build/before --workloads records gc_churn --rounds 8 --out build/both/warm.json
 ```
 
-The cold window includes JIT compilation during the first invocation. Source parsing and Proc setup happen before timing in both modes. The JSON includes binary and input hashes, each timing round and separate diagnostic runs. Compare `body_side_exits` only across versions that distinguish `body_finishes` and `body_polls`. The `sf_resumes` counter records the first productive window after a pause. Use [the recovery criterion](../docs/PLAN.md#adaptive-jit-research-hypothesis) to assess timing.
+The cold window includes JIT compilation during the first invocation. Source parsing and Proc setup happen before timing in both modes. The JSON includes binary and input hashes, each timing round and separate diagnostic runs. Compare `body_side_exits` only across versions that distinguish `body_finishes` and `body_polls`. The `sf_resumes` counter records the first productive window after a pause. Use [the recovery criterion](../docs/history/PLAN.md#adaptive-jit-research-hypothesis) to assess timing.
 
 ## Optcarrot on GitHub Actions
 
@@ -461,4 +465,4 @@ overall performance.
 nice -n 10 python3 -B benchmarks/gem-bulk.py build/baseline/build/bulk build/bulk --out gem-bulk.json
 ```
 
-The JSON contains five paired CPU totals per case and separate allocation and heap observations. In each pair the baseline comes first in the saved arrays even when it ran second. See [measurements and limitations](../docs/BENCHMARKS.md#standard-bulk-operations).
+The JSON contains five paired CPU totals per case and separate allocation and heap observations. In each pair the baseline comes first in the saved arrays even when it ran second. See [measurements and limitations](../docs/history/BENCHMARKS.md#standard-bulk-operations).
