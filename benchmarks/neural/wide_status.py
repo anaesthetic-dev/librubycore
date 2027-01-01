@@ -15,6 +15,9 @@ LINE="-"*80
 
 def display(root):
     log=root/"session.log"
+    if not log.is_file() or not (root/"session.lock").is_file():
+        print("  Waiting for session files in",root)
+        return
     with log.open("rb") as f:
         f.seek(max(0,log.stat().st_size-32768))
         tail=f.read().decode(errors="replace").splitlines()

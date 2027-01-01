@@ -35,7 +35,7 @@ def display(root,folder,active,tail):
     if not folder:
         return
     live,info = read(folder/"live.json"),read(folder/"report.json")
-    print(f"  Completed {done:,}   INT8 + tree with {info['nodes']} nodes   {info['bytes']:,} B")
+    print(f"  Completed {done:,}   INT8   Tree nodes {info['nodes']}   {info['bytes']:,} B")
     print(f"  Training {info['train']:,} programs   Validation {info['valid']:,}   "
           f"Confirmed errors {info['confirmed']}")
     panel(live,LABELS)
@@ -48,11 +48,11 @@ def display(root,folder,active,tail):
     history(root,done)
     print(RULE)
     d = live["diagnostics"]
-    print(f"  Skipped net {d['direct']}/{d['sites']} ({d['direct']/d['sites']:.1%})   "
-          f"Network only {live['cpu_ns']['auto']:.0f} ns   Router changes {d['changed']} "
-          f"({d['changed_wait']} admission changes)")
+    print(f"  Net skipped {d['direct']}/{d['sites']} ({d['direct']/d['sites']:.1%})   "
+          f"Net {live['cpu_ns']['auto']:.0f} ns   Changes {d['changed']} "
+          f"({d['changed_wait']} admission)")
     print(f"  V7 disagreements on identical inputs {info['disagree']}/{info['sites']} before routing")
-    print(f"  Shadow uses routed decisions and pays for inference. See --explain --cut {done}")
+    print(f"  Shadow keeps the action and runs the net. See --explain --cut {done}")
     print(RULE)
 
 
