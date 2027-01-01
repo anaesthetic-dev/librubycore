@@ -7,6 +7,8 @@ compiler decisions and [Ansor](https://www.usenix.org/conference/osdi20/presenta
 for empirical search. This is an experiment in applying these ideas to a
 compact Ruby runtime. The default build and public API stay unchanged.
 
+Start with [V9 loop scheduling](#v9-loop-scheduling). Earlier experiments remain available as controls.
+
 ## Detached training
 
 Use a dedicated checkout on the training host with GCC, CMake, GNU Make,
@@ -896,3 +898,98 @@ through the tree, calibration counts, the action, emitted bytes and guards.
 For skipped calls it reconstructs the full student offline. Feature ablation
 holds eligibility fixed and shows sensitivity. A timing delta refers to the
 whole program. It cannot establish the cost of an individual leaf.
+
+## V9 loop scheduling
+
+V8 learns a wait score for one site at a time. V9 asks a different question.
+Can a single early decision coordinate compilation of a loop and the Ruby
+methods it calls? The controller can keep V8, so its timing includes both
+the new observation and any later V8 decisions. The experiment requires an
+explicit neural build and runtime policy. Production profiles are unchanged.
+
+### What the controller sees
+
+On the 16th taken backedge of a fresh compact loop, V9 looks for a nonzero
+Fixnum comparison distance and at least two warm Ruby sends. It pools
+features over at most 128 loop instructions and the first 32 instructions
+of up to 12 direct callees, using only current inline caches. The 48 inputs
+describe the comparison, loop size, observed calls, execution context and
+two opcode histograms. No future iteration count or harness repetition
+count is an input. A non-unit stride or early exit can fool the distance
+estimate. All compilation, guard, GC and invalidation checks still apply.
+
+The INT8 network has layers of width 48, 32, 16 and 4. Its 2,320 bytes of
+weights and biases are additional to the frozen V8 policy. Each output
+estimates the log of local CPU divided by alternative CPU in Q14. The best
+legal alternative must score above 164 (about 1% predicted savings).
+The controller retains one invocation and handler identity, with no new VM
+pointers. A nested group can displace the hint. A method up to three callers
+away can use the active hint. Unmatched sites fall back to V8.
+
+| Experiment mode | Decision |
+|---|---|
+| `v9-0` | Observe, then use the local V8 policy |
+| `v9-1` | For distances up to 192, delay loop and fresh member compilation by at most 256 visits apiece. Reuse can end the delay early |
+| `v9-2` | Request all eligible optimization passes at the ordinary threshold |
+| `v9-3` | Request the same passes except register reuse |
+| `v9-4` | Request all eligible passes and move the loop threshold to 32, retaining 16 recording hits |
+| `v9-rule` | Delay at distance 120 or less, otherwise use V8 |
+| `v9-shadow` | Pay for the loop network but always let V8 act |
+| `v9-model` | Select the strategy with the trained loop network |
+
+### Evidence and restarts
+
+The reference for this campaign is the last completed V8 cut at 92,500.
+Copy its header into an independent directory on the training host.
+
+```sh
+export TRAIN_PYTHON=/path/to/python-with-torch
+export RB_LAB_REFERENCE="$HOME/training/run08"
+state="$HOME/training/run09"
+mkdir -p "$state"
+cp "$RB_LAB_REFERENCE/gen-092500/fused.h" "$state/legacy.h"
+bash benchmarks/neural/group_session.sh "$state" 180000
+python3 -B benchmarks/neural/group_status.py "$state" --watch
+python3 -B benchmarks/neural/group_status.py "$state" --explain --features
+python3 -B benchmarks/neural/group_status.py "$state" --misses --cut 500
+```
+
+Relaunch the session command on an active host after an interruption. The
+runner uses the V8 locking and source checks, saves every 20 programs and
+every training epoch, and closes a checkpoint only after live verification.
+Cuts occur at 200, 500, every 500 up to 5,000 and every 1,000 thereafter.
+The wall times include process startup and checkpoint I/O. A resumed stage
+shows only the time spent after restart.
+
+Only training programs with one eligible loop group supply cost labels.
+Each legal intervention runs in four shuffled and reversed rounds. Linux
+`ruby-steady --batch` starts a fresh child before opening the VM and waits
+for it before starting the next. This shares executable startup and address
+layout within a block. Each child runs its own cold VM, with checksum and
+instruction counts checked against the interpreter. Different strategies
+can change which sites become hot. The label measures the entire program.
+
+A challenger with a median log advantage above 0.035 and at least three
+wins against the previous student gets six fresh paired trials. Five wins
+and median log advantage above 0.02 confirm a miss. Training uses the fresh
+measurements even when they refute the screen. Weighted smooth L1 regression
+fits the legal log advantages directly, with a quantized moving average
+for deployment. The bounded replay pools are inherited from V6.
+
+`--misses` reports the latest interval only. Add `--case N` to inspect raw
+repeat times and the Ruby source. The before/after comparison replays both
+checkpoints on the original input. A changed decision is not a new timing.
+The dashboard's training count also includes older replayed misses.
+
+The 40 fixed cases repeat. Each recent panel uses 40 new validation cases,
+with generator indices offset by one million after the first 200 programs.
+Only disjoint recent panels enter the pooled comparison. Every live panel
+uses eight rounds and reports the geometric mean of per-program median
+paired CPU ratios. The 10,000 cut also evaluates 160 cases from separate
+test families once. Neither validation nor test timings train the policy.
+
+At 200, 500 and multiples of 5,000, eight separate cold diagnostics cover
+the real Ruby workloads, hard hydration and records. Each pair of rounds
+gets a fresh process layout. The shadow must preserve V8 execution counters
+within a layout. The synthetic results do not estimate real application
+speedups. Some real programs never enter the group controller.

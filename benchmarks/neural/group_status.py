@@ -1,5 +1,6 @@
 """Read-only V9 dashboard and loop-level counterfactual explanations."""
 from functools import lru_cache
+import sys
 from statistics import geometric_mean
 
 from group import MIN_GAIN, STRATEGIES, program
@@ -58,7 +59,7 @@ def display(root,folder,active,tail):
         print("  Wall time   "+"   ".join(f"{k} {v}s" for k,v in
               zip(("collect","train","build","measure"),parts)))
     print(f"  New = pooled recent panels. Real last measured at {max(200,500 if done>=500 else 0,done//5000*5000):,}.")
-    print(f"  Inspect a decision with --explain --cut {done} --features")
+    print(f"  Debug   --explain --cut {done} --features    Training errors   --misses")
     print(RULE)
 
 
@@ -105,6 +106,10 @@ def explain(folder,case,index,features):
 
 if __name__=="__main__":
     try:
-        main(display,explain)
+        if "--misses" in sys.argv:
+            import group_audit
+            group_audit.main()
+        else:
+            main(display,explain)
     except KeyboardInterrupt:
         pass
