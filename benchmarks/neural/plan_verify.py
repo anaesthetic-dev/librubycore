@@ -8,8 +8,11 @@ import tempfile
 from plan import logits, options
 
 
-def verify(build, folder, v6=False, *, v7=False, v8=False):
-    if v8:
+def verify(build, folder, v6=False, *, v7=False, v8=False, v9=False):
+    if v9:
+        import group
+        layers = json.loads((folder/"group_models.json").read_text())["group"]
+    elif v8:
         import fused
         model = json.loads((folder/"fused_models.json").read_text())
     elif v7:
@@ -25,7 +28,11 @@ def verify(build, folder, v6=False, *, v7=False, v8=False):
     rows = [[0]*width,[127]*width] + [[rng.randrange(128) for _ in range(width)] for _ in range(1024)]
     text = []
     for i,x in enumerate(rows):
-        if v8:
+        if v9:
+            x[1] = 64*(i%2)
+            choice,scores = group.predict(layers,x)
+            out = [choice,*scores]
+        elif v8:
             scores = fused.scores(model,x)
             out = [max(fused.options(x),key=scores.__getitem__),*scores,fused.route(model["tree"],x)]
         elif v7:
@@ -51,7 +58,14 @@ def verify(build, folder, v6=False, *, v7=False, v8=False):
 #include <stdint.h>
 #include <stdio.h>
 #include <time.h>
-#ifdef V8
+#ifdef V9
+enum { INPUT = 48, OUTPUT = 4 };
+extern unsigned rb_neural_group(const uint8_t *, int32_t *, unsigned);
+static unsigned infer(const uint8_t *x, int32_t *s, unsigned scalar, unsigned i) {
+    (void)i;
+    return rb_neural_group(x,s,scalar);
+}
+#elif defined(V8)
 enum { INPUT = 64, OUTPUT = 17 };
 extern unsigned rb_neural_fused(const uint8_t *, int32_t *, unsigned);
 extern unsigned rb_neural_route(const uint8_t *);
@@ -122,6 +136,7 @@ int main(void) {
     return 0;
 }
 """)
-        subprocess.run(["cc", "-O2", *(["-DV8"] if v8 else ["-DV7"] if v7 else ["-DV6"] if v6 else []), src, build/"librubycore.a", "-lm", "-pthread", "-o", exe], check=True)
+        defines = ["-DV9"] if v9 else ["-DV8"] if v8 else ["-DV7"] if v7 else ["-DV6"] if v6 else []
+        subprocess.run(["cc", "-O2", *defines, src, build/"librubycore.a", "-lm", "-pthread", "-o", exe], check=True)
         t = subprocess.run([exe], input="\n".join(text), text=True, capture_output=True, check=True)
     return dict(zip(("auto", "scalar"), map(float, t.stdout.split()), strict=True))

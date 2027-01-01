@@ -202,6 +202,9 @@ typedef struct rb_jit_cache {
     unsigned nn_visits, nn_debug, nn_clipped, nn_reviews, nn_revisions;
     unsigned nn_changes, nn_eligible, nn_proposals, nn_direct, nn_infers;
     char nn_plan[32];
+    /* One transient loop policy. No weak VM pointers or additional per-site storage. */
+    uint64_t nn_owner;
+    uint32_t nn_handler, nn_strategy, nn_groups[5], nn_members;
 #endif
 } rb_jit_cache;
 
@@ -281,7 +284,7 @@ static inline int rb_jit_call_ready(const rb_code *code, unsigned ordinal) {
 }
 
 #if RB_JIT_NEURAL
-enum { NN_CHECKED = 1, NN_WATCHING = 2, NN_ADAPTIVE = 3 };
+enum { NN_CHECKED = 1, NN_WATCHING = 2, NN_ADAPTIVE = 3, NN_GROUP_WATCH = 5 };
 
 /* Before publication last_use can hold the low bits of an invocation ID.
  * A collision only postpones a probe until its bounded retry deadline. */
@@ -314,8 +317,23 @@ static inline int rb_jit_body_ready(rb_state *s, const rb_code *code, const rb_f
             if (retry && site->hits < retry - 1) {
 #if RB_JIT_NEURAL
                 rb_jit_loop *loop = &c->loops[slot - 1];
-                if (loop->nn_state == NN_WATCHING &&
-                    loop->last_use != rb_jit_owner(s->current, r, loop->nn_left)) {
+                int wake = loop->nn_state == NN_WATCHING &&
+                           loop->last_use != rb_jit_owner(s->current, r, loop->nn_left);
+                if (loop->nn_state == NN_GROUP_WATCH) {
+                    /* A direct and an indirect call may share the same loop
+                     * owner. A change of depth alone is not evidence of reuse. */
+                    const rb_fiber *f = s->current;
+                    const rb_frame *owner = r;
+                    wake = 1;
+                    for (unsigned depth=0; depth<3 && owner->previous<f->frame_count; ++depth) {
+                        owner = &f->frames[owner->previous];
+                        if ((uint32_t)owner->invocation == loop->last_use) {
+                            wake = 0;
+                            break;
+                        }
+                    }
+                }
+                if (wake) {
                     loop->nn_state = NN_CHECKED;
                     loop->retry = 0;
                     ++c->nn_wakes;

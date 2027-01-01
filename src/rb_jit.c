@@ -45,7 +45,7 @@ _Static_assert(!(RB_JIT_CAPACITY & (RB_JIT_CAPACITY - 1)), "power of two");
  * safety checks, guard exits, publication and invalidation. */
 enum { NN_BASE, NN_KEEP, NN_PAUSE, NN_TRACE, NN_MODEL };
 enum { NN_DELAY=NN_KEEP, NN_DEFER=NN_PAUSE };
-enum { NN_WIDE=4, NN_V5=5, NN_V6=6, NN_V7=7, NN_V8=8 };
+enum { NN_WIDE=4, NN_V5=5, NN_V6=6, NN_V7=7, NN_V8=8, NN_V9=9 };
 /* Only V6 admission uses these values. The feedback-only policy owns the
  * same packed bits in its mutually exclusive mode. */
 enum { NN_ARMED=3, NN_REVIEW=4 };
@@ -202,6 +202,36 @@ unsigned rb_neural_route(const uint8_t x[64]) {
     }
     return NN_CONSULT;
 }
+
+enum { GROUP_LOCAL, GROUP_WAIT, GROUP_ALL, GROUP_LIGHT, GROUP_EARLY };
+#ifdef RB_NN_V9
+_Static_assert(sizeof(group_w1)+sizeof(group_w2)+sizeof(group_w3)+
+               sizeof(group_b1)+sizeof(group_b2)+sizeof(group_b3)==2320,"loop policy size");
+
+/* Four signed advantages over leaving the V8 site decisions alone.
+ * A tie or less than about 1% predicted gain keeps the incumbent. */
+unsigned rb_neural_group(const uint8_t x[48], int32_t scores[4], unsigned scalar) {
+    uint8_t a[32], b[16];
+#ifdef NN_HAS_VNNI
+    if (!scalar && __builtin_cpu_supports("avx512vnni"))
+        neural_vnni(a,x,48,32,group_w1,group_b1);
+    else
+#else
+    (void)scalar;
+#endif
+        neural_layer(a,x,48,32,group_w1,group_b1);
+    neural_layer(b,a,32,16,group_w2,group_b2);
+    unsigned choice=GROUP_LOCAL;
+    int32_t best=164;
+    for (unsigned i=0;i<4;++i) {
+        int32_t v=group_b3[i];
+        for (unsigned j=0;j<16;++j) v+=group_w3[16*i+j]*(int32_t)b[j];
+        scores[i]=v;
+        if (v>best && (i || x[1])) { best=v; choice=i+1; }
+    }
+    return choice;
+}
+#endif
 #endif
 #endif
 
@@ -264,6 +294,20 @@ static void neural_init(rb_jit_cache *cache) {
     if (!mode) return;
 #ifdef RB_NN_V5
 #ifdef RB_NN_V8
+    if (!strncmp(mode,"v9-",3)) {
+        mode+=3;
+        if (!strncmp(mode,"log-",4)) { cache->nn_debug=1; mode+=4; }
+        if (mode[0]>='0' && mode[0]<='4' && !mode[1]) {
+            cache->nn_mode=NN_V5_PLAN;
+            cache->nn_plan[0]=mode[0];
+        } else if (!strcmp(mode,"rule")) cache->nn_mode=NN_V5_ALL;
+#ifdef RB_NN_V9
+        else if (!strcmp(mode,"model")) cache->nn_mode=NN_V5_MODEL;
+        else if (!strcmp(mode,"shadow")) cache->nn_mode=NN_SHADOW;
+#endif
+        if (cache->nn_mode) cache->nn_admission=NN_V9;
+        return;
+    }
     if (!strncmp(mode,"v8-",3)) {
         mode+=3;
         if (!strncmp(mode,"log-",4)) { cache->nn_debug=1; mode+=4; }
@@ -444,6 +488,20 @@ static uint8_t neural_scale(uint64_t value) {
     return value>15 ? 127 : nn_clip(bits*8+(unsigned)value);
 }
 
+static void neural_op(uint8_t *bins, unsigned op, unsigned scale) {
+    unsigned bucket=op==OP_GET ? 0 : op==OP_SET ? 1 : op==OP_CONST ? 2 :
+        op==OP_IVAR_GET ? 3 : op==OP_IVAR_SET ? 4 : op==OP_ARRAY ? 5 :
+        op==OP_HASH ? 6 : op>=RB_Q_FIX_ADD && op<=RB_Q_FIX_MUL ? 7 :
+        op>=RB_Q_FIX_DIV && op<=RB_Q_FIX_XOR ? 8 :
+        op>=RB_Q_FIX_EQ && op<=RB_Q_FIX_GE ? 9 :
+        op>=RB_Q_ARR_AT && op<=RB_Q_ARR_PUSH ? 10 :
+        op>=RB_Q_STR_BYTESIZE && op<=RB_Q_STR_ADD ? 11 :
+        op>=RB_Q_HASH_LEN && op<=RB_Q_HASH_SET ? 12 :
+        op==RB_Q_FIX_LT_BF || op==RB_Q_FIX_GT_BF ? 13 :
+        op==OP_MOVE ? 14 : 15;
+    bins[bucket]=nn_clip(bins[bucket]+scale);
+}
+
 #ifdef RB_NN_V5
 /* V7 only changes admission. Keep the exact V5 action and reuse deadline
  * unless both estimates support paying for an override. Costs are in ns
@@ -514,6 +572,100 @@ static unsigned neural_context(const rb_state *s, const rb_frame *r, uint64_t di
 }
 
 #ifdef RB_NN_V8
+/* Decide once, before path recording. Only inspect current weak ICs. The
+ * distance is a scheduling hint, never a proof of a loop bound or a guard. */
+static void neural_group_start(rb_state *s, const rb_frame *r, rb_jit_site *site,
+                               rb_jit_loop *loop) {
+    const rb_code *code=r->code;
+    rb_jit_cache *c=(rb_jit_cache *)s->jit;
+    uint64_t distance=0;
+    unsigned span=neural_span(s->current,r,&distance);
+    if (!span || !distance || code->ic_epoch!=s->quick_epoch ||
+        code->quick_epoch!=s->lookup_epoch || !code->ics) return;
+    const rb_handler *h=&code->handlers[r->handler];
+    if (h->start_pc!=site->pc || h->entry_pc<=h->start_pc ||
+        h->entry_pc>code->word_count || h->entry_pc-h->start_pc>4*RB_JIT_SF_INSNS) return;
+    uint8_t x[48]={neural_scale(distance),distance<=192 ? 64 : 0,
+        nn_clip((unsigned)(distance>254 ? 127 : distance/2)),nn_clip(span*8),
+        nn_clip((h->entry_pc-site->pc)/4),nn_clip(code->register_count*4)};
+    unsigned count=0, words=0, hot=0, branches=0, sends=0, pending=0;
+    for (uint32_t i=site->pc/4;i<h->entry_pc/4;++i) {
+        uint32_t w=code->words[i], op=w&255u, k=w>>24;
+        neural_op(x+16,op,8);
+        pending+=op==OP_SEND;
+        if (op!=RB_Q_SEND_RUBY || k>=code->ic_count || count>=12) continue;
+        const rb_site_ic *ic=&code->ics[k];
+        const rb_code *target=ic->target;
+        if (!ic->klass || !target || (target->flags & C_WORD_MASK)!=C_COMPACT ||
+            !(target->h.flags & RB_CODE_SEALED)) continue;
+        ++count;
+        hot+=target->jit_hits;
+        unsigned start=target->seed_pc/4, end=target->word_count/4;
+        if (end>start+32) end=start+32;
+        for (unsigned j=start;j<end;++j) {
+            unsigned t=target->words[j]&255u;
+            neural_op(x+32,t,3);
+            ++words;
+            branches+=t==OP_BRANCH_TRUE || t==OP_BRANCH_FALSE;
+            sends+=t==OP_SEND || t==RB_Q_SEND_RUBY;
+        }
+    }
+    if (count<2) return;
+    x[6]=nn_clip(count*8);
+    x[7]=nn_clip(words/2);
+    x[8]=nn_clip(words*4/count);
+    x[9]=nn_clip(hot*2/count);
+    x[10]=nn_clip(branches*8);
+    x[11]=nn_clip(sends*8);
+    x[12]=nn_clip(pending*8);
+    x[13]=nn_clip(c->compiled);
+    x[14]=nn_clip(s->current->frame_count*8);
+    x[15]=neural_scale(distance>65535 ? UINT64_MAX : distance*words);
+    int32_t y[4]={0};
+    unsigned choice=GROUP_LOCAL;
+    if (c->nn_mode==NN_V5_PLAN) choice=(unsigned)(c->nn_plan[0]-'0');
+    else if (c->nn_mode==NN_V5_ALL) choice=distance<=120 ? GROUP_WAIT : GROUP_LOCAL;
+#ifdef RB_NN_V9
+    else {
+        choice=rb_neural_group(x,y,0);
+        if (c->nn_mode==NN_SHADOW) {
+            c->nn_proposals+=choice!=GROUP_LOCAL;
+            choice=GROUP_LOCAL;
+        }
+    }
+#endif
+    if (choice==GROUP_WAIT && !x[1]) choice=GROUP_LOCAL;
+    ++c->nn_groups[choice];
+    c->nn_strategy=choice;
+    c->nn_owner=r->invocation;
+    c->nn_handler=r->handler;
+    if (choice==GROUP_WAIT) {
+        loop->nn_state=NN_WATCHING;
+        loop->retry=site->hits+256;
+    } else if (choice==GROUP_EARLY) loop->retry=site->hits+RB_JIT_RECORD;
+    if (c->nn_debug) {
+        fprintf(stderr,"v9_group %u %u %u",site->pc,site->hits,choice);
+        for (unsigned i=0;i<48;++i) fprintf(stderr," %u",x[i]);
+        fprintf(stderr," %d %d %d %d\n",y[0],y[1],y[2],y[3]);
+    }
+}
+
+/* Match only this invocation and its descendants. Crossing another loop
+ * or a builtin ends the group. A miss follows the original V8 policy. */
+static unsigned neural_member(const rb_state *s, const rb_frame *r, int mode) {
+    const rb_jit_cache *c=(const rb_jit_cache *)s->jit;
+    const rb_fiber *f=s->current;
+    for (unsigned depth=0;depth<=3;++depth) {
+        if (r->invocation==c->nn_owner)
+            return r->handler==c->nn_handler && (!depth)==mode ? depth : 4;
+        if (mode || (r->flags & RB_F_BUILTIN) || r->previous>=f->frame_count ||
+            (r->code && r->handler<r->code->handler_count &&
+             r->code->handlers[r->handler].kind==RB_H_LOOP)) break;
+        r=&f->frames[r->previous];
+    }
+    return 4;
+}
+
 static unsigned neural_fused_admit(rb_state *s, const rb_frame *r, rb_jit_site *site,
                                     unsigned start, uint64_t distance, unsigned visit,
                                     const uint8_t *x, neural_decision *d) {
@@ -525,7 +677,7 @@ static unsigned neural_fused_admit(rb_state *s, const rb_frame *r, rb_jit_site *
     v[53]=h ? 64 : 0;
     v[54]=v[58]>32 ? 64 : 0;
     unsigned plan=c->nn_mode==NN_STATIC ? NN_CONSULT : rb_neural_route(v);
-    int consulted=plan==NN_CONSULT || c->nn_mode==NN_SHADOW;
+    int consulted=plan==NN_CONSULT || (c->nn_admission==NN_V8 && c->nn_mode==NN_SHADOW);
     int32_t scores[17];
     if (plan!=NN_CONSULT) ++c->nn_direct;
     if (consulted) {
@@ -658,23 +810,10 @@ static unsigned neural_wide_admit(rb_state *s, const rb_frame *r, rb_jit_site *s
     c->nn_steps=s->instructions;
     c->nn_calls=c->safepoint_calls;
     c->nn_exits=exits;
-    for (uint32_t i=start;i<end;++i) {
-        unsigned op=code->words[i]&255u;
-        unsigned bucket=op==OP_GET ? 0 : op==OP_SET ? 1 : op==OP_CONST ? 2 :
-            op==OP_IVAR_GET ? 3 : op==OP_IVAR_SET ? 4 : op==OP_ARRAY ? 5 :
-            op==OP_HASH ? 6 : op>=RB_Q_FIX_ADD && op<=RB_Q_FIX_MUL ? 7 :
-            op>=RB_Q_FIX_DIV && op<=RB_Q_FIX_XOR ? 8 :
-            op>=RB_Q_FIX_EQ && op<=RB_Q_FIX_GE ? 9 :
-            op>=RB_Q_ARR_AT && op<=RB_Q_ARR_PUSH ? 10 :
-            op>=RB_Q_STR_BYTESIZE && op<=RB_Q_STR_ADD ? 11 :
-            op>=RB_Q_HASH_LEN && op<=RB_Q_HASH_SET ? 12 :
-            op==RB_Q_FIX_LT_BF || op==RB_Q_FIX_GT_BF ? 13 :
-            op==OP_MOVE ? 14 : 15;
-        x[32+bucket]=nn_clip(x[32+bucket]+8u);
-    }
+    for (uint32_t i=start;i<end;++i) neural_op(x+32,code->words[i]&255u,8);
 #ifdef RB_NN_V5
 #ifdef RB_NN_V8
-    if (c->nn_admission==NN_V8)
+    if (c->nn_admission>=NN_V8)
         return neural_fused_admit(s,r,site,start,distance,visit,x,d);
 #endif
     if (c->nn_admission==NN_V7)
@@ -770,6 +909,23 @@ static unsigned neural_admit(rb_state *s, const rb_frame *r, rb_jit_site *site,
         nn_clip(calls*16),nn_clip(sends*16),nn_clip(fields*8),nn_clip(allocs*16),
         nn_clip(branches*16),nn_clip(span*8),nn_clip(cache->committed/4096),
         nn_clip(code->ic_count*4),(uint8_t)(mode*48)};
+#ifdef RB_NN_V8
+    if (cache->nn_admission==NN_V9 && cache->nn_strategy) {
+        unsigned depth=neural_member(s,r,mode);
+        if (depth<=3) {
+            unsigned plan=neural_compile_mask(x);
+            if (cache->nn_strategy==GROUP_LIGHT) plan &= ~(unsigned)SF_PLAN_REGS;
+            if (cache->nn_strategy==GROUP_WAIT) d->request=plan=16;
+            d->x[58]=(uint8_t)(depth*32);
+            ++cache->nn_members;
+            ++cache->nn_visits;
+            ++cache->nn_counts[plan==16 ? NN_PAUSE : NN_BASE];
+            if (cache->nn_debug)
+                fprintf(stderr,"v9_member %u %u %u %u\n",cache->nn_visits-1,start*4,depth,plan);
+            return plan==16 ? NN_PAUSE : NN_V5_TAG+plan;
+        }
+    }
+#endif
     if (cache->nn_admission==NN_V6 && !mode) {
         /* A nested method may be two or three calls from the hot loop.
          * Do not mistake a missing parent bound for a short-lived site. */
@@ -1057,6 +1213,9 @@ void rb_jit_invalidate(rb_state *s) {
     if (s->jit_mode) {
         rb_jit_cache *cache = (rb_jit_cache *)s->jit;
         sf_edges_clear(cache);
+#if RB_JIT_NEURAL
+        cache->nn_strategy=0;
+#endif
 #ifdef RB_JIT_DIAG
         if (cache->diag) ++cache->diag->invalidations;
 #endif
@@ -3097,9 +3256,27 @@ RB_NOINLINE RB_NO_UBSAN_FN uint64_t rb_jit_run(rb_state *s, const rb_frame *r, u
     const rb_code *code = r->code;
     rb_jit_site *site = probe(s, code, header, backedge);
     s->jit_trace = NULL;
+#if RB_JIT_NEURAL && defined(RB_NN_V8)
+    if (!site) return 0;
+    rb_jit_cache *cache = (rb_jit_cache *)s->jit;
+    rb_jit_loop *loop = &cache->loops[site - cache->profile.sites];
+    if (cache->nn_admission==NN_V9) {
+        if (!backedge && cache->nn_owner==r->invocation && cache->nn_handler==r->handler)
+            cache->nn_strategy=0;
+        if (site->hits<16) return 0;
+        if (site->hits==16 && backedge && !loop->entry && !loop->retry && !loop->versions &&
+            s->jit_mode==RB_JIT_DIRECT && s->fast_alloc && rb_direct_local(r)) {
+            neural_group_start(s,r,site,loop);
+        }
+        /* Preserve the normal recording and eviction clock for V8 and its
+         * shadow. An early candidate needs the entire 16-hit recording. */
+        if (site->hits<RB_JIT_HOT-RB_JIT_RECORD && !loop->retry && !loop->entry) return 0;
+    } else if (site->hits < RB_JIT_HOT - RB_JIT_RECORD) return 0;
+#else
     if (!site || site->hits < RB_JIT_HOT - RB_JIT_RECORD) return 0;
     rb_jit_cache *cache = (rb_jit_cache *)s->jit;
     rb_jit_loop *loop = &cache->loops[site - cache->profile.sites];
+#endif
     cache->clock += (unsigned)backedge;
     if (loop->retry == UINT32_MAX) return 0;
 #if RB_JIT_NEURAL
@@ -6827,7 +7004,10 @@ static RB_JIT_COMPILER void jit_compile_safepoint(rb_state *s, const rb_frame *r
                 loop->last_use=rb_jit_owner(s->current,r,loop->nn_left);
             }
             if (v6 && cache->nn_debug) neural_report(cache,site,start_ip,&d,visit,16);
-            loop->retry=sf_retry(site,v6 ? 256u : action==NN_SOON ? 128u : action==NN_DELAY ? 512u : 4096u);
+            int group_wait=cache->nn_admission==NN_V9 && d.request==16;
+            if (group_wait && !is_loop) loop->nn_state=NN_GROUP_WATCH;
+            int bounded=v6 || group_wait;
+            loop->retry=sf_retry(site,bounded ? 256u : action==NN_SOON ? 128u : action==NN_DELAY ? 512u : 4096u);
             uint64_t now=cpu_ns();
             if (begin && now>=begin) cache->compile_ns+=now-begin;
             return;
@@ -6835,7 +7015,7 @@ static RB_JIT_COMPILER void jit_compile_safepoint(rb_state *s, const rb_frame *r
     }
     /* Consume the initial policy before any fallback. A failed analysis or
      * a later rebuild must always use the ordinary optimizer and deadlines. */
-    if (loop->nn_state == NN_WATCHING) loop->nn_state = NN_CHECKED;
+    if (loop->nn_state == NN_WATCHING || loop->nn_state == NN_GROUP_WATCH) loop->nn_state = NN_CHECKED;
 #else
     const unsigned skip = 0;
 #endif

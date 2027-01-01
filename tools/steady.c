@@ -14,6 +14,10 @@
 #include <time.h>
 #endif
 #include "../src/rb_internal.h"
+#if RB_JIT_NEURAL && RB_JIT_X64
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 #include <errno.h>
 #include <inttypes.h>
 #if RB_ENABLE_JIT
@@ -171,6 +175,28 @@ static void run(rb_state *s,rb_handle proc,int64_t expected,unsigned count) {
 }
 
 int main(int argc,char **argv) {
+#if RB_JIT_NEURAL && RB_JIT_X64
+    /* Amortize exec for a randomized block of cold trials. Fork before
+     * opening a VM. Each child has the same starting allocator and zero
+     * inherited warmup. Never run two timed regions at once. */
+    if (argc>6 && !strcmp(argv[5],"--batch")) {
+        for (int i=6;i<argc;++i) {
+            pid_t pid=fork();
+            CHECK(pid>=0);
+            if (!pid) {
+                CHECK(setenv("RB_NEURAL",argv[i],1)==0);
+                argv[5]="--cold";
+                argc=6;
+                break;
+            }
+            int status;
+            pid_t result;
+            do { result=waitpid(pid,&status,0); } while (result<0 && errno==EINTR);
+            CHECK(result==pid && WIFEXITED(status) && !WEXITSTATUS(status));
+        }
+        if (argc>6) return 0;
+    }
+#endif
     double wall_frequency=1e9,cpu_frequency=1e9;
 #ifdef _WIN32
     LARGE_INTEGER qpc_frequency;
@@ -284,6 +310,8 @@ int main(int argc,char **argv) {
 #if RB_JIT_NEURAL && RB_JIT_X64
     if (s->jit_mode && s->jit) {
         const rb_jit_cache *c=(const rb_jit_cache *)s->jit;
+        printf("nn_members=%u ",c->nn_members);
+        for (unsigned i=0;i<5;++i) printf("nn_group%u=%u ",i,c->nn_groups[i]);
         printf("nn_direct=%u nn_infers=%u ",c->nn_direct,c->nn_infers);
         printf("nn_changes=%u nn_eligible=%u nn_proposals=%u ",
                c->nn_changes,c->nn_eligible,c->nn_proposals);

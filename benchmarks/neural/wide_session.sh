@@ -12,6 +12,7 @@ case "$lab" in
     split) model=split_models.json; view=plan ;;
     residual) model=residual_models.json ;;
     fused) model=fused_models.json ;;
+    group) model=group_models.json ;;
     *) exit 2 ;;
 esac
 [[ $goal =~ ^[0-9]+$ && $goal -ge 200 ]] || exit 2
@@ -38,21 +39,25 @@ build=$(mktemp -d)
 trap 'rm -rf -- "$build"' EXIT
 # A new studio may mount the persistent volume at a different path.
 (sha256sum src/*.[ch] src/*.inc tools/steady.c benchmarks/neural/{cases,lab,wide,wide_train,wide_live,wide_export}.py
- if [[ $view = plan || $lab = residual || $lab = fused ]]; then
+ if [[ $view = plan || $lab = residual || $lab = fused || $lab = group ]]; then
      sha256sum benchmarks/neural/plan{,_train,_live,_verify}.py
      grep -q '^#define RB_NN_WIDE 1' "$root/legacy.h" || { echo "Expected a frozen V4 header" >&2; exit 2; }
  fi
- if [[ $lab = split || $lab = residual || $lab = fused ]]; then
+ if [[ $lab = split || $lab = residual || $lab = fused || $lab = group ]]; then
      sha256sum benchmarks/neural/split{,_train}.py
      grep -q '^#define RB_NN_V5 1' "$root/legacy.h" || { echo "Expected a frozen V5 header" >&2; exit 2; }
  fi
- if [[ $lab = residual || $lab = fused ]]; then
+ if [[ $lab = residual || $lab = fused || $lab = group ]]; then
      sha256sum benchmarks/neural/residual{,_train,_live}.py
      grep -q '^#define RB_NN_V6 1' "$root/legacy.h" || { echo "Expected a frozen V6 header" >&2; exit 2; }
  fi
- if [[ $lab = fused ]]; then
+ if [[ $lab = fused || $lab = group ]]; then
      sha256sum benchmarks/neural/fused{,_train,_live}.py
      grep -q '^#define RB_NN_V7 1' "$root/legacy.h" || { echo "Expected a frozen V7 header" >&2; exit 2; }
+ fi
+ if [[ $lab = group ]]; then
+     sha256sum benchmarks/neural/group{,_train,_live}.py benchmarks/real/*.rb benchmarks/lua_compare/records.rb
+     grep -q '^#define RB_NN_V8 1' "$root/legacy.h" || { echo "Expected a frozen V8 header" >&2; exit 2; }
  fi
  sha256sum <"$root/legacy.h") >"$build/manifest"
 if [[ -e "$root/manifest" ]]; then
@@ -74,18 +79,28 @@ for ((n=200;n<=goal;)); do
     printf -v gen '%s/gen-%06d' "$root" "$n"
     if [[ ! -s "$gen/live.json" ]]; then
         stopping && break
+        begin=$SECONDS
         python3 -Bu "benchmarks/neural/$lab.py" "$build/base" "$root" "$n" \
             ${previous:+--previous "$previous/$model"}
         stopping && break
+        collected=$SECONDS
         "$py" -Bu "benchmarks/neural/${lab}_train.py" "$root" "$n" \
             ${previous:+--previous "$previous/state.pt"}
         stopping && break
+        trained=$SECONDS
         cp "$gen/$lab.h" "$build/policy.h"
         cmake --build "$build" --target ruby-steady -j2 >>"$root/build.log"
+        rebuilt=$SECONDS
         python3 -Bu "benchmarks/neural/${view}_live.py" "$build" "$root" "$n"
+        if [[ $lab = group ]]; then
+            echo "$((collected-begin)) $((trained-collected)) $((rebuilt-trained)) $((SECONDS-rebuilt))" >"$gen/stages.txt"
+        fi
         python3 -B "benchmarks/neural/${view}_status.py" "$root"
     fi
     previous=$gen
-    if (( n==200 )); then n=500; else n=$((n+500)); fi
+    if (( n==200 )); then n=500
+    elif [[ $lab = group && $n -ge 5000 ]]; then n=$((n+1000))
+    else n=$((n+500))
+    fi
 done
 echo "Stopped cleanly $(date -u)"
