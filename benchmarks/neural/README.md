@@ -993,3 +993,45 @@ the real Ruby workloads, hard hydration and records. Each pair of rounds
 gets a fresh process layout. The shadow must preserve V8 execution counters
 within a layout. The synthetic results do not estimate real application
 speedups. Some real programs never enter the group controller.
+
+### Observed reuse after a wait
+
+The first visit cannot tell whether a host will call the same program again.
+`v9-reuse` runs the same INT8 policy as `v9-model`. After a group wait,
+a new loop entry makes the next safepoint compilation attempt request all
+four passes for the loop only. This is a deterministic scheduling rule.
+There is no additional inference or change to the learned weights.
+The hint is consumed once. Deadline expiry alone cannot arm it.
+`v9-reuse-1` forces an eligible wait to test this recovery independently
+of the weights. Neither variant changes the main training campaign.
+
+Build a separate neural binary with the frozen checkpoint's `group.h`.
+Run the following when the training host is idle.
+
+```sh
+cut="$HOME/training/run09/gen-004000"
+nice -n 10 cmake -S . -B build/reuse -DRB_ENABLE_JIT=ON -DRB_JIT_NEURAL=ON \
+  -DRB_BUILD_TOOLS=ON -DCMAKE_BUILD_TYPE=Release -DRB_ENABLE_LTO=OFF \
+  -DRB_NEURAL_WEIGHTS="$cut/group.h"
+nice -n 10 cmake --build build/reuse --target ruby-core ruby-steady -j2
+nice -n 10 python3 -B benchmarks/neural/group_reuse.py build/reuse "$cut" reuse.json
+```
+
+The matched panel uses 80 fresh short programs from the four validation
+families. Each runs once, twice and eight times per cold VM. All 48 first
+inputs, logits and decisions must match across repetition counts. Timings
+include inference and compilation. The harness checks each result and the
+VM step count against the interpreter.
+
+One exploratory Xeon Platinum 8488C run with the 4,000 checkpoint produced
+the following paired CPU savings over `v9-model` in eight rounds per case.
+
+| Calls per VM | Loop requests | CPU saved | Cases faster |
+|---:|---:|---:|---:|
+| 1 | 0/80 | −0.11% | 44/80 |
+| 2 | 77/80 | 4.42% | 55/80 |
+| 8 | 77/80 | 5.16% | 63/80 |
+
+The first-call result is close to timing noise. This panel isolates recovery
+on short loops. It cannot establish an advantage over an equally reactive
+manual rule, distinct families, or a general application workload.

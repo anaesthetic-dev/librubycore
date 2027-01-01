@@ -61,12 +61,14 @@ end
 t
 """)
     prepare(build,path,r)
-    one, = batch(build,path,r,["v9-1"])
+    one,first = batch(build,path,r,["v9-1","v9-reuse-1"])
     assert one["nn_group1"]==1 and one["nn_members"]>=2 and one["nn_wakes"]==0,one
+    assert not first["nn_changes"] and first["code_bytes"]==one["code_bytes"]
     r["count"]=3
     prepare(build,path,r)
-    reuse, = batch(build,path,r,["v9-1"])
+    reuse,second = batch(build,path,r,["v9-1","v9-reuse-1"])
     assert reuse["nn_wakes"]>0 and reuse["native"]>0
+    assert second["nn_changes"]==1 and second["nn_wakes"]>0,second
     r["count"]=1
     r["source"] = r["source"].replace("i<110","i<900")
     prepare(build,path,r)
@@ -76,6 +78,6 @@ t
     r["source"] = r["source"].replace("i<900","i<110")
     r["source"] = r["source"].replace("i=0","i=0; j=0").replace("i+=1","j+=1; i=j/8")
     prepare(build,path,r)
-    retry, = batch(build,path,r,["v9-1"])
-    assert retry["nn_group1"]==1 and retry["native"]>0
+    retry, = batch(build,path,r,["v9-reuse-1"])
+    assert retry["nn_group1"]==1 and retry["native"]>0 and not retry["nn_changes"]
     print("V9 group schedules, wakeups, bounded retries and shadow checks passed")

@@ -46,11 +46,11 @@ _Static_assert(!(RB_JIT_CAPACITY & (RB_JIT_CAPACITY - 1)), "power of two");
 enum { NN_BASE, NN_KEEP, NN_PAUSE, NN_TRACE, NN_MODEL };
 enum { NN_DELAY=NN_KEEP, NN_DEFER=NN_PAUSE };
 enum { NN_WIDE=4, NN_V5=5, NN_V6=6, NN_V7=7, NN_V8=8, NN_V9=9 };
-/* Only V6 admission uses these values. The feedback-only policy owns the
+/* Admission modes reserve these states. The feedback-only policy owns the
  * same packed bits in its mutually exclusive mode. */
-enum { NN_ARMED=3, NN_REVIEW=4 };
+enum { NN_ARMED=3, NN_REVIEW=4, NN_LOOP_WATCH=6, NN_LOOP_RESUME=7 };
 enum { NN_RULE=5, NN_PLAN, NN_SMALL, NN_BIG, NN_BOUNDED, NN_NO_WATCH,
-       NN_V5_MODEL, NN_V5_ALL, NN_V5_PLAN, NN_STATIC, NN_SHADOW, NN_V5_TAG=32 };
+       NN_V5_MODEL, NN_V5_ALL, NN_V5_PLAN, NN_STATIC, NN_SHADOW, NN_REUSE, NN_V5_TAG=32 };
 static const char nn_digits[]="0123456789abcdefw";
 enum { NN_FACTS=3, NN_CALL=4, NN_SOON=5 };
 #ifdef RB_NEURAL_WEIGHTS
@@ -301,8 +301,13 @@ static void neural_init(rb_jit_cache *cache) {
             cache->nn_mode=NN_V5_PLAN;
             cache->nn_plan[0]=mode[0];
         } else if (!strcmp(mode,"rule")) cache->nn_mode=NN_V5_ALL;
+        else if (!strcmp(mode,"reuse-1")) {
+            cache->nn_mode=NN_REUSE;
+            cache->nn_plan[0]='1';
+        }
 #ifdef RB_NN_V9
         else if (!strcmp(mode,"model")) cache->nn_mode=NN_V5_MODEL;
+        else if (!strcmp(mode,"reuse")) cache->nn_mode=NN_REUSE;
         else if (!strcmp(mode,"shadow")) cache->nn_mode=NN_SHADOW;
 #endif
         if (cache->nn_mode) cache->nn_admission=NN_V9;
@@ -623,7 +628,7 @@ static void neural_group_start(rb_state *s, const rb_frame *r, rb_jit_site *site
     x[15]=neural_scale(distance>65535 ? UINT64_MAX : distance*words);
     int32_t y[4]={0};
     unsigned choice=GROUP_LOCAL;
-    if (c->nn_mode==NN_V5_PLAN) choice=(unsigned)(c->nn_plan[0]-'0');
+    if (c->nn_plan[0]) choice=(unsigned)(c->nn_plan[0]-'0');
     else if (c->nn_mode==NN_V5_ALL) choice=distance<=120 ? GROUP_WAIT : GROUP_LOCAL;
 #ifdef RB_NN_V9
     else {
@@ -640,7 +645,7 @@ static void neural_group_start(rb_state *s, const rb_frame *r, rb_jit_site *site
     c->nn_owner=r->invocation;
     c->nn_handler=r->handler;
     if (choice==GROUP_WAIT) {
-        loop->nn_state=NN_WATCHING;
+        loop->nn_state=c->nn_mode==NN_REUSE ? NN_LOOP_WATCH : NN_WATCHING;
         loop->retry=site->hits+256;
     } else if (choice==GROUP_EARLY) loop->retry=site->hits+RB_JIT_RECORD;
     if (c->nn_debug) {
@@ -3282,9 +3287,9 @@ RB_NOINLINE RB_NO_UBSAN_FN uint64_t rb_jit_run(rb_state *s, const rb_frame *r, u
 #if RB_JIT_NEURAL
     /* A new LOOP_ENTER is direct evidence of reuse, including a nested loop
      * inside the same frame. Compile on its next taken backedge as usual. */
-    if (!backedge && loop->nn_state == NN_WATCHING) {
+    if (!backedge && (loop->nn_state == NN_WATCHING || loop->nn_state == NN_LOOP_WATCH)) {
         loop->retry = 0;
-        loop->nn_state = NN_CHECKED;
+        loop->nn_state = loop->nn_state == NN_LOOP_WATCH ? NN_LOOP_RESUME : NN_CHECKED;
         ++cache->nn_wakes;
     }
 #endif
@@ -3312,6 +3317,12 @@ RB_NOINLINE RB_NO_UBSAN_FN uint64_t rb_jit_run(rb_state *s, const rb_frame *r, u
         if (!backedge || loop->versions >= RB_JIT_VERSIONS) return 0;
         if (is_sf) jit_compile_safepoint(s, r, site, loop, 1);
         else jit_compile_loop(s, r, site, loop);
+#if RB_JIT_NEURAL
+        /* Only the first attempt may use the reuse hint. Expiry without
+         * a new LOOP_ENTER and pure-loop publication consume it too. */
+        if (loop->nn_state==NN_LOOP_RESUME || loop->nn_state==NN_LOOP_WATCH)
+            loop->nn_state=NN_CHECKED;
+#endif
         if (!loop->entry) return 0;
         loop->misses = 0;
     }
@@ -6985,6 +6996,12 @@ static RB_JIT_COMPILER void jit_compile_safepoint(rb_state *s, const rb_frame *r
     int v6=cache->nn_admission==NN_V6;
     int revision=v6 && loop->nn_state==NN_REVIEW;
     if (revision) loop->nn_state=NN_CHECKED;
+    /* A repeated loop is new evidence unavailable on the first visit.
+     * Request the existing passes once. Its callees wake normally. */
+    if (is_loop && loop->nn_state==NN_LOOP_RESUME && !loop->entry && !loop->versions) {
+        ir.plan=SF_PLAN_INLINE | SF_PLAN_TYPES | SF_PLAN_ESCAPE | SF_PLAN_REGS;
+        ++cache->nn_changes;
+    }
     /* Defer at most once per fresh site. Never delay a rebuild or overwrite
      * the deadline after a guard failure, VM poll or rejected analysis. */
     if (cache->nn_admission && cache->nn_mode && mode!=2 && !loop->entry && !loop->versions &&
