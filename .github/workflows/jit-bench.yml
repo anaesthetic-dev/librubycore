@@ -56,7 +56,7 @@ jobs:
           set -eu
           status=0
           for profile in plain direct dual std-plain std-direct; do
-            jit=ON; templates=OFF; gem_profile=core; target=ruby-core; limit=600000
+            jit=ON; templates=OFF; gem_profile=core; target=ruby-core; limit=650000
             if [ "$profile" = plain ]; then jit=OFF; limit=450000; fi
             if [ "$profile" = dual ]; then templates=ON; fi
             if [ "$profile" = std-plain ]; then jit=OFF; gem_profile=standard; target=ruby-std; limit=1000000; fi
@@ -126,8 +126,8 @@ jobs:
           dual_sz=$(wc -c < build/dual/ruby-core.stripped)
           # Ubuntu 24.04 hardened GCC adds ~25-32 KiB vs Debian GCC 14; check sanity cap.
           test "$plain_sz" -le 490000
-          test "$direct_sz" -le 640000
-          test "$dual_sz" -le 640000
+          test "$direct_sz" -le 680000
+          test "$dual_sz" -le 680000
 
       - name: Run 42,000-program differential corpus on direct and dual
         run: |
@@ -324,7 +324,7 @@ jobs:
           a_sz=$(wc -c < "$RUNNER_TEMP/build-A/ruby-core.stripped")
           b_sz=$(wc -c < "$RUNNER_TEMP/build-B/ruby-core.stripped")
           echo "delta (B - A): $((b_sz - a_sz)) B" | tee -a results/sizes.txt
-          test "$b_sz" -le 640000
+          test "$b_sz" -le 680000
 
       - name: Analyze binary section sizes and largest symbols
         run: |

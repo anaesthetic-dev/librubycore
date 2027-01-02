@@ -80,8 +80,14 @@ typedef struct rb_jit_loop {
         uint16_t handler;
         uint16_t retry_send; /* Unpublished body only, one-based relative word. */
     };
-    uint8_t versions, misses, weight, cost_us, kind;
-    uint8_t sf_samples, sf_work, sf_penalty;
+    uint8_t versions, misses, weight, cost_us;
+#if RB_JIT_X64
+    uint8_t kind:3, t2_state:4;
+    uint8_t sf_samples, sf_work;
+    uint8_t sf_penalty:2, t2_flags:6;
+#else
+    uint8_t kind, sf_samples, sf_work, sf_penalty;
+#endif
 } rb_jit_loop;
 
 typedef struct rb_jit_helpers rb_jit_helpers;
@@ -131,6 +137,7 @@ typedef struct rb_jit_sf_ctx {
     rb_ancestor *cur_origin;
     rb_fiber *f;
     struct rb_jit_sf_edge *sf_edges;
+    struct rb_jit_t2_ic *t2_ics;
     uint64_t identities;
     uint32_t extra_steps;
     uint32_t call_steps;
@@ -184,6 +191,11 @@ typedef struct rb_jit_cache {
     rb_jit_paths paths;
     uint8_t trace_fuel, block_hints;
     uint8_t in_jit, deferred_release, deferred_unmap, sf_edges_used;
+#if RB_JIT_X64
+    struct rb_jit_t2_ic *t2_ics;
+    uint32_t t2_stale_mask;
+    uint16_t t2_ic_next, t2_ic_high;
+#endif
 #if RB_JIT_X64 && defined(RB_JIT_DIAG)
     struct rb_jit_diag *diag;
 #endif
@@ -418,7 +430,7 @@ typedef struct {
 /* Safepoint region metadata (heap-owned in loop->meta) and runtime context
  * passed to native safepoint code in r13. No heap pointers appear in RX code. */
 enum { SF_META_LOOP = 1u, SF_META_IVAR = 2u, SF_META_OUTER = 4u, SF_META_VIRTUAL = 8u,
-       SF_META_TAIL = 16u };
+       SF_META_TAIL = 16u, SF_META_T2_VMAT = 32u };
 typedef struct {
     uint16_t self_shape; /* Monomorphic self shape hint, or 0 if polymorphic/unused. */
     uint16_t reader_shape; /* Zero if the region does not inline a reader. */
@@ -506,11 +518,13 @@ struct rb_jit_helpers {
     int (*call_ruby)(rb_jit_sf_ctx *ctx, rb_value recv, uint32_t packed, rb_value *dst);
     int (*leaf_call)(rb_jit_sf_ctx *ctx, rb_value recv, uint32_t packed, rb_value *dst);
     int (*symbol_send)(rb_jit_sf_ctx *ctx, rb_value recv, uint32_t packed, rb_value *dst);
+    int (*t2_mat)(rb_jit_sf_ctx *ctx, const uint64_t *vf, uint64_t vobj_meta, uint64_t vhash_meta);
 };
 
 enum { SF_OP_EXIT = 256, SF_OP_CONST_IMM, SF_OP_CONST_TBL, SF_OP_CONST_STR,
        SF_OP_VARRAY, SF_OP_VLOAD, SF_OP_VNOP, SF_OP_CORE, SF_OP_CLASS_MATCH,
-       SF_OP_HASH_CACHED, SF_OP_CALL_RUBY, SF_OP_TAIL_SELF, SF_OP_LEAF };
+       SF_OP_HASH_CACHED, SF_OP_CALL_RUBY, SF_OP_TAIL_SELF, SF_OP_LEAF,
+       SF_OP_VHASH_NEW, SF_OP_VHASH_SET, SF_OP_VHASH_GET, SF_OP_VOBJ_NEW };
 typedef struct {
     uint16_t op;
     uint8_t width, dst, a, cond, target;
@@ -522,17 +536,73 @@ typedef struct {
 _Static_assert(sizeof(rb_jit_sf_op) == 24, "compact safepoint IR op");
 
 enum { SF_VARR_MAX = 8, SF_VARR_ALIASES = 4 };
+enum { T2_IC_CAP = 512, T2_MAX_INLINE_SITES = 6, T2_MAX_INLINE_OPS = 56,
+       T2_MAX_INLINE_REGS = 24, T2_VOBJ_MAX_FIELDS = 4 };
+typedef struct rb_jit_t2_ic {
+    const rb_class *klass;
+    const rb_shape *shape;
+    const rb_code *target;
+    uint64_t shape_sig; /* Packed up to 4 exact (kidx:12, slot:4) pairs + count in nfields. */
+    uint16_t owner_slot;
+    uint8_t nfields;    /* Bit 7 (0x80) marks virtual-only VOBJ ICs. */
+} rb_jit_t2_ic;
+enum {
+    T2_MOP_MOVE = 1, T2_MOP_CONST, T2_MOP_SELF, T2_MOP_IVAR, T2_MOP_IVAR_SET,
+    T2_MOP_FIX_ADD, T2_MOP_FIX_SUB, T2_MOP_FIX_MUL,
+    T2_MOP_FIX_MOD_K, T2_MOP_FIX_DIV_POW2, T2_MOP_FIX_MOD_POW2,
+    T2_MOP_FIX_LT, T2_MOP_FIX_LE, T2_MOP_FIX_GT, T2_MOP_FIX_GE,
+    T2_MOP_FIX_EQ, T2_MOP_FIX_NE, T2_MOP_OBJ_EQ, T2_MOP_OBJ_NEQ,
+    T2_MOP_STR_BYTESIZE, T2_MOP_ARR_LEN, T2_MOP_ARR_EMPTY, T2_MOP_ARR_AT,
+    T2_MOP_HASH_LEN, T2_MOP_HASH_KEY, T2_MOP_HASH_GET,
+    T2_MOP_GUARD_TRUTHY, T2_MOP_GUARD_FALSY,
+    T2_MOP_SUB_GUARD, T2_MOP_RESTORE_SELF,
+    T2_MOP_FINISH
+};
+typedef struct {
+    uint8_t op, dst, a, b;
+    uint16_t slot;
+    rb_value literal;
+} rb_jit_t2_mop;
+typedef struct {
+    uint16_t ic_idx;
+    uint8_t has_shape, argc, nregs, nops, steps, id_delta;
+    uint8_t has_self, has_ivar_set, ret_fixnum;
+    rb_jit_t2_mop ops[T2_MAX_INLINE_OPS];
+} rb_jit_t2_way;
+typedef struct {
+    uint8_t ir_pc, nways;
+    int8_t vobj_way;
+    rb_jit_t2_way ways[2];
+} rb_jit_t2_call;
+typedef struct {
+    uint8_t active, alloc_ip, end_ip, nkeys, nalias;
+    uint8_t alias[SF_VARR_ALIASES];
+    uint16_t key_kidx[2];
+} rb_jit_t2_vhash;
+typedef struct {
+    uint8_t active, alloc_ip, end_ip, argc, args_base, nfields, init_steps, nalias;
+    uint8_t alias[SF_VARR_ALIASES];
+    uint8_t field_kind[T2_VOBJ_MAX_FIELDS]; /* 0=const, 1=caller arg */
+    uint8_t field_arg[T2_VOBJ_MAX_FIELDS];
+    rb_value field_const[T2_VOBJ_MAX_FIELDS];
+    uint16_t ic_idx;
+} rb_jit_t2_vobj;
 typedef struct {
     rb_jit_sf_op ops[RB_JIT_SF_INSNS];
     uint8_t label[RB_JIT_SF_INSNS + 1];
     uint32_t start_ip, length;
     uint16_t self_shape;
-    uint8_t is_loop, flags, retry_send;
+    uint8_t is_loop, flags, retry_send, tier2;
     rb_jit_inline_method reader;
     uint16_t reader_key, reader_shape;
     uint8_t reader_pc;
     uint8_t varr_count, varr_ip, varr_end, varr_nalias;
     uint8_t varr_alias[SF_VARR_ALIASES];
+    uint8_t t2_ncalls, t2_licm_n;
+    uint8_t t2_licm_slot[4], t2_licm_kind[4];
+    rb_jit_t2_call *t2_calls;
+    rb_jit_t2_vhash t2_vhash;
+    rb_jit_t2_vobj t2_vobj;
     uint8_t has_tail, tail_argc, tail_args, tail_seed_self, tail_locals, tail_fin_steps;
 #ifdef RB_JIT_DIAG
     uint32_t diag_reject_reason, diag_reject_pc, diag_reject_op;

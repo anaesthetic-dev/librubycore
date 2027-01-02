@@ -9,11 +9,16 @@
 #include <time.h>
 /* Keep analysis and publication small without changing the optimization
  * policy for helpers executed on every native entry or method call. */
-#if defined(__GNUC__) || defined(__clang__)
-#define RB_JIT_COMPILER RB_NOINLINE __attribute__((cold))
+#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 12
+#define RB_JIT_COMPILER RB_NOINLINE __attribute__((cold, optimize("Oz")))
+#elif defined(__GNUC__) && !defined(__clang__)
+#define RB_JIT_COMPILER RB_NOINLINE __attribute__((cold, optimize("Os")))
+#elif defined(__clang__)
+#define RB_JIT_COMPILER RB_NOINLINE __attribute__((cold, minsize))
 #else
 #define RB_JIT_COMPILER RB_NOINLINE
 #endif
+enum { T2_FRESH = 0, T2_TIER1 = 1, T2_PENDING = 2, T2_DONE = 3 };
 #ifndef RB_JIT_LOOP_FEEDBACK
 #define RB_JIT_LOOP_FEEDBACK 1
 #endif
@@ -267,6 +272,11 @@ static void retire(rb_state *s, unsigned i) {
     rb_jit_loop *loop = &cache->loops[i];
 #if RB_JIT_X64
     if (loop->entry) jit_unmap(s, loop);
+    if (cache->t2_ics) {
+        unsigned lim = cache->t2_ic_high;
+        for (unsigned k = 0; k < lim; ++k)
+            if (cache->t2_ics[k].owner_slot == i) cache->t2_ics[k].klass = NULL;
+    }
 #endif
     *loop = (rb_jit_loop){0};
 }
@@ -276,6 +286,12 @@ void rb_jit_invalidate(rb_state *s) {
     if (s->jit_mode) {
         rb_jit_cache *cache = (rb_jit_cache *)s->jit;
         sf_edges_clear(cache);
+        if (cache->t2_ics) {
+            memset(cache->t2_ics, 0, sizeof(rb_jit_t2_ic) * T2_IC_CAP);
+            cache->t2_ic_next = 0;
+            cache->t2_ic_high = 0;
+            cache->t2_stale_mask = 0;
+        }
 #ifdef RB_JIT_DIAG
         if (cache->diag) ++cache->diag->invalidations;
 #endif
@@ -313,6 +329,15 @@ void rb_jit_release(rb_state *s) {
             rb_mem(s, cache->sf_edges, ebytes, 0);
             cache->sf_edges = NULL;
             cache->meta_bytes -= (uint32_t)ebytes;
+        }
+        if (cache->t2_ics) {
+            size_t ibytes = sizeof(rb_jit_t2_ic) * T2_IC_CAP;
+            rb_mem(s, cache->t2_ics, ibytes, 0);
+            cache->t2_ics = NULL;
+            cache->meta_bytes -= (uint32_t)ibytes;
+            cache->t2_ic_next = 0;
+            cache->t2_ic_high = 0;
+            cache->t2_stale_mask = 0;
         }
 #ifdef RB_JIT_DIAG
         if (cache->diag) {
@@ -357,6 +382,16 @@ void rb_jit_prune(rb_state *s, uint8_t epoch, int minor) {
                          (e->caller_origin && sf_hdr_dead(&e->caller_origin->h, epoch, 1))))
                         e->caller = NULL;
                 }
+            }
+        }
+        if (cache->t2_ics) {
+            unsigned lim = cache->t2_ic_high;
+            for (unsigned i = 0; i < lim; ++i) {
+                rb_jit_t2_ic *ic = &cache->t2_ics[i];
+                if (ic->klass &&
+                    (sf_hdr_dead(&ic->klass->h, epoch, minor) ||
+                     (ic->target && sf_hdr_dead(&ic->target->h, epoch, minor))))
+                    ic->klass = NULL;
             }
         }
     }
@@ -493,6 +528,22 @@ void rb_jit_forget_shape(rb_state *s, const rb_shape *shape) {
     rb_jit_cache *cache = (rb_jit_cache *)s->jit;
     uint16_t id = shape->id;
     sf_edges_clear(cache);
+    if (cache->t2_ics) {
+        unsigned lim = cache->t2_ic_high;
+        for (unsigned k = 0; k < lim; ++k) {
+            rb_jit_t2_ic *tic = &cache->t2_ics[k];
+            if (tic->shape == shape) {
+                tic->shape = NULL;
+                if (tic->nfields & 0x80u) {
+                    /* Virtual-only IC: fast path never checks ic->shape. */
+                } else if (tic->nfields && tic->klass) {
+                    cache->t2_stale_mask |= UINT32_C(1) << (tic->klass->cache_id & 31u);
+                } else {
+                    tic->klass = NULL;
+                }
+            }
+        }
+    }
     if (!cache->shapes) return;
     for (unsigned i = 0; i < RB_JIT_CAPACITY; ++i) {
         rb_jit_loop *loop = &cache->loops[i];
@@ -2342,7 +2393,8 @@ RB_NOINLINE RB_NO_UBSAN_FN uint64_t rb_jit_run(rb_state *s, const rb_frame *r, u
         !(is_sf ? can_run_sf(s, code) : can_run(s, code))) return 0;
 
     if (RB_UNLIKELY(candidate)) {
-        if (!backedge || loop->versions >= RB_JIT_VERSIONS) return 0;
+        unsigned max_ver = loop->t2_state == T2_PENDING ? (RB_JIT_VERSIONS + 1u) : RB_JIT_VERSIONS;
+        if (!backedge || loop->versions >= max_ver) return 0;
         if (is_sf) jit_compile_safepoint(s, r, site, loop, 1);
         else jit_compile_loop(s, r, site, loop);
         if (!loop->entry) return 0;
@@ -3616,6 +3668,40 @@ static int sf_enter_edge(rb_jit_sf_ctx *, rb_value, const rb_value *, rb_value *
 
 /* Hot native-to-native call dispatcher backed by a 2-way 512-entry edge cache.
  * Handles plain positional sends, simple keywords, OP_SUPER, and polymorphic Class#new. */
+static RB_JIT_COMPILER void sf_t2_rebind_shapes(rb_state *s, const rb_class *klass,
+                                                const rb_shape *nshp) {
+    rb_jit_cache *tcache = (rb_jit_cache *)s->jit;
+    uint32_t new_mask = 0;
+    if (tcache->t2_ics) {
+        unsigned lim = tcache->t2_ic_high;
+        for (unsigned k = 0; k < lim; ++k) {
+            rb_jit_t2_ic *tic = &tcache->t2_ics[k];
+            uint8_t nf = tic->nfields & 0x7fu;
+            if (!tic->klass || tic->shape || !nf || (tic->nfields & 0x80u)) continue;
+            if (tic->klass == klass && tic->target) {
+                int match = 1;
+                uint64_t sig = tic->shape_sig;
+                for (unsigned fi = 0; fi < nf; ++fi) {
+                    unsigned kidx = (unsigned)((sig >> (fi * 16u + 4u)) & 0xfffu);
+                    unsigned fslot = (unsigned)((sig >> (fi * 16u)) & 0xfu);
+                    if (kidx >= tic->target->constant_count ||
+                        object_field(nshp, tic->target->constants[kidx]) != (int)fslot) {
+                        match = 0;
+                        break;
+                    }
+                }
+                if (match) {
+                    mark_shape_used(s, nshp->id);
+                    tic->shape = nshp;
+                    continue;
+                }
+            }
+            new_mask |= UINT32_C(1) << (tic->klass->cache_id & 31u);
+        }
+    }
+    tcache->t2_stale_mask = new_mask;
+}
+
 static RB_NO_UBSAN_FN int sf_call_ruby(rb_jit_sf_ctx *ctx, rb_value recv, uint32_t packed, rb_value *dst) {
     if (RB_UNLIKELY(!rb_is_heap(recv))) return 0;
     rb_header *rh = rb_header_of(recv);
@@ -3637,6 +3723,12 @@ static RB_NO_UBSAN_FN int sf_call_ruby(rb_jit_sf_ctx *ctx, rb_value recv, uint32
         return 0;
     }
     const rb_class *klass = is_cls ? (const rb_class *)rh : rh->klass;
+    if (RB_UNLIKELY(((rb_jit_cache *)s->jit)->t2_stale_mask &&
+                    !is_cls && rh->type == RB_T_OBJECT && rh->ivars &&
+                    (rh->ivars->h.flags & RB_TABLE_SHAPED) &&
+                    (((rb_jit_cache *)s->jit)->t2_stale_mask &
+                     (UINT32_C(1) << (klass->cache_id & 31u)))))
+        sf_t2_rebind_shapes(s, klass, rh->ivars->shape);
     const rb_ancestor *corg = (call_kind == SF_CALL_SUPER) ? ctx->cur_origin : NULL;
     uint32_t eset = sf_edge_set(ccode, klass, packed);
     rb_jit_sf_edge *edges = ctx->sf_edges;
@@ -4045,12 +4137,104 @@ static int sf_leaf_call(rb_jit_sf_ctx *ctx, rb_value recv, uint32_t packed, rb_v
     return (effects & RB_E_ALLOCATE) ? sf_alloc_status(s) : 1;
 }
 
+/* Cold GC-safe deopt materialization for virtual Tier-2 Object.new and Hash. */
+static RB_JIT_COMPILER int sf_t2_materialize(rb_jit_sf_ctx *ctx, const uint64_t *vf,
+                                             uint64_t vobj_meta, uint64_t vhash_meta) {
+    rb_state *s = ctx->s;
+    rb_fiber *f = ctx->f;
+    rb_value saved_err = s->pending_error;
+    int need_obj = (vobj_meta != 0u) && (vf[6] != 0u);
+    uint64_t vnset = vf[9];
+    int need_hash = (vhash_meta != 0u) && (vnset <= 2u);
+    if (!need_obj && !need_hash) return 1;
+
+    uint32_t saved_vc = f->value_count;
+    uint32_t obj_pin = saved_vc, hash_pin = saved_vc;
+    rb_jit_cache *cache = (rb_jit_cache *)s->jit;
+    uint16_t ic_idx = (uint16_t)(vobj_meta & 0xffffu);
+    rb_jit_t2_ic *ic = (need_obj && cache && cache->t2_ics && ic_idx < T2_IC_CAP)
+        ? &cache->t2_ics[ic_idx] : NULL;
+    if (need_obj && (!ic || !ic->klass || !ic->target || (ic->nfields & 0x7fu) > T2_VOBJ_MAX_FIELDS))
+        return -1;
+    uint32_t nobj = need_obj ? (uint32_t)(ic->nfields & 0x7fu) : 0u;
+    uint32_t nhash = need_hash ? (uint32_t)vnset : 0u;
+    if (saved_vc + nobj + nhash > f->value_capacity) return -1;
+
+    for (uint32_t k = 0; k < nobj; ++k) f->values[saved_vc + k] = (rb_value)vf[k];
+    hash_pin = saved_vc + nobj;
+    for (uint32_t k = 0; k < nhash; ++k) f->values[hash_pin + k] = (rb_value)vf[7u + k];
+    f->value_count = saved_vc + nobj + nhash;
+
+    if (need_obj) {
+        const rb_code *target = ic->target;
+        rb_table *table = (rb_table *)rb_object_alloc(s, RB_T_OBJECT, target->instance_bytes,
+                                                      sizeof(rb_header), RB_CORE_COUNT);
+        if (RB_UNLIKELY(!table)) { f->value_count = saved_vc; return sf_oom_or_defer(ctx, saved_err); }
+        table->shape = NULL;
+        rb_header *object = &table->h;
+        object->flags |= RB_TABLE_SHAPED;
+        object->ivars = table;
+        rb_gc_link_fast(s, object, &((rb_class *)ic->klass)->h);
+        object->klass = (rb_class *)ic->klass;
+        rb_value obj_val = rb_heap_value(object);
+        if (ic->shape) {
+            for (uint32_t k = 0; k < nobj; ++k)
+                rb_gc_store_fast(s, object, rb_shape_slot(table, k), f->values[obj_pin + k]);
+            ++((rb_shape *)ic->shape)->references;
+            table->shape = (rb_shape *)ic->shape;
+        } else {
+            uint32_t aliases = (uint32_t)(vobj_meta >> 32);
+            unsigned a0 = aliases & 0xffu;
+            if (a0 < ctx->code->register_count) ctx->regs[a0] = obj_val;
+            for (uint32_t k = 0; k < nobj; ++k) {
+                uint16_t pair = (uint16_t)(ic->shape_sig >> (k * 16u));
+                uint32_t kidx = pair >> 4, slot = pair & 15u;
+                if (kidx >= target->constant_count || slot >= nobj ||
+                    rb_ivar_set(s, obj_val, target->constants[kidx], f->values[obj_pin + slot]) != RB_OK) {
+                    f->value_count = saved_vc;
+                    return sf_oom_or_defer(ctx, saved_err);
+                }
+            }
+            if ((table->h.flags & RB_TABLE_SHAPED) && table->shape) {
+                ic->shape = table->shape;
+                mark_shape_used(s, table->shape->id);
+            }
+        }
+        uint32_t aliases = (uint32_t)(vobj_meta >> 32);
+        for (unsigned k = 0; k < SF_VARR_ALIASES; ++k) {
+            unsigned reg = (aliases >> (k * 8u)) & 0xffu;
+            if (reg != 0xffu && reg < ctx->code->register_count) ctx->regs[reg] = obj_val;
+        }
+    }
+
+    if (need_hash) {
+        rb_value hv = rb_hash_new(s);
+        if (RB_UNLIKELY(hv == RB_UNDEF)) { f->value_count = saved_vc; return sf_oom_or_defer(ctx, saved_err); }
+        rb_hash *h = (rb_hash *)rb_header_of(hv);
+        uint32_t kpack = (uint32_t)(vhash_meta & 0xffffffffu);
+        uint32_t kidx[2] = { kpack & 0xfffu, (kpack >> 12) & 0xfffu };
+        for (uint32_t k = 0; k < nhash; ++k) {
+            rb_gc_store_fast(s, &h->h, &h->small[k].key, ctx->constants[kidx[k]]);
+            rb_gc_store_fast(s, &h->h, &h->small[k].value, f->values[hash_pin + k]);
+        }
+        h->small_len = (uint16_t)nhash;
+        uint32_t aliases = (uint32_t)(vhash_meta >> 32);
+        for (unsigned k = 0; k < SF_VARR_ALIASES; ++k) {
+            unsigned reg = (aliases >> (k * 8u)) & 0xffu;
+            if (reg != 0xffu && reg < ctx->code->register_count) ctx->regs[reg] = hv;
+        }
+    }
+
+    f->value_count = saved_vc;
+    return sf_alloc_status(s);
+}
+
 static const rb_jit_helpers jit_sf_helpers = {
     sf_const_str, sf_get_outer, sf_set_outer, sf_ivar_get, sf_ivar_set,
     sf_const_get, sf_hash_new, sf_array_new, sf_str_add, sf_str_eq,
     sf_hash_get, sf_hash_set, sf_hash_key, sf_arr_set, sf_arr_push,
     sf_arr_pop, sf_class_new, sf_flt_op, sf_key_given, sf_case_class, sf_call_ruby,
-    sf_leaf_call, sf_symbol_send
+    sf_leaf_call, sf_symbol_send, sf_t2_materialize
 };
 
 static rb_jit_fact sf_fact_join(rb_jit_fact a, rb_jit_fact b) {
@@ -4149,6 +4333,84 @@ static RB_JIT_COMPILER void sf_propagate_facts(rb_state *s, rb_jit_sf_ir *ir, co
     memset(velem, 0, sizeof(velem));
     /* Seed facts from the sealed immediate-constant prefix [0 .. seed_pc).
      * Simple entry populates these into regs[] before reaching start_ip. */
+    if (ir->is_loop && ir->tier2 && code->orig_words && code->word_count <= 4096u) {
+        uint16_t hoisted[RB_JIT_MAX_SLOTS];
+        memset(hoisted, 0, nreg * sizeof(uint16_t));
+        uint32_t prefix_end = 0;
+        int scan_ok = 1;
+        for (uint32_t pc = 0; pc < (ir->start_ip << 2) && pc < code->word_count; pc += 4u) {
+            uint32_t w[4];
+            if (!rb_code_fetch(code, pc, w)) { scan_ok = 0; break; }
+            if (w[0] == OP_JUMP || w[0] == OP_BRANCH_FALSE || w[0] == OP_BRANCH_TRUE ||
+                w[0] == OP_KEY_DEFAULT || w[0] == OP_LOOP_ENTER || w[0] == OP_LOOP_LEAVE ||
+                w[0] == OP_RETURN || w[0] == OP_FINISH)
+                break;
+            if (w[0] == OP_CONST && w[1] >= code->local_count && w[1] < nreg &&
+                w[2] < code->constant_count)
+                hoisted[w[1]] = (uint16_t)(w[2] + 1u);
+            else if (w[0] == OP_MOVE || w[0] == OP_SELF || w[0] == OP_GET ||
+                     w[0] == OP_IVAR_GET || w[0] == OP_CONSTANT || w[0] == OP_HASH ||
+                     w[0] == OP_ARRAY || w[0] == OP_SEND || w[0] == OP_SUPER ||
+                     w[0] == OP_TEXT_JOIN || w[0] == OP_PROC || w[0] == OP_ARG_CONVERT ||
+                     w[0] == OP_CLASS || w[0] == OP_DEF || w[0] == OP_NAMED ||
+                     w[0] == OP_CONSTANT_AT) {
+                if (w[1] < nreg) hoisted[w[1]] = 0;
+            } else if (w[0] == OP_SET) {
+                if (!w[2] && w[3] < nreg) hoisted[w[3]] = 0;
+            }
+            prefix_end = pc + 4u;
+        }
+        for (uint32_t pc = prefix_end; scan_ok && pc < code->word_count; pc += 4u) {
+            uint32_t w[4];
+            if (!rb_code_fetch(code, pc, w)) { scan_ok = 0; break; }
+            switch (w[0]) {
+            case OP_MOVE: case OP_SELF: case OP_CONST: case OP_GET: case OP_IVAR_GET:
+            case OP_CONSTANT: case OP_HASH: case OP_ARRAY: case OP_SEND: case OP_SUPER:
+            case OP_TEXT_JOIN: case OP_PROC: case OP_ARG_CONVERT:
+            case OP_CLASS: case OP_DEF: case OP_NAMED: case OP_CONSTANT_AT:
+                if (w[1] < nreg) hoisted[w[1]] = 0;
+                break;
+            case OP_SET:
+                if (!w[2] && w[3] < nreg) hoisted[w[3]] = 0;
+                break;
+            case OP_JUMP: case OP_BRANCH_FALSE: case OP_BRANCH_TRUE: case OP_KEY_DEFAULT:
+                if ((w[2] << 2) < prefix_end) scan_ok = 0;
+                break;
+            case OP_RETURN: case OP_FINISH: case OP_LOOP_ENTER: case OP_LOOP_LEAVE:
+            case OP_IVAR_SET: case OP_ARG_CHECK: case OP_YIELD:
+                break;
+            default:
+                scan_ok = 0;
+                break;
+            }
+        }
+        if (scan_ok) {
+            for (uint32_t pa = code->local_count; pa < nreg; ++pa) {
+                if (!hoisted[pa]) continue;
+                uint16_t pb = (uint16_t)(hoisted[pa] - 1u);
+                rb_value v = code->constants[pb];
+                rb_jit_fact f = {0, JIT_F_CONST, pb, 0};
+                if (v == RB_NIL) { f.types = JIT_T_NIL; f.flags |= JIT_F_FALSY; }
+                else if (v == RB_TRUE) { f.types = JIT_T_TRUE; f.flags |= JIT_F_TRUTHY; }
+                else if (v == RB_FALSE) { f.types = JIT_T_FALSE; f.flags |= JIT_F_FALSY; }
+                else if (rb_is_fixnum(v)) {
+                    f.types = JIT_T_FIXNUM;
+                    f.flags |= JIT_F_TRUTHY | (rb_fixnum_get(v) >= 0 ? JIT_F_IMM_NONNEG : 0);
+                } else if (rb_is_flonum(v)) {
+                    f.types = JIT_T_FLONUM; f.flags |= JIT_F_TRUTHY;
+                } else if (rb_is_symbol(v)) {
+                    f.types = JIT_T_SYMBOL; f.flags |= JIT_F_TRUTHY;
+                } else if (rb_type(v, RB_T_STRING)) {
+                    const rb_string *str = (const rb_string *)rb_header_of(v);
+                    if (str->h.klass == cls_str) {
+                        f.types = JIT_T_STRING; f.flags |= JIT_F_TRUTHY;
+                        if (str->flags & RB_STR_INTERNED) f.flags |= JIT_F_INTERNED;
+                    }
+                }
+                cur[pa] = f;
+            }
+        }
+    }
     if (!ir->is_loop && ir->start_ip == (uint32_t)(code->seed_pc >> 2)) {
         for (uint32_t p = 0; p < ir->start_ip; ++p) {
             uint32_t w = code->orig_words ? code->orig_words[p] : code->words[p];
@@ -4171,6 +4433,16 @@ static RB_JIT_COMPILER void sf_propagate_facts(rb_state *s, rb_jit_sf_ir *ir, co
                 cur[pa] = f;
             } else if (pop == OP_SELF && pa < nreg) {
                 cur[pa] = (rb_jit_fact){0, 0, 0, 0};
+            }
+        }
+    }
+    if (ir->is_loop && ir->t2_licm_n) {
+        for (unsigned k = 0; k < ir->t2_licm_n; ++k) {
+            unsigned sl = ir->t2_licm_slot[k], kd = ir->t2_licm_kind[k];
+            if (sl < nreg && !cur[sl].types) {
+                cur[sl].types = kd == 1u ? JIT_T_FIXNUM : kd == 2u ? JIT_T_STRING :
+                                kd == 3u ? JIT_T_ARRAY : JIT_T_HASH;
+                cur[sl].flags |= JIT_F_TRUTHY;
             }
         }
     }
@@ -4198,6 +4470,16 @@ static RB_JIT_COMPILER void sf_propagate_facts(rb_state *s, rb_jit_sf_ir *ir, co
                 }
             } else {
                 memset(cur, 0, nreg * sizeof(rb_jit_fact));
+                if (ir->is_loop && ir->t2_licm_n) {
+                    for (unsigned k = 0; k < ir->t2_licm_n; ++k) {
+                        unsigned sl = ir->t2_licm_slot[k], kd = ir->t2_licm_kind[k];
+                        if (sl < nreg) {
+                            cur[sl].types = kd == 1u ? JIT_T_FIXNUM : kd == 2u ? JIT_T_STRING :
+                                            kd == 3u ? JIT_T_ARRAY : JIT_T_HASH;
+                            cur[sl].flags |= JIT_F_TRUTHY;
+                        }
+                    }
+                }
                 live = 1;
             }
         }
@@ -4793,8 +5075,128 @@ static int sf_op_can_guard(const rb_jit_sf_op *ins) {
  * ending at OP_FINISH (directly or via OP_JUMP) without side effects. Tracks
  * register copies (e.g. OP_ARRAY tmp; OP_SET tmp, 0, local) and materializes
  * one shared Array into all live alias slots if a guard/overflow exits early. */
+static RB_JIT_COMPILER int sf_single_consumer(const rb_code *code, unsigned slot, unsigned user) {
+    if (slot < code->local_count || !code->orig_words || code->word_count > 4096) return 0;
+    for (uint32_t pc = 0; pc < code->word_count; pc += 4) {
+        uint32_t w[4];
+        if (!rb_code_fetch(code, pc, w)) return 0;
+        switch (w[0]) {
+        case OP_SEND: {
+            if (w[3] > code->metadata_bytes || code->metadata_bytes - w[3] < sizeof(rb_site))
+                return 0;
+            const rb_site *sp = (const rb_site *)(code->metadata + w[3]);
+            if ((sp->flags & ~1u) || (slot >= sp->args && slot - sp->args < sp->argc) ||
+                (w[2] == slot && pc != user * 4)) return 0;
+            break;
+        }
+        case OP_ARRAY:
+            if (slot >= w[2] && slot - w[2] < w[3]) return 0;
+            break;
+        case OP_GET: if (!w[2] && w[3] == slot) return 0; break;
+        case OP_MOVE: if (w[2] == slot) return 0; break;
+        case OP_SET: case OP_BRANCH_FALSE: case OP_BRANCH_TRUE: case OP_RETURN:
+        case OP_FINISH: case OP_LOOP_ENTER: case OP_LOOP_LEAVE: case OP_IVAR_SET:
+            if (w[1] == slot) return 0;
+            break;
+        case OP_SELF: case OP_CONST: case OP_JUMP: case OP_IVAR_GET: case OP_CONSTANT:
+            break;
+        default: return 0;
+        }
+    }
+    return 1;
+}
+
+static RB_JIT_COMPILER int sf_dead_outside(const rb_code *code, unsigned slot,
+                                           uint32_t keep_start, uint32_t keep_end) {
+    if (slot >= code->register_count || !code->orig_words || code->word_count > 4096)
+        return 0;
+    int is_local = slot < code->local_count;
+    for (uint32_t pc = 0; pc < code->word_count; pc += 4) {
+        uint32_t w[4];
+        if (!rb_code_fetch(code, pc, w)) return 0;
+        if (w[0] == OP_PROC || w[0] == OP_YIELD) return 0;
+        uint32_t ip = pc >> 2;
+        if (ip >= keep_start && ip < keep_end) continue;
+        switch (w[0]) {
+        case OP_SEND: {
+            if (w[3] > code->metadata_bytes || code->metadata_bytes - w[3] < sizeof(rb_site))
+                return 0;
+            const rb_site *sp = (const rb_site *)(code->metadata + w[3]);
+            if (is_local && (sp->flags & 1u) && !sp->argc) return 0;
+            if ((slot >= sp->args && slot - sp->args < sp->argc) || w[2] == slot) return 0;
+            break;
+        }
+        case OP_SUPER: {
+            if (w[2] > code->metadata_bytes || code->metadata_bytes - w[2] < sizeof(rb_site))
+                return 0;
+            const rb_site *sp = (const rb_site *)(code->metadata + w[2]);
+            if (slot >= sp->args && slot - sp->args < sp->argc) return 0;
+            break;
+        }
+        case OP_ARRAY: case OP_TEXT_JOIN:
+            if (slot >= w[2] && slot - w[2] < w[3]) return 0;
+            break;
+        case OP_GET: if (!w[2] && w[3] == slot) return 0; break;
+        case OP_MOVE: case OP_ARG_CONVERT: case OP_ARG_CHECK: case OP_CONSTANT_AT:
+            if (w[2] == slot) return 0;
+            break;
+        case OP_SET: case OP_BRANCH_FALSE: case OP_BRANCH_TRUE: case OP_RETURN:
+        case OP_FINISH: case OP_LOOP_ENTER: case OP_LOOP_LEAVE: case OP_IVAR_SET:
+        case OP_KEY_DEFAULT: case OP_NAMED:
+            if (w[1] == slot) return 0;
+            break;
+        case OP_SELF: case OP_CONST: case OP_JUMP: case OP_IVAR_GET:
+        case OP_CONSTANT: case OP_HASH: case OP_CLASS: case OP_DEF:
+            break;
+        default:
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static RB_JIT_COMPILER unsigned sf_alias_types(rb_jit_sf_ir *ir, unsigned nreg) {
+    unsigned opportunities = 0;
+    uint16_t value[RB_JIT_MAX_SLOTS];
+    uint8_t fix[RB_JIT_MAX_SLOTS + RB_JIT_SF_INSNS];
+    int reset = 1;
+    for (unsigned i = 0; i < ir->length; i += ir->ops[i].width) {
+        rb_jit_sf_op *op = &ir->ops[i];
+        unsigned k = op->op;
+        if (reset || ir->label[i]) {
+            for (unsigned j = 0; j < nreg; ++j) value[j] = (uint16_t)j;
+            memset(fix, 0, sizeof(fix));
+            reset = 0;
+        }
+        if (k == OP_MOVE || (k == OP_GET && !op->b)) {
+            value[op->dst] = value[k == OP_MOVE ? op->b : op->c];
+        } else if (k == OP_SET && !op->b) {
+            value[op->c] = value[op->a];
+        } else if ((k >= RB_Q_FIX_ADD && k <= RB_Q_FIX_GE) || k == RB_Q_FIX_MOD_K) {
+            unsigned left = value[op->b], right = value[op->c];
+            unsigned mask = SF_OPT_B_FIX | SF_OPT_C_FIX, before = op->opt & mask;
+            unsigned after = before | (fix[left] ? SF_OPT_B_FIX : 0u) |
+                             (fix[right] ? SF_OPT_C_FIX : 0u);
+            if (after != before) {
+                ++opportunities;
+                op->opt |= (uint16_t)after;
+            }
+            fix[left] = fix[right] = 1;
+            value[op->dst] = (uint16_t)(nreg + i);
+            fix[nreg + i] = (uint8_t)(k < RB_Q_FIX_EQ || k == RB_Q_FIX_MOD_K);
+        } else if (k == SF_OP_CONST_IMM || k == SF_OP_CONST_TBL || k == OP_SELF ||
+                   k == SF_OP_VLOAD || k == RB_Q_FIX_DIV_POW2 || k == RB_Q_FIX_MOD_POW2) {
+            value[op->dst] = (uint16_t)(nreg + i);
+        } else {
+            reset = 1;
+        }
+    }
+    return opportunities;
+}
+
 static RB_JIT_COMPILER void sf_scalar_replace_arrays(rb_state *s, rb_jit_sf_ir *ir, const rb_code *code) {
-    if (ir->is_loop || ir->has_tail || s->heap_limit != SIZE_MAX || rb_gc_observed) return;
+    int bounded = ir->tier2 && !(s->flags & RB_STRESS);
+    if ((ir->is_loop && !bounded) || ir->has_tail || s->heap_limit != SIZE_MAX || rb_gc_observed) return;
     for (uint32_t ai = 0; ai < ir->length; ) {
         rb_jit_sf_op *a_ins = &ir->ops[ai];
         if (a_ins->op == OP_ARRAY && a_ins->c <= SF_VARR_MAX) {
@@ -4802,7 +5204,9 @@ static RB_JIT_COMPILER void sf_scalar_replace_arrays(rb_state *s, rb_jit_sf_ir *
             rb_jit_slots vset = {0}, gset = {0};
             jit_slot_mark(&vset, a_ins->dst);
             int ok = 1, saw_use = 0, has_gset = 0;
-            uint32_t finish_ip = 0;
+            uint32_t finish_ip = 0, last_vread_end = 0;
+            rb_jit_slots last_vread_vset = {0}, last_vread_gset = {0};
+            int last_vread_has_gset = 0;
             uint8_t rewrite[RB_JIT_SF_INSNS];
             memset(rewrite, 0, ir->length); /* 1=VLOAD, 2=LEN, 3=EMPTY, 4=VNOP */
 
@@ -4848,6 +5252,10 @@ static RB_JIT_COMPILER void sf_scalar_replace_arrays(rb_state *s, rb_jit_sf_ir *
             for (uint32_t j = ai + a_ins->width; j < ir->length; ) {
                 const rb_jit_sf_op *ins = &ir->ops[j];
                 uint16_t op = ins->op;
+                if (bounded && saw_use && !has_gset) {
+                    const rb_jit_slots empty = {0};
+                    if (!memcmp(&vset, &empty, sizeof(vset))) { finish_ip = j; break; }
+                }
                 if (ir->label[j]) { ok = 0; break; }
                 if (op == OP_FINISH) {
                     if (jit_slot_has(&vset, ins->a)) { ok = 0; break; }
@@ -4900,6 +5308,15 @@ static RB_JIT_COMPILER void sf_scalar_replace_arrays(rb_state *s, rb_jit_sf_ir *
                         saw_use = 1;
                         rewrite[j] = 1;
                         jit_slot_clear(&vset, ins->dst);
+                        if (bounded && ins->b == a_ins->dst &&
+                            sf_single_consumer(code, ins->b, ir->start_ip + j))
+                            jit_slot_clear(&vset, ins->b);
+                        if (bounded && ir->is_loop) {
+                            last_vread_end = j + ins->width;
+                            last_vread_vset = vset;
+                            last_vread_gset = gset;
+                            last_vread_has_gset = has_gset;
+                        }
                         j += ins->width;
                         continue;
                     }
@@ -4911,6 +5328,15 @@ static RB_JIT_COMPILER void sf_scalar_replace_arrays(rb_state *s, rb_jit_sf_ir *
                         saw_use = 1;
                         rewrite[j] = (uint8_t)(op == RB_Q_ARR_LEN ? 2 : 3);
                         jit_slot_clear(&vset, ins->dst);
+                        if (bounded && ins->b == a_ins->dst &&
+                            sf_single_consumer(code, ins->b, ir->start_ip + j))
+                            jit_slot_clear(&vset, ins->b);
+                        if (bounded && ir->is_loop) {
+                            last_vread_end = j + ins->width;
+                            last_vread_vset = vset;
+                            last_vread_gset = gset;
+                            last_vread_has_gset = has_gset;
+                        }
                         j += ins->width;
                         continue;
                     }
@@ -4947,6 +5373,32 @@ static RB_JIT_COMPILER void sf_scalar_replace_arrays(rb_state *s, rb_jit_sf_ir *
                 }
                 if (dst >= 0) jit_slot_clear(&vset, (unsigned)dst);
                 j += ins->width;
+            }
+            if (bounded && ir->is_loop) {
+                const rb_jit_slots empty = {0};
+                if (has_gset || memcmp(&vset, &empty, sizeof(vset))) {
+                    if (saw_use && last_vread_end > ai && !(ir->flags & SF_META_OUTER)) {
+                        int all_dead = 1;
+                        for (unsigned k = 0; k < code->register_count; ++k) {
+                            if (!jit_slot_has(&last_vread_vset, k)) continue;
+                            if (k >= code->local_count) {
+                                if (last_use[k] < last_vread_end) continue;
+                                all_dead = 0;
+                                break;
+                            }
+                            if (!sf_dead_outside(code, k, ir->start_ip + ai, ir->start_ip + last_vread_end)) {
+                                all_dead = 0;
+                                break;
+                            }
+                        }
+                        if (all_dead) {
+                            ok = 1;
+                            finish_ip = last_vread_end;
+                            gset = last_vread_gset;
+                            has_gset = last_vread_has_gset;
+                        } else ok = 0;
+                    } else ok = 0;
+                }
             }
             if (ok && saw_use && finish_ip > ai) {
                 uint8_t aliases[SF_VARR_ALIASES];
@@ -5185,7 +5637,7 @@ static int sf_probe_leaf(const rb_state *s, const rb_code *code, const rb_jit_sf
 #endif
 
 static RB_JIT_COMPILER int analyze_safepoint(rb_state *s, rb_jit_sf_ir *ir, const rb_frame *r,
-                             uint32_t start_ip, uint32_t end_ip, int mode) {
+                             uint32_t start_ip, uint32_t end_ip, int mode, int skip_reader) {
     int is_loop = mode == 1, callee_mode = mode == 2;
     const rb_code *code = r->code;
     if (!(code->h.flags & RB_CODE_SEALED) || (code->flags & C_WORD_MASK) != C_COMPACT ||
@@ -5448,7 +5900,7 @@ static RB_JIT_COMPILER int analyze_safepoint(rb_state *s, rb_jit_sf_ir *ir, cons
             break;
         case RB_Q_SEND_RUBY:
             if (reach[i] && a < nreg && b < nreg && c < nmeta) {
-                if (sf_reader(s, ir, code, c, i)) {
+                if (!skip_reader && sf_reader(s, ir, code, c, i)) {
                     ins->op = RB_Q_SEND_RUBY;
                     ins->dst = (uint8_t)a;
                     ins->b = (uint16_t)b;
@@ -5764,6 +6216,1387 @@ static uint32_t sf_retry_analysis(rb_jit_site *site) {
     return sf_retry(site, delay > 4096 ? 4096 : delay);
 }
 
+static RB_JIT_COMPILER void sf_t2_licm(const rb_state *s, rb_jit_sf_ir *ir, const rb_code *code) {
+    (void)s;
+    if (!ir->is_loop) return;
+    unsigned nreg = code->register_count;
+    if (nreg > 256u) nreg = 256u;
+    uint8_t written[256] = {0};
+    for (unsigned i = 0; i < ir->length; i += ir->ops[i].width) {
+        const rb_jit_sf_op *ins = &ir->ops[i];
+        unsigned op = ins->op;
+        if (op == OP_SET && !ins->b) {
+            if (ins->c < nreg) written[ins->c] = 1;
+        } else if (op != OP_FINISH && op != OP_RETURN && op != SF_OP_EXIT &&
+                   op != OP_JUMP && op != OP_BRANCH_FALSE && op != OP_BRANCH_TRUE &&
+                   op != OP_KEY_DEFAULT && op != OP_IVAR_SET &&
+                   op != RB_Q_FIX_LT_BF && op != RB_Q_FIX_GT_BF && op != SF_OP_VNOP) {
+            if (ins->dst < nreg) written[ins->dst] = 1;
+        }
+    }
+    uint8_t seen[256] = {0};
+    ir->t2_licm_n = 0;
+    for (unsigned i = 0; i < ir->length && ir->t2_licm_n < 4u; i += ir->ops[i].width) {
+        const rb_jit_sf_op *ins = &ir->ops[i];
+        unsigned op = ins->op;
+        unsigned cand_slot = 256u, cand_kind = 0u;
+        if ((op == RB_Q_FIX_LT_BF || op == RB_Q_FIX_GT_BF)) {
+            if (ins->b < nreg && !written[ins->b] && !seen[ins->b] && !(ins->opt & SF_OPT_C_FIX)) {
+                cand_slot = ins->b; cand_kind = 1u;
+            } else if (ins->a < nreg && !written[ins->a] && !seen[ins->a] && !(ins->opt & SF_OPT_B_FIX)) {
+                cand_slot = ins->a; cand_kind = 1u;
+            }
+        } else if ((op >= RB_Q_FIX_ADD && op <= RB_Q_FIX_GE) || op == RB_Q_FIX_MOD_K) {
+            if (ins->b < nreg && !written[ins->b] && !seen[ins->b] && !(ins->opt & SF_OPT_B_FIX)) {
+                cand_slot = ins->b; cand_kind = 1u;
+            } else if (ins->c < nreg && !written[ins->c] && !seen[ins->c] &&
+                       !(ins->opt & (SF_OPT_C_FIX | SF_OPT_C_IMM))) {
+                cand_slot = ins->c; cand_kind = 1u;
+            }
+        } else if (op == RB_Q_STR_BYTESIZE) {
+            if (ins->b < nreg && !written[ins->b] && !seen[ins->b] && !(ins->opt & SF_OPT_B_CLASS)) {
+                cand_slot = ins->b; cand_kind = 2u;
+            }
+        } else if (op == RB_Q_ARR_AT || op == RB_Q_ARR_LEN || op == RB_Q_ARR_EMPTY ||
+                   op == RB_Q_ARR_SET || op == RB_Q_ARR_PUSH || op == RB_Q_ARR_POP) {
+            if (ins->b < nreg && !written[ins->b] && !seen[ins->b] && !(ins->opt & SF_OPT_B_CLASS)) {
+                cand_slot = ins->b; cand_kind = 3u;
+            }
+        } else if (op == RB_Q_HASH_GET || op == RB_Q_HASH_KEY || op == RB_Q_HASH_LEN ||
+                   op == RB_Q_HASH_SET) {
+            if (ins->b < nreg && !written[ins->b] && !seen[ins->b] && !(ins->opt & SF_OPT_B_CLASS)) {
+                cand_slot = ins->b; cand_kind = 4u;
+            }
+        }
+        if (cand_kind && cand_slot < nreg) {
+            seen[cand_slot] = 1;
+            ir->t2_licm_slot[ir->t2_licm_n] = (uint8_t)cand_slot;
+            ir->t2_licm_kind[ir->t2_licm_n] = (uint8_t)cand_kind;
+            ++ir->t2_licm_n;
+        }
+    }
+}
+
+static const rb_shape *sf_t2_find_shape(const rb_state *s, const rb_code *target,
+                                         const rb_shape *hint) {
+    if (hint) return hint;
+    uint32_t start = target->seed_pc >> 2, end = target->word_count >> 2;
+    for (uint32_t p = start; p < end; ++p) {
+        uint32_t w = target->words[p], raw = w & 255u;
+        uint32_t op = (raw >= RB_I_AD && raw < RB_I_PAIR) ? raw - RB_I_AD : raw;
+        if (op != OP_IVAR_GET) continue;
+        uint32_t b = (raw >= RB_I_AD && raw < RB_I_PAIR) ? (w >> 16) : ((w >> 16) & 255u);
+        if (b >= target->constant_count) continue;
+        const rb_ivar_cache *field =
+            &s->ivar_cache[(target->site_base + b) & (RB_IVAR_CACHE_SIZE - 1)];
+        if (field->epoch == s->shape_epoch && field->shape &&
+            field->name == target->constants[b])
+            return field->shape;
+    }
+    return NULL;
+}
+
+static RB_JIT_COMPILER int sf_t2_const_safe(rb_value v) {
+    if (!rb_is_heap(v)) return !rb_is_sblock(v) && v != RB_UNDEF;
+    return rb_type(v, RB_T_STRING) && (rb_header_of(v)->flags & RB_OBJ_FROZEN);
+}
+
+static RB_JIT_COMPILER int sf_t2_alloc_ic(rb_state *s, rb_jit_cache *cache, const rb_class *klass,
+                           const rb_shape *shape, const rb_code *target,
+                           uint64_t shape_sig, uint8_t nfields, uint16_t owner_slot,
+                           uint16_t *out_idx);
+
+typedef struct {
+    const rb_class *klass;
+    const rb_shape *shape;
+    const rb_code *target;
+    uint64_t shape_sig;
+    uint16_t op_idx;
+    uint8_t nfields;
+} t2_pending_ic;
+
+static RB_JIT_COMPILER void sf_t2_record_field(uint64_t *sig, uint8_t *nf, uint32_t kidx, int field) {
+    if (*nf == 255u) return;
+    if (kidx >= 4096u || field < 0 || field >= 16) { *nf = 255u; *sig = 0; return; }
+    for (unsigned i = 0; i < *nf; ++i) {
+        if (((*sig >> (i * 16u + 4u)) & 0xfffu) == kidx) return;
+    }
+    if (*nf >= 4u) { *nf = 255u; *sig = 0; return; }
+    *sig |= ((uint64_t)((kidx << 4) | (unsigned)field)) << (*nf * 16u);
+    ++(*nf);
+}
+
+/* Analyze one pure/side-effect-free linear trace through `target` into `way`,
+ * supporting up to depth-2 nested pure calls (e.g. VarNode#eval -> EnvFrame#lookup).
+ * Returns 1 on success with exact bytecode step count in `*out_steps` and identity count in `*out_ids`. */
+static RB_JIT_COMPILER int sf_t2_push(rb_jit_t2_way *way, uint8_t op, uint8_t dst,
+                                      uint8_t a, uint8_t b, uint16_t slot, rb_value lit) {
+    if (way->nops >= T2_MAX_INLINE_OPS) return 0;
+    way->ops[way->nops++] = (rb_jit_t2_mop){ op, dst, a, b, slot, lit };
+    return 1;
+}
+
+static RB_JIT_COMPILER int sf_t2_analyze_frame(const rb_state *s, const rb_jit_cache *cache,
+                                const rb_code *target, const rb_shape *shape,
+                                unsigned argc, unsigned budget, unsigned reg_base,
+                                int depth, uint8_t dst_reg, int allow_ivar_set,
+                                rb_jit_t2_way *way,
+                                int *used_shape, uint64_t *shape_sig, uint8_t *nfields,
+                                unsigned *out_steps, unsigned *out_ids,
+                                t2_pending_ic *pics, unsigned *npics) {
+    if (!target || !(target->h.flags & RB_CODE_SEALED) ||
+        !(target->h.flags & RB_CODE_SIMPLE_PARAMETERS) ||
+        (target->flags & (C_WORD_MASK | C_ARGMAP)) != C_COMPACT ||
+        target->handler_count || !target->init_regs ||
+        target->simple_arity != argc || argc > 4u ||
+        reg_base + target->register_count > T2_MAX_INLINE_REGS)
+        return 0;
+    uint32_t start = target->seed_pc >> 2, end = target->word_count >> 2;
+    if (start >= end || end - start > 64u) return 0;
+    int quick_ok = target->quick_epoch == s->lookup_epoch;
+    unsigned nreg = target->register_count;
+    unsigned nmeta = target->metadata_bytes / (unsigned)sizeof(rb_site);
+    uint32_t init_mask = (uint32_t)((1u << argc) - 1u);
+    uint32_t fix_mask = 0u;
+    int pset_slot = -1, pset_reg = -1;
+
+#define T2_SEED(reg) do { \
+    unsigned _r = (reg); \
+    if (_r >= nreg) return 0; \
+    if (!(init_mask & (1u << _r))) { \
+        if (way->nops >= T2_MAX_INLINE_OPS) return 0; \
+        if (_r + 1u == target->seed_self) { \
+            way->ops[way->nops++] = (rb_jit_t2_mop){T2_MOP_SELF, (uint8_t)(reg_base + _r), 0, 0, 0, 0}; \
+            if (depth == 0) way->has_self = 1; \
+        } else { \
+            rb_value _v = target->init_regs[_r]; \
+            if (!sf_t2_const_safe(_v)) return 0; \
+            way->ops[way->nops++] = (rb_jit_t2_mop){T2_MOP_CONST, (uint8_t)(reg_base + _r), 0, 0, 0, _v}; \
+            if (rb_is_fixnum(_v)) fix_mask |= (1u << _r); \
+        } \
+        init_mask |= (1u << _r); \
+    } \
+} while (0)
+#define T2_PUSH(opv, d, av, bv, sl, lit) do { \
+    if (!sf_t2_push(way, (uint8_t)(opv), (uint8_t)(d), (uint8_t)(av), \
+                    (uint8_t)(bv), (uint16_t)(sl), (rb_value)(lit))) return 0; \
+} while (0)
+
+    unsigned steps = 0, ids = 1u;
+    int hk_op_idx = -1, hk_dst = -1, hk_hreg = -1, hk_kreg = -1, hk_ivar_slot = -1, hk_proven = 0;
+    int last_ivar_reg = -1, last_ivar_slot = -1;
+    uint32_t p = start;
+    while (p < end) {
+        if (steps >= budget || way->nops + 2u >= T2_MAX_INLINE_OPS) return 0;
+        uint32_t w = target->words[p], raw = w & 255u, op = raw, a, b, c;
+        int is_ad = raw >= RB_I_AD && raw < RB_I_PAIR;
+        if (is_ad) { op = raw - RB_I_AD; a = (w >> 8) & 255u; b = w >> 16; c = 0; }
+        else { a = (w >> 8) & 255u; b = (w >> 16) & 255u; c = w >> 24; }
+        if (raw >= RB_I_PAIR && raw < RB_Q_FIX_ADD) return 0;
+        if (raw >= RB_Q_FIX_ADD && !quick_ok) return 0;
+        if (op != OP_IVAR_GET && op != RB_Q_HASH_KEY && op != RB_Q_HASH_GET)
+            last_ivar_reg = -1;
+
+        switch (op) {
+        case OP_MOVE:
+            T2_SEED(b);
+            if (a >= nreg) return 0;
+            T2_PUSH(T2_MOP_MOVE, reg_base + a, reg_base + b, 0, 0, 0);
+            init_mask |= (1u << a);
+            if (fix_mask & (1u << b)) fix_mask |= (1u << a); else fix_mask &= ~(1u << a);
+            ++steps; ++p;
+            break;
+        case OP_GET:
+            if (b || c >= nreg || a >= nreg) return 0;
+            T2_SEED(c);
+            T2_PUSH(T2_MOP_MOVE, reg_base + a, reg_base + c, 0, 0, 0);
+            init_mask |= (1u << a);
+            if (fix_mask & (1u << c)) fix_mask |= (1u << a); else fix_mask &= ~(1u << a);
+            ++steps; ++p;
+            break;
+        case OP_SET:
+            if (b || c >= nreg || a >= nreg) return 0;
+            T2_SEED(a);
+            T2_PUSH(T2_MOP_MOVE, reg_base + c, reg_base + a, 0, 0, 0);
+            init_mask |= (1u << c);
+            if (fix_mask & (1u << a)) fix_mask |= (1u << c); else fix_mask &= ~(1u << c);
+            ++steps; ++p;
+            break;
+        case OP_SELF:
+            if (a >= nreg) return 0;
+            T2_PUSH(T2_MOP_SELF, reg_base + a, 0, 0, 0, 0);
+            if (depth == 0) way->has_self = 1;
+            init_mask |= (1u << a);
+            fix_mask &= ~(1u << a);
+            ++steps; ++p;
+            break;
+        case OP_CONST: {
+            if (a >= nreg || b >= target->constant_count) return 0;
+            rb_value v = target->constants[b];
+            if (!sf_t2_const_safe(v)) return 0;
+            T2_PUSH(T2_MOP_CONST, reg_base + a, 0, 0, 0, v);
+            init_mask |= (1u << a);
+            if (rb_is_fixnum(v)) fix_mask |= (1u << a); else fix_mask &= ~(1u << a);
+            ++steps; ++p;
+            break;
+        }
+        case OP_IVAR_GET: {
+            if (c || a >= nreg || b >= target->constant_count || !shape ||
+                !rb_is_symbol(target->constants[b])) return 0;
+            int field = object_field(shape, target->constants[b]);
+            if (field < 0 || field >= RB_INLINE_FIELDS) return 0;
+            *used_shape = 1;
+            sf_t2_record_field(shape_sig, nfields, b, field);
+            if (field == pset_slot && pset_reg >= 0) {
+                T2_PUSH(T2_MOP_MOVE, reg_base + a, (unsigned)pset_reg, 0, 0, 0);
+                last_ivar_reg = -1;
+            } else {
+                T2_PUSH(T2_MOP_IVAR, reg_base + a, 0, 0, (uint16_t)field, 0);
+                last_ivar_reg = (int)(reg_base + a);
+                last_ivar_slot = field;
+            }
+            init_mask |= (1u << a);
+            fix_mask &= ~(1u << a);
+            ++steps; ++p;
+            break;
+        }
+        case OP_IVAR_SET: {
+            /* Atomic commit-at-finish shaped ivar update (depth 0, existing slot, <= 1 per way). */
+            if (!allow_ivar_set || depth > 0 || pset_slot >= 0 || c || a >= nreg ||
+                b >= target->constant_count || !shape || !rb_is_symbol(target->constants[b]))
+                return 0;
+            int field = object_field(shape, target->constants[b]);
+            if (field < 0 || field >= RB_INLINE_FIELDS) return 0;
+            T2_SEED(a);
+            unsigned hold = reg_base + nreg;
+            if (hold >= T2_MAX_INLINE_REGS) return 0;
+            *used_shape = 1;
+            sf_t2_record_field(shape_sig, nfields, b, field);
+            T2_PUSH(T2_MOP_MOVE, hold, reg_base + a, 0, 0, 0);
+            pset_slot = field;
+            pset_reg = (int)hold;
+            way->has_ivar_set = 1;
+            ++steps; ++p;
+            break;
+        }
+        case RB_Q_FIX_ADD: case RB_Q_FIX_SUB: case RB_Q_FIX_MUL: {
+            if (a >= nreg) return 0;
+            T2_SEED(b); T2_SEED(c);
+            uint8_t mop = op == RB_Q_FIX_ADD ? T2_MOP_FIX_ADD :
+                          op == RB_Q_FIX_SUB ? T2_MOP_FIX_SUB : T2_MOP_FIX_MUL;
+            T2_PUSH(mop, reg_base + a, reg_base + b, reg_base + c, 0, 0);
+            init_mask |= (1u << a);
+            fix_mask |= (1u << a);
+            ++steps; ++p;
+            break;
+        }
+        case RB_Q_FIX_MOD_K: {
+            if (a >= nreg || c >= nmeta) return 0;
+            unsigned arg = ((const rb_site *)target->metadata)[c].args;
+            T2_SEED(b); T2_SEED(arg);
+            T2_PUSH(T2_MOP_FIX_MOD_K, reg_base + a, reg_base + b, reg_base + arg, 0, 0);
+            init_mask |= (1u << a);
+            fix_mask |= (1u << a);
+            ++steps; ++p;
+            break;
+        }
+        case RB_Q_FIX_DIV_POW2: case RB_Q_FIX_MOD_POW2:
+            if (a >= nreg || !c || (op == RB_Q_FIX_DIV_POW2 && c > 62u)) return 0;
+            T2_SEED(b);
+            T2_PUSH(op == RB_Q_FIX_DIV_POW2 ? T2_MOP_FIX_DIV_POW2 : T2_MOP_FIX_MOD_POW2,
+                     reg_base + a, reg_base + b, 0, (uint16_t)c, 0);
+            init_mask |= (1u << a);
+            fix_mask |= (1u << a);
+            ++steps; ++p;
+            break;
+        case RB_Q_FIX_LT: case RB_Q_FIX_LE: case RB_Q_FIX_GT: case RB_Q_FIX_GE:
+        case RB_Q_FIX_EQ: {
+            if (a >= nreg) return 0;
+            T2_SEED(b); T2_SEED(c);
+            uint8_t mop = op == RB_Q_FIX_LT ? T2_MOP_FIX_LT :
+                          op == RB_Q_FIX_LE ? T2_MOP_FIX_LE :
+                          op == RB_Q_FIX_GT ? T2_MOP_FIX_GT :
+                          op == RB_Q_FIX_GE ? T2_MOP_FIX_GE : T2_MOP_FIX_EQ;
+            T2_PUSH(mop, reg_base + a, reg_base + b, reg_base + c, 0, 0);
+            init_mask |= (1u << a);
+            fix_mask &= ~(1u << a);
+            ++steps; ++p;
+            break;
+        }
+        case RB_Q_FIX_LT_BF: case RB_Q_FIX_GT_BF: {
+            if (p + 1u >= end || a >= nreg || b >= nreg || c <= p + 1u || c > end) return 0;
+            if ((target->words[p + 1u] & 255u) != OP_BRANCH_FALSE) return 0;
+            unsigned tmp = reg_base + nreg + (pset_slot >= 0 ? 1u : 0u);
+            if (tmp >= T2_MAX_INLINE_REGS) return 0;
+            T2_SEED(a); T2_SEED(b);
+            T2_PUSH(op == RB_Q_FIX_LT_BF ? T2_MOP_FIX_LT : T2_MOP_FIX_GT,
+                     tmp, reg_base + a, reg_base + b, 0, 0);
+            T2_PUSH(T2_MOP_GUARD_TRUTHY, 0, tmp, 0, 0, 0);
+            steps += 2u; p += 2u;
+            break;
+        }
+        case RB_Q_OBJ_EQ: case RB_Q_OBJ_NEQ:
+            if (a >= nreg || !(s->fast_flags & RB_FAST_NIL_CMP)) return 0;
+            T2_SEED(b); T2_SEED(c);
+            T2_PUSH(op == RB_Q_OBJ_EQ ? T2_MOP_OBJ_EQ : T2_MOP_OBJ_NEQ,
+                     reg_base + a, reg_base + b, reg_base + c, 0, 0);
+            init_mask |= (1u << a);
+            fix_mask &= ~(1u << a);
+            ++steps; ++p;
+            break;
+        case RB_Q_STR_BYTESIZE: case RB_Q_ARR_LEN: case RB_Q_ARR_EMPTY: case RB_Q_HASH_LEN: {
+            if (a >= nreg) return 0;
+            T2_SEED(b);
+            uint8_t mop = op == RB_Q_STR_BYTESIZE ? T2_MOP_STR_BYTESIZE :
+                          op == RB_Q_ARR_LEN ? T2_MOP_ARR_LEN :
+                          op == RB_Q_ARR_EMPTY ? T2_MOP_ARR_EMPTY : T2_MOP_HASH_LEN;
+            T2_PUSH(mop, reg_base + a, reg_base + b, 0, 0, 0);
+            init_mask |= (1u << a);
+            if (op == RB_Q_ARR_EMPTY) fix_mask &= ~(1u << a); else fix_mask |= (1u << a);
+            ++steps; ++p;
+            break;
+        }
+        case RB_Q_ARR_AT: case RB_Q_HASH_KEY: case RB_Q_HASH_GET: {
+            if (a >= nreg) return 0;
+            if (op != RB_Q_ARR_AT &&
+                (s->fast_flags & (RB_FAST_STR_KEY | RB_FAST_INT_KEY)) !=
+                (RB_FAST_STR_KEY | RB_FAST_INT_KEY))
+                return 0;
+            T2_SEED(b); T2_SEED(c);
+            if (op == RB_Q_HASH_GET && hk_proven && hk_op_idx >= 0 &&
+                (int)(reg_base + c) == hk_kreg &&
+                ((int)(reg_base + b) == hk_hreg ||
+                 (hk_ivar_slot >= 0 && (int)(reg_base + b) == last_ivar_reg &&
+                  last_ivar_slot == hk_ivar_slot))) {
+                /* Fuse `if h.key?(k); h[k]` into one guarded HASH_GET (fails on miss). */
+                way->nops = (uint8_t)hk_op_idx;
+                T2_PUSH(T2_MOP_HASH_GET, reg_base + a, (unsigned)hk_hreg, (unsigned)hk_kreg, 0, 0);
+                if (hk_dst >= 0 && hk_dst != (int)(reg_base + a))
+                    T2_PUSH(T2_MOP_CONST, (unsigned)hk_dst, 0, 0, 0, RB_TRUE);
+                hk_op_idx = -1; hk_proven = 0;
+                last_ivar_reg = -1;
+                init_mask |= (1u << a);
+                fix_mask &= ~(1u << a);
+                ++steps; ++p;
+                break;
+            }
+            uint8_t mop = op == RB_Q_ARR_AT ? T2_MOP_ARR_AT :
+                          op == RB_Q_HASH_KEY ? T2_MOP_HASH_KEY : T2_MOP_HASH_GET;
+            unsigned op_pos = way->nops;
+            T2_PUSH(mop, reg_base + a, reg_base + b, reg_base + c, 0, 0);
+            if (op == RB_Q_HASH_KEY) {
+                hk_op_idx = (int)op_pos;
+                hk_dst = (int)(reg_base + a);
+                hk_hreg = (int)(reg_base + b);
+                hk_kreg = (int)(reg_base + c);
+                hk_ivar_slot = ((int)(reg_base + b) == last_ivar_reg) ? last_ivar_slot : -1;
+                hk_proven = 0;
+            } else {
+                hk_op_idx = -1; hk_proven = 0;
+            }
+            last_ivar_reg = -1;
+            init_mask |= (1u << a);
+            fix_mask &= ~(1u << a);
+            ++steps; ++p;
+            break;
+        }
+        case RB_Q_SEND_RUBY: {
+            /* Depth-2 pure callee inlining (e.g. VarNode#eval -> EnvFrame#lookup, OldNode#weight -> Envelope#score). */
+            if (depth > 0 || pset_slot >= 0 || !pics || *npics >= 2u || a >= nreg || b >= nreg || c >= nmeta)
+                return 0;
+            const rb_site *sp = &((const rb_site *)target->metadata)[c];
+            if ((sp->flags & ~1u) || sp->argc > 4u || sp->args + sp->argc > nreg) return 0;
+            T2_SEED(b);
+            for (unsigned ak = 0; ak < sp->argc; ++ak) T2_SEED(sp->args + ak);
+            uint32_t packed = (uint32_t)c | ((p & 0xffffu) << 8);
+            const rb_class *ck = NULL;
+            const rb_code *ct = NULL;
+            const rb_shape *cs = NULL;
+            if (cache->sf_edges_used) {
+                for (unsigned e_i = 0; e_i < RB_JIT_SF_EDGES; ++e_i) {
+                    const rb_jit_sf_edge *e = &cache->sf_edges[e_i];
+                    if (e->caller == target && e->packed == packed && !e->caller_origin &&
+                        e->klass && e->target) {
+                        ck = e->klass; ct = e->target; cs = e->shape;
+                        break;
+                    }
+                }
+            }
+            if (!ck && target->ic_epoch == s->quick_epoch && c < target->ic_count &&
+                target->ics[c].klass && target->ics[c].target) {
+                ck = target->ics[c].klass;
+                ct = target->ics[c].target;
+            }
+            if (!ck || !ct || ct == target) return 0;
+            const rb_shape *cshp = sf_t2_find_shape(s, ct, cs);
+            unsigned sub_base = reg_base + nreg;
+            unsigned guard_idx = way->nops;
+            T2_PUSH(T2_MOP_SUB_GUARD, 0, reg_base + b, 0, 0, 0);
+            for (unsigned ak = 0; ak < sp->argc; ++ak)
+                T2_PUSH(T2_MOP_MOVE, sub_base + ak, reg_base + sp->args + ak, 0, 0, 0);
+            int sub_used_shape = 0;
+            uint64_t sub_sig = 0;
+            uint8_t sub_nf = 0;
+            unsigned sub_steps = 0, sub_ids = 0;
+            unsigned sub_budget = budget > steps + 1u ? budget - steps - 1u : 0u;
+            if (!sub_budget ||
+                !sf_t2_analyze_frame(s, cache, ct, cshp, sp->argc, sub_budget, sub_base,
+                                      depth + 1, (uint8_t)(reg_base + a), 0, way,
+                                      &sub_used_shape, &sub_sig, &sub_nf,
+                                      &sub_steps, &sub_ids, NULL, NULL))
+                return 0;
+            way->ops[guard_idx].b = (uint8_t)sub_used_shape;
+            pics[(*npics)++] = (t2_pending_ic){
+                ck, sub_used_shape ? cshp : NULL, ct,
+                sub_used_shape && sub_nf != 255u ? sub_sig : 0u,
+                (uint16_t)guard_idx,
+                sub_used_shape && sub_nf != 255u ? sub_nf : 0u
+            };
+            /* Restore outer self/ivars if more instructions follow before FINISH. */
+            if (p + 1u < end && (target->words[p + 1u] & 255u) != OP_FINISH &&
+                (target->words[p + 1u] & 255u) != OP_RETURN)
+                T2_PUSH(T2_MOP_RESTORE_SELF, 0, 0, 0, 0, 0);
+            init_mask |= (1u << a);
+            fix_mask &= ~(1u << a);
+            steps += 1u + sub_steps;
+            ids += sub_ids;
+            ++p;
+            break;
+        }
+        case OP_BRANCH_FALSE: case OP_BRANCH_TRUE:
+            if (b <= p || b > end) return 0;
+            T2_SEED(a);
+            T2_PUSH(op == OP_BRANCH_FALSE ? T2_MOP_GUARD_TRUTHY : T2_MOP_GUARD_FALSY,
+                     0, reg_base + a, 0, 0, 0);
+            if (op == OP_BRANCH_FALSE && hk_op_idx >= 0 && (int)(reg_base + a) == hk_dst)
+                hk_proven = 1;
+            else { hk_op_idx = -1; hk_proven = 0; }
+            ++steps; ++p;
+            break;
+        case OP_JUMP:
+            if (b <= p || b > end) return 0;
+            ++steps; p = b;
+            break;
+        case OP_FINISH: case OP_RETURN:
+            T2_SEED(a);
+            if (depth == 0) {
+                if (pset_slot >= 0)
+                    T2_PUSH(T2_MOP_IVAR_SET, 0, (unsigned)pset_reg, 0, (uint16_t)pset_slot, 0);
+                T2_PUSH(T2_MOP_FINISH, 0, reg_base + a, 0, 0, 0);
+                way->ret_fixnum = (uint8_t)!!(fix_mask & (1u << a));
+            } else if (reg_base + a != dst_reg) {
+                T2_PUSH(T2_MOP_MOVE, dst_reg, reg_base + a, 0, 0, 0);
+            }
+            ++steps;
+            *out_steps = steps;
+            *out_ids = ids;
+            return 1;
+        default:
+            return 0;
+        }
+    }
+#undef T2_SEED
+#undef T2_PUSH
+    return 0;
+}
+
+static RB_JIT_COMPILER int sf_t2_analyze_callee(rb_state *s, rb_jit_cache *cache, const rb_code *target,
+                                 const rb_shape *shape, unsigned argc, unsigned budget,
+                                 int allow_ivar_set, uint16_t owner_slot, rb_jit_t2_way *way,
+                                 uint64_t *out_sig, uint8_t *out_nf) {
+    memset(way, 0, sizeof(*way));
+    way->argc = (uint8_t)argc;
+    way->nregs = target ? (uint8_t)target->register_count : 0u;
+    int used_shape = 0;
+    uint64_t sig = 0;
+    uint8_t nf = 0;
+    unsigned steps = 0, ids = 0, npics = 0;
+    t2_pending_ic pics[2];
+    if (!sf_t2_analyze_frame(s, cache, target, shape, argc, budget, 0u, 0, 0u,
+                              allow_ivar_set, way, &used_shape, &sig, &nf, &steps, &ids, pics, &npics))
+        return 0;
+    if (steps > 200u || ids > 8u) return 0;
+    for (unsigned k = 0; k < npics; ++k) {
+        uint16_t sub_ic = 0;
+        if (!sf_t2_alloc_ic(s, cache, pics[k].klass, pics[k].shape, pics[k].target,
+                             pics[k].shape_sig, pics[k].nfields, owner_slot, &sub_ic))
+            return 0;
+        way->ops[pics[k].op_idx].slot = sub_ic;
+    }
+    way->has_shape = (uint8_t)used_shape;
+    way->steps = (uint8_t)steps;
+    way->id_delta = (uint8_t)ids;
+    *out_sig = used_shape && nf != 255u ? sig : 0u;
+    *out_nf = used_shape && nf != 255u ? nf : 0u;
+    return 1;
+}
+
+static RB_JIT_COMPILER int sf_t2_alloc_ic(rb_state *s, rb_jit_cache *cache, const rb_class *klass,
+                           const rb_shape *shape, const rb_code *target,
+                           uint64_t shape_sig, uint8_t nfields, uint16_t owner_slot,
+                           uint16_t *out_idx) {
+    if (!cache->t2_ics) {
+        size_t ibytes = sizeof(rb_jit_t2_ic) * T2_IC_CAP;
+        rb_value saved = s->pending_error;
+        uint64_t debt = s->gc.debt;
+        rb_jit_t2_ic *mem = (rb_jit_t2_ic *)rb_mem(s, NULL, 0, ibytes);
+        s->gc.debt = debt;
+        if (!mem) {
+            rb_root_store(s, &s->pending_error, saved);
+            return 0;
+        }
+        memset(mem, 0, ibytes);
+        cache->t2_ics = mem;
+        cache->meta_bytes += (uint32_t)ibytes;
+        cache->t2_ic_next = 0;
+        cache->t2_ic_high = 0;
+        cache->t2_stale_mask = 0;
+    }
+    /* Reuse a dead/empty slot if available before wrapping. */
+    for (unsigned probe = 0; probe < T2_IC_CAP; ++probe) {
+        uint16_t idx = (uint16_t)((cache->t2_ic_next + probe) & (T2_IC_CAP - 1u));
+        if (!cache->t2_ics[idx].klass) {
+            if (shape) mark_shape_used(s, shape->id);
+            cache->t2_ics[idx] = (rb_jit_t2_ic){ klass, shape, target, shape_sig, owner_slot, nfields };
+            cache->t2_ic_next = (uint16_t)((idx + 1u) & (T2_IC_CAP - 1u));
+            if (idx + 1u > cache->t2_ic_high) cache->t2_ic_high = (uint16_t)(idx + 1u);
+            *out_idx = idx;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static RB_JIT_COMPILER void sf_t2_inline_calls(rb_state *s, rb_jit_sf_ir *ir, const rb_code *code,
+                                uint16_t owner_slot, rb_jit_t2_call *calls_buf) {
+    rb_jit_cache *cache = (rb_jit_cache *)s->jit;
+    unsigned budget = 40u;
+    unsigned max_ways = 2u;
+    unsigned nmeta = code->metadata_bytes / (unsigned)sizeof(rb_site);
+    unsigned total_steps = 0;
+    ir->t2_ncalls = 0;
+    ir->t2_calls = calls_buf;
+
+    for (unsigned i = 0; i < ir->length && ir->t2_ncalls < T2_MAX_INLINE_SITES;
+         i += ir->ops[i].width) {
+        const rb_jit_sf_op *ins = &ir->ops[i];
+        if (ins->op != SF_OP_CALL_RUBY || ins->cond != SF_CALL_PLAIN || ins->c >= nmeta)
+            continue;
+        const rb_site *sp = &((const rb_site *)code->metadata)[ins->c];
+        if ((sp->flags & ~1u) || sp->argc > 4u) continue;
+        uint32_t packed = (uint32_t)ins->c | (((uint32_t)ins->literal & 0xffffu) << 8);
+
+        /* Collect ALL distinct (klass, target, shape) candidates from warm sf_edges / IC
+         * so non-inlinable recursive classes never starve inlinable leaf classes in PIC_2. */
+        const rb_class *c_cls[8];
+        const rb_code *c_tgt[8];
+        const rb_shape *c_shp[8];
+        unsigned nc = 0;
+        if (cache->sf_edges_used) {
+            for (unsigned e_i = 0; e_i < RB_JIT_SF_EDGES && nc < 8u; ++e_i) {
+                const rb_jit_sf_edge *e = &cache->sf_edges[e_i];
+                if (e->caller != code || e->packed != packed || e->caller_origin ||
+                    !e->klass || !e->target)
+                    continue;
+                int dup = 0;
+                for (unsigned j = 0; j < nc; ++j)
+                    if (c_cls[j] == e->klass) { dup = 1; break; }
+                if (dup) continue;
+                c_cls[nc] = e->klass;
+                c_tgt[nc] = e->target;
+                c_shp[nc] = e->shape;
+                ++nc;
+            }
+        }
+        if (nc < 8u && code->ic_epoch == s->quick_epoch && ins->c < code->ic_count) {
+            const rb_site_ic *ic = &code->ics[ins->c];
+            if (ic->klass && ic->target) {
+                int dup = 0;
+                for (unsigned j = 0; j < nc; ++j)
+                    if (c_cls[j] == ic->klass) { dup = 1; break; }
+                if (!dup) {
+                    c_cls[nc] = ic->klass;
+                    c_tgt[nc] = ic->target;
+                    c_shp[nc] = NULL;
+                    ++nc;
+                }
+            }
+        }
+        if (!nc) continue;
+
+        rb_jit_t2_call *vc = &calls_buf[ir->t2_ncalls];
+        vc->ir_pc = (uint8_t)i;
+        vc->nways = 0;
+        vc->vobj_way = -1;
+        const int allow_ivar_set = 1;
+        for (unsigned k = 0; k < nc && vc->nways < max_ways; ++k) {
+            if (c_tgt[k] == code) continue; /* Never inline self-recursion. */
+            const rb_shape *shp = sf_t2_find_shape(s, c_tgt[k], c_shp[k]);
+            rb_jit_t2_way way;
+            uint64_t wsig = 0;
+            uint8_t wnf = 0;
+            if (!sf_t2_analyze_callee(s, cache, c_tgt[k], shp, sp->argc, budget,
+                                       allow_ivar_set, owner_slot, &way, &wsig, &wnf))
+                continue;
+            if (ir->is_loop &&
+                (unsigned)RB_JIT_MAX_TRIPS * (ir->length + total_steps + way.steps) >= 58000u)
+                continue;
+            uint16_t ic_idx = 0;
+            if (!sf_t2_alloc_ic(s, cache, c_cls[k], way.has_shape ? shp : NULL,
+                                 c_tgt[k], wsig, wnf, owner_slot, &ic_idx))
+                continue;
+            way.ic_idx = ic_idx;
+            vc->ways[vc->nways++] = way;
+            total_steps += way.steps;
+        }
+        if (vc->nways) {
+            ++ir->t2_ncalls;
+        }
+    }
+}
+
+static RB_JIT_COMPILER void sf_t2_scan_last_use(const rb_jit_sf_ir *ir, const rb_code *code,
+                                 uint32_t from, uint8_t last_use[RB_JIT_MAX_SLOTS]) {
+    unsigned nreg = code->register_count;
+    unsigned nmeta = code->metadata_bytes / (unsigned)sizeof(rb_site);
+    memset(last_use, 0, nreg);
+    for (uint32_t j = from; j < ir->length; ) {
+        const rb_jit_sf_op *ins = &ir->ops[j];
+        uint16_t op = ins->op;
+        if (ir->label[j]) break;
+        switch (op) {
+        case OP_MOVE: last_use[ins->b] = (uint8_t)j; break;
+        case OP_GET: if (!ins->b) last_use[ins->c] = (uint8_t)j; break;
+        case OP_SET: last_use[ins->a] = (uint8_t)j; break;
+        case OP_FINISH: case OP_RETURN: case OP_BRANCH_FALSE: case OP_BRANCH_TRUE:
+        case OP_IVAR_SET:
+            last_use[ins->a] = (uint8_t)j; break;
+        case RB_Q_FIX_LT_BF: case RB_Q_FIX_GT_BF:
+            last_use[ins->a] = (uint8_t)j; last_use[ins->b] = (uint8_t)j; break;
+        case OP_ARRAY: case SF_OP_VARRAY:
+            for (unsigned k = 0; k < ins->c && ins->b + k < nreg; ++k)
+                last_use[ins->b + k] = (uint8_t)j;
+            break;
+        case RB_Q_HASH_SET: case SF_OP_VHASH_SET: case RB_Q_ARR_SET:
+            last_use[ins->b] = (uint8_t)j;
+            last_use[ins->c] = (uint8_t)j;
+            if (ins->c + 1u < nreg) last_use[ins->c + 1u] = (uint8_t)j;
+            break;
+        case SF_OP_CALL_RUBY: case SF_OP_TAIL_SELF: case SF_OP_LEAF:
+        case RB_Q_CLASS_NEW: case SF_OP_VOBJ_NEW:
+            last_use[ins->b] = (uint8_t)j;
+            if (ins->c < nmeta) {
+                const rb_site *sp = &((const rb_site *)code->metadata)[ins->c];
+                for (unsigned k = 0; k < sp->argc && sp->args + k < nreg; ++k)
+                    last_use[sp->args + k] = (uint8_t)j;
+            }
+            break;
+        case RB_Q_ARR_PUSH:
+            last_use[ins->b] = (uint8_t)j;
+            for (unsigned k = 0; k < ins->c && ins->a + k < nreg; ++k)
+                last_use[ins->a + k] = (uint8_t)j;
+            break;
+        case RB_Q_ARR_AT: case RB_Q_HASH_GET: case RB_Q_HASH_KEY:
+        case RB_Q_STR_ADD: case RB_Q_STR_EQ:
+        case RB_Q_FIX_ADD: case RB_Q_FIX_SUB: case RB_Q_FIX_MUL:
+        case RB_Q_FIX_DIV: case RB_Q_FIX_MOD: case RB_Q_FIX_MOD_K:
+        case RB_Q_FIX_AND: case RB_Q_FIX_OR: case RB_Q_FIX_XOR:
+        case RB_Q_FIX_EQ: case RB_Q_FIX_LT: case RB_Q_FIX_LE:
+        case RB_Q_FIX_GT: case RB_Q_FIX_GE:
+        case RB_Q_OBJ_EQ: case RB_Q_OBJ_NEQ:
+        case RB_Q_FLT_ADD: case RB_Q_FLT_SUB: case RB_Q_FLT_MUL:
+            last_use[ins->b] = (uint8_t)j;
+            last_use[ins->c] = (uint8_t)j;
+            break;
+        case RB_Q_ARR_LEN: case RB_Q_ARR_EMPTY: case RB_Q_ARR_POP:
+        case RB_Q_FIX_MOD_POW2: case RB_Q_FIX_DIV_POW2:
+        case RB_Q_STR_BYTESIZE: case RB_Q_HASH_LEN:
+        case RB_Q_INT_TOF: case RB_Q_FLT_ABS: case RB_Q_FLT_TOI:
+        case OP_ARG_CONVERT:
+            last_use[ins->b] = (uint8_t)j;
+            break;
+        case OP_SELF: case SF_OP_CONST_IMM: case SF_OP_CONST_TBL: case SF_OP_CONST_STR:
+        case SF_OP_CORE: case OP_CONSTANT: case OP_IVAR_GET: case OP_HASH:
+        case SF_OP_VHASH_NEW: case SF_OP_VHASH_GET: case SF_OP_VLOAD: case SF_OP_VNOP:
+        case SF_OP_HASH_CACHED:
+            break;
+        case OP_JUMP:
+            return;
+        default:
+            memset(last_use, 0xff, nreg);
+            return;
+        }
+        if (op == OP_FINISH || op == OP_RETURN) return;
+        j += ins->width;
+    }
+}
+
+static RB_JIT_COMPILER int sf_t2_key_safe(const rb_code *code, uint16_t kidx) {
+    if (kidx >= code->constant_count || kidx >= 4096u) return 0;
+    rb_value v = code->constants[kidx];
+    if (rb_is_fixnum(v) || rb_is_symbol(v)) return 1;
+    return rb_type(v, RB_T_STRING) &&
+           (((const rb_string *)rb_header_of(v))->flags & RB_STR_INTERNED);
+}
+
+static const rb_jit_t2_call *sf_t2_find_call(const rb_jit_sf_ir *ir, uint32_t ip) {
+    if (!ir->t2_ncalls || !ir->t2_calls) return NULL;
+    for (unsigned k = 0; k < ir->t2_ncalls; ++k)
+        if (ir->t2_calls[k].ir_pc == ip && ir->t2_calls[k].nways) return &ir->t2_calls[k];
+    return NULL;
+}
+
+/* Tier-2 Stage B1: Dead-after-use small Hash scalar replacement (1..2 constant keys).
+ * Virtualizes OP_HASH + RB_Q_HASH_SET + RB_Q_HASH_GET/KEY/LEN across pure ops and
+ * Tier-2-inlined pure calls, materializing via SF_L_VMAT_T2 on any cold guard exit. */
+static RB_JIT_COMPILER void sf_t2_vhash(rb_state *s, rb_jit_sf_ir *ir, const rb_code *code) {
+    if (ir->has_tail || s->heap_limit != SIZE_MAX || rb_gc_observed ||
+        (s->flags & RB_STRESS) || (ir->flags & SF_META_OUTER))
+        return;
+    if ((s->fast_flags & (RB_FAST_STR_KEY | RB_FAST_INT_KEY | RB_FAST_HASH_DEFAULT)) !=
+        (RB_FAST_STR_KEY | RB_FAST_INT_KEY | RB_FAST_HASH_DEFAULT))
+        return;
+    unsigned nreg = code->register_count;
+    unsigned nmeta = code->metadata_bytes / (unsigned)sizeof(rb_site);
+    uint16_t kmap_init[RB_JIT_MAX_SLOTS];
+    for (unsigned k = 0; k < nreg; ++k) kmap_init[k] = UINT16_MAX;
+    /* Seed immutable hoisted constants from [0 .. prefix_end) and [0 .. seed_pc). */
+    if (code->orig_words && code->word_count <= 4096u) {
+        uint16_t hoisted[RB_JIT_MAX_SLOTS];
+        memset(hoisted, 0, nreg * sizeof(uint16_t));
+        uint32_t prefix_end = 0;
+        int scan_ok = 1;
+        for (uint32_t pc = 0; pc < (ir->start_ip << 2) && pc < code->word_count; pc += 4u) {
+            uint32_t w[4];
+            if (!rb_code_fetch(code, pc, w)) { scan_ok = 0; break; }
+            if (w[0] == OP_JUMP || w[0] == OP_BRANCH_FALSE || w[0] == OP_BRANCH_TRUE ||
+                w[0] == OP_KEY_DEFAULT || w[0] == OP_LOOP_ENTER || w[0] == OP_LOOP_LEAVE ||
+                w[0] == OP_RETURN || w[0] == OP_FINISH)
+                break;
+            if (w[0] == OP_CONST && w[1] >= code->local_count && w[1] < nreg &&
+                w[2] < code->constant_count)
+                hoisted[w[1]] = (uint16_t)(w[2] + 1u);
+            else if (w[0] == OP_MOVE || w[0] == OP_SELF || w[0] == OP_GET ||
+                     w[0] == OP_IVAR_GET || w[0] == OP_CONSTANT || w[0] == OP_HASH ||
+                     w[0] == OP_ARRAY || w[0] == OP_SEND || w[0] == OP_SUPER ||
+                     w[0] == OP_TEXT_JOIN || w[0] == OP_PROC || w[0] == OP_ARG_CONVERT ||
+                     w[0] == OP_CLASS || w[0] == OP_DEF || w[0] == OP_NAMED ||
+                     w[0] == OP_CONSTANT_AT) {
+                if (w[1] < nreg) hoisted[w[1]] = 0;
+            } else if (w[0] == OP_SET) {
+                if (!w[2] && w[3] < nreg) hoisted[w[3]] = 0;
+            }
+            prefix_end = pc + 4u;
+        }
+        for (uint32_t pc = prefix_end; scan_ok && pc < code->word_count; pc += 4u) {
+            uint32_t w[4];
+            if (!rb_code_fetch(code, pc, w)) { scan_ok = 0; break; }
+            switch (w[0]) {
+            case OP_MOVE: case OP_SELF: case OP_CONST: case OP_GET: case OP_IVAR_GET:
+            case OP_CONSTANT: case OP_HASH: case OP_ARRAY: case OP_SEND: case OP_SUPER:
+            case OP_TEXT_JOIN: case OP_PROC: case OP_ARG_CONVERT:
+            case OP_CLASS: case OP_DEF: case OP_NAMED: case OP_CONSTANT_AT:
+                if (w[1] < nreg) hoisted[w[1]] = 0;
+                break;
+            case OP_SET:
+                if (!w[2] && w[3] < nreg) hoisted[w[3]] = 0;
+                break;
+            case OP_JUMP: case OP_BRANCH_FALSE: case OP_BRANCH_TRUE: case OP_KEY_DEFAULT:
+                if ((w[2] << 2) < prefix_end) scan_ok = 0;
+                break;
+            case OP_RETURN: case OP_FINISH: case OP_LOOP_ENTER: case OP_LOOP_LEAVE:
+            case OP_IVAR_SET: case OP_ARG_CHECK: case OP_YIELD:
+                break;
+            default:
+                scan_ok = 0;
+                break;
+            }
+        }
+        if (scan_ok) {
+            for (unsigned pa = code->local_count; pa < nreg; ++pa) {
+                if (hoisted[pa] && sf_t2_key_safe(code, (uint16_t)(hoisted[pa] - 1u)))
+                    kmap_init[pa] = (uint16_t)(hoisted[pa] - 1u);
+            }
+        }
+    }
+    uint16_t kmap_hoisted[RB_JIT_MAX_SLOTS];
+    memcpy(kmap_hoisted, kmap_init, nreg * sizeof(uint16_t));
+
+    for (uint32_t hi = 0; hi < ir->length; ) {
+        rb_jit_sf_op *h_ins = &ir->ops[hi];
+        if (ir->label[hi]) {
+            memcpy(kmap_init, kmap_hoisted, nreg * sizeof(uint16_t));
+        }
+        if (h_ins->op == SF_OP_CONST_IMM || h_ins->op == SF_OP_CONST_TBL) {
+            kmap_init[h_ins->dst] = sf_t2_key_safe(code, h_ins->b) ? h_ins->b : UINT16_MAX;
+            hi += h_ins->width; continue;
+        }
+        if (h_ins->op == OP_MOVE) { kmap_init[h_ins->dst] = kmap_init[h_ins->b]; hi += h_ins->width; continue; }
+        if (h_ins->op == OP_GET && !h_ins->b) { kmap_init[h_ins->dst] = kmap_init[h_ins->c]; hi += h_ins->width; continue; }
+        if (h_ins->op == OP_SET && !h_ins->b) { kmap_init[h_ins->c] = kmap_init[h_ins->a]; hi += h_ins->width; continue; }
+        if (h_ins->op != OP_HASH) {
+            if (h_ins->dst < nreg) kmap_init[h_ins->dst] = UINT16_MAX;
+            hi += h_ins->width; continue;
+        }
+
+        /* Candidate fresh OP_HASH at hi. */
+        uint16_t kmap[RB_JIT_MAX_SLOTS];
+        memcpy(kmap, kmap_init, nreg * sizeof(uint16_t));
+        kmap[h_ins->dst] = UINT16_MAX;
+        rb_jit_slots vset = {0}, gset = {0};
+        jit_slot_mark(&vset, h_ins->dst);
+        uint8_t last_use[RB_JIT_MAX_SLOTS];
+        sf_t2_scan_last_use(ir, code, hi + h_ins->width, last_use);
+
+        uint8_t rewrite[RB_JIT_SF_INSNS];
+        memset(rewrite, 0, ir->length); /* 1=SET0,2=SET1,3=GET0,4=GET1,5=NIL,6=TRUE,7=FALSE,8..10=LEN0..2,11=NOP */
+        uint16_t key_kidx[2] = {UINT16_MAX, UINT16_MAX};
+        unsigned nkeys = 0;
+        int ok = 1, saw_use = 0, has_gset = 0;
+        uint32_t last_vread_end = 0;
+        rb_jit_slots last_vread_vset = {0}, last_vread_gset = {0};
+        int last_vread_has_gset = 0;
+
+        for (uint32_t j = hi + h_ins->width; j < ir->length; ) {
+            const rb_jit_sf_op *ins = &ir->ops[j];
+            uint16_t op = ins->op;
+            if (ir->label[j]) break;
+            int uses_v = 0, dst = -1, is_guard = sf_op_can_guard(ins);
+            switch (op) {
+            case OP_MOVE:
+                kmap[ins->dst] = kmap[ins->b];
+                if (jit_slot_has(&vset, ins->b)) {
+                    jit_slot_mark(&vset, ins->dst);
+                    rewrite[j] = 11;
+                    j += ins->width; continue;
+                }
+                dst = ins->dst;
+                break;
+            case OP_GET:
+                if (ins->b) { ok = 0; break; }
+                kmap[ins->dst] = kmap[ins->c];
+                if (jit_slot_has(&vset, ins->c)) {
+                    jit_slot_mark(&vset, ins->dst);
+                    rewrite[j] = 11;
+                    j += ins->width; continue;
+                }
+                dst = ins->dst;
+                break;
+            case OP_SET:
+                if (ins->b) { ok = 0; break; }
+                kmap[ins->c] = kmap[ins->a];
+                if (jit_slot_has(&vset, ins->a)) {
+                    jit_slot_mark(&vset, ins->c);
+                    rewrite[j] = 11;
+                    j += ins->width; continue;
+                }
+                dst = ins->c;
+                break;
+            case SF_OP_CONST_IMM: case SF_OP_CONST_TBL:
+                kmap[ins->dst] = sf_t2_key_safe(code, ins->b) ? ins->b : UINT16_MAX;
+                dst = ins->dst;
+                break;
+            case OP_SELF: case SF_OP_VNOP:
+                if (op == OP_SELF) { dst = ins->dst; kmap[ins->dst] = UINT16_MAX; }
+                break;
+            case RB_Q_HASH_SET:
+                if (jit_slot_has(&vset, ins->b)) {
+                    uint16_t ki = kmap[ins->c];
+                    if (jit_slot_has(&vset, ins->c) || jit_slot_has(&vset, ins->c + 1u) ||
+                        ki == UINT16_MAX || nkeys >= 2u ||
+                        (nkeys == 1u && !sf_distinct_keys(code, key_kidx[0], ki))) {
+                        ok = 0; break;
+                    }
+                    key_kidx[nkeys] = ki;
+                    rewrite[j] = (uint8_t)(1u + nkeys);
+                    ++nkeys;
+                    kmap[ins->dst] = kmap[ins->c + 1u];
+                    jit_slot_clear(&vset, ins->dst);
+                    j += ins->width; continue;
+                }
+                ok = 0; /* Any other hash_set may call helper/GC. */
+                break;
+            case RB_Q_HASH_GET: case RB_Q_HASH_KEY:
+                if (jit_slot_has(&vset, ins->b)) {
+                    uint16_t ki = kmap[ins->c];
+                    if (jit_slot_has(&vset, ins->c) || ki == UINT16_MAX) { ok = 0; break; }
+                    int found = -1;
+                    for (unsigned k = 0; k < nkeys; ++k) {
+                        if (code->constants[key_kidx[k]] == code->constants[ki]) { found = (int)k; break; }
+                    }
+                    if (found >= 0) {
+                        rewrite[j] = (uint8_t)(op == RB_Q_HASH_GET ? (3u + (unsigned)found) : 6u);
+                    } else {
+                        int disj = 1;
+                        for (unsigned k = 0; k < nkeys; ++k)
+                            if (!sf_distinct_keys(code, key_kidx[k], ki)) { disj = 0; break; }
+                        if (!disj) { ok = 0; break; }
+                        rewrite[j] = (uint8_t)(op == RB_Q_HASH_GET ? 5u : 7u);
+                    }
+                    saw_use = 1;
+                    kmap[ins->dst] = UINT16_MAX;
+                    jit_slot_clear(&vset, ins->dst);
+                    last_vread_end = j + ins->width;
+                    last_vread_vset = vset;
+                    last_vread_gset = gset;
+                    last_vread_has_gset = has_gset;
+                    j += ins->width; continue;
+                }
+                ok = 0;
+                break;
+            case RB_Q_HASH_LEN:
+                if (jit_slot_has(&vset, ins->b)) {
+                    rewrite[j] = (uint8_t)(8u + nkeys);
+                    saw_use = 1;
+                    kmap[ins->dst] = UINT16_MAX;
+                    jit_slot_clear(&vset, ins->dst);
+                    last_vread_end = j + ins->width;
+                    last_vread_vset = vset;
+                    last_vread_gset = gset;
+                    last_vread_has_gset = has_gset;
+                    j += ins->width; continue;
+                }
+                dst = ins->dst; kmap[ins->dst] = UINT16_MAX;
+                break;
+            case SF_OP_CALL_RUBY: {
+                const rb_jit_t2_call *vc = sf_t2_find_call(ir, j);
+                if (!vc || ins->c >= nmeta) { ok = 0; break; }
+                const rb_site *sp = &((const rb_site *)code->metadata)[ins->c];
+                uses_v = jit_slot_has(&vset, ins->b);
+                for (unsigned ak = 0; ak < sp->argc; ++ak)
+                    if (jit_slot_has(&vset, sp->args + ak)) uses_v = 1;
+                is_guard = 1;
+                dst = ins->dst; kmap[ins->dst] = UINT16_MAX;
+                break;
+            }
+            case RB_Q_FIX_ADD: case RB_Q_FIX_SUB: case RB_Q_FIX_MUL:
+            case RB_Q_FIX_DIV: case RB_Q_FIX_MOD: case RB_Q_FIX_MOD_K:
+            case RB_Q_FIX_AND: case RB_Q_FIX_OR: case RB_Q_FIX_XOR:
+            case RB_Q_FIX_EQ: case RB_Q_FIX_LT: case RB_Q_FIX_LE:
+            case RB_Q_FIX_GT: case RB_Q_FIX_GE:
+            case RB_Q_OBJ_EQ: case RB_Q_OBJ_NEQ: case RB_Q_ARR_AT:
+                uses_v = jit_slot_has(&vset, ins->b) || jit_slot_has(&vset, ins->c);
+                dst = ins->dst; kmap[ins->dst] = UINT16_MAX;
+                break;
+            case RB_Q_FIX_MOD_POW2: case RB_Q_FIX_DIV_POW2:
+            case RB_Q_STR_BYTESIZE: case RB_Q_ARR_LEN: case RB_Q_ARR_EMPTY:
+                uses_v = jit_slot_has(&vset, ins->b);
+                dst = ins->dst; kmap[ins->dst] = UINT16_MAX;
+                break;
+            default:
+                ok = 0;
+                break;
+            }
+            if (!ok || uses_v) break;
+            if (is_guard) {
+                rb_jit_slots live_v = vset;
+                for (unsigned k = code->local_count; k < nreg; ++k)
+                    if (jit_slot_has(&live_v, k) && last_use[k] < j)
+                        jit_slot_clear(&live_v, k);
+                if (!has_gset) { gset = live_v; has_gset = 1; }
+                else if (memcmp(&gset, &live_v, sizeof(live_v))) break;
+            }
+            if (dst >= 0) jit_slot_clear(&vset, (unsigned)dst);
+            j += ins->width;
+        }
+
+        if (saw_use && last_vread_end > hi &&
+            (!(ir->flags & SF_META_VIRTUAL) || last_vread_end <= ir->varr_ip || hi >= ir->varr_end)) {
+            int all_dead = 1;
+            for (unsigned k = 0; k < nreg; ++k) {
+                if (!jit_slot_has(&last_vread_vset, k)) continue;
+                if (!sf_dead_outside(code, k, ir->start_ip + hi, ir->start_ip + last_vread_end)) {
+                    all_dead = 0; break;
+                }
+            }
+            uint8_t aliases[SF_VARR_ALIASES];
+            uint8_t nalias = 0;
+            if (all_dead && last_vread_has_gset) {
+                for (unsigned k = 0; k < nreg; ++k) {
+                    if (!jit_slot_has(&last_vread_gset, k)) continue;
+                    if (nalias >= SF_VARR_ALIASES) { all_dead = 0; break; }
+                    aliases[nalias++] = (uint8_t)k;
+                }
+            }
+            if (all_dead) {
+                h_ins->op = SF_OP_VHASH_NEW;
+                for (uint32_t j = hi + h_ins->width; j < last_vread_end; ) {
+                    rb_jit_sf_op *ins = &ir->ops[j];
+                    switch (rewrite[j]) {
+                    case 1: case 2:
+                        ins->op = SF_OP_VHASH_SET;
+                        ins->cond = (uint8_t)(rewrite[j] - 1u);
+                        break;
+                    case 3: case 4:
+                        ins->op = SF_OP_VHASH_GET;
+                        ins->b = (uint16_t)(rewrite[j] - 3u);
+                        break;
+                    case 5: ins->op = SF_OP_CONST_IMM; ins->b = UINT16_MAX; ins->literal = RB_NIL; break;
+                    case 6: ins->op = SF_OP_CONST_IMM; ins->b = UINT16_MAX; ins->literal = RB_TRUE; break;
+                    case 7: ins->op = SF_OP_CONST_IMM; ins->b = UINT16_MAX; ins->literal = RB_FALSE; break;
+                    case 8: case 9: case 10:
+                        ins->op = SF_OP_CONST_IMM; ins->b = UINT16_MAX;
+                        ins->literal = rb_fixnum((int64_t)(rewrite[j] - 8u));
+                        break;
+                    case 11: ins->op = SF_OP_VNOP; break;
+                    default: break;
+                    }
+                    j += ins->width;
+                }
+                ir->t2_vhash = (rb_jit_t2_vhash){
+                    1u, (uint8_t)hi, (uint8_t)last_vread_end, (uint8_t)nkeys, nalias,
+                    {0, 0, 0, 0}, { key_kidx[0], key_kidx[1] }
+                };
+                for (unsigned k = 0; k < nalias; ++k) ir->t2_vhash.alias[k] = aliases[k];
+                ir->flags |= SF_META_T2_VMAT;
+                sf_propagate_facts(s, ir, code);
+                return;
+            }
+        }
+        hi += h_ins->width;
+    }
+}
+
+/* Tier-2 Stage B2: Interprocedural virtual Object.new scalar replacement.
+ * Elides RB_Q_CLASS_NEW + pure field-storing #initialize when every consumer of
+ * the instance is a Tier-2-inlined pure method and all aliases die before escaping. */
+static RB_JIT_COMPILER void sf_t2_vobj(rb_state *s, rb_jit_sf_ir *ir, const rb_code *code, uint16_t owner_slot) {
+    rb_jit_cache *cache = (rb_jit_cache *)s->jit;
+    if (!ir->t2_ncalls || !ir->t2_calls || ir->has_tail ||
+        s->heap_limit != SIZE_MAX || rb_gc_observed ||
+        (s->flags & RB_STRESS) || (ir->flags & SF_META_OUTER) ||
+        code->ic_epoch != s->quick_epoch || !s->shape_chunk_count)
+        return;
+    unsigned nreg = code->register_count;
+    unsigned nmeta = code->metadata_bytes / (unsigned)sizeof(rb_site);
+
+    for (uint32_t oi = 0; oi < ir->length; ) {
+        rb_jit_sf_op *o_ins = &ir->ops[oi];
+        if (o_ins->op != RB_Q_CLASS_NEW || o_ins->c >= code->ic_count || o_ins->c >= nmeta) {
+            oi += o_ins->width; continue;
+        }
+        const rb_site_ic *ic = &code->ics[o_ins->c];
+        const rb_site *sp = &((const rb_site *)code->metadata)[o_ins->c];
+        const rb_code *target = ic->target;
+        if (!ic->klass || !target || (sp->flags & ~1u) || sp->argc > 6u ||
+            sp->args + sp->argc > nreg || !target->init_regs || target->handler_count ||
+            (target->flags & C_WORD_MASK) != C_COMPACT ||
+            (target->h.flags & (RB_CODE_SEALED | RB_CODE_SIMPLE_PARAMETERS | RB_CODE_INITIAL_IVAR)) !=
+            (RB_CODE_SEALED | RB_CODE_SIMPLE_PARAMETERS | RB_CODE_INITIAL_IVAR) ||
+            target->simple_arity != sp->argc || target->register_count > 24u) {
+            oi += o_ins->width; continue;
+        }
+
+        /* Prove pure field-storing #initialize (same subset as sf_class_new, no OP_SELF/OP_HASH). */
+        uint32_t start = target->seed_count ? (target->seed_pc >> 2) : 0u;
+        uint32_t end = target->word_count >> 2, dsteps = 0;
+        int init_ok = 1;
+        if (!(target->flags & C_DECOMPOSE)) {
+            while (start < end && (target->words[start] & 255u) == OP_DEFAULT) {
+                uint32_t next_ip = (target->words[start] >> 16) & 255u;
+                if (next_ip <= start || next_ip >= end) { init_ok = 0; break; }
+                start = next_ip; ++dsteps;
+            }
+        }
+        uint32_t n = end > start ? end - start : 0u;
+        if (!init_ok || !n || n > 32u || n + dsteps > 64u) { oi += o_ins->width; continue; }
+        uint8_t lr_kind[24], lr_arg[24];
+        rb_value lr_val[24];
+        for (unsigned j = 0; j < sp->argc; ++j) {
+            lr_kind[j] = 1u; lr_arg[j] = (uint8_t)j; lr_val[j] = 0;
+        }
+        for (unsigned j = sp->argc; j < target->register_count; ++j) {
+            lr_kind[j] = sf_t2_const_safe(target->init_regs[j]) ? 0u : 2u;
+            lr_arg[j] = 0; lr_val[j] = target->init_regs[j];
+        }
+        uint8_t f_kind[T2_VOBJ_MAX_FIELDS] = {0}, f_arg[T2_VOBJ_MAX_FIELDS] = {0};
+        rb_value f_const[T2_VOBJ_MAX_FIELDS] = {0};
+        uint64_t init_sig = 0;
+        uint8_t init_nf = 0;
+        unsigned set_mask = 0;
+        const rb_shape *shape = NULL;
+        for (uint32_t k = 0; k < n; ++k) {
+            uint32_t w = target->words[start + k], op = w & 255u, a, b, c;
+            if (op >= RB_I_PAIR) { init_ok = 0; break; }
+            if (op >= RB_I_AD) { op -= RB_I_AD; a = (w >> 8) & 255u; b = w >> 16; c = 0; }
+            else { a = (w >> 8) & 255u; b = (w >> 16) & 255u; c = w >> 24; }
+            switch (op) {
+            case OP_GET:
+                if (b || a >= target->register_count || c >= target->register_count) { init_ok = 0; break; }
+                lr_kind[a] = lr_kind[c]; lr_arg[a] = lr_arg[c]; lr_val[a] = lr_val[c];
+                break;
+            case OP_MOVE:
+                if (a >= target->register_count || b >= target->register_count) { init_ok = 0; break; }
+                lr_kind[a] = lr_kind[b]; lr_arg[a] = lr_arg[b]; lr_val[a] = lr_val[b];
+                break;
+            case OP_CONST:
+                if (a >= target->register_count || b >= target->constant_count ||
+                    !sf_t2_const_safe(target->constants[b])) { init_ok = 0; break; }
+                lr_kind[a] = 0u; lr_arg[a] = 0u; lr_val[a] = target->constants[b];
+                break;
+            case OP_IVAR_SET: {
+                if (a >= target->register_count || b >= target->constant_count || lr_kind[a] > 1u) {
+                    init_ok = 0; break;
+                }
+                const rb_ivar_set_cache *set =
+                    &s->ivar_set_cache[(target->site_base + b) & (RB_IVAR_CACHE_SIZE - 1)];
+                if (set->epoch != s->shape_epoch || set->old_shape != shape ||
+                    set->name != target->constants[b] || !set->new_shape ||
+                    set->slot >= T2_VOBJ_MAX_FIELDS ||
+                    target->instance_bytes < offsetof(rb_table, shaped_values) + (set->slot + 1u) * sizeof(rb_value)) {
+                    init_ok = 0; break;
+                }
+                f_kind[set->slot] = lr_kind[a];
+                f_arg[set->slot] = lr_arg[a];
+                f_const[set->slot] = lr_val[a];
+                set_mask |= (1u << set->slot);
+                sf_t2_record_field(&init_sig, &init_nf, b, set->slot);
+                shape = set->new_shape;
+                break;
+            }
+            case OP_FINISH:
+                if (k + 1u != n) init_ok = 0;
+                break;
+            default:
+                init_ok = 0;
+                break;
+            }
+            if (!init_ok) break;
+        }
+        unsigned nf = shape ? (unsigned)shape->slot + 1u : 0u;
+        if (!init_ok || !shape || !nf || nf > T2_VOBJ_MAX_FIELDS ||
+            set_mask != ((1u << nf) - 1u) || init_nf != nf) {
+            oi += o_ins->width; continue;
+        }
+
+        /* Scan forward to prove every use of the instance is a matching pure Tier-2-inlined method. */
+        rb_jit_slots vset = {0}, gset = {0};
+        jit_slot_mark(&vset, o_ins->dst);
+        uint8_t last_use[RB_JIT_MAX_SLOTS];
+        sf_t2_scan_last_use(ir, code, oi + o_ins->width, last_use);
+        uint8_t rewrite[RB_JIT_SF_INSNS];
+        memset(rewrite, 0, ir->length); /* 1=NOP */
+        int8_t call_way[T2_MAX_INLINE_SITES];
+        for (unsigned k = 0; k < T2_MAX_INLINE_SITES; ++k) call_way[k] = -1;
+
+        int ok = 1, saw_use = 0, has_gset = 0;
+        uint32_t last_vread_end = 0;
+        rb_jit_slots last_vread_vset = {0}, last_vread_gset = {0};
+        int last_vread_has_gset = 0;
+
+        for (uint32_t j = oi + o_ins->width; j < ir->length; ) {
+            const rb_jit_sf_op *ins = &ir->ops[j];
+            uint16_t op = ins->op;
+            if (ir->label[j]) break;
+            int uses_v = 0, dst = -1, is_guard = sf_op_can_guard(ins);
+            switch (op) {
+            case OP_MOVE:
+                if (jit_slot_has(&vset, ins->b)) {
+                    jit_slot_mark(&vset, ins->dst);
+                    rewrite[j] = 1;
+                    j += ins->width; continue;
+                }
+                dst = ins->dst;
+                break;
+            case OP_GET:
+                if (ins->b) { ok = 0; break; }
+                if (jit_slot_has(&vset, ins->c)) {
+                    jit_slot_mark(&vset, ins->dst);
+                    rewrite[j] = 1;
+                    j += ins->width; continue;
+                }
+                dst = ins->dst;
+                break;
+            case OP_SET:
+                if (ins->b) { ok = 0; break; }
+                if (jit_slot_has(&vset, ins->a)) {
+                    jit_slot_mark(&vset, ins->c);
+                    rewrite[j] = 1;
+                    j += ins->width; continue;
+                }
+                dst = ins->c;
+                break;
+            case OP_SELF: case SF_OP_CONST_IMM: case SF_OP_CONST_TBL:
+            case SF_OP_VHASH_NEW: case SF_OP_VHASH_GET:
+                dst = ins->dst;
+                break;
+            case SF_OP_VNOP:
+                break;
+            case SF_OP_VHASH_SET:
+                uses_v = jit_slot_has(&vset, ins->c) || jit_slot_has(&vset, ins->c + 1u);
+                dst = ins->dst;
+                break;
+            case SF_OP_CALL_RUBY: {
+                int vc_idx = -1;
+                for (unsigned k = 0; k < ir->t2_ncalls; ++k)
+                    if (ir->t2_calls[k].ir_pc == j && ir->t2_calls[k].nways) { vc_idx = (int)k; break; }
+                if (vc_idx < 0 || ins->c >= nmeta) { ok = 0; break; }
+                const rb_site *csp = &((const rb_site *)code->metadata)[ins->c];
+                for (unsigned ak = 0; ak < csp->argc; ++ak)
+                    if (jit_slot_has(&vset, csp->args + ak)) uses_v = 1;
+                if (uses_v) break;
+                is_guard = 1;
+                if (jit_slot_has(&vset, ins->b)) {
+                    /* Match a pure, read-only, non-escaping way for (ic->klass, shape). */
+                    const rb_jit_t2_call *vc = &ir->t2_calls[vc_idx];
+                    int match_w = -1;
+                    for (unsigned w = 0; w < vc->nways; ++w) {
+                        const rb_jit_t2_way *way = &vc->ways[w];
+                        const rb_jit_t2_ic *wic = &cache->t2_ics[way->ic_idx];
+                        if (wic->klass == ic->klass &&
+                            (!way->has_shape || wic->shape == shape) &&
+                            !way->has_self && !way->has_ivar_set) {
+                            match_w = (int)w; break;
+                        }
+                    }
+                    if (match_w < 0) { ok = 0; break; }
+                    call_way[vc_idx] = (int8_t)match_w;
+                    /* Snapshot live aliases AT this consumer call (including receiver reg). */
+                    rb_jit_slots live_v = vset;
+                    for (unsigned k = code->local_count; k < nreg; ++k)
+                        if (jit_slot_has(&live_v, k) && last_use[k] < j)
+                            jit_slot_clear(&live_v, k);
+                    if (!has_gset) { gset = live_v; has_gset = 1; }
+                    else if (memcmp(&gset, &live_v, sizeof(live_v))) { ok = 0; break; }
+                    saw_use = 1;
+                    jit_slot_clear(&vset, ins->dst);
+                    last_vread_end = j + ins->width;
+                    last_vread_vset = vset;
+                    last_vread_gset = gset;
+                    last_vread_has_gset = has_gset;
+                    j += ins->width; continue;
+                }
+                dst = ins->dst;
+                break;
+            }
+            case RB_Q_FIX_ADD: case RB_Q_FIX_SUB: case RB_Q_FIX_MUL:
+            case RB_Q_FIX_DIV: case RB_Q_FIX_MOD: case RB_Q_FIX_MOD_K:
+            case RB_Q_FIX_AND: case RB_Q_FIX_OR: case RB_Q_FIX_XOR:
+            case RB_Q_FIX_EQ: case RB_Q_FIX_LT: case RB_Q_FIX_LE:
+            case RB_Q_FIX_GT: case RB_Q_FIX_GE:
+            case RB_Q_OBJ_EQ: case RB_Q_OBJ_NEQ: case RB_Q_ARR_AT:
+                uses_v = jit_slot_has(&vset, ins->b) || jit_slot_has(&vset, ins->c);
+                dst = ins->dst;
+                break;
+            case RB_Q_FIX_MOD_POW2: case RB_Q_FIX_DIV_POW2:
+            case RB_Q_STR_BYTESIZE: case RB_Q_ARR_LEN: case RB_Q_ARR_EMPTY: case RB_Q_HASH_LEN:
+                uses_v = jit_slot_has(&vset, ins->b);
+                dst = ins->dst;
+                break;
+            default:
+                ok = 0;
+                break;
+            }
+            if (!ok || uses_v) break;
+            if (is_guard) {
+                rb_jit_slots live_v = vset;
+                for (unsigned k = code->local_count; k < nreg; ++k)
+                    if (jit_slot_has(&live_v, k) && last_use[k] < j)
+                        jit_slot_clear(&live_v, k);
+                if (!has_gset) { gset = live_v; has_gset = 1; }
+                else if (memcmp(&gset, &live_v, sizeof(live_v))) break;
+            }
+            if (dst >= 0) jit_slot_clear(&vset, (unsigned)dst);
+            j += ins->width;
+        }
+
+        if (saw_use && last_vread_end > oi &&
+            (!(ir->flags & SF_META_VIRTUAL) || last_vread_end <= ir->varr_ip || oi >= ir->varr_end) &&
+            (!ir->is_loop || (unsigned)RB_JIT_MAX_TRIPS * (ir->length + n + dsteps + 64u) < 58000u)) {
+            int all_dead = 1;
+            for (unsigned k = 0; k < nreg; ++k) {
+                if (!jit_slot_has(&last_vread_vset, k)) continue;
+                if (!sf_dead_outside(code, k, ir->start_ip + oi, ir->start_ip + last_vread_end)) {
+                    all_dead = 0; break;
+                }
+            }
+            uint8_t aliases[SF_VARR_ALIASES];
+            uint8_t nalias = 0;
+            if (all_dead && last_vread_has_gset) {
+                for (unsigned k = 0; k < nreg; ++k) {
+                    if (!jit_slot_has(&last_vread_gset, k)) continue;
+                    if (nalias >= SF_VARR_ALIASES) { all_dead = 0; break; }
+                    aliases[nalias++] = (uint8_t)k;
+                }
+            }
+            uint16_t vobj_ic = 0;
+            if (all_dead && sf_t2_alloc_ic(s, cache, ic->klass, shape, target,
+                                            init_sig, (uint8_t)(init_nf | 0x80u), owner_slot, &vobj_ic)) {
+                o_ins->op = SF_OP_VOBJ_NEW;
+                for (uint32_t j = oi + o_ins->width; j < last_vread_end; ) {
+                    if (rewrite[j] == 1) ir->ops[j].op = SF_OP_VNOP;
+                    j += ir->ops[j].width;
+                }
+                for (unsigned k = 0; k < ir->t2_ncalls; ++k) {
+                    if (call_way[k] >= 0) {
+                        ir->t2_calls[k].vobj_way = call_way[k];
+                        /* Consumer way never checks ic->shape on fast path; mark virtual-only. */
+                        uint16_t wic_idx = ir->t2_calls[k].ways[call_way[k]].ic_idx;
+                        if (cache->t2_ics && wic_idx < T2_IC_CAP)
+                            cache->t2_ics[wic_idx].nfields |= 0x80u;
+                    }
+                }
+                ir->t2_vobj = (rb_jit_t2_vobj){
+                    1u, (uint8_t)oi, (uint8_t)last_vread_end, (uint8_t)sp->argc, (uint8_t)sp->args,
+                    (uint8_t)nf, (uint8_t)(n + dsteps), nalias,
+                    {0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}, vobj_ic
+                };
+                for (unsigned k = 0; k < nalias; ++k) ir->t2_vobj.alias[k] = aliases[k];
+                for (unsigned k = 0; k < nf; ++k) {
+                    ir->t2_vobj.field_kind[k] = f_kind[k];
+                    ir->t2_vobj.field_arg[k] = f_arg[k];
+                    ir->t2_vobj.field_const[k] = f_const[k];
+                }
+                ir->flags |= SF_META_T2_VMAT;
+                sf_propagate_facts(s, ir, code);
+                return;
+            }
+        }
+        oi += o_ins->width;
+    }
+}
+
+/* Distilled Tier-2 admission gate: skip cold multi-class ORM swarms that lack
+ * both virtualizable allocations and small inlinable callees. */
+static RB_JIT_COMPILER int sf_t2_should_skip(const rb_jit_cache *cache, const rb_code *code,
+                                             const rb_jit_sf_ir *ir) {
+    if (ir->is_loop || cache->body_compiled < 24u) return 0;
+    for (unsigned i = 0; i < ir->length; i += ir->ops[i].width) {
+        uint16_t op = ir->ops[i].op;
+        if (op == RB_Q_CLASS_NEW || op == OP_HASH || op == OP_ARRAY) return 0;
+        if (op == SF_OP_CALL_RUBY && ir->ops[i].cond == SF_CALL_PLAIN && cache->sf_edges_used) {
+            uint32_t packed = (uint32_t)ir->ops[i].c |
+                              (((uint32_t)ir->ops[i].literal & 0xffffu) << 8);
+            for (unsigned e = 0; e < RB_JIT_SF_EDGES; ++e) {
+                const rb_jit_sf_edge *ed = &cache->sf_edges[e];
+                if (ed->caller == code && ed->packed == packed && ed->target &&
+                    (ed->target->h.flags & RB_CODE_SEALED) &&
+                    (ed->target->word_count - ed->target->seed_pc) <= 4u * 40u)
+                    return 0;
+            }
+        }
+    }
+    return 1;
+}
+
+static RB_JIT_COMPILER int sf_t2_optimize(rb_state *s, rb_jit_sf_ir *ir, const rb_code *code,
+                                          uint16_t owner_slot, rb_jit_t2_call *calls_buf) {
+    ir->tier2 = 1;
+    int had_varr = (ir->flags & SF_META_VIRTUAL) != 0;
+    if (ir->is_loop) {
+        sf_t2_licm(s, ir, code);
+        sf_propagate_facts(s, ir, code);
+    }
+    sf_t2_inline_calls(s, ir, code, owner_slot, calls_buf);
+    sf_t2_vhash(s, ir, code);
+    sf_t2_vobj(s, ir, code, owner_slot);
+    if (!(ir->flags & SF_META_VIRTUAL)) sf_scalar_replace_arrays(s, ir, code);
+    unsigned alias_opps = sf_alias_types(ir, code->register_count);
+    return ir->t2_licm_n != 0 || ir->t2_ncalls != 0 || ir->t2_vhash.active ||
+           ir->t2_vobj.active || (!had_varr && (ir->flags & SF_META_VIRTUAL)) ||
+           alias_opps != 0;
+}
+
 static RB_JIT_COMPILER void jit_compile_safepoint(rb_state *s, const rb_frame *r, rb_jit_site *site,
                                               rb_jit_loop *loop, int mode) {
     int is_loop = mode == 1;
@@ -5777,14 +7610,59 @@ static RB_JIT_COMPILER void jit_compile_safepoint(rb_state *s, const rb_frame *r
     ++cache->attempts;
     loop->retry = UINT32_MAX;
 
+    int t2_tier2 = loop->t2_state == T2_PENDING;
+    if (t2_tier2) loop->t2_state = T2_DONE;
     uint32_t start_ip = is_loop ? (site->pc >> 2) : (code->seed_pc >> 2);
     uint32_t end_ip = is_loop
         ? (r->handler < code->handler_count ? (code->handlers[r->handler].entry_pc >> 2) : 0u)
         : (code->word_count >> 2);
-    int status = analyze_safepoint(s, &ir, r, start_ip, end_ip, mode);
+    int skip_reader = 0;
+    if (t2_tier2) {
+        if (!loop->entry || !sf_info(loop)->reader_shape) {
+            skip_reader = 1;
+        } else {
+            uint32_t lim = end_ip ? end_ip : (code->word_count >> 2);
+            for (uint32_t p = start_ip; p < lim && p < start_ip + RB_JIT_SF_INSNS; ++p) {
+                if ((code->words[p] & 255u) == RB_Q_CLASS_NEW) { skip_reader = 1; break; }
+            }
+        }
+    }
+    int status = analyze_safepoint(s, &ir, r, start_ip, end_ip, mode, skip_reader);
+    rb_jit_t2_call t2_calls_buf[T2_MAX_INLINE_SITES];
+    if (t2_tier2 && loop->entry) {
+        int downgraded = (status != ANALYZE_READY ||
+                          ir.length < loop->weight ||
+                          (ir.retry_send && (!sf_info(loop)->retry_send ||
+                                             ir.retry_send < sf_info(loop)->retry_send)));
+        if (!downgraded) {
+            for (unsigned di = 0; di < ir.length; di += ir.ops[di].width) {
+                if (ir.ops[di].op == SF_OP_EXIT &&
+                    (code->words[start_ip + di] & 255u) == RB_Q_SEND_RUBY) {
+                    downgraded = 1;
+                    break;
+                }
+            }
+        }
+        if (downgraded || sf_t2_should_skip(cache, code, &ir)) {
+            loop->misses = 0;
+            loop->retry = 0;
+            uint64_t now = cpu_ns();
+            if (begin && now >= begin) cache->compile_ns += now - begin;
+            return;
+        }
+        uint16_t slot_id = (uint16_t)(loop - cache->loops);
+        int changed = sf_t2_optimize(s, &ir, code, slot_id, t2_calls_buf);
+        if (!changed && !(is_loop && site->hits >= 256u)) {
+            loop->misses = 0;
+            loop->retry = 0;
+            uint64_t now = cpu_ns();
+            if (begin && now >= begin) cache->compile_ns += now - begin;
+            return;
+        }
+    }
     /* Require progress through the rest of the basic block. Quickening
      * one arithmetic op before another unsupported send is not enough. */
-    if (status == ANALYZE_READY && loop->entry &&
+    if (status == ANALYZE_READY && loop->entry && !t2_tier2 &&
         sf_info(loop)->retry_send && sf_info(loop)->retry_send <= ir.length) {
         unsigned i = sf_info(loop)->retry_send - 1u;
         while (i < ir.length) {
@@ -5804,9 +7682,36 @@ static RB_JIT_COMPILER void jit_compile_safepoint(rb_state *s, const rb_frame *r
             i += op->width;
         }
     }
-    if (status == ANALYZE_READY &&
-        rb_jit_arch_emit_safepoint(&ir, page_code, &stats) &&
-        align16(stats.size) <= RB_JIT_PAGE) {
+    int emitted = 0;
+    if (status == ANALYZE_READY) {
+        emitted = rb_jit_arch_emit_safepoint(&ir, page_code, &stats) &&
+                  align16(stats.size) <= RB_JIT_PAGE;
+        if (!emitted && ir.t2_ncalls && !ir.t2_vobj.active && !ir.t2_vhash.active) {
+            ir.t2_ncalls = 0;
+            stats = (rb_jit_emit_stats){0};
+            emitted = rb_jit_arch_emit_safepoint(&ir, page_code, &stats) &&
+                      align16(stats.size) <= RB_JIT_PAGE;
+        }
+    }
+    if (emitted && loop->entry && t2_tier2 &&
+        stats.size == loop->size && !memcmp(loop->entry, page_code, stats.size)) {
+        loop->misses = 0;
+        loop->retry = 0;
+        uint64_t now = cpu_ns();
+        if (begin && now >= begin) cache->compile_ns += now - begin;
+        return;
+    }
+    if (emitted) {
+        if (t2_tier2 && loop->entry && cache->pages[loop->page_index].live > 1u) {
+            int tmp_new = 0;
+            if (arena_find_page(s, align16(stats.size), &tmp_new) < 0) {
+                loop->misses = 0;
+                loop->retry = 0;
+                uint64_t now = cpu_ns();
+                if (begin && now >= begin) cache->compile_ns += now - begin;
+                return;
+            }
+        }
         int was_paused = loop->entry && loop->sf_penalty;
         rb_jit_sf_meta meta = { ir.self_shape, ir.reader_shape, ir.reader_key, ir.flags,
                                 ir.reader_pc, ir.retry_send };
@@ -5814,6 +7719,10 @@ static RB_JIT_COMPILER void jit_compile_safepoint(rb_state *s, const rb_frame *r
         if (!make_room(s, loop, stats.size, site->hits) ||
             !publish(s, loop, page_code, stats.size, is_loop ? r->handler : 0u, &meta, sizeof(meta))) {
             ++cache->denied;
+            if (loop->entry) {
+                loop->misses = 0;
+                loop->retry = 0;
+            }
 #ifdef RB_JIT_DIAG
             if (cache->diag) {
                 rb_jit_diag_site *ds = &cache->diag->sites[site - cache->profile.sites];
@@ -5824,7 +7733,13 @@ static RB_JIT_COMPILER void jit_compile_safepoint(rb_state *s, const rb_frame *r
             loop->kind = (uint8_t)(is_loop ? RB_JIT_K_SF_LOOP :
                                    (mode == 2 && ir.length <= RB_JIT_SF_MIN_WORK)
                                    ? RB_JIT_K_SF_CALLEE : RB_JIT_K_SF_BODY);
-            if (!is_loop) ++cache->body_compiled;
+            if (t2_tier2) {
+                loop->t2_state = T2_DONE;
+            } else if (!loop->t2_state) {
+                loop->t2_state = T2_TIER1;
+                loop->t2_flags = 0;
+            }
+            if (!is_loop && !t2_tier2) ++cache->body_compiled;
             if (was_paused) {
                 ++cache->sf_resumes;
 #ifdef RB_JIT_DIAG
@@ -5839,8 +7754,8 @@ static RB_JIT_COMPILER void jit_compile_safepoint(rb_state *s, const rb_frame *r
                 ++cache->shapes;
                 mark_shape_used(s, meta.reader_shape);
             }
-            if (loop->versions) ++cache->recompiled;
-            ++loop->versions;
+            if (loop->versions || t2_tier2) ++cache->recompiled;
+            if (!t2_tier2) ++loop->versions;
             loop->misses = 0;
             loop->retry = 0;
             cache->guard_tests += stats.guard_tests;
@@ -5912,7 +7827,29 @@ static void sf_feedback(rb_jit_cache *cache, rb_jit_site *site, rb_jit_loop *loo
            HELPER_COST = 3, LOOP_EXIT_COST = 8, SHORT_LOOP_PREFIX = 32 };
     _Static_assert(TARGET <= UINT8_MAX, "safepoint work fits its counter");
     loop->retry = 0;
+    if (reason != RB_JIT_OOM) {
+        if (reason == RB_JIT_DONE || trips > 0 || nested > 0) loop->t2_flags |= 1u;
+        if (loop->t2_state == T2_TIER1 &&
+            (!sf_info(loop)->retry_send || loop->versions >= RB_JIT_VERSIONS ||
+             (reason == RB_JIT_DONE && !loop->misses && site->hits >= 192u)) &&
+            (reason == RB_JIT_DONE || reason == RB_JIT_POLL || trips >= 16u) &&
+            (trips >= 32u || site->hits >= 128u) &&
+            loop->versions <= RB_JIT_VERSIONS) {
+            loop->t2_state = T2_PENDING;
+            loop->misses = REBUILD;
+            loop->retry = sf_retry(site, 1);
+            return;
+        }
+    }
     if (reason == RB_JIT_POLL || reason == RB_JIT_OOM) return;
+    if (loop->kind == RB_JIT_K_SF_BODY && reason == RB_JIT_SIDE && !trips && !nested &&
+        !(loop->t2_flags & 1u) && loop->sf_penalty >= 1u) {
+        loop->retry = sf_retry(site, 4096u);
+        sf_edges_drop_slot(cache, (uint16_t)(1u + (loop - cache->loops)));
+        ++cache->sf_pauses;
+        ++cache->backoffs;
+        return;
+    }
     if (reason == RB_JIT_GUARD && !trips) {
         if (loop->misses < MISS_LIMIT + MAX_SHIFT) ++loop->misses;
 #if RB_JIT_ORM_OPS
@@ -6049,6 +7986,12 @@ static RB_NO_UBSAN_FN uint64_t execute_safepoint(rb_state *s, const rb_frame *r,
     ctx->tail_max = (meta->flags & SF_META_TAIL) ? sf_tail_budget(s, f, ctx, code->register_count) : 0u;
     ctx->unwind_len = 0;
     ctx->unwind_reason = 0;
+    if (RB_UNLIKELY((meta->flags & SF_META_T2_VMAT) &&
+                    (f->value_count + 10u > f->value_capacity ||
+                     s->heap_limit != SIZE_MAX || rb_gc_observed || (s->flags & RB_STRESS))))
+        return 0;
+    ctx->t2_ics = (f->frame_count + 2u <= f->frame_capacity &&
+                   s->next_identity <= UINT64_MAX - 65536u) ? cache->t2_ics : NULL;
     if (meta->reader_shape) {
         unsigned w = code->words[start_ip + meta->reader_pc];
         if ((w & 255u) != RB_Q_SEND_RUBY || code->ic_epoch != s->quick_epoch ||
@@ -6325,7 +8268,8 @@ RB_NOINLINE uint64_t rb_jit_body(rb_state *s, const rb_frame *r) {
     rb_jit_loop *loop = &cache->loops[site - cache->profile.sites];
     if (!want_callee && (loop->retry == UINT32_MAX || site->hits < loop->retry)) return 0;
     if (RB_UNLIKELY(!loop->entry || loop->misses == REBUILD)) {
-        if (loop->versions >= RB_JIT_VERSIONS) return 0;
+        unsigned max_ver = loop->t2_state == T2_PENDING ? (RB_JIT_VERSIONS + 1u) : RB_JIT_VERSIONS;
+        if (loop->versions >= max_ver) return 0;
         /* A retry caused by a single unresolved send cannot advance past
          * it until its opcode changes. Recheck only at the usual deadline. */
         if (!want_callee && !loop->entry && loop->retry_send &&
@@ -6338,7 +8282,7 @@ RB_NOINLINE uint64_t rb_jit_body(rb_state *s, const rb_frame *r) {
             return 0;
         }
         /* The initial warmup of a new lookup epoch is a fresh analysis. */
-        if (!want_callee && loop->retry > RB_JIT_HOT) ++cache->body_retries;
+        if (!want_callee && loop->t2_state != T2_PENDING && loop->retry > RB_JIT_HOT) ++cache->body_retries;
         jit_compile_safepoint(s, r, site, loop, want_callee ? 2 : 0);
         loop->misses = 0;
         if (!loop->entry) {
