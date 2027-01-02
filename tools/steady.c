@@ -179,14 +179,19 @@ int main(int argc,char **argv) {
     /* Amortize exec for a randomized block of cold trials. Fork before
      * opening a VM. Each child has the same starting allocator and zero
      * inherited warmup. Never run two timed regions at once. */
-    if (argc>6 && !strcmp(argv[5],"--batch")) {
+    if (argc>6 && (!strcmp(argv[5],"--batch") || !strcmp(argv[5],"--batch-warm"))) {
+        int batch_warm = !strcmp(argv[5],"--batch-warm");
         for (int i=6;i<argc;++i) {
             pid_t pid=fork();
             CHECK(pid>=0);
             if (!pid) {
                 CHECK(setenv("RB_NEURAL",argv[i],1)==0);
-                argv[5]="--cold";
-                argc=6;
+                if (batch_warm) {
+                    argc=5;
+                } else {
+                    argv[5]="--cold";
+                    argc=6;
+                }
                 break;
             }
             int status;
@@ -312,6 +317,9 @@ int main(int argc,char **argv) {
         const rb_jit_cache *c=(const rb_jit_cache *)s->jit;
         printf("nn_members=%u ",c->nn_members);
         for (unsigned i=0;i<5;++i) printf("nn_group%u=%u ",i,c->nn_groups[i]);
+        for (unsigned i=0;i<6;++i) printf("v10_a%u=%u ",i,c->v10_admit[i]);
+        for (unsigned i=0;i<3;++i) printf("v10_f%u=%u ",i,c->v10_fb[i]);
+        printf("v10_fb_visits=%u ",c->v10_fb_visits);
         printf("nn_direct=%u nn_infers=%u ",c->nn_direct,c->nn_infers);
         printf("nn_changes=%u nn_eligible=%u nn_proposals=%u ",
                c->nn_changes,c->nn_eligible,c->nn_proposals);

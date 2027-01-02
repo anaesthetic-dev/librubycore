@@ -7,7 +7,7 @@ compiler decisions and [Ansor](https://www.usenix.org/conference/osdi20/presenta
 for empirical search. This is an experiment in applying these ideas to a
 compact Ruby runtime. The default build and public API stay unchanged.
 
-Start with [V9 loop scheduling](#v9-loop-scheduling). Earlier experiments remain available as controls.
+Start with [V10 universal safepoint policy and GBDT vs MLP](#v10-universal-safepoint-policy-and-gbdt-vs-mlp). Earlier experiments remain available as controls.
 
 ## Detached training
 
@@ -1035,3 +1035,148 @@ the following paired CPU savings over `v9-model` in eight rounds per case.
 The first-call result is close to timing noise. This panel isolates recovery
 on short loops. It cannot establish an advantage over an equally reactive
 manual rule, distinct families, or a general application workload.
+
+## V10 universal safepoint policy and GBDT vs MLP
+
+V1–V9 gated compilation timing and four loop-local bits on compact Fixnum loops,
+leaving most real Ruby methods, polymorphic callees, and runtime feedback
+untouched. V10 extends the experimental neural layer to **all** safepoint
+compilation modes (bodies, loops, and promoted callees) plus post-window runtime
+feedback, and directly compares a **Compiled Integer GBDT** against a **Compact
+QAT INT8 MLP** trained on the exact same causal dataset. Default builds
+(`RB_JIT_NEURAL=OFF`) remain unchanged.
+
+### New compiler opportunities and runtime guards
+
+All V10 IR passes and policies live behind `#if RB_JIT_NEURAL` and preserve VM
+proof obligations, guards, GC, OOM, and exact `vm_steps` parity:
+
+- **Loop hoisted-constant seeding**: `sf_propagate_facts` proves immutable
+  compiler-constant slots from `[0 .. prefix_end)` even when `code->seed_pc == 0`
+  (such as top-level procs), unlocking `SF_OPT_IN_BOUNDS` inside real loops.
+- **Dead-after-loop Array scalar replacement (`SF_PLAN_ESCAPE`)**: extends
+  `sf_scalar_replace_arrays` with liveness analysis (`sf_dead_outside`) so
+  short-lived loop Arrays whose aliases never escape the loop iteration are
+  virtualized (`SF_OP_VARRAY`) and only materialized (`SF_L_VMAT`) on guard exit.
+- **Cross-op register caching (`SF_PLAN_XREGS`)**: write-through `r8–r11` slot
+  cache surviving inline safepoint ops with Belady furthest-next-use eviction.
+- **Compact hash emission (`SF_PLAN_NOHASH`)**: omits speculative 200 B inline
+  small-hash checks on multi-key (`hash_inline >= 2`) or cache-heavy
+  (`used >= 16 KiB`) sites while keeping fast inline checks on small 2-key hashes.
+- **Verified feedback fast path and `ever_healthy` guard**: regions that pass a
+  healthy window (`NN_V10_VERIFIED`) skip per-exit feedback until 16 consecutive
+  side exits occur without a completion, and regions with prior proven
+  productivity downgrade `RETIRE` to `PAUSE` so recursive `sf_call_ruby` targets
+  and phase-shifting methods are never permanently assassinated.
+
+### Two-stage policy and model comparison
+
+| Stage | Scope | Inputs | Actions |
+|---|---|---:|---|
+| Stage 1 (Admission & codegen) | All fresh safepoint bodies (`0`), loops (`1`), and callees (`2`) | 48 | `0=std`, `1=opt`, `2=compact`, `3=defer`, `4=skip`, `5=strict` |
+| Stage 2 (Runtime feedback) | Post-16-entry execution windows | 16 | `0=keep`, `1=pause`, `2=retire` |
+
+| Architecture | Stage 1 | Stage 2 | Total bytes | Admit latency (Xeon 8488C) | Feedback latency |
+|---|---|---|---:|---:|---:|
+| **Compiled Integer GBDT** | 6 × 12 trees (depth 3, 4 B/node) | 3 × 8 trees (depth 4, 4 B/node) | **5,020 B** | **280 ns** (portable scalar C) | **100 ns** |
+| **QAT INT8 MLP** | 48 → 64 → 32 → 6 | 16 → 16 → 3 | **6,100 B** | **285 ns** (AVX-512 VNNI) / **2,506 ns** (scalar) | **52 ns** |
+
+The packed byte counts exclude executable code, scratch buffers, and earlier
+control tables linked into the same lab binary. Every checkpoint verifies all
+integer scores across 1,026 vectors in both scalar and AVX-512 VNNI paths
+against Python (`verify_v10`), checks live C/Python trace parity across all six
+archetypes, and enforces `v10-shadow == base` execution counter invariance
+(`code_bytes`, `native`, `exits`, `helpers`, `vm_steps`).
+
+### Training and causal credit assignment
+
+`v10_cases.py` generates six synthetic Ruby archetypes (`loop_pipe`,
+`poly_hydrate`, `yield_stream`, `tree_dispatch`, `churn_alloc`, `phase_shift`)
+with strict family-level splits (14 training, 6 validation, 6 locked holdout
+test families). All eight real Ruby benchmarks remain completely unseen during
+training and model selection.
+
+`v10.py` collects paired `--batch` timings for uniform actions, targeted
+core-vs-tail splits, single-site admission mutations (`v10-p<digits>`), and
+isolated per-site feedback plans (`v10-p0:<fb>`, where `'9'` preserves default
+feedback on untouched sites). `v10_train.py` normalizes weights per program and
+balances all six archetypes equally, attributes marginal tail gains against
+`v10-1`, applies asymmetric downside weighting on negative advantages, and bakes
+principled safety margins directly into the exported integer targets.
+
+### Running and inspecting V10
+
+```sh
+export TRAIN_PYTHON=/path/to/python-with-torch-and-sklearn
+state="$HOME/training/run10"
+mkdir -p "$state"
+cp "$HOME/training/run09/gen-180000/group.h" "$state/legacy.h"
+bash benchmarks/neural/v10_session.sh "$state" 2400
+python3 -B benchmarks/neural/v10_status.py "$state"
+python3 -B benchmarks/neural/v10_status.py "$state" --explain --cut 2400
+```
+
+Available runtime policies in a `RB_JIT_NEURAL=ON` build with a generated
+`v10.h`: `v10-gbdt`, `v10-mlp`, `v10-rule`, `v10-shadow`, `v10-trace`,
+`v10-0..5`, `v10-f0..2`, `v10-p<admit>[:<fb>]`, and `v10-log-{gbdt,mlp,rule}`.
+`ruby-steady` also supports `--batch-warm` for tightly interleaved steady-state
+(`warmup=2`) comparisons.
+
+### Qualification results (`gen-002400`)
+
+Measured on an AWS Intel Xeon Platinum 8488C (1 pinned logical CPU, tight
+2-policy AB/BA paired `--batch` / `--batch-warm` runs after 1,296 training
+programs: 13,797 admission samples and 9,585 feedback samples). Positive values
+mean CPU saved relative to the default `RB_JIT=direct` JIT, including feature
+extraction, inference, and compilation.
+
+#### Locked holdout test panel (72 unseen synthetic programs, 8-round AB/BA)
+
+| Policy | Overall (72) | `churn_alloc` | `loop_pipe` | `yield_stream` | `poly_hydrate` | `tree_dispatch` | `phase_shift` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `v9-reuse` (180k control) | +1.75% (32/72) | −0.30% | +11.95% | −0.20% | −0.50% | +1.46% | −2.63% |
+| `v10-rule` (manual) | +2.15% (38/72) | +11.07% | +8.89% | +1.99% | −5.60% | −0.54% | −4.08% |
+| `v10-gbdt` (5,020 B) | **+2.04% (37/72)** | **+11.27%** | +5.26% | +1.14% | **−0.65%** | −1.75% | −3.82% |
+| `v10-mlp` (6,100 B) | **+3.43% (39/72)** | **+11.23%** | **+10.69%** | **+6.31%** | −2.46% | −1.55% | −4.96% |
+
+#### Unseen real Ruby workloads (16-round AB/BA, Warm steady-state & Cold)
+
+| Unseen real workload | Warm GBDT | Warm MLP | Warm Rule | Warm Shadow | Cold GBDT | Cold MLP | Cold Rule |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `gc_churn` | **+4.93% (13/16)** | **+5.17% (15/16)** | **+5.16% (13/16)** | −0.35% | **+5.71% (15/16)** | **+5.53% (16/16)** | **+5.92% (16/16)** |
+| `records` | **+2.03% (14/16)** | **+1.79% (11/16)** | **+2.48% (16/16)** | −2.11% | **+0.80% (10/16)** | **+1.95% (14/16)** | **+2.26% (14/16)** |
+| `json_tree` | **+1.84% (16/16)** | **+0.74% (11/16)** | **+1.16% (13/16)** | −1.29% | **+0.68% (8/16)** | −1.86% | −1.68% |
+| `middleware_stack` | −0.05% (7/16) | **+0.70% (13/16)** | **+0.64% (11/16)** | −0.62% | −0.79% | +0.05% | −1.22% |
+| `model_hydrate` | −0.21% (7/16) | −4.87% (2/16) | **+0.35% (10/16)** | −0.71% | −9.87% | −7.46% | −0.24% |
+| `model_hydrate_hard` | −0.81% (4/16) | −2.55% (3/16) | −1.23% (3/16) | −0.63% | −8.65% | −3.31% | −4.73% |
+| `event_fiber` | −2.37% (1/16) | −3.67% (2/16) | −3.52% (2/16) | −1.44% | −2.62% | −3.99% | −4.25% |
+| `ast_eval` | −3.61% (1/16) | −4.03% (1/16) | −0.21% (7/16) | −1.34% | −3.20% | −5.67% | −1.56% |
+| **Geomean (8 unseen real)** | **+0.25% (3/8)** | **−0.79% (4/8)** | **+0.63% (5/8)** | **−1.06% (0/8)** | **−2.13% (3/8)** | **−1.77% (3/8)** | **−0.63% (2/8)** |
+
+### Key empirical findings and limitations
+
+1. **In-distribution vs out-of-distribution generalization**: On the 72 locked
+   holdout programs from the same six synthetic archetypes, the QAT INT8 MLP
+   achieves the highest speedup (+3.43% vs +2.04% GBDT, +2.15% rule, +1.75%
+   V9-reuse). On the eight **unseen real Ruby applications**, however, the
+   Compiled Integer GBDT generalizes noticeably more safely (+0.25% warm net,
+   +1.31% above shadow overhead, zero reckless `SKIP` decisions) than the MLP
+   (−0.79% warm), while using 18% fewer parameter bytes and running 8.9× faster
+   than scalar MLP without SIMD.
+2. **Feature extraction and feedback polling budget**: `v10-shadow` measures a
+   −1.06% warm (−2.41% cold) instrumentation cost from running pre-admission IR
+   probes and unverified 16-entry feedback checks. In steady state, GBDT
+   recovers that cost and achieves net positive savings (+4.93% on `gc_churn`,
+   +2.03% on `records`, +1.84% on `json_tree`), while in cold single-shot runs
+   the probe overhead outweighs the gains on most real workloads except
+   `gc_churn` (+5.71%), `records` (+0.80%), and `json_tree` (+0.68%).
+3. **Manual rule vs learned models**: Once the new V10 compiler mechanisms
+   (`SF_PLAN_ESCAPE`, `SF_PLAN_XREGS`, `SF_PLAN_NOHASH`, `ever_healthy`) are
+   exposed, the compact hand-written `v10-rule` already captures +0.63% warm
+   geomean (5/8 real workloads faster) at zero inference cost, whereas the
+   learned models pull ahead on the multi-archetype synthetic holdout panel
+   (`Test +3.43%` MLP vs `+2.15%` rule) and avoid `v10-rule`'s −5.60% loss on
+   `poly_hydrate`. Lowering feature extraction overhead and adding stronger
+   compiler transformations (interprocedural escape analysis, speculative
+   inlining, and polymorphic hash-shape specializations) remain the main levers
+   for larger real-application wins.

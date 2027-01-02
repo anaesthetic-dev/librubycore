@@ -45,12 +45,27 @@ _Static_assert(!(RB_JIT_CAPACITY & (RB_JIT_CAPACITY - 1)), "power of two");
  * safety checks, guard exits, publication and invalidation. */
 enum { NN_BASE, NN_KEEP, NN_PAUSE, NN_TRACE, NN_MODEL };
 enum { NN_DELAY=NN_KEEP, NN_DEFER=NN_PAUSE };
-enum { NN_WIDE=4, NN_V5=5, NN_V6=6, NN_V7=7, NN_V8=8, NN_V9=9 };
+enum { NN_WIDE=4, NN_V5=5, NN_V6=6, NN_V7=7, NN_V8=8, NN_V9=9, NN_V10=10 };
 /* Admission modes reserve these states. The feedback-only policy owns the
  * same packed bits in its mutually exclusive mode. */
-enum { NN_ARMED=3, NN_REVIEW=4, NN_LOOP_WATCH=6, NN_LOOP_RESUME=7 };
+enum { NN_ARMED=3, NN_REVIEW=4, NN_LOOP_WATCH=6, NN_LOOP_RESUME=7,
+       NN_V10_STRICT=8, NN_V10_SKIP=9, NN_V10_VERIFIED=10 };
 enum { NN_RULE=5, NN_PLAN, NN_SMALL, NN_BIG, NN_BOUNDED, NN_NO_WATCH,
        NN_V5_MODEL, NN_V5_ALL, NN_V5_PLAN, NN_STATIC, NN_SHADOW, NN_REUSE, NN_V5_TAG=32 };
+enum { V10_STD=0, V10_OPT=1, V10_COMPACT=2, V10_DEFER=3, V10_SKIP=4, V10_STRICT=5 };
+enum { V10_FB_KEEP=0, V10_FB_PAUSE=1, V10_FB_RETIRE=2 };
+enum { V10_MOD_NONE=0, V10_MOD_GBDT=1, V10_MOD_MLP=2, V10_MOD_RULE=3, V10_MOD_SHADOW=4,
+       V10_MOD_TRACE=5, V10_MOD_PLAN=6, V10_MOD_FORCE=7 };
+typedef struct rb_jit_v10_win {
+    uint32_t steps, helpers, trips, nested;
+    uint16_t site_visit;
+    uint8_t samples, finishes, sides, guards, verified, ever_healthy;
+} rb_jit_v10_win;
+typedef struct {
+    uint8_t feat, thresh;
+    int16_t val;
+} rb_nn_tree_node;
+_Static_assert(sizeof(rb_nn_tree_node) == 4, "compact V10 GBDT node");
 static const char nn_digits[]="0123456789abcdefw";
 enum { NN_FACTS=3, NN_CALL=4, NN_SOON=5 };
 #ifdef RB_NEURAL_WEIGHTS
@@ -232,6 +247,77 @@ unsigned rb_neural_group(const uint8_t x[48], int32_t scores[4], unsigned scalar
     return choice;
 }
 #endif
+#ifdef RB_NN_V10
+static int32_t v10_eval_forest(const rb_nn_tree_node *nodes, const uint16_t *roots,
+                               unsigned ntrees, const uint8_t *x, unsigned nfeat) {
+    int32_t sum = 0;
+    for (unsigned t = 0; t < ntrees; ++t) {
+        unsigned idx = roots[t];
+        for (unsigned d = 0; d < 8u; ++d) {
+            rb_nn_tree_node n = nodes[idx];
+            if (n.feat == 255u) { sum += n.val; break; }
+            if (n.feat >= nfeat) break;
+            idx = (unsigned)(uint16_t)n.val + (unsigned)(x[n.feat] > n.thresh);
+        }
+    }
+    return sum;
+}
+
+unsigned rb_neural_v10_gbdt_admit(const uint8_t x[48], int32_t scores[6]) {
+    unsigned best = 0;
+    for (unsigned a = 0; a < 6u; ++a) {
+        int32_t s = v10_admit_bias[a] +
+            v10_eval_forest(v10_admit_nodes, v10_admit_roots[a], V10_ADMIT_TREES, x, 48u);
+        scores[a] = s;
+        if (a && s > scores[best]) best = a;
+    }
+    return best;
+}
+
+unsigned rb_neural_v10_gbdt_fb(const uint8_t f[16], int32_t scores[3]) {
+    unsigned best = 0;
+    for (unsigned a = 0; a < 3u; ++a) {
+        int32_t s = v10_fb_bias[a] +
+            v10_eval_forest(v10_fb_nodes, v10_fb_roots[a], V10_FB_TREES, f, 16u);
+        scores[a] = s;
+        if (a && s > scores[best]) best = a;
+    }
+    return best;
+}
+
+unsigned rb_neural_v10_mlp_admit(const uint8_t x[48], int32_t scores[6], unsigned scalar) {
+    void (*layer)(uint8_t *,const uint8_t *,unsigned,unsigned,const int8_t *,const int32_t *)=neural_layer;
+#ifdef NN_HAS_VNNI
+    if (!scalar && __builtin_cpu_supports("avx512vnni")) layer=neural_vnni;
+#else
+    (void)scalar;
+#endif
+    uint8_t h[64], y[32];
+    layer(h,x,48,64,v10a_w1,v10a_b1);
+    layer(y,h,64,32,v10a_w2,v10a_b2);
+    unsigned best = 0;
+    for (unsigned a = 0; a < 6u; ++a) {
+        int32_t v = v10a_b3[a];
+        for (unsigned j = 0; j < 32u; ++j) v += v10a_w3[a*32u + j] * (int32_t)y[j];
+        scores[a] = v;
+        if (a && v > scores[best]) best = a;
+    }
+    return best;
+}
+
+unsigned rb_neural_v10_mlp_fb(const uint8_t f[16], int32_t scores[3]) {
+    uint8_t h[16];
+    neural_layer(h,f,16,16,v10f_w1,v10f_b1);
+    unsigned best = 0;
+    for (unsigned a = 0; a < 3u; ++a) {
+        int32_t v = v10f_b2[a];
+        for (unsigned j = 0; j < 16u; ++j) v += v10f_w2[a*16u + j] * (int32_t)h[j];
+        scores[a] = v;
+        if (a && v > scores[best]) best = a;
+    }
+    return best;
+}
+#endif
 #endif
 #endif
 
@@ -292,6 +378,50 @@ unsigned rb_neural_opt(const uint8_t x[64], int32_t out[16], unsigned scalar) {
 static void neural_init(rb_jit_cache *cache) {
     const char *mode=getenv("RB_NEURAL"), *key=getenv("RB_NEURAL_TARGET");
     if (!mode) return;
+    if (!strncmp(mode,"v10-",4)) {
+        mode+=4;
+        if (!strncmp(mode,"log-",4)) { cache->nn_debug=1; mode+=4; }
+        if (!strcmp(mode,"rule")) cache->v10_model=V10_MOD_RULE;
+        else if (!strcmp(mode,"trace")) cache->v10_model=V10_MOD_TRACE;
+#ifdef RB_NN_V10
+        else if (!strcmp(mode,"gbdt")) cache->v10_model=V10_MOD_GBDT;
+        else if (!strcmp(mode,"mlp")) cache->v10_model=V10_MOD_MLP;
+        else if (!strcmp(mode,"shadow")) cache->v10_model=V10_MOD_SHADOW;
+#endif
+        else if (mode[0]=='f' && mode[1]>='0' && mode[1]<='2' && !mode[2]) {
+            cache->v10_model=V10_MOD_FORCE;
+            cache->nn_plan[0]='0';
+            cache->v10_fb_mode=(uint8_t)(1u+(unsigned)(mode[1]-'0'));
+        } else if (mode[0]>='0' && mode[0]<='5' && !mode[1]) {
+            cache->v10_model=V10_MOD_FORCE;
+            cache->nn_plan[0]=mode[0];
+        } else if (mode[0]>='0' && mode[0]<='5' && mode[1]=='-' && mode[2]=='f' &&
+                   mode[3]>='0' && mode[3]<='2' && !mode[4]) {
+            cache->v10_model=V10_MOD_FORCE;
+            cache->nn_plan[0]=mode[0];
+            cache->v10_fb_mode=(uint8_t)(1u+(unsigned)(mode[3]-'0'));
+        } else if (mode[0]=='p') {
+            const char *p=mode+1, *sep=strchr(p,':');
+            size_t alen=sep ? (size_t)(sep-p) : strlen(p);
+            size_t flen=sep ? strlen(sep+1) : 0;
+            if (alen>0 && alen<=sizeof(cache->nn_plan) && flen<=sizeof(cache->v10_fb_plan)) {
+                int ok=1;
+                for (size_t i=0;i<alen;++i) if (p[i]<'0' || p[i]>'5') ok=0;
+                for (size_t i=0;i<flen;++i)
+                    if (!((sep[1+i]>='0' && sep[1+i]<='2') || sep[1+i]=='9')) ok=0;
+                if (ok) {
+                    memcpy(cache->nn_plan,p,alen);
+                    if (flen) memcpy(cache->v10_fb_plan,sep+1,flen);
+                    cache->v10_model=V10_MOD_PLAN;
+                }
+            }
+        }
+        if (cache->v10_model) {
+            cache->nn_admission=NN_V10;
+            cache->nn_mode=NN_V5_MODEL;
+        }
+        return;
+    }
 #ifdef RB_NN_V5
 #ifdef RB_NN_V8
     if (!strncmp(mode,"v9-",3)) {
@@ -1209,6 +1339,9 @@ static void retire(rb_state *s, unsigned i) {
     rb_jit_loop *loop = &cache->loops[i];
 #if RB_JIT_X64
     if (loop->entry) jit_unmap(s, loop);
+#if RB_JIT_NEURAL
+    if (cache->v10_win) cache->v10_win[i] = (rb_jit_v10_win){0};
+#endif
 #endif
     *loop = (rb_jit_loop){0};
 }
@@ -1220,6 +1353,7 @@ void rb_jit_invalidate(rb_state *s) {
         sf_edges_clear(cache);
 #if RB_JIT_NEURAL
         cache->nn_strategy=0;
+        if (cache->v10_win) memset(cache->v10_win, 0, sizeof(rb_jit_v10_win) * RB_JIT_CAPACITY);
 #endif
 #ifdef RB_JIT_DIAG
         if (cache->diag) ++cache->diag->invalidations;
@@ -1259,6 +1393,12 @@ void rb_jit_release(rb_state *s) {
             cache->sf_edges = NULL;
             cache->meta_bytes -= (uint32_t)ebytes;
         }
+#if RB_JIT_NEURAL
+        if (cache->v10_win) {
+            free(cache->v10_win);
+            cache->v10_win = NULL;
+        }
+#endif
 #ifdef RB_JIT_DIAG
         if (cache->diag) {
             free(cache->diag);
@@ -3320,7 +3460,8 @@ RB_NOINLINE RB_NO_UBSAN_FN uint64_t rb_jit_run(rb_state *s, const rb_frame *r, u
 #if RB_JIT_NEURAL
         /* Only the first attempt may use the reuse hint. Expiry without
          * a new LOOP_ENTER and pure-loop publication consume it too. */
-        if (loop->nn_state==NN_LOOP_RESUME || loop->nn_state==NN_LOOP_WATCH)
+        if (loop->nn_state==NN_LOOP_RESUME ||
+            (loop->nn_state==NN_LOOP_WATCH && (loop->entry || cache->nn_admission!=NN_V10)))
             loop->nn_state=NN_CHECKED;
 #endif
         if (!loop->entry) return 0;
@@ -4509,9 +4650,17 @@ static RB_NOINLINE int sf_call_slow(rb_jit_sf_ctx *ctx, rb_value recv, uint32_t 
     rb_jit_loop *cloop = &cache->loops[slot - 1];
     if (RB_UNLIKELY(csite->code != target || csite->pc != RB_JIT_BODY)) return 0;
     if (RB_UNLIKELY(!cloop->entry)) {
+#if RB_JIT_NEURAL
+        if (cloop->nn_state == NN_V10_SKIP) return 0;
+#endif
         if (cloop->versions < RB_JIT_VERSIONS) {
             uint32_t rs = cloop->retry_send;
             int quickened = rs && (target->words[(target->seed_pc >> 2) + rs - 1u] & 255u) != OP_SEND;
+#if RB_JIT_NEURAL
+            if (!quickened && !rs && cloop->retry != UINT32_MAX && csite->hits < cloop->retry &&
+                cache->nn_admission == NN_V10 && csite->hits < UINT32_MAX)
+                ++cache->profile.sites[slot - 1].hits;
+#endif
             if (cloop->retry == UINT32_MAX || quickened || (!rs && csite->hits >= cloop->retry)) {
                 if (quickened) cloop->retry_send = 0;
                 target->jit_slot = RB_JIT_WANT_CALLEE;
@@ -5126,7 +5275,89 @@ static RB_JIT_COMPILER void sf_propagate_facts(rb_state *s, rb_jit_sf_ir *ir, co
     rb_jit_fact velem[SF_VARR_MAX];
     memset(velem, 0, sizeof(velem));
     /* Seed facts from the sealed immediate-constant prefix [0 .. seed_pc).
-     * Simple entry populates these into regs[] before reaching start_ip. */
+     * Simple entry populates these into regs[] before reaching start_ip.
+     * Under V10/neural loop opts, also prove immutable hoisted constants in
+     * the unconditional entry prefix [0 .. prefix_end) even when seed_pc == 0. */
+#if RB_JIT_NEURAL
+    if (ir->is_loop && (ir->plan & (SF_PLAN_XREGS | SF_PLAN_ESCAPE | SF_PLAN_PROBE)) &&
+        code->orig_words && code->word_count <= 4096u) {
+        uint16_t hoisted[RB_JIT_MAX_SLOTS];
+        memset(hoisted, 0, nreg * sizeof(uint16_t));
+        uint32_t prefix_end = 0;
+        int scan_ok = 1;
+        /* Phase 1: walk straight-line entry prefix from pc = 0 before first branch/loop. */
+        for (uint32_t pc = 0; pc < (ir->start_ip << 2) && pc < code->word_count; pc += 4u) {
+            uint32_t w[4];
+            if (!rb_code_fetch(code, pc, w)) { scan_ok = 0; break; }
+            if (w[0] == OP_JUMP || w[0] == OP_BRANCH_FALSE || w[0] == OP_BRANCH_TRUE ||
+                w[0] == OP_KEY_DEFAULT || w[0] == OP_LOOP_ENTER || w[0] == OP_LOOP_LEAVE ||
+                w[0] == OP_RETURN || w[0] == OP_FINISH)
+                break;
+            if (w[0] == OP_CONST && w[1] >= code->local_count && w[1] < nreg &&
+                w[2] < code->constant_count)
+                hoisted[w[1]] = (uint16_t)(w[2] + 1u);
+            else if (w[0] == OP_MOVE || w[0] == OP_SELF || w[0] == OP_GET ||
+                     w[0] == OP_IVAR_GET || w[0] == OP_CONSTANT || w[0] == OP_HASH ||
+                     w[0] == OP_ARRAY || w[0] == OP_SEND || w[0] == OP_SUPER ||
+                     w[0] == OP_TEXT_JOIN || w[0] == OP_PROC || w[0] == OP_ARG_CONVERT) {
+                if (w[1] < nreg) hoisted[w[1]] = 0;
+            } else if (w[0] == OP_SET) {
+                if (!w[2] && w[3] < nreg) hoisted[w[3]] = 0;
+            }
+            prefix_end = pc + 4u;
+        }
+        /* Phase 2: invalidate any slot written anywhere after prefix_end, or jumped into. */
+        for (uint32_t pc = prefix_end; scan_ok && pc < code->word_count; pc += 4u) {
+            uint32_t w[4];
+            if (!rb_code_fetch(code, pc, w)) { scan_ok = 0; break; }
+            switch (w[0]) {
+            case OP_MOVE: case OP_SELF: case OP_CONST: case OP_GET: case OP_IVAR_GET:
+            case OP_CONSTANT: case OP_HASH: case OP_ARRAY: case OP_SEND: case OP_SUPER:
+            case OP_TEXT_JOIN: case OP_PROC: case OP_ARG_CONVERT:
+                if (w[1] < nreg) hoisted[w[1]] = 0;
+                break;
+            case OP_SET:
+                if (!w[2] && w[3] < nreg) hoisted[w[3]] = 0;
+                break;
+            case OP_JUMP: case OP_BRANCH_FALSE: case OP_BRANCH_TRUE: case OP_KEY_DEFAULT:
+                if ((w[2] << 2) < prefix_end) scan_ok = 0;
+                break;
+            case OP_RETURN: case OP_FINISH: case OP_LOOP_ENTER: case OP_LOOP_LEAVE:
+            case OP_IVAR_SET: case OP_ARG_CHECK: case OP_YIELD:
+                break;
+            default:
+                scan_ok = 0;
+                break;
+            }
+        }
+        if (scan_ok) {
+            for (uint32_t pa = code->local_count; pa < nreg; ++pa) {
+                if (!hoisted[pa]) continue;
+                uint16_t pb = (uint16_t)(hoisted[pa] - 1u);
+                rb_value v = code->constants[pb];
+                rb_jit_fact f = {0, JIT_F_CONST, pb, 0};
+                if (v == RB_NIL) { f.types = JIT_T_NIL; f.flags |= JIT_F_FALSY; }
+                else if (v == RB_TRUE) { f.types = JIT_T_TRUE; f.flags |= JIT_F_TRUTHY; }
+                else if (v == RB_FALSE) { f.types = JIT_T_FALSE; f.flags |= JIT_F_FALSY; }
+                else if (rb_is_fixnum(v)) {
+                    f.types = JIT_T_FIXNUM;
+                    f.flags |= JIT_F_TRUTHY | (rb_fixnum_get(v) >= 0 ? JIT_F_IMM_NONNEG : 0);
+                } else if (rb_is_flonum(v)) {
+                    f.types = JIT_T_FLONUM; f.flags |= JIT_F_TRUTHY;
+                } else if (rb_is_symbol(v)) {
+                    f.types = JIT_T_SYMBOL; f.flags |= JIT_F_TRUTHY;
+                } else if (rb_type(v, RB_T_STRING)) {
+                    const rb_string *str = (const rb_string *)rb_header_of(v);
+                    if (str->h.klass == cls_str) {
+                        f.types = JIT_T_STRING; f.flags |= JIT_F_TRUTHY;
+                        if (str->flags & RB_STR_INTERNED) f.flags |= JIT_F_INTERNED;
+                    }
+                }
+                cur[pa] = f;
+            }
+        }
+    }
+#endif
     if (!ir->is_loop && ir->start_ip == (uint32_t)(code->seed_pc >> 2)) {
         for (uint32_t p = 0; p < ir->start_ip; ++p) {
             uint32_t w = code->orig_words ? code->orig_words[p] : code->words[p];
@@ -5801,6 +6032,58 @@ static int sf_single_consumer(const rb_code *code, unsigned slot, unsigned user)
     }
     return 1;
 }
+
+/* Prove that `slot` is never read anywhere in `code` outside the instruction
+ * window [keep_start, keep_end) (word indices), and that no closure or zero-arg
+ * implicit self call (e.g. binding / local_variables) can observe locals. */
+static int sf_dead_outside(const rb_code *code, unsigned slot,
+                           uint32_t keep_start, uint32_t keep_end) {
+    if (slot >= code->register_count || !code->orig_words || code->word_count > 4096)
+        return 0;
+    int is_local = slot < code->local_count;
+    for (uint32_t pc = 0; pc < code->word_count; pc += 4) {
+        uint32_t w[4];
+        if (!rb_code_fetch(code, pc, w)) return 0;
+        if (w[0] == OP_PROC || w[0] == OP_YIELD) return 0;
+        uint32_t ip = pc >> 2;
+        if (ip >= keep_start && ip < keep_end) continue;
+        switch (w[0]) {
+        case OP_SEND: {
+            if (w[3] > code->metadata_bytes || code->metadata_bytes - w[3] < sizeof(rb_site))
+                return 0;
+            const rb_site *sp = (const rb_site *)(code->metadata + w[3]);
+            if (is_local && (sp->flags & 1u) && !sp->argc) return 0;
+            if ((slot >= sp->args && slot - sp->args < sp->argc) || w[2] == slot) return 0;
+            break;
+        }
+        case OP_SUPER: {
+            if (w[2] > code->metadata_bytes || code->metadata_bytes - w[2] < sizeof(rb_site))
+                return 0;
+            const rb_site *sp = (const rb_site *)(code->metadata + w[2]);
+            if (slot >= sp->args && slot - sp->args < sp->argc) return 0;
+            break;
+        }
+        case OP_ARRAY: case OP_TEXT_JOIN:
+            if (slot >= w[2] && slot - w[2] < w[3]) return 0;
+            break;
+        case OP_GET: if (!w[2] && w[3] == slot) return 0; break;
+        case OP_MOVE: case OP_ARG_CONVERT: case OP_ARG_CHECK:
+            if (w[2] == slot) return 0;
+            break;
+        case OP_SET: case OP_BRANCH_FALSE: case OP_BRANCH_TRUE: case OP_RETURN:
+        case OP_FINISH: case OP_LOOP_ENTER: case OP_LOOP_LEAVE: case OP_IVAR_SET:
+        case OP_KEY_DEFAULT:
+            if (w[1] == slot) return 0;
+            break;
+        case OP_SELF: case OP_CONST: case OP_JUMP: case OP_IVAR_GET:
+        case OP_CONSTANT: case OP_HASH:
+            break;
+        default:
+            return 0;
+        }
+    }
+    return 1;
+}
 #endif
 
 /* Local scalar replacement for one straight-line, non-escaping Array literal
@@ -5822,6 +6105,11 @@ static RB_JIT_COMPILER void sf_scalar_replace_arrays(rb_state *s, rb_jit_sf_ir *
             jit_slot_mark(&vset, a_ins->dst);
             int ok = 1, saw_use = 0, has_gset = 0;
             uint32_t finish_ip = 0;
+#if RB_JIT_NEURAL
+            uint32_t last_vread_end = 0;
+            rb_jit_slots last_vread_vset = {0}, last_vread_gset = {0};
+            int last_vread_has_gset = 0;
+#endif
             uint8_t rewrite[RB_JIT_SF_INSNS];
             memset(rewrite, 0, ir->length); /* 1=VLOAD, 2=LEN, 3=EMPTY, 4=VNOP */
 
@@ -5930,6 +6218,12 @@ static RB_JIT_COMPILER void sf_scalar_replace_arrays(rb_state *s, rb_jit_sf_ir *
                         if (bounded && ins->b==a_ins->dst &&
                             sf_single_consumer(code,ins->b,ir->start_ip+j))
                             jit_slot_clear(&vset,ins->b);
+                        if (bounded && ir->is_loop) {
+                            last_vread_end = j + ins->width;
+                            last_vread_vset = vset;
+                            last_vread_gset = gset;
+                            last_vread_has_gset = has_gset;
+                        }
 #endif
                         j += ins->width;
                         continue;
@@ -5946,6 +6240,12 @@ static RB_JIT_COMPILER void sf_scalar_replace_arrays(rb_state *s, rb_jit_sf_ir *
                         if (bounded && ins->b==a_ins->dst &&
                             sf_single_consumer(code,ins->b,ir->start_ip+j))
                             jit_slot_clear(&vset,ins->b);
+                        if (bounded && ir->is_loop) {
+                            last_vread_end = j + ins->width;
+                            last_vread_vset = vset;
+                            last_vread_gset = gset;
+                            last_vread_has_gset = has_gset;
+                        }
 #endif
                         j += ins->width;
                         continue;
@@ -5986,7 +6286,37 @@ static RB_JIT_COMPILER void sf_scalar_replace_arrays(rb_state *s, rb_jit_sf_ir *
             }
             if (bounded && ir->is_loop) {
                 const rb_jit_slots empty={0};
-                if (has_gset || memcmp(&vset,&empty,sizeof(vset))) ok=0;
+                if (has_gset || memcmp(&vset,&empty,sizeof(vset))) {
+#if RB_JIT_NEURAL
+                    /* Allow guarded loop scalar replacement when every remaining
+                     * alias at last_vread_end is proven dead outside [ai, last_vread_end). */
+                    if ((ir->plan & (SF_PLAN_XREGS | SF_PLAN_PROBE)) && saw_use &&
+                        last_vread_end > ai && !(ir->flags & SF_META_OUTER)) {
+                        int all_dead = 1;
+                        for (unsigned k = 0; k < code->register_count; ++k) {
+                            if (!jit_slot_has(&last_vread_vset, k)) continue;
+                            if (k >= code->local_count) {
+                                /* Dead temp inside the straight-line block. */
+                                if (last_use[k] < last_vread_end) continue;
+                                all_dead = 0;
+                                break;
+                            }
+                            if (!sf_dead_outside(code, k, ir->start_ip + ai, ir->start_ip + last_vread_end)) {
+                                all_dead = 0;
+                                break;
+                            }
+                        }
+                        if (all_dead) {
+                            ok = 1;
+                            finish_ip = last_vread_end;
+                            gset = last_vread_gset;
+                            has_gset = last_vread_has_gset;
+                        } else ok = 0;
+                    } else ok = 0;
+#else
+                    ok = 0;
+#endif
+                }
             }
             if (ok && saw_use && finish_ip > ai) {
                 uint8_t aliases[SF_VARR_ALIASES];
@@ -6383,6 +6713,468 @@ static void neural_report(rb_jit_cache *cache, const rb_jit_site *site, uint32_t
         }
         fputc('\n',stderr);
     }
+}
+
+/* ============================================================================
+ * V10 universal safepoint admission, codegen and runtime feedback policy
+ * ============================================================================ */
+
+static unsigned v10_rule_admit(const uint8_t x[48]) {
+    if (x[14] >= 64u) return V10_SKIP;
+    if (x[32] && x[0] == 48u && x[31] >= 24u) return V10_DEFER;
+    if (x[29] >= 48u && (x[0] == 96u || x[37] >= 32u)) return V10_COMPACT;
+    if (x[0] == 96u && x[37] >= 48u && x[11] >= 64u) return V10_DEFER;
+    if (x[24] >= 12u || x[25] || x[26] || x[27]) return V10_OPT;
+    return V10_STD;
+}
+
+static unsigned v10_rule_fb(const uint8_t f[16]) {
+    if (f[11] >= 32u && !f[4] && !f[8] && f[2] >= 112u) return V10_FB_RETIRE;
+    if (f[4] || f[8] || f[1] >= 48u) return V10_FB_KEEP;
+    return V10_FB_PAUSE;
+}
+
+static void v10_extract_admit(rb_state *s, const rb_frame *r, const rb_jit_site *site,
+                              rb_jit_sf_ir *ir, int mode, uint8_t x[48]) {
+    const rb_code *code = site->code;
+    const rb_jit_cache *c = (const rb_jit_cache *)s->jit;
+    memset(x, 0, 48u);
+
+    unsigned useful = 0, inline_ops = 0, helper_ops = 0, exit_ops = 0;
+    unsigned call_ruby = 0, super_kw = 0, hash_inline = 0, fresh_hash = 0;
+    unsigned ivar_ops = 0, alloc_ops = 0, branch_ops = 0, fix_ops = 0;
+    unsigned first_exit = 127u, uncond_exit = 0, saw_branch = 0, has_finish = 0;
+    unsigned arrays = 0, copies = 0, numeric = 0, reader = ir->length;
+
+    /* Probe optimization opportunities without allocating keys or mutating IR. */
+    uint8_t saved_plan = ir->plan;
+    ir->plan = SF_PLAN_PROBE | SF_PLAN_INLINE | SF_PLAN_XREGS;
+    for (unsigned i = 0; i < ir->length; ) {
+        const rb_jit_sf_op *ins = &ir->ops[i];
+        unsigned op = ins->op;
+        if (op == SF_OP_EXIT) {
+            ++exit_ops;
+            if (i < first_exit) first_exit = i;
+            if (!saw_branch && !has_finish) uncond_exit = 64u;
+        } else if (op == OP_FINISH || op == OP_RETURN) {
+            has_finish = 1;
+        } else {
+            ++useful;
+            if (op == OP_BRANCH_FALSE || op == OP_BRANCH_TRUE || op == OP_KEY_DEFAULT ||
+                op == RB_Q_FIX_LT_BF || op == RB_Q_FIX_GT_BF || op == OP_JUMP)
+                saw_branch = 1;
+            int is_helper = (op == SF_OP_CONST_STR || op == OP_HASH || op == OP_ARRAY ||
+                op == OP_IVAR_SET || op == OP_CONSTANT || op == OP_KEY_DEFAULT ||
+                op == SF_OP_CLASS_MATCH || op == SF_OP_LEAF || op == SF_OP_CALL_RUBY ||
+                op == RB_Q_STR_ADD || op == RB_Q_STR_EQ || op == RB_Q_HASH_GET ||
+                op == RB_Q_HASH_SET || op == RB_Q_HASH_KEY || op == RB_Q_ARR_SET ||
+                op == RB_Q_ARR_PUSH || op == RB_Q_ARR_POP || op == RB_Q_CLASS_NEW);
+            if (is_helper) ++helper_ops;
+            else ++inline_ops;
+            if (op == SF_OP_CALL_RUBY) {
+                ++call_ruby;
+                if (ins->cond == SF_CALL_SUPER || ins->cond == SF_CALL_KW) ++super_kw;
+                if (ir->is_loop && !ir->reader_shape && reader == ir->length) {
+                    uint32_t word = code->words[ir->start_ip + i];
+                    if ((word & 255u) == RB_Q_SEND_RUBY && (word >> 24) == ins->c &&
+                        ins->c < code->metadata_bytes / sizeof(rb_site) &&
+                        ((const rb_site *)code->metadata)[ins->c].argc == 1u &&
+                        sf_reader(s, ir, code, ins->c, i))
+                        reader = i;
+                }
+            }
+            if (op == OP_KEY_DEFAULT) ++super_kw;
+            if ((op == RB_Q_HASH_GET || op == RB_Q_HASH_KEY ||
+                 (op == RB_Q_HASH_SET && !(ins->opt & (SF_OPT_HASH_FRESH0 | SF_OPT_HASH_FRESH1)))) &&
+                (ins->opt & (SF_OPT_KEY_SYM | SF_OPT_KEY_INTERNED | SF_OPT_KEY_FIX)))
+                ++hash_inline;
+            if (op == OP_HASH) ++fresh_hash;
+            if (op == OP_IVAR_GET || op == OP_IVAR_SET) ++ivar_ops;
+            if (op == OP_ARRAY || op == OP_HASH || op == SF_OP_CONST_STR || op == RB_Q_CLASS_NEW)
+                ++alloc_ops;
+            if (op == OP_ARRAY) ++arrays;
+            if (op == OP_BRANCH_FALSE || op == OP_BRANCH_TRUE || op == OP_KEY_DEFAULT ||
+                op == RB_Q_FIX_LT_BF || op == RB_Q_FIX_GT_BF)
+                ++branch_ops;
+            if ((op >= RB_Q_FIX_ADD && op <= RB_Q_FIX_GE) || op == RB_Q_FIX_MOD_K ||
+                op == RB_Q_FIX_DIV_POW2 || op == RB_Q_FIX_MOD_POW2 ||
+                op == RB_Q_FIX_LT_BF || op == RB_Q_FIX_GT_BF) {
+                ++fix_ops;
+                if ((op >= RB_Q_FIX_ADD && op <= RB_Q_FIX_GE) || op == RB_Q_FIX_MOD_K) ++numeric;
+            }
+            if (op == OP_MOVE || ((op == OP_GET || op == OP_SET) && !ins->b)) ++copies;
+        }
+        i += ins->width;
+    }
+    if (exit_ops && !has_finish && !ir->is_loop) uncond_exit = 127u;
+    else if (exit_ops && ir->is_loop && !uncond_exit) uncond_exit = 32u;
+
+    ir->plan = SF_PLAN_PROBE | SF_PLAN_XREGS;
+    if (arrays && !(ir->flags & SF_META_VIRTUAL)) {
+        if (ir->is_loop) sf_propagate_facts(s, ir, code);
+        sf_scalar_replace_arrays(s, ir, code);
+    }
+    unsigned escape_ok = (ir->plan & SF_PLAN_ESCAPE) ? 64u : 0u;
+    unsigned alias_opps = (copies && numeric) ? sf_alias_types(ir, code->register_count) : 0u;
+    unsigned xreg_opps = inline_ops >= 4u ? rb_jit_arch_xreg_opportunities(ir) : 0u;
+    ir->plan = saved_plan;
+    if (arrays && ir->is_loop && !(ir->flags & SF_META_VIRTUAL))
+        sf_propagate_facts(s, ir, code);
+
+    uint64_t distance = 0;
+    unsigned span = 0, depth = 0;
+    if (mode == 1) {
+        span = neural_span(s->current, r, &distance);
+    } else {
+        const rb_fiber *f = s->current;
+        uint32_t parent = r->previous;
+        while (!span && depth < 3u && parent < f->frame_count) {
+            const rb_frame *frame = &f->frames[parent];
+            if (frame->flags & RB_F_BUILTIN) break;
+            ++depth;
+            span = neural_span(f, frame, &distance);
+            if (frame->previous >= parent) break;
+            parent = frame->previous;
+        }
+    }
+
+    x[0] = (uint8_t)(mode == 1 ? 48u : mode == 2 ? 96u : 0u);
+    x[1] = nn_clip(ir->length);
+    x[2] = nn_clip(code->register_count);
+    x[3] = nn_clip(code->local_count * 4u);
+    x[4] = nn_clip(code->constant_count * 2u);
+    x[5] = nn_clip(code->ic_count * 4u);
+    x[6] = neural_scale(site->hits);
+    x[7] = neural_scale(code->jit_hits);
+    x[8] = nn_clip(useful);
+    x[9] = nn_clip(inline_ops);
+    x[10] = nn_clip(helper_ops * 4u);
+    x[11] = nn_clip(useful ? (helper_ops * 127u) / useful : 0u);
+    x[12] = nn_clip(exit_ops * 16u);
+    x[13] = nn_clip(first_exit);
+    x[14] = (uint8_t)uncond_exit;
+    x[15] = nn_clip(call_ruby * 16u);
+    x[16] = nn_clip(super_kw * 16u);
+    x[17] = nn_clip(hash_inline * 16u);
+    x[18] = nn_clip(fresh_hash * 32u);
+    x[19] = nn_clip(ivar_ops * 8u);
+    x[20] = nn_clip(alloc_ops * 16u);
+    x[21] = nn_clip(branch_ops * 8u);
+    x[22] = nn_clip(fix_ops * 4u);
+    x[23] = nn_clip(((ir->flags & SF_META_OUTER) ? 16u : 0u) +
+                    (ir->self_shape ? 32u : 0u) + (ir->has_tail ? 16u : 0u) +
+                    (ir->retry_send ? 32u : 0u) + (has_finish ? 16u : 0u));
+    x[24] = nn_clip(xreg_opps * 4u);
+    x[25] = nn_clip(alias_opps * 8u);
+    x[26] = (uint8_t)escape_ok;
+    x[27] = reader < ir->length ? 64u : 0u;
+    x[28] = nn_clip((hash_inline * 200u + ir->length * 24u) / 64u);
+    x[29] = (hash_inline && !fresh_hash) ? nn_clip(hash_inline * 24u) : 0u;
+    x[30] = nn_clip(span * 8u);
+    x[31] = neural_scale(distance);
+    x[32] = (distance && distance <= 192u) ? 64u : 0u;
+    x[33] = nn_clip(span ? depth * 32u : 0u);
+    x[34] = nn_clip(s->current->frame_count * 8u);
+    x[35] = neural_scale(r->invocation);
+    x[36] = neural_scale(s->collections);
+    x[37] = nn_clip(c->used / 512u);
+    x[38] = nn_clip(c->compiled * 2u);
+    x[39] = nn_clip(c->body_compiled * 2u);
+    x[40] = nn_clip(c->committed / 4096u);
+    x[41] = nn_clip(c->attempts);
+    x[42] = neural_scale(c->side_exits + c->body_side_exits);
+    x[43] = neural_scale(c->guards);
+    x[44] = neural_scale(c->sf_pauses);
+    x[45] = neural_scale(c->nn_wakes);
+    x[46] = neural_scale(c->safepoint_calls);
+    x[47] = neural_scale(s->instructions);
+}
+
+static uint32_t sf_retry(rb_jit_site *site, unsigned delay);
+
+/* Returns 1 to continue compiling, 0 to skip or defer this region. */
+static int v10_admit_apply(rb_state *s, const rb_frame *r, rb_jit_site *site,
+                           rb_jit_loop *loop, rb_jit_sf_ir *ir, int mode) {
+    rb_jit_cache *c = (rb_jit_cache *)s->jit;
+    const rb_code *code = site->code;
+    uint8_t x[48];
+    v10_extract_admit(s, r, site, ir, mode, x);
+    unsigned visit = c->nn_visits++;
+    uint64_t key = neural_key(code, site->pc);
+    c->nn_path = (c->nn_path ^ key) * 1099511628211ULL;
+
+    int32_t scores[6] = {0};
+    unsigned action = V10_STD;
+    if (c->v10_model == V10_MOD_FORCE) {
+        action = (unsigned)(c->nn_plan[0] - '0');
+    } else if (c->v10_model == V10_MOD_PLAN) {
+        size_t plen = strnlen(c->nn_plan, sizeof(c->nn_plan));
+        if (plen) {
+            char ch = visit < plen ? c->nn_plan[visit] : c->nn_plan[plen - 1u];
+            action = (unsigned)(ch - '0');
+        }
+    } else if (c->v10_model == V10_MOD_RULE) {
+        action = v10_rule_admit(x);
+    } else if (c->v10_model == V10_MOD_TRACE) {
+        action = V10_STD;
+#ifdef RB_NN_V10
+    } else if (c->v10_model == V10_MOD_GBDT) {
+        ++c->nn_infers;
+        action = rb_neural_v10_gbdt_admit(x, scores);
+    } else if (c->v10_model == V10_MOD_MLP) {
+        ++c->nn_infers;
+        action = rb_neural_v10_mlp_admit(x, scores, 0);
+    } else if (c->v10_model == V10_MOD_SHADOW) {
+        ++c->nn_infers;
+        unsigned g = rb_neural_v10_gbdt_admit(x, scores);
+        int32_t mscores[6];
+        unsigned m = rb_neural_v10_mlp_admit(x, mscores, 0);
+        c->nn_proposals += (g != V10_STD) + (m != V10_STD);
+        action = V10_STD;
+#endif
+    }
+    if (action > V10_STRICT) action = V10_STD;
+    ++c->v10_admit[action];
+
+    if (c->nn_debug || c->v10_model == V10_MOD_TRACE) {
+        const char *file = "<unknown>";
+        size_t flen = 9;
+        int64_t line = rb_code_location(code, ir->start_ip << 2, &file, &flen);
+        fprintf(stderr, "v10_admit %u %llu %d %u %lld %u", visit,
+                (unsigned long long)key, mode, ir->start_ip << 2, (long long)line, action);
+        for (unsigned i = 0; i < 48u; ++i) fprintf(stderr, " %u", x[i]);
+        for (unsigned i = 0; i < 6u; ++i) fprintf(stderr, " %d", scores[i]);
+        fputc('\n', stderr);
+    }
+
+    if (action == V10_SKIP) {
+        loop->nn_state = NN_V10_SKIP;
+        loop->retry = UINT32_MAX;
+        return 0;
+    }
+    if (action == V10_DEFER) {
+        if (mode == 1) {
+            loop->nn_state = NN_LOOP_WATCH;
+            loop->retry = sf_retry(site, 256u);
+        } else if (mode == 2) {
+            /* Callees use a short bounded retry (64/96) so genuinely cold
+             * subclasses avoid compiling while warm callees compile in warmup. */
+            loop->nn_state = NN_CHECKED;
+            unsigned delay = c->used >= 24576u ? 96u : 64u;
+            loop->retry = sf_retry(site, delay);
+        } else {
+            loop->nn_state = NN_WATCHING;
+            loop->nn_left = (uint8_t)(x[33] / 32u);
+            loop->last_use = rb_jit_owner(s->current, r, loop->nn_left);
+            loop->retry = sf_retry(site, 256u);
+        }
+        ++c->nn_counts[NN_PAUSE];
+        return 0;
+    }
+
+    if (c->v10_model != V10_MOD_SHADOW) {
+        if (!c->v10_win)
+            c->v10_win = (rb_jit_v10_win *)calloc(RB_JIT_CAPACITY, sizeof(rb_jit_v10_win));
+        if (c->v10_win) {
+            unsigned slot = (unsigned)(loop - c->loops);
+            c->v10_win[slot] = (rb_jit_v10_win){0};
+            c->v10_win[slot].site_visit = (uint16_t)(visit > 65534u ? 65534u : visit);
+        }
+    }
+    loop->nn_state = (uint8_t)(action == V10_STRICT ? NN_V10_STRICT : NN_CHECKED);
+    if (action == V10_COMPACT) {
+        /* Only drop speculative inline hash checks on multi-key/cache-heavy sites,
+         * preserving fast inline paths for small 1-lookup 2-key hashes. */
+        if (x[17] >= 32u || c->used >= 16384u) ir->plan = SF_PLAN_NOHASH;
+    } else if (action == V10_OPT || action == V10_STRICT) {
+        ir->plan = SF_PLAN_INLINE | SF_PLAN_TYPES | SF_PLAN_ESCAPE | SF_PLAN_REGS | SF_PLAN_XREGS;
+        /* Apply newly enabled post-analysis IR passes cleanly. */
+        if (ir->is_loop) sf_propagate_facts(s, ir, code);
+        if (x[27] && ir->is_loop && !ir->reader_shape) {
+            for (unsigned i = 0; i < ir->length; i += ir->ops[i].width) {
+                rb_jit_sf_op *op = &ir->ops[i];
+                if (op->op != SF_OP_CALL_RUBY) continue;
+                uint32_t word = code->words[ir->start_ip + i];
+                if ((word & 255u) == RB_Q_SEND_RUBY && (word >> 24) == op->c &&
+                    op->c < code->metadata_bytes / sizeof(rb_site) &&
+                    ((const rb_site *)code->metadata)[op->c].argc == 1u &&
+                    sf_reader(s, ir, code, op->c, i)) {
+                    op->op = RB_Q_SEND_RUBY;
+                    sf_propagate_facts(s, ir, code);
+                    break;
+                }
+            }
+        }
+        if (!(ir->flags & SF_META_VIRTUAL)) sf_scalar_replace_arrays(s, ir, code);
+        sf_alias_types(ir, code->register_count);
+    }
+    return 1;
+}
+
+/* Returns 1 if V10 handled feedback for this call, 0 to fall back to default. */
+static int v10_feedback_step(rb_jit_cache *cache, rb_jit_site *site, rb_jit_loop *loop,
+                             unsigned reason, unsigned trips, unsigned steps,
+                             unsigned helpers, unsigned nested) {
+    if (cache->v10_model == V10_MOD_FORCE && !cache->v10_fb_mode) return 0;
+    if (cache->v10_model == V10_MOD_PLAN && !cache->v10_fb_plan[0]) return 0;
+    unsigned slot = (unsigned)(loop - cache->loops);
+    int active_fb = (cache->v10_model == V10_MOD_RULE || cache->v10_model == V10_MOD_GBDT ||
+                     cache->v10_model == V10_MOD_MLP ||
+                     (cache->v10_model == V10_MOD_FORCE && cache->v10_fb_mode) ||
+                     (cache->v10_model == V10_MOD_PLAN && cache->v10_fb_plan[0]));
+    if (!cache->v10_win) {
+        cache->v10_win = (rb_jit_v10_win *)calloc(RB_JIT_CAPACITY, sizeof(rb_jit_v10_win));
+        if (!cache->v10_win) return 0;
+    }
+    rb_jit_v10_win *w = &cache->v10_win[slot];
+    if (cache->v10_model == V10_MOD_PLAN) {
+        size_t flen = strnlen(cache->v10_fb_plan, sizeof(cache->v10_fb_plan));
+        char ch = flen ? (w->site_visit < flen ? cache->v10_fb_plan[w->site_visit] :
+                          cache->v10_fb_plan[flen - 1u]) : '9';
+        if (ch < '0' || ch > '2') return 0;
+    }
+    if (w->verified && !loop->sf_penalty) {
+        if (reason == RB_JIT_DONE) {
+            if (active_fb) loop->misses = 0;
+            if (w->sides) { w->sides = w->samples = 0; w->steps = w->helpers = w->trips = w->nested = 0; }
+            return active_fb;
+        }
+        if (reason == RB_JIT_SIDE) {
+            if (active_fb) loop->misses = 0;
+            w->steps += steps; w->helpers += helpers; w->trips += trips; w->nested += nested;
+            ++w->sides;
+            if (++w->samples < 16u) return active_fb;
+            /* 16 consecutive side exits with zero DONEs -> genuine phase shift! */
+            w->verified = 0;
+            if (loop->nn_state == NN_V10_VERIFIED) loop->nn_state = NN_CHECKED;
+            goto evaluate_window;
+        }
+        if (reason == RB_JIT_GUARD) {
+            if (w->guards < 255u) ++w->guards;
+            return 0;
+        }
+        return 0;
+    }
+    if (reason == RB_JIT_GUARD) {
+        if (w->guards < 255u) ++w->guards;
+        return 0; /* Preserve default guard backoff safety. */
+    }
+    if (reason != RB_JIT_DONE && reason != RB_JIT_SIDE) return 0;
+    if (active_fb) loop->misses = 0;
+    w->steps += steps;
+    w->helpers += helpers;
+    w->trips += trips;
+    w->nested += nested;
+    if (reason == RB_JIT_DONE) ++w->finishes;
+    else ++w->sides;
+    if (++w->samples < 16u) return active_fb;
+
+evaluate_window:;
+    uint8_t f[16];
+    unsigned inline_steps = w->steps > w->helpers * 2u ? w->steps - w->helpers * 2u : 0u;
+    f[0] = (uint8_t)(loop->kind == RB_JIT_K_SF_LOOP ? 64u :
+                     loop->kind == RB_JIT_K_SF_CALLEE ? 127u : 0u);
+    f[1] = nn_clip(w->finishes * 8u);
+    f[2] = nn_clip(w->sides * 8u);
+    f[3] = nn_clip(w->guards * 8u);
+    f[4] = neural_scale(w->trips);
+    f[5] = neural_scale(w->steps / 16u);
+    f[6] = neural_scale(w->helpers / 16u);
+    f[7] = nn_clip(w->steps ? (w->helpers * 127u) / w->steps : 0u);
+    f[8] = neural_scale(w->nested);
+    f[9] = neural_scale(inline_steps / 16u);
+    f[10] = nn_clip(loop->size / 32u);
+    f[11] = nn_clip(loop->sf_penalty * 32u);
+    f[12] = nn_clip(loop->versions * 32u);
+    f[13] = neural_scale(site->hits);
+    f[14] = nn_clip(cache->used / 512u);
+    f[15] = loop->nn_state == NN_V10_STRICT ? 64u : 0u;
+    unsigned w_finishes = w->finishes, w_guards = w->guards, w_trips = w->trips, w_nested = w->nested;
+    int all_clean = (!w->sides && !w_guards && w_finishes == 16u);
+    int healthy = all_clean || w_trips >= 16u || w_nested >= 8u || (w_finishes >= 12u && !w_guards);
+    uint8_t eh = (uint8_t)(w->ever_healthy || healthy || w_finishes >= 8u || w_trips >= 8u);
+    uint16_t sv = w->site_visit;
+    *w = (rb_jit_v10_win){0};
+    w->site_visit = sv;
+    w->ever_healthy = eh;
+
+    unsigned fvisit = cache->v10_fb_visits++;
+    int32_t scores[3] = {0};
+    unsigned action = V10_FB_KEEP;
+    int default_fb = 0;
+
+    if (cache->v10_model == V10_MOD_FORCE) {
+        if (cache->v10_fb_mode) action = (unsigned)(cache->v10_fb_mode - 1u);
+        else default_fb = 1;
+    } else if (cache->v10_model == V10_MOD_PLAN) {
+        size_t flen = strnlen(cache->v10_fb_plan, sizeof(cache->v10_fb_plan));
+        char ch = flen ? (sv < flen ? cache->v10_fb_plan[sv] : cache->v10_fb_plan[flen - 1u]) : '9';
+        if (ch >= '0' && ch <= '2') action = (unsigned)(ch - '0');
+        else default_fb = 1;
+    } else if (cache->v10_model == V10_MOD_RULE) {
+        action = v10_rule_fb(f);
+    } else if (cache->v10_model == V10_MOD_TRACE) {
+        default_fb = 1;
+#ifdef RB_NN_V10
+    } else if (cache->v10_model == V10_MOD_GBDT) {
+        ++cache->nn_infers;
+        action = rb_neural_v10_gbdt_fb(f, scores);
+    } else if (cache->v10_model == V10_MOD_MLP) {
+        ++cache->nn_infers;
+        action = rb_neural_v10_mlp_fb(f, scores);
+    } else if (cache->v10_model == V10_MOD_SHADOW) {
+        ++cache->nn_infers;
+        unsigned g = rb_neural_v10_gbdt_fb(f, scores);
+        int32_t mscores[3];
+        unsigned m = rb_neural_v10_mlp_fb(f, mscores);
+        cache->nn_proposals += (g != V10_FB_KEEP) + (m != V10_FB_KEEP);
+        if (healthy && !loop->sf_penalty) w->verified = 1;
+        default_fb = 1;
+#endif
+    } else {
+        default_fb = 1;
+    }
+
+    if (cache->nn_debug || cache->v10_model == V10_MOD_TRACE) {
+        uint64_t key = neural_key(site->code, site->pc);
+        fprintf(stderr, "v10_fb %u %llu %u", fvisit, (unsigned long long)key,
+                default_fb ? 9u : action);
+        for (unsigned i = 0; i < 16u; ++i) fprintf(stderr, " %u", f[i]);
+        for (unsigned i = 0; i < 3u; ++i) fprintf(stderr, " %d", scores[i]);
+        fputc('\n', stderr);
+    }
+    if (default_fb) return 0;
+
+    if (action > V10_FB_RETIRE) action = V10_FB_KEEP;
+    /* Never permanently assassinate a region with prior proven productivity
+     * (protects recursive sf_call_ruby targets and phase-shifting code). */
+    if (action == V10_FB_RETIRE && eh) action = V10_FB_PAUSE;
+    ++cache->v10_fb[action];
+    loop->misses = loop->sf_samples = loop->sf_work = 0;
+    if (action == V10_FB_KEEP) {
+        if (!loop->sf_penalty && healthy) {
+            loop->nn_state = NN_V10_VERIFIED;
+            w->verified = 1;
+        }
+        if (loop->sf_penalty) {
+            loop->sf_penalty = 0;
+            ++cache->sf_resumes;
+        }
+    } else if (action == V10_FB_PAUSE) {
+        if (loop->nn_state == NN_V10_VERIFIED) loop->nn_state = NN_CHECKED;
+        loop->retry = sf_retry(site, RB_JIT_HOT << loop->sf_penalty);
+        sf_edges_drop_slot(cache, (uint16_t)(1u + slot));
+        if (loop->sf_penalty < 3u) ++loop->sf_penalty;
+        ++cache->sf_pauses;
+        ++cache->backoffs;
+    } else {
+        loop->retry = UINT32_MAX;
+        loop->nn_state = NN_V10_SKIP;
+        sf_edges_drop_slot(cache, (uint16_t)(1u + slot));
+        ++cache->sf_pauses;
+        ++cache->backoffs;
+    }
+    return 1;
 }
 #endif
 
@@ -6999,12 +7791,14 @@ static RB_JIT_COMPILER void jit_compile_safepoint(rb_state *s, const rb_frame *r
     /* A repeated loop is new evidence unavailable on the first visit.
      * Request the existing passes once. Its callees wake normally. */
     if (is_loop && loop->nn_state==NN_LOOP_RESUME && !loop->entry && !loop->versions) {
-        ir.plan=SF_PLAN_INLINE | SF_PLAN_TYPES | SF_PLAN_ESCAPE | SF_PLAN_REGS;
+        ir.plan=SF_PLAN_INLINE | SF_PLAN_TYPES | SF_PLAN_ESCAPE | SF_PLAN_REGS |
+                (cache->nn_admission==NN_V10 ? SF_PLAN_XREGS : 0u);
         ++cache->nn_changes;
     }
+    int v10 = cache->nn_admission == NN_V10;
     /* Defer at most once per fresh site. Never delay a rebuild or overwrite
      * the deadline after a guard failure, VM poll or rejected analysis. */
-    if (cache->nn_admission && cache->nn_mode && mode!=2 && !loop->entry && !loop->versions &&
+    if (!v10 && cache->nn_admission && cache->nn_mode && mode!=2 && !loop->entry && !loop->versions &&
         !loop->nn_state) {
         unsigned action=neural_admit(s,r,site,start_ip,end_ip,mode,&d);
         loop->nn_state=NN_CHECKED;
@@ -7032,12 +7826,20 @@ static RB_JIT_COMPILER void jit_compile_safepoint(rb_state *s, const rb_frame *r
     }
     /* Consume the initial policy before any fallback. A failed analysis or
      * a later rebuild must always use the ordinary optimizer and deadlines. */
+    int v10_fresh = v10 && !loop->entry && !loop->versions && !loop->nn_state;
     if (loop->nn_state == NN_WATCHING || loop->nn_state == NN_GROUP_WATCH) loop->nn_state = NN_CHECKED;
 #else
     const unsigned skip = 0;
 #endif
     int status = analyze_safepoint(s, &ir, r, start_ip, end_ip, mode, skip);
 #if RB_JIT_NEURAL
+    if (v10_fresh && status == ANALYZE_READY) {
+        if (!v10_admit_apply(s, r, site, loop, &ir, mode)) {
+            uint64_t now = cpu_ns();
+            if (begin && now >= begin) cache->compile_ns += now - begin;
+            return;
+        }
+    }
     if (v6 && cache->nn_visits!=visit) {
         if (status==ANALYZE_READY) neural_optimize(s,&ir,code,&d);
         else if (cache->nn_mode==NN_V5_PLAN && d.request) ++cache->nn_clipped;
@@ -7251,6 +8053,11 @@ static void sf_feedback(rb_jit_cache *cache, rb_jit_site *site, rb_jit_loop *loo
             }
         }
     }
+#endif
+#if RB_JIT_NEURAL
+    if (cache->nn_admission == NN_V10 &&
+        v10_feedback_step(cache, site, loop, reason, trips, steps, helpers, nested))
+        return;
 #endif
     if (reason == RB_JIT_GUARD && !trips) {
         if (loop->misses < MISS_LIMIT + MAX_SHIFT) ++loop->misses;
@@ -7698,7 +8505,12 @@ RB_NOINLINE uint64_t rb_jit_body(rb_state *s, const rb_frame *r) {
         loop->misses = 0;
         if (!loop->entry) {
             if (loop->retry == UINT32_MAX)
+#if RB_JIT_NEURAL
+                code->jit_slot = (want_callee || loop->nn_state == NN_V10_SKIP)
+                    ? RB_JIT_REJECTED_CALLEE : RB_JIT_REJECTED_BODY;
+#else
                 code->jit_slot = want_callee ? RB_JIT_REJECTED_CALLEE : RB_JIT_REJECTED_BODY;
+#endif
             else if (want_callee)
                 loop->misses = 1;
             return 0;

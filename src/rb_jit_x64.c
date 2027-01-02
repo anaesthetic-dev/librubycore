@@ -1064,20 +1064,51 @@ static int sf_local_op(const rb_jit_sf_op *ins) {
            k==RB_Q_FIX_DIV_POW2 || k==RB_Q_FIX_MOD_POW2;
 }
 
-static int sf_read_soon(const rb_jit_sf_ir *ir, unsigned next, unsigned slot) {
-    for (unsigned j=next;j<ir->length && j<next+8;j+=ir->ops[j].width) {
+/* Extended non-helper inline ops that never touch r8..r11 and write at most
+ * one result unconditionally via sf_reg_mem. Helper ops clear r8..r11. */
+static int sf_xreg_safe(const rb_jit_sf_op *ins) {
+    unsigned k=ins->op;
+    return sf_local_op(ins) || k==RB_Q_ARR_AT || k==RB_Q_ARR_LEN || k==RB_Q_ARR_EMPTY ||
+           k==RB_Q_STR_BYTESIZE || k==RB_Q_HASH_LEN || k==RB_Q_OBJ_EQ || k==RB_Q_OBJ_NEQ ||
+           k==OP_BRANCH_FALSE || k==OP_BRANCH_TRUE || k==RB_Q_FIX_LT_BF || k==RB_Q_FIX_GT_BF ||
+           k==SF_OP_CORE || k==SF_OP_HASH_CACHED || k==OP_ARG_CONVERT || k==SF_OP_VARRAY ||
+           k==RB_Q_SEND_RUBY ||
+           (k==RB_Q_HASH_SET && (ins->opt & (SF_OPT_HASH_FRESH0 | SF_OPT_HASH_FRESH1)));
+}
+
+static unsigned sf_next_use(const rb_jit_sf_ir *ir, unsigned next, unsigned slot, int ext) {
+    unsigned limit = ext ? next + 16u : next + 8u;
+    for (unsigned j=next; j<ir->length && j<limit; j+=ir->ops[j].width) {
         const rb_jit_sf_op *ins=&ir->ops[j];
-        if (ir->label[j] || !sf_local_op(ins)) break;
+        if (ir->label[j] || !(ext ? sf_xreg_safe(ins) : sf_local_op(ins))) break;
         unsigned k=ins->op;
         if (k==SF_OP_VNOP) continue;
-        if ((k==OP_MOVE && ins->b==slot) || (k==OP_GET && ins->c==slot) ||
-            (k==OP_SET && ins->a==slot)) return 1;
+        if ((k==OP_MOVE && ins->b==slot) || (k==OP_GET && !ins->b && ins->c==slot) ||
+            (k==OP_SET && !ins->b && ins->a==slot)) return j - next + 1u;
         if (((k>=RB_Q_FIX_ADD && k<=RB_Q_FIX_GE) || k==RB_Q_FIX_MOD_K) &&
-            (ins->b==slot || (!(ins->opt & SF_OPT_C_IMM) && ins->c==slot))) return 1;
-        if ((k==RB_Q_FIX_DIV_POW2 || k==RB_Q_FIX_MOD_POW2) && ins->b==slot) return 1;
-        if ((k==OP_SET ? ins->c : ins->dst)==slot) break;
+            (ins->b==slot || (!(ins->opt & SF_OPT_C_IMM) && ins->c==slot))) return j - next + 1u;
+        if ((k==RB_Q_FIX_DIV_POW2 || k==RB_Q_FIX_MOD_POW2) && ins->b==slot) return j - next + 1u;
+        if (ext) {
+            if ((k==RB_Q_ARR_AT || k==RB_Q_OBJ_EQ || k==RB_Q_OBJ_NEQ) &&
+                (ins->b==slot || (!(ins->opt & SF_OPT_C_IMM) && ins->c==slot))) return j - next + 1u;
+            if ((k==RB_Q_ARR_LEN || k==RB_Q_ARR_EMPTY || k==RB_Q_STR_BYTESIZE ||
+                 k==RB_Q_HASH_LEN || k==OP_ARG_CONVERT || k==RB_Q_SEND_RUBY) && ins->b==slot)
+                return j - next + 1u;
+            if ((k==OP_BRANCH_FALSE || k==OP_BRANCH_TRUE) && ins->a==slot) return j - next + 1u;
+            if ((k==RB_Q_FIX_LT_BF || k==RB_Q_FIX_GT_BF) &&
+                (ins->a==slot || (!(ins->opt & SF_OPT_C_IMM) && ins->b==slot))) return j - next + 1u;
+            if (k==RB_Q_HASH_SET && (ins->b==slot || ins->c==slot || ins->c+1u==slot))
+                return j - next + 1u;
+            if (k==SF_OP_VARRAY && slot>=ins->b && slot<ins->b+ins->c) return j - next + 1u;
+        }
+        if (k!=OP_BRANCH_FALSE && k!=OP_BRANCH_TRUE && k!=RB_Q_FIX_LT_BF && k!=RB_Q_FIX_GT_BF &&
+            k!=SF_OP_VARRAY && (k==OP_SET ? ins->c : ins->dst)==slot) break;
     }
     return 0;
+}
+
+static int sf_read_soon(const rb_jit_sf_ir *ir, unsigned next, unsigned slot) {
+    return sf_next_use(ir, next, slot, (ir->plan & SF_PLAN_XREGS) != 0) != 0;
 }
 
 /* Match the write-through allocator's definition and read window. A later
@@ -1087,7 +1118,19 @@ unsigned rb_jit_arch_reg_opportunities(const rb_jit_sf_ir *ir) {
     for (unsigned i=0;i<ir->length;i+=ir->ops[i].width) {
         const rb_jit_sf_op *ins=&ir->ops[i];
         if (sf_local_op(ins) && ins->op!=SF_OP_VNOP &&
-            sf_read_soon(ir,i+ins->width,ins->op==OP_SET ? ins->c : ins->dst)) ++n;
+            sf_next_use(ir,i+ins->width,ins->op==OP_SET ? ins->c : ins->dst,0)) ++n;
+    }
+    return n;
+}
+
+unsigned rb_jit_arch_xreg_opportunities(const rb_jit_sf_ir *ir) {
+    unsigned n=0;
+    for (unsigned i=0;i<ir->length;i+=ir->ops[i].width) {
+        const rb_jit_sf_op *ins=&ir->ops[i];
+        unsigned k=ins->op;
+        if (!sf_xreg_safe(ins) || k==SF_OP_VNOP || k==OP_BRANCH_FALSE || k==OP_BRANCH_TRUE ||
+            k==RB_Q_FIX_LT_BF || k==RB_Q_FIX_GT_BF || k==SF_OP_VARRAY) continue;
+        if (sf_next_use(ir,i+ins->width,k==OP_SET ? ins->c : ins->dst,1)) ++n;
     }
     return n;
 }
@@ -1096,8 +1139,7 @@ unsigned rb_jit_arch_reg_opportunities(const rb_jit_sf_ir *ir) {
 /* [r12 + slot*8]: r12 = regs (f->values + r->base). */
 static RB_NOINLINE void sf_reg_mem(sf_buffer *b, unsigned op, unsigned reg, unsigned slot) {
 #if RB_JIT_NEURAL
-    if (b->allocation) {
-        assert(reg<3 && (op==0x89 || op==0x8b));
+    if (b->allocation && (reg <= 2u || reg == 6u) && (op==0x89 || op==0x8b)) {
         for (unsigned j=0;j<4;++j) {
             if (b->slots[j]!=slot+1) continue;
             if (op==0x8b) {
@@ -1109,6 +1151,15 @@ static RB_NOINLINE void sf_reg_mem(sf_buffer *b, unsigned op, unsigned reg, unsi
         }
         if (op==0x89 && sf_read_soon(b->allocation,b->next,slot)) {
             unsigned j=b->used++ & 3u;
+            if (b->allocation->plan & SF_PLAN_XREGS) {
+                unsigned best_dist=0;
+                for (unsigned k=0;k<4;++k) {
+                    if (!b->slots[k]) { j=k; break; }
+                    unsigned d=sf_next_use(b->allocation,b->next,b->slots[k]-1u,1);
+                    if (!d) { j=k; break; }
+                    if (d>best_dist) { best_dist=d; j=k; }
+                }
+            }
             SF_PUT(b,0x49,0x89,0xc0 | (reg<<3) | j);
             b->slots[j]=slot+1;
             ++b->assigned;
@@ -1328,8 +1379,9 @@ int rb_jit_arch_emit_safepoint(const rb_jit_sf_ir *ir, uint8_t *out_code, rb_jit
         const rb_jit_sf_op *ins = &ir->ops[i];
         unsigned op = ins->op, fail = SF_L_FAIL + i;
 #if RB_JIT_NEURAL
-        if (ir->plan & SF_PLAN_REGS) {
-            b->allocation=sf_local_op(ins) ? ir : NULL;
+        if (ir->plan & (SF_PLAN_REGS | SF_PLAN_XREGS)) {
+            int ok = (ir->plan & SF_PLAN_XREGS) ? sf_xreg_safe(ins) : sf_local_op(ins);
+            b->allocation = ok ? ir : NULL;
             if (ir->label[i] || !b->allocation) memset(b->slots,0,sizeof(b->slots));
             b->next=i+ins->width;
         }
@@ -2037,7 +2089,11 @@ int rb_jit_arch_emit_safepoint(const rb_jit_sf_ir *ir, uint8_t *out_code, rb_jit
         case RB_Q_HASH_KEY: {
             unsigned opt = ins->opt;
             int is_key = op == RB_Q_HASH_KEY;
+#if RB_JIT_NEURAL
+            if (!(ir->plan & SF_PLAN_NOHASH) && (opt & (SF_OPT_KEY_SYM | SF_OPT_KEY_INTERNED | SF_OPT_KEY_FIX))) {
+#else
             if (opt & (SF_OPT_KEY_SYM | SF_OPT_KEY_INTERNED | SF_OPT_KEY_FIX)) {
+#endif
                 unsigned slows[14], ns = 0;
                 sf_reg_mem(b, 0x8b, 2, ins->b); /* rdx = recv */
                 if (!(opt & SF_OPT_B_CLASS))
@@ -2162,7 +2218,11 @@ int rb_jit_arch_emit_safepoint(const rb_jit_sf_ir *ir, uint8_t *out_code, rb_jit
                 ++pending;
                 break;
             }
+#if RB_JIT_NEURAL
+            if (!(ir->plan & SF_PLAN_NOHASH) && (opt & (SF_OPT_KEY_SYM | SF_OPT_KEY_INTERNED | SF_OPT_KEY_FIX))) {
+#else
             if (opt & (SF_OPT_KEY_SYM | SF_OPT_KEY_INTERNED | SF_OPT_KEY_FIX)) {
+#endif
                 unsigned slows[12], ns = 0;
                 sf_reg_mem(b, 0x8b, 2, ins->b); /* rdx = recv */
                 if (!(opt & SF_OPT_B_CLASS))

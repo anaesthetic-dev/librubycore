@@ -205,6 +205,11 @@ typedef struct rb_jit_cache {
     /* One transient loop policy. No weak VM pointers or additional per-site storage. */
     uint64_t nn_owner;
     uint32_t nn_handler, nn_strategy, nn_groups[5], nn_members;
+    /* V10 universal safepoint policy: lazily allocated window stats and counters. */
+    struct rb_jit_v10_win *v10_win;
+    uint32_t v10_admit[6], v10_fb[3], v10_fb_visits;
+    uint8_t v10_fb_mode, v10_model;
+    char v10_fb_plan[32];
 #endif
 } rb_jit_cache;
 
@@ -586,7 +591,7 @@ _Static_assert(sizeof(rb_jit_sf_op) == 24, "compact safepoint IR op");
 enum { SF_VARR_MAX = 8, SF_VARR_ALIASES = 4 };
 #if RB_JIT_NEURAL
 enum { SF_PLAN_INLINE=1, SF_PLAN_TYPES=2, SF_PLAN_ESCAPE=4, SF_PLAN_REGS=8,
-       SF_PLAN_PROBE=16 };
+       SF_PLAN_PROBE=16, SF_PLAN_NOHASH=32, SF_PLAN_XREGS=64 };
 #endif
 typedef struct {
     rb_jit_sf_op ops[RB_JIT_SF_INSNS];
@@ -657,6 +662,7 @@ int rb_jit_arch_emit_loop(rb_jit_region *body, unsigned mode, uint8_t *out_code,
 int rb_jit_arch_emit_call(rb_jit_call_ir *ir, uint8_t *out_code, rb_jit_emit_stats *stats);
 #if RB_JIT_NEURAL
 unsigned rb_jit_arch_reg_opportunities(const rb_jit_sf_ir *ir);
+unsigned rb_jit_arch_xreg_opportunities(const rb_jit_sf_ir *ir);
 #endif
 int rb_jit_arch_emit_safepoint(const rb_jit_sf_ir *ir, uint8_t *out_code, rb_jit_emit_stats *stats);
 size_t rb_jit_arch_buffer_bytes(void);
