@@ -51,7 +51,11 @@ enum { NN_WIDE=4, NN_V5=5, NN_V6=6, NN_V7=7, NN_V8=8, NN_V9=9, NN_V10=10, NN_V11
 enum { NN_ARMED=3, NN_REVIEW=4, NN_LOOP_WATCH=6, NN_LOOP_RESUME=7,
        NN_V10_STRICT=8, NN_V10_SKIP=9, NN_V10_VERIFIED=10,
        NN_V11_TIER1=11, NN_V11_TIER2=12 };
-enum { V11_MOD_NONE=0, V11_MOD_PLAN=1, V11_MOD_SHADOW=2, V11_MOD_TRACE=3 };
+enum { V11_MOD_NONE=0, V11_MOD_PLAN=1, V11_MOD_SHADOW=2, V11_MOD_TRACE=3,
+       V11_MOD_RULE=4, V11_MOD_GBDT=5, V11_MOD_MULTI=6 };
+static const uint16_t v11_cand_plans[8] = {
+    0x000u, 0x003u, 0x0bfu, 0x1bfu, 0x6bfu, 0x7bfu, 0xfbfu, 0xfffu
+};
 enum { NN_RULE=5, NN_PLAN, NN_SMALL, NN_BIG, NN_BOUNDED, NN_NO_WATCH,
        NN_V5_MODEL, NN_V5_ALL, NN_V5_PLAN, NN_STATIC, NN_SHADOW, NN_REUSE, NN_V5_TAG=32 };
 enum { V10_STD=0, V10_OPT=1, V10_COMPACT=2, V10_DEFER=3, V10_SKIP=4, V10_STRICT=5 };
@@ -249,7 +253,7 @@ unsigned rb_neural_group(const uint8_t x[48], int32_t scores[4], unsigned scalar
     return choice;
 }
 #endif
-#ifdef RB_NN_V10
+#if defined(RB_NN_V10) || defined(RB_NN_V11)
 static int32_t v10_eval_forest(const rb_nn_tree_node *nodes, const uint16_t *roots,
                                unsigned ntrees, const uint8_t *x, unsigned nfeat) {
     int32_t sum = 0;
@@ -264,6 +268,20 @@ static int32_t v10_eval_forest(const rb_nn_tree_node *nodes, const uint16_t *roo
     }
     return sum;
 }
+#endif
+#ifdef RB_NN_V11
+unsigned rb_neural_v11_gbdt(const uint8_t x[32], int32_t scores[8]) {
+    unsigned best = 0;
+    for (unsigned a = 0; a < 8u; ++a) {
+        int32_t sc = v11_gbdt_bias[a] +
+            v10_eval_forest(v11_gbdt_nodes, v11_gbdt_roots[a], V11_TREES, x, 32u);
+        scores[a] = sc;
+        if (a && sc > scores[best]) best = a;
+    }
+    return best;
+}
+#endif
+#ifdef RB_NN_V10
 
 unsigned rb_neural_v10_gbdt_admit(const uint8_t x[48], int32_t scores[6]) {
     unsigned best = 0;
@@ -392,7 +410,24 @@ static void neural_init(rb_jit_cache *cache) {
         }
         if (!strcmp(mode,"shadow")) cache->v11_mode=V11_MOD_SHADOW;
         else if (!strcmp(mode,"trace")) cache->v11_mode=V11_MOD_TRACE;
-        else if (mode[0]=='p' && mode[1]) {
+        else if (!strcmp(mode,"rule")) cache->v11_mode=V11_MOD_RULE;
+#ifdef RB_NN_V11
+        else if (!strcmp(mode,"gbdt")) cache->v11_mode=V11_MOD_GBDT;
+#endif
+        else if (mode[0]>='0' && mode[0]<='7' && !mode[1]) {
+            cache->v11_force_plan=v11_cand_plans[(unsigned)(mode[0]-'0')];
+            cache->v11_mode=V11_MOD_PLAN;
+        } else if (mode[0]=='m' && mode[1]) {
+            size_t len=0; int ok=1;
+            for (const char *p=mode+1; *p; ++p) {
+                if (*p<'0' || *p>'7') { ok=0; break; }
+                if (len<sizeof(cache->v11_site_plan)-1u) cache->v11_site_plan[len++]=*p;
+            }
+            if (ok && len) {
+                cache->v11_site_plan[len]='\0';
+                cache->v11_mode=V11_MOD_MULTI;
+            }
+        } else if (mode[0]=='p' && mode[1]) {
             unsigned plan=0; int ok=1;
             for (const char *p=mode+1; *p; ++p) {
                 unsigned d;
@@ -403,7 +438,7 @@ static void neural_init(rb_jit_cache *cache) {
                 plan=(plan<<4)|d;
             }
             if (ok) {
-                cache->v11_force_plan=(uint16_t)(plan & 0x3ffu);
+                cache->v11_force_plan=(uint16_t)(plan & 0xfffu);
                 cache->v11_mode=V11_MOD_PLAN;
             }
         }
@@ -1396,7 +1431,8 @@ void rb_jit_invalidate(rb_state *s) {
         if (cache->v11_ics) {
             memset(cache->v11_ics, 0, sizeof(rb_jit_v11_ic) * V11_IC_CAP);
             cache->v11_ic_next = 0;
-            cache->v11_shape_stale = 0;
+            cache->v11_ic_high = 0;
+            cache->v11_stale_mask = 0;
         }
 #endif
 #ifdef RB_JIT_DIAG
@@ -1446,7 +1482,8 @@ void rb_jit_release(rb_state *s) {
             free(cache->v11_ics);
             cache->v11_ics = NULL;
             cache->v11_ic_next = 0;
-            cache->v11_shape_stale = 0;
+            cache->v11_ic_high = 0;
+            cache->v11_stale_mask = 0;
         }
 #endif
 #ifdef RB_JIT_DIAG
@@ -1641,11 +1678,19 @@ void rb_jit_forget_shape(rb_state *s, const rb_shape *shape) {
     sf_edges_clear(cache);
 #if RB_JIT_NEURAL
     if (cache->v11_ics) {
-        for (unsigned k = 0; k < V11_IC_CAP; ++k) {
-            if (cache->v11_ics[k].shape == shape) {
-                cache->v11_ics[k].shape = NULL;
-                if (cache->v11_ics[k].nfields) cache->v11_shape_stale = 1;
-                else cache->v11_ics[k].klass = NULL;
+        unsigned lim = cache->v11_ic_high;
+        for (unsigned k = 0; k < lim; ++k) {
+            rb_jit_v11_ic *vic = &cache->v11_ics[k];
+            if (vic->shape == shape) {
+                vic->shape = NULL;
+                if (vic->nfields & 0x80u) {
+                    /* Virtual-only IC (V11_VOBJ): fast path never checks ic->shape;
+                     * cold sf_v11_materialize rebuilds lazily on deopt. */
+                } else if (vic->nfields && vic->klass) {
+                    cache->v11_stale_mask |= UINT32_C(1) << (vic->klass->cache_id & 31u);
+                } else {
+                    vic->klass = NULL;
+                }
             }
         }
     }
@@ -4845,18 +4890,21 @@ static RB_NO_UBSAN_FN int sf_call_ruby(rb_jit_sf_ctx *ctx, rb_value recv, uint32
 #if RB_JIT_NEURAL && RB_JIT_X64
     if (RB_UNLIKELY(!is_cls && rh->type == RB_T_OBJECT && rh->ivars &&
                     (rh->ivars->h.flags & RB_TABLE_SHAPED) &&
-                    ((rb_jit_cache *)s->jit)->v11_shape_stale)) {
+                    (((rb_jit_cache *)s->jit)->v11_stale_mask &
+                     (UINT32_C(1) << (klass->cache_id & 31u))))) {
         rb_jit_cache *vcache = (rb_jit_cache *)s->jit;
         const rb_shape *nshp = rh->ivars->shape;
-        int any_stale = 0;
+        uint32_t new_mask = 0;
         if (vcache->v11_ics) {
-            for (unsigned k = 0; k < V11_IC_CAP; ++k) {
+            unsigned lim = vcache->v11_ic_high;
+            for (unsigned k = 0; k < lim; ++k) {
                 rb_jit_v11_ic *vic = &vcache->v11_ics[k];
-                if (!vic->klass || vic->shape || !vic->nfields) continue;
+                uint8_t nf = vic->nfields & 0x7fu;
+                if (!vic->klass || vic->shape || !nf || (vic->nfields & 0x80u)) continue;
                 if (vic->klass == klass && vic->target) {
                     int match = 1;
                     uint64_t sig = vic->shape_sig;
-                    for (unsigned fi = 0; fi < vic->nfields; ++fi) {
+                    for (unsigned fi = 0; fi < nf; ++fi) {
                         unsigned kidx = (unsigned)((sig >> (fi * 16u + 4u)) & 0xfffu);
                         unsigned fslot = (unsigned)((sig >> (fi * 16u)) & 0xfu);
                         if (kidx >= vic->target->constant_count ||
@@ -4871,10 +4919,10 @@ static RB_NO_UBSAN_FN int sf_call_ruby(rb_jit_sf_ctx *ctx, rb_value recv, uint32
                         continue;
                     }
                 }
-                any_stale = 1;
+                new_mask |= UINT32_C(1) << (vic->klass->cache_id & 31u);
             }
         }
-        vcache->v11_shape_stale = (uint8_t)any_stale;
+        vcache->v11_stale_mask = new_mask;
     }
 #endif
     const rb_ancestor *corg = (call_kind == SF_CALL_SUPER) ? ctx->cur_origin : NULL;
@@ -5285,12 +5333,114 @@ static int sf_leaf_call(rb_jit_sf_ctx *ctx, rb_value recv, uint32_t packed, rb_v
     return (effects & RB_E_ALLOCATE) ? sf_alloc_status(s) : 1;
 }
 
+#if RB_JIT_NEURAL
+/* Cold deopt materializer for virtualized V11 Object.new (vobj) and small Hash (vhash).
+ * Layout of vf[10]: [0..3]=vobj fields, [4..5]=reserved, [6]=vobj_live,
+ * [7..8]=vhash vals, [9]=vhash_nset (0..2, or ~0ULL when inactive).
+ * Pins all live stack values onto f->values before allocating so incremental GC
+ * never sees unrooted references. Returns 1 (ok), 2 (GC poll), or -1 (OOM). */
+static RB_NOINLINE int sf_v11_materialize(rb_jit_sf_ctx *ctx, const uint64_t *vf,
+                                          uint64_t vobj_meta, uint64_t vhash_meta) {
+    rb_state *s = ctx->s;
+    rb_fiber *f = ctx->f;
+    rb_value saved_err = s->pending_error;
+    int need_obj = (vobj_meta != 0u) && (vf[6] != 0u);
+    uint64_t vnset = vf[9];
+    int need_hash = (vhash_meta != 0u) && (vnset <= 2u);
+    if (!need_obj && !need_hash) return 1;
+
+    uint32_t saved_vc = f->value_count;
+    uint32_t obj_pin = saved_vc, hash_pin = saved_vc;
+    rb_jit_cache *cache = (rb_jit_cache *)s->jit;
+    uint16_t ic_idx = (uint16_t)(vobj_meta & 0xffffu);
+    rb_jit_v11_ic *ic = (need_obj && cache && cache->v11_ics && ic_idx < V11_IC_CAP)
+        ? &cache->v11_ics[ic_idx] : NULL;
+    if (need_obj && (!ic || !ic->klass || !ic->target || (ic->nfields & 0x7fu) > V11_VOBJ_MAX_FIELDS))
+        return -1;
+    uint32_t nobj = need_obj ? (uint32_t)(ic->nfields & 0x7fu) : 0u;
+    uint32_t nhash = need_hash ? (uint32_t)vnset : 0u;
+    if (saved_vc + nobj + nhash > f->value_capacity) return -1;
+
+    for (uint32_t k = 0; k < nobj; ++k) f->values[saved_vc + k] = (rb_value)vf[k];
+    hash_pin = saved_vc + nobj;
+    for (uint32_t k = 0; k < nhash; ++k) f->values[hash_pin + k] = (rb_value)vf[7u + k];
+    f->value_count = saved_vc + nobj + nhash;
+
+    if (need_obj) {
+        const rb_code *target = ic->target;
+        rb_table *table = (rb_table *)rb_object_alloc(s, RB_T_OBJECT, target->instance_bytes,
+                                                      sizeof(rb_header), RB_CORE_COUNT);
+        if (RB_UNLIKELY(!table)) { f->value_count = saved_vc; return sf_oom_or_defer(ctx, saved_err); }
+        table->shape = NULL;
+        rb_header *object = &table->h;
+        object->flags |= RB_TABLE_SHAPED;
+        object->ivars = table;
+        rb_gc_link_fast(s, object, &((rb_class *)ic->klass)->h);
+        object->klass = (rb_class *)ic->klass;
+        rb_value obj_val = rb_heap_value(object);
+        if (ic->shape) {
+            for (uint32_t k = 0; k < nobj; ++k)
+                rb_gc_store_fast(s, object, rb_shape_slot(table, k), f->values[obj_pin + k]);
+            ++((rb_shape *)ic->shape)->references;
+            table->shape = (rb_shape *)ic->shape;
+        } else {
+            /* Shape was collected while virtual object was in flight: replay ivar sets in order. */
+            uint32_t aliases = (uint32_t)(vobj_meta >> 32);
+            unsigned a0 = aliases & 0xffu;
+            if (a0 < ctx->code->register_count) ctx->regs[a0] = obj_val; /* root across ivar_set */
+            for (uint32_t k = 0; k < nobj; ++k) {
+                uint16_t pair = (uint16_t)(ic->shape_sig >> (k * 16u));
+                uint32_t kidx = pair >> 4, slot = pair & 15u;
+                if (kidx >= target->constant_count || slot >= nobj ||
+                    rb_ivar_set(s, obj_val, target->constants[kidx], f->values[obj_pin + slot]) != RB_OK) {
+                    f->value_count = saved_vc;
+                    return sf_oom_or_defer(ctx, saved_err);
+                }
+            }
+            if ((table->h.flags & RB_TABLE_SHAPED) && table->shape) {
+                ic->shape = table->shape;
+                mark_shape_used(s, table->shape->id);
+            }
+        }
+        uint32_t aliases = (uint32_t)(vobj_meta >> 32);
+        for (unsigned k = 0; k < SF_VARR_ALIASES; ++k) {
+            unsigned reg = (aliases >> (k * 8u)) & 0xffu;
+            if (reg != 0xffu && reg < ctx->code->register_count) ctx->regs[reg] = obj_val;
+        }
+    }
+
+    if (need_hash) {
+        rb_value hv = rb_hash_new(s);
+        if (RB_UNLIKELY(hv == RB_UNDEF)) { f->value_count = saved_vc; return sf_oom_or_defer(ctx, saved_err); }
+        rb_hash *h = (rb_hash *)rb_header_of(hv);
+        uint32_t kpack = (uint32_t)(vhash_meta & 0xffffffffu);
+        uint32_t kidx[2] = { kpack & 0xfffu, (kpack >> 12) & 0xfffu };
+        for (uint32_t k = 0; k < nhash; ++k) {
+            rb_gc_store_fast(s, &h->h, &h->small[k].key, ctx->constants[kidx[k]]);
+            rb_gc_store_fast(s, &h->h, &h->small[k].value, f->values[hash_pin + k]);
+        }
+        h->small_len = (uint16_t)nhash;
+        uint32_t aliases = (uint32_t)(vhash_meta >> 32);
+        for (unsigned k = 0; k < SF_VARR_ALIASES; ++k) {
+            unsigned reg = (aliases >> (k * 8u)) & 0xffu;
+            if (reg != 0xffu && reg < ctx->code->register_count) ctx->regs[reg] = hv;
+        }
+    }
+
+    f->value_count = saved_vc;
+    return sf_alloc_status(s);
+}
+#endif
+
 static const rb_jit_helpers jit_sf_helpers = {
     sf_const_str, sf_get_outer, sf_set_outer, sf_ivar_get, sf_ivar_set,
     sf_const_get, sf_hash_new, sf_array_new, sf_str_add, sf_str_eq,
     sf_hash_get, sf_hash_set, sf_hash_key, sf_arr_set, sf_arr_push,
     sf_arr_pop, sf_class_new, sf_flt_op, sf_key_given, sf_case_class, sf_call_ruby,
     sf_leaf_call, sf_symbol_send
+#if RB_JIT_NEURAL
+    , sf_v11_materialize
+#endif
 };
 
 static rb_jit_fact sf_fact_join(rb_jit_fact a, rb_jit_fact b) {
@@ -5387,6 +5537,10 @@ static RB_JIT_COMPILER void sf_propagate_facts(rb_state *s, rb_jit_sf_ir *ir, co
     const rb_class *cls_str = (const rb_class *)rb_header_of(s->core[RB_CORE_STRING]);
     rb_jit_fact velem[SF_VARR_MAX];
     memset(velem, 0, sizeof(velem));
+#if RB_JIT_NEURAL
+    rb_jit_fact vhelem[2];
+    memset(vhelem, 0, sizeof(vhelem));
+#endif
     /* Seed facts from the sealed immediate-constant prefix [0 .. seed_pc).
      * Simple entry populates these into regs[] before reaching start_ip.
      * Under V10/neural loop opts, also prove immutable hoisted constants in
@@ -5682,6 +5836,32 @@ static RB_JIT_COMPILER void sf_propagate_facts(rb_state *s, rb_jit_sf_ir *ir, co
             break;
         case SF_OP_VNOP:
             break;
+#if RB_JIT_NEURAL
+        case SF_OP_VHASH_NEW:
+            memset(vhelem, 0, sizeof(vhelem));
+            cur[ins->dst] = (rb_jit_fact){
+                JIT_T_HASH, JIT_F_TRUTHY | JIT_F_FRESH | JIT_F_HASH_PLAIN, 0, orig};
+            if ((int)ins->dst == nil_cmp_dst || (int)ins->dst == nil_cmp_slot) nil_cmp_dst = nil_cmp_slot = -1;
+            break;
+        case SF_OP_VHASH_SET: {
+            unsigned slot = ins->cond & 1u;
+            vhelem[slot] = cur[ins->c + 1u];
+            vhelem[slot].flags &= (uint16_t)~(JIT_F_FRESH | JIT_F_HASH_PLAIN);
+            cur[ins->dst] = vhelem[slot];
+            cur[ins->dst].origin = orig;
+            if ((int)ins->dst == nil_cmp_dst || (int)ins->dst == nil_cmp_slot) nil_cmp_dst = nil_cmp_slot = -1;
+            break;
+        }
+        case SF_OP_VHASH_GET:
+            cur[ins->dst] = vhelem[ins->b & 1u];
+            cur[ins->dst].origin = orig;
+            if ((int)ins->dst == nil_cmp_dst || (int)ins->dst == nil_cmp_slot) nil_cmp_dst = nil_cmp_slot = -1;
+            break;
+        case SF_OP_VOBJ_NEW:
+            cur[ins->dst] = (rb_jit_fact){JIT_T_OBJECT, JIT_F_TRUTHY | JIT_F_FRESH, 0, orig};
+            if ((int)ins->dst == nil_cmp_dst || (int)ins->dst == nil_cmp_slot) nil_cmp_dst = nil_cmp_slot = -1;
+            break;
+#endif
         case OP_ARRAY:
             for (uint32_t k = 0; k < ins->c; ++k)
                 cur[ins->b + k].flags &= (uint16_t)~(JIT_F_FRESH | JIT_F_HASH_PLAIN);
@@ -6062,6 +6242,24 @@ static RB_JIT_COMPILER void sf_propagate_facts(rb_state *s, rb_jit_sf_ir *ir, co
         }
         case SF_OP_CALL_RUBY:
         case SF_OP_TAIL_SELF:
+#if RB_JIT_NEURAL
+            if (op == SF_OP_CALL_RUBY && ir->v11_ncalls && ir->v11_calls) {
+                const rb_jit_v11_call *vc = NULL;
+                for (unsigned k = 0; k < ir->v11_ncalls; ++k)
+                    if (ir->v11_calls[k].ir_pc == i) { vc = &ir->v11_calls[k]; break; }
+                if (vc && vc->vobj_way >= 0 && vc->vobj_way < (int)vc->nways) {
+                    /* Virtual-object consumer is proven pure read-only; keep heap facts
+                     * and propagate Fixnum return type when the way always returns Fixnum. */
+                    cur[ins->dst] = vc->ways[vc->vobj_way].ret_fixnum
+                        ? (rb_jit_fact){JIT_T_FIXNUM, JIT_F_TRUTHY, 0, orig}
+                        : (rb_jit_fact){0, 0, 0, orig};
+                    hk_ip = -1; last_ivar_slot = -1;
+                    if ((int)ins->dst == nil_cmp_dst || (int)ins->dst == nil_cmp_slot)
+                        nil_cmp_dst = nil_cmp_slot = -1;
+                    break;
+                }
+            }
+#endif
             sf_invalidate_heap(cur, nreg, JIT_F_MUTABLE, UINT32_MAX);
             cur[ins->dst] = (rb_jit_fact){0, 0, 0, orig};
             hk_ip = -1; last_ivar_slot = -1;
@@ -7435,7 +7633,8 @@ static void sf_v11_record_field(uint64_t *sig, uint8_t *nf, uint32_t kidx, int f
 static int sf_v11_analyze_frame(const rb_state *s, const rb_jit_cache *cache,
                                 const rb_code *target, const rb_shape *shape,
                                 unsigned argc, unsigned budget, unsigned reg_base,
-                                int depth, uint8_t dst_reg, rb_jit_v11_way *way,
+                                int depth, uint8_t dst_reg, int allow_ivar_set,
+                                rb_jit_v11_way *way,
                                 int *used_shape, uint64_t *shape_sig, uint8_t *nfields,
                                 unsigned *out_steps, unsigned *out_ids,
                                 v11_pending_ic *pics, unsigned *npics) {
@@ -7452,6 +7651,8 @@ static int sf_v11_analyze_frame(const rb_state *s, const rb_jit_cache *cache,
     unsigned nreg = target->register_count;
     unsigned nmeta = target->metadata_bytes / (unsigned)sizeof(rb_site);
     uint32_t init_mask = (uint32_t)((1u << argc) - 1u);
+    uint32_t fix_mask = 0u;
+    int pset_slot = -1, pset_reg = -1;
 
 #define V11_SEED(reg) do { \
     unsigned _r = (reg); \
@@ -7460,10 +7661,12 @@ static int sf_v11_analyze_frame(const rb_state *s, const rb_jit_cache *cache,
         if (way->nops >= V11_MAX_INLINE_OPS) return 0; \
         if (_r + 1u == target->seed_self) { \
             way->ops[way->nops++] = (rb_jit_v11_mop){V11_MOP_SELF, (uint8_t)(reg_base + _r), 0, 0, 0, 0}; \
+            if (depth == 0) way->has_self = 1; \
         } else { \
             rb_value _v = target->init_regs[_r]; \
             if (!sf_v11_const_safe(_v)) return 0; \
             way->ops[way->nops++] = (rb_jit_v11_mop){V11_MOP_CONST, (uint8_t)(reg_base + _r), 0, 0, 0, _v}; \
+            if (rb_is_fixnum(_v)) fix_mask |= (1u << _r); \
         } \
         init_mask |= (1u << _r); \
     } \
@@ -7494,6 +7697,7 @@ static int sf_v11_analyze_frame(const rb_state *s, const rb_jit_cache *cache,
             if (a >= nreg) return 0;
             V11_PUSH(V11_MOP_MOVE, reg_base + a, reg_base + b, 0, 0, 0);
             init_mask |= (1u << a);
+            if (fix_mask & (1u << b)) fix_mask |= (1u << a); else fix_mask &= ~(1u << a);
             ++steps; ++p;
             break;
         case OP_GET:
@@ -7501,6 +7705,7 @@ static int sf_v11_analyze_frame(const rb_state *s, const rb_jit_cache *cache,
             V11_SEED(c);
             V11_PUSH(V11_MOP_MOVE, reg_base + a, reg_base + c, 0, 0, 0);
             init_mask |= (1u << a);
+            if (fix_mask & (1u << c)) fix_mask |= (1u << a); else fix_mask &= ~(1u << a);
             ++steps; ++p;
             break;
         case OP_SET:
@@ -7508,12 +7713,15 @@ static int sf_v11_analyze_frame(const rb_state *s, const rb_jit_cache *cache,
             V11_SEED(a);
             V11_PUSH(V11_MOP_MOVE, reg_base + c, reg_base + a, 0, 0, 0);
             init_mask |= (1u << c);
+            if (fix_mask & (1u << a)) fix_mask |= (1u << c); else fix_mask &= ~(1u << c);
             ++steps; ++p;
             break;
         case OP_SELF:
             if (a >= nreg) return 0;
             V11_PUSH(V11_MOP_SELF, reg_base + a, 0, 0, 0, 0);
+            if (depth == 0) way->has_self = 1;
             init_mask |= (1u << a);
+            fix_mask &= ~(1u << a);
             ++steps; ++p;
             break;
         case OP_CONST: {
@@ -7522,6 +7730,7 @@ static int sf_v11_analyze_frame(const rb_state *s, const rb_jit_cache *cache,
             if (!sf_v11_const_safe(v)) return 0;
             V11_PUSH(V11_MOP_CONST, reg_base + a, 0, 0, 0, v);
             init_mask |= (1u << a);
+            if (rb_is_fixnum(v)) fix_mask |= (1u << a); else fix_mask &= ~(1u << a);
             ++steps; ++p;
             break;
         }
@@ -7532,10 +7741,35 @@ static int sf_v11_analyze_frame(const rb_state *s, const rb_jit_cache *cache,
             if (field < 0 || field >= RB_INLINE_FIELDS) return 0;
             *used_shape = 1;
             sf_v11_record_field(shape_sig, nfields, b, field);
-            V11_PUSH(V11_MOP_IVAR, reg_base + a, 0, 0, (uint16_t)field, 0);
-            last_ivar_reg = (int)(reg_base + a);
-            last_ivar_slot = field;
+            if (field == pset_slot && pset_reg >= 0) {
+                V11_PUSH(V11_MOP_MOVE, reg_base + a, (unsigned)pset_reg, 0, 0, 0);
+                last_ivar_reg = -1;
+            } else {
+                V11_PUSH(V11_MOP_IVAR, reg_base + a, 0, 0, (uint16_t)field, 0);
+                last_ivar_reg = (int)(reg_base + a);
+                last_ivar_slot = field;
+            }
             init_mask |= (1u << a);
+            fix_mask &= ~(1u << a);
+            ++steps; ++p;
+            break;
+        }
+        case OP_IVAR_SET: {
+            /* Atomic commit-at-finish shaped ivar update (depth 0, existing slot, <= 1 per way). */
+            if (!allow_ivar_set || depth > 0 || pset_slot >= 0 || c || a >= nreg ||
+                b >= target->constant_count || !shape || !rb_is_symbol(target->constants[b]))
+                return 0;
+            int field = object_field(shape, target->constants[b]);
+            if (field < 0 || field >= RB_INLINE_FIELDS) return 0;
+            V11_SEED(a);
+            unsigned hold = reg_base + nreg;
+            if (hold >= V11_MAX_INLINE_REGS) return 0;
+            *used_shape = 1;
+            sf_v11_record_field(shape_sig, nfields, b, field);
+            V11_PUSH(V11_MOP_MOVE, hold, reg_base + a, 0, 0, 0);
+            pset_slot = field;
+            pset_reg = (int)hold;
+            way->has_ivar_set = 1;
             ++steps; ++p;
             break;
         }
@@ -7546,6 +7780,7 @@ static int sf_v11_analyze_frame(const rb_state *s, const rb_jit_cache *cache,
                           op == RB_Q_FIX_SUB ? V11_MOP_FIX_SUB : V11_MOP_FIX_MUL;
             V11_PUSH(mop, reg_base + a, reg_base + b, reg_base + c, 0, 0);
             init_mask |= (1u << a);
+            fix_mask |= (1u << a);
             ++steps; ++p;
             break;
         }
@@ -7555,6 +7790,7 @@ static int sf_v11_analyze_frame(const rb_state *s, const rb_jit_cache *cache,
             V11_SEED(b); V11_SEED(arg);
             V11_PUSH(V11_MOP_FIX_MOD_K, reg_base + a, reg_base + b, reg_base + arg, 0, 0);
             init_mask |= (1u << a);
+            fix_mask |= (1u << a);
             ++steps; ++p;
             break;
         }
@@ -7564,6 +7800,7 @@ static int sf_v11_analyze_frame(const rb_state *s, const rb_jit_cache *cache,
             V11_PUSH(op == RB_Q_FIX_DIV_POW2 ? V11_MOP_FIX_DIV_POW2 : V11_MOP_FIX_MOD_POW2,
                      reg_base + a, reg_base + b, 0, (uint16_t)c, 0);
             init_mask |= (1u << a);
+            fix_mask |= (1u << a);
             ++steps; ++p;
             break;
         case RB_Q_FIX_LT: case RB_Q_FIX_LE: case RB_Q_FIX_GT: case RB_Q_FIX_GE:
@@ -7576,13 +7813,14 @@ static int sf_v11_analyze_frame(const rb_state *s, const rb_jit_cache *cache,
                           op == RB_Q_FIX_GE ? V11_MOP_FIX_GE : V11_MOP_FIX_EQ;
             V11_PUSH(mop, reg_base + a, reg_base + b, reg_base + c, 0, 0);
             init_mask |= (1u << a);
+            fix_mask &= ~(1u << a);
             ++steps; ++p;
             break;
         }
         case RB_Q_FIX_LT_BF: case RB_Q_FIX_GT_BF: {
             if (p + 1u >= end || a >= nreg || b >= nreg || c <= p + 1u || c > end) return 0;
             if ((target->words[p + 1u] & 255u) != OP_BRANCH_FALSE) return 0;
-            unsigned tmp = reg_base + nreg;
+            unsigned tmp = reg_base + nreg + (pset_slot >= 0 ? 1u : 0u);
             if (tmp >= V11_MAX_INLINE_REGS) return 0;
             V11_SEED(a); V11_SEED(b);
             V11_PUSH(op == RB_Q_FIX_LT_BF ? V11_MOP_FIX_LT : V11_MOP_FIX_GT,
@@ -7597,6 +7835,7 @@ static int sf_v11_analyze_frame(const rb_state *s, const rb_jit_cache *cache,
             V11_PUSH(op == RB_Q_OBJ_EQ ? V11_MOP_OBJ_EQ : V11_MOP_OBJ_NEQ,
                      reg_base + a, reg_base + b, reg_base + c, 0, 0);
             init_mask |= (1u << a);
+            fix_mask &= ~(1u << a);
             ++steps; ++p;
             break;
         case RB_Q_STR_BYTESIZE: case RB_Q_ARR_LEN: case RB_Q_ARR_EMPTY: case RB_Q_HASH_LEN: {
@@ -7607,6 +7846,7 @@ static int sf_v11_analyze_frame(const rb_state *s, const rb_jit_cache *cache,
                           op == RB_Q_ARR_EMPTY ? V11_MOP_ARR_EMPTY : V11_MOP_HASH_LEN;
             V11_PUSH(mop, reg_base + a, reg_base + b, 0, 0, 0);
             init_mask |= (1u << a);
+            if (op == RB_Q_ARR_EMPTY) fix_mask &= ~(1u << a); else fix_mask |= (1u << a);
             ++steps; ++p;
             break;
         }
@@ -7630,6 +7870,7 @@ static int sf_v11_analyze_frame(const rb_state *s, const rb_jit_cache *cache,
                 hk_op_idx = -1; hk_proven = 0;
                 last_ivar_reg = -1;
                 init_mask |= (1u << a);
+                fix_mask &= ~(1u << a);
                 ++steps; ++p;
                 break;
             }
@@ -7649,12 +7890,13 @@ static int sf_v11_analyze_frame(const rb_state *s, const rb_jit_cache *cache,
             }
             last_ivar_reg = -1;
             init_mask |= (1u << a);
+            fix_mask &= ~(1u << a);
             ++steps; ++p;
             break;
         }
         case RB_Q_SEND_RUBY: {
             /* Depth-2 pure callee inlining (e.g. VarNode#eval -> EnvFrame#lookup, OldNode#weight -> Envelope#score). */
-            if (depth > 0 || !pics || *npics >= 2u || a >= nreg || b >= nreg || c >= nmeta)
+            if (depth > 0 || pset_slot >= 0 || !pics || *npics >= 2u || a >= nreg || b >= nreg || c >= nmeta)
                 return 0;
             const rb_site *sp = &((const rb_site *)target->metadata)[c];
             if ((sp->flags & ~1u) || sp->argc > 4u || sp->args + sp->argc > nreg) return 0;
@@ -7693,7 +7935,7 @@ static int sf_v11_analyze_frame(const rb_state *s, const rb_jit_cache *cache,
             unsigned sub_budget = budget > steps + 1u ? budget - steps - 1u : 0u;
             if (!sub_budget ||
                 !sf_v11_analyze_frame(s, cache, ct, cshp, sp->argc, sub_budget, sub_base,
-                                      depth + 1, (uint8_t)(reg_base + a), way,
+                                      depth + 1, (uint8_t)(reg_base + a), 0, way,
                                       &sub_used_shape, &sub_sig, &sub_nf,
                                       &sub_steps, &sub_ids, NULL, NULL))
                 return 0;
@@ -7709,6 +7951,7 @@ static int sf_v11_analyze_frame(const rb_state *s, const rb_jit_cache *cache,
                 (target->words[p + 1u] & 255u) != OP_RETURN)
                 V11_PUSH(V11_MOP_RESTORE_SELF, 0, 0, 0, 0, 0);
             init_mask |= (1u << a);
+            fix_mask &= ~(1u << a);
             steps += 1u + sub_steps;
             ids += sub_ids;
             ++p;
@@ -7731,7 +7974,10 @@ static int sf_v11_analyze_frame(const rb_state *s, const rb_jit_cache *cache,
         case OP_FINISH: case OP_RETURN:
             V11_SEED(a);
             if (depth == 0) {
+                if (pset_slot >= 0)
+                    V11_PUSH(V11_MOP_IVAR_SET, 0, (unsigned)pset_reg, 0, (uint16_t)pset_slot, 0);
                 V11_PUSH(V11_MOP_FINISH, 0, reg_base + a, 0, 0, 0);
+                way->ret_fixnum = (uint8_t)!!(fix_mask & (1u << a));
             } else if (reg_base + a != dst_reg) {
                 V11_PUSH(V11_MOP_MOVE, dst_reg, reg_base + a, 0, 0, 0);
             }
@@ -7753,7 +7999,7 @@ static int sf_v11_analyze_frame(const rb_state *s, const rb_jit_cache *cache,
 
 static int sf_v11_analyze_callee(rb_state *s, rb_jit_cache *cache, const rb_code *target,
                                  const rb_shape *shape, unsigned argc, unsigned budget,
-                                 uint16_t owner_slot, rb_jit_v11_way *way,
+                                 int allow_ivar_set, uint16_t owner_slot, rb_jit_v11_way *way,
                                  uint64_t *out_sig, uint8_t *out_nf) {
     memset(way, 0, sizeof(*way));
     way->argc = (uint8_t)argc;
@@ -7764,7 +8010,7 @@ static int sf_v11_analyze_callee(rb_state *s, rb_jit_cache *cache, const rb_code
     unsigned steps = 0, ids = 0, npics = 0;
     v11_pending_ic pics[2];
     if (!sf_v11_analyze_frame(s, cache, target, shape, argc, budget, 0u, 0, 0u,
-                              way, &used_shape, &sig, &nf, &steps, &ids, pics, &npics))
+                              allow_ivar_set, way, &used_shape, &sig, &nf, &steps, &ids, pics, &npics))
         return 0;
     if (steps > 200u || ids > 8u) return 0;
     for (unsigned k = 0; k < npics; ++k) {
@@ -7798,6 +8044,7 @@ static int sf_v11_alloc_ic(rb_state *s, rb_jit_cache *cache, const rb_class *kla
             if (shape) mark_shape_used(s, shape->id);
             cache->v11_ics[idx] = (rb_jit_v11_ic){ klass, shape, target, shape_sig, owner_slot, nfields };
             cache->v11_ic_next = (uint16_t)((idx + 1u) & (V11_IC_CAP - 1u));
+            if (idx + 1u > cache->v11_ic_high) cache->v11_ic_high = (uint16_t)(idx + 1u);
             *out_idx = idx;
             return 1;
         }
@@ -7867,6 +8114,8 @@ static void sf_v11_inline_calls(rb_state *s, rb_jit_sf_ir *ir, const rb_code *co
         rb_jit_v11_call *vc = &calls_buf[ir->v11_ncalls];
         vc->ir_pc = (uint8_t)i;
         vc->nways = 0;
+        vc->vobj_way = -1;
+        int allow_ivar_set = !!(ir->v11_plan & V11_TABLE_PROBE);
         for (unsigned k = 0; k < nc && vc->nways < max_ways; ++k) {
             if (c_tgt[k] == code) continue; /* Never inline self-recursion. */
             const rb_shape *shp = sf_v11_find_shape(s, c_tgt[k], c_shp[k]);
@@ -7874,7 +8123,7 @@ static void sf_v11_inline_calls(rb_state *s, rb_jit_sf_ir *ir, const rb_code *co
             uint64_t wsig = 0;
             uint8_t wnf = 0;
             if (!sf_v11_analyze_callee(s, cache, c_tgt[k], shp, sp->argc, budget,
-                                       owner_slot, &way, &wsig, &wnf))
+                                       allow_ivar_set, owner_slot, &way, &wsig, &wnf))
                 continue;
             if (ir->is_loop &&
                 (unsigned)RB_JIT_MAX_TRIPS * (ir->length + total_steps + way.steps) >= 58000u)
@@ -7892,6 +8141,903 @@ static void sf_v11_inline_calls(rb_state *s, rb_jit_sf_ir *ir, const rb_code *co
             ++cache->v11_inlined_sites;
         }
     }
+}
+
+static void sf_v11_scan_last_use(const rb_jit_sf_ir *ir, const rb_code *code,
+                                 uint32_t from, uint8_t last_use[RB_JIT_MAX_SLOTS]) {
+    unsigned nreg = code->register_count;
+    unsigned nmeta = code->metadata_bytes / (unsigned)sizeof(rb_site);
+    memset(last_use, 0, nreg);
+    for (uint32_t j = from; j < ir->length; ) {
+        const rb_jit_sf_op *ins = &ir->ops[j];
+        uint16_t op = ins->op;
+        if (ir->label[j]) break;
+        switch (op) {
+        case OP_MOVE: last_use[ins->b] = (uint8_t)j; break;
+        case OP_GET: if (!ins->b) last_use[ins->c] = (uint8_t)j; break;
+        case OP_SET: last_use[ins->a] = (uint8_t)j; break;
+        case OP_FINISH: case OP_RETURN: case OP_BRANCH_FALSE: case OP_BRANCH_TRUE:
+        case OP_IVAR_SET:
+            last_use[ins->a] = (uint8_t)j; break;
+        case RB_Q_FIX_LT_BF: case RB_Q_FIX_GT_BF:
+            last_use[ins->a] = (uint8_t)j; last_use[ins->b] = (uint8_t)j; break;
+        case OP_ARRAY: case SF_OP_VARRAY:
+            for (unsigned k = 0; k < ins->c && ins->b + k < nreg; ++k)
+                last_use[ins->b + k] = (uint8_t)j;
+            break;
+        case RB_Q_HASH_SET: case SF_OP_VHASH_SET: case RB_Q_ARR_SET:
+            last_use[ins->b] = (uint8_t)j;
+            last_use[ins->c] = (uint8_t)j;
+            if (ins->c + 1u < nreg) last_use[ins->c + 1u] = (uint8_t)j;
+            break;
+        case SF_OP_CALL_RUBY: case SF_OP_TAIL_SELF: case SF_OP_LEAF:
+        case RB_Q_CLASS_NEW: case SF_OP_VOBJ_NEW:
+            last_use[ins->b] = (uint8_t)j;
+            if (ins->c < nmeta) {
+                const rb_site *sp = &((const rb_site *)code->metadata)[ins->c];
+                for (unsigned k = 0; k < sp->argc && sp->args + k < nreg; ++k)
+                    last_use[sp->args + k] = (uint8_t)j;
+            }
+            break;
+        case RB_Q_ARR_PUSH:
+            last_use[ins->b] = (uint8_t)j;
+            for (unsigned k = 0; k < ins->c && ins->a + k < nreg; ++k)
+                last_use[ins->a + k] = (uint8_t)j;
+            break;
+        case RB_Q_ARR_AT: case RB_Q_HASH_GET: case RB_Q_HASH_KEY:
+        case RB_Q_STR_ADD: case RB_Q_STR_EQ:
+        case RB_Q_FIX_ADD: case RB_Q_FIX_SUB: case RB_Q_FIX_MUL:
+        case RB_Q_FIX_DIV: case RB_Q_FIX_MOD: case RB_Q_FIX_MOD_K:
+        case RB_Q_FIX_AND: case RB_Q_FIX_OR: case RB_Q_FIX_XOR:
+        case RB_Q_FIX_EQ: case RB_Q_FIX_LT: case RB_Q_FIX_LE:
+        case RB_Q_FIX_GT: case RB_Q_FIX_GE:
+        case RB_Q_OBJ_EQ: case RB_Q_OBJ_NEQ:
+        case RB_Q_FLT_ADD: case RB_Q_FLT_SUB: case RB_Q_FLT_MUL:
+            last_use[ins->b] = (uint8_t)j;
+            last_use[ins->c] = (uint8_t)j;
+            break;
+        case RB_Q_ARR_LEN: case RB_Q_ARR_EMPTY: case RB_Q_ARR_POP:
+        case RB_Q_FIX_MOD_POW2: case RB_Q_FIX_DIV_POW2:
+        case RB_Q_STR_BYTESIZE: case RB_Q_HASH_LEN:
+        case RB_Q_INT_TOF: case RB_Q_FLT_ABS: case RB_Q_FLT_TOI:
+        case OP_ARG_CONVERT:
+            last_use[ins->b] = (uint8_t)j;
+            break;
+        case OP_SELF: case SF_OP_CONST_IMM: case SF_OP_CONST_TBL: case SF_OP_CONST_STR:
+        case SF_OP_CORE: case OP_CONSTANT: case OP_IVAR_GET: case OP_HASH:
+        case SF_OP_VHASH_NEW: case SF_OP_VHASH_GET: case SF_OP_VLOAD: case SF_OP_VNOP:
+        case SF_OP_HASH_CACHED:
+            break;
+        case OP_JUMP:
+            return;
+        default:
+            memset(last_use, 0xff, nreg);
+            return;
+        }
+        if (op == OP_FINISH || op == OP_RETURN) return;
+        j += ins->width;
+    }
+}
+
+static int sf_v11_key_safe(const rb_code *code, uint16_t kidx) {
+    if (kidx >= code->constant_count || kidx >= 4096u) return 0;
+    rb_value v = code->constants[kidx];
+    if (rb_is_fixnum(v) || rb_is_symbol(v)) return 1;
+    return rb_type(v, RB_T_STRING) &&
+           (((const rb_string *)rb_header_of(v))->flags & RB_STR_INTERNED);
+}
+
+static const rb_jit_v11_call *sf_v11_find_call(const rb_jit_sf_ir *ir, uint32_t ip) {
+    if (!ir->v11_ncalls || !ir->v11_calls) return NULL;
+    for (unsigned k = 0; k < ir->v11_ncalls; ++k)
+        if (ir->v11_calls[k].ir_pc == ip && ir->v11_calls[k].nways) return &ir->v11_calls[k];
+    return NULL;
+}
+
+/* V11 Stage B1: Dead-after-use small Hash scalar replacement (1..2 constant keys).
+ * Virtualizes OP_HASH + RB_Q_HASH_SET + RB_Q_HASH_GET/KEY/LEN across pure ops and
+ * V11-inlined pure calls, materializing via SF_L_VMAT_V11 on any cold guard exit. */
+static void sf_v11_vhash(rb_state *s, rb_jit_sf_ir *ir, const rb_code *code) {
+    rb_jit_cache *cache = (rb_jit_cache *)s->jit;
+    if (ir->has_tail || s->heap_limit != SIZE_MAX || rb_gc_observed ||
+        (s->flags & RB_STRESS) || (ir->flags & SF_META_OUTER))
+        return;
+    if ((s->fast_flags & (RB_FAST_STR_KEY | RB_FAST_INT_KEY | RB_FAST_HASH_DEFAULT)) !=
+        (RB_FAST_STR_KEY | RB_FAST_INT_KEY | RB_FAST_HASH_DEFAULT))
+        return;
+    unsigned nreg = code->register_count;
+    unsigned nmeta = code->metadata_bytes / (unsigned)sizeof(rb_site);
+    uint16_t kmap_init[RB_JIT_MAX_SLOTS];
+    for (unsigned k = 0; k < nreg; ++k) kmap_init[k] = UINT16_MAX;
+    /* Seed immutable hoisted constants from [0 .. prefix_end) and [0 .. seed_pc). */
+    if (code->orig_words && code->word_count <= 4096u) {
+        uint16_t hoisted[RB_JIT_MAX_SLOTS];
+        memset(hoisted, 0, nreg * sizeof(uint16_t));
+        uint32_t prefix_end = 0;
+        int scan_ok = 1;
+        for (uint32_t pc = 0; pc < (ir->start_ip << 2) && pc < code->word_count; pc += 4u) {
+            uint32_t w[4];
+            if (!rb_code_fetch(code, pc, w)) { scan_ok = 0; break; }
+            if (w[0] == OP_JUMP || w[0] == OP_BRANCH_FALSE || w[0] == OP_BRANCH_TRUE ||
+                w[0] == OP_KEY_DEFAULT || w[0] == OP_LOOP_ENTER || w[0] == OP_LOOP_LEAVE ||
+                w[0] == OP_RETURN || w[0] == OP_FINISH)
+                break;
+            if (w[0] == OP_CONST && w[1] >= code->local_count && w[1] < nreg &&
+                w[2] < code->constant_count)
+                hoisted[w[1]] = (uint16_t)(w[2] + 1u);
+            else if (w[0] == OP_MOVE || w[0] == OP_SELF || w[0] == OP_GET ||
+                     w[0] == OP_IVAR_GET || w[0] == OP_CONSTANT || w[0] == OP_HASH ||
+                     w[0] == OP_ARRAY || w[0] == OP_SEND || w[0] == OP_SUPER ||
+                     w[0] == OP_TEXT_JOIN || w[0] == OP_PROC || w[0] == OP_ARG_CONVERT) {
+                if (w[1] < nreg) hoisted[w[1]] = 0;
+            } else if (w[0] == OP_SET) {
+                if (!w[2] && w[3] < nreg) hoisted[w[3]] = 0;
+            }
+            prefix_end = pc + 4u;
+        }
+        for (uint32_t pc = prefix_end; scan_ok && pc < code->word_count; pc += 4u) {
+            uint32_t w[4];
+            if (!rb_code_fetch(code, pc, w)) { scan_ok = 0; break; }
+            switch (w[0]) {
+            case OP_MOVE: case OP_SELF: case OP_CONST: case OP_GET: case OP_IVAR_GET:
+            case OP_CONSTANT: case OP_HASH: case OP_ARRAY: case OP_SEND: case OP_SUPER:
+            case OP_TEXT_JOIN: case OP_PROC: case OP_ARG_CONVERT:
+                if (w[1] < nreg) hoisted[w[1]] = 0;
+                break;
+            case OP_SET:
+                if (!w[2] && w[3] < nreg) hoisted[w[3]] = 0;
+                break;
+            case OP_JUMP: case OP_BRANCH_FALSE: case OP_BRANCH_TRUE: case OP_KEY_DEFAULT:
+                if ((w[2] << 2) < prefix_end) scan_ok = 0;
+                break;
+            case OP_RETURN: case OP_FINISH: case OP_LOOP_ENTER: case OP_LOOP_LEAVE:
+            case OP_IVAR_SET: case OP_ARG_CHECK: case OP_YIELD:
+                break;
+            default:
+                scan_ok = 0;
+                break;
+            }
+        }
+        if (scan_ok) {
+            for (unsigned pa = code->local_count; pa < nreg; ++pa) {
+                if (hoisted[pa] && sf_v11_key_safe(code, (uint16_t)(hoisted[pa] - 1u)))
+                    kmap_init[pa] = (uint16_t)(hoisted[pa] - 1u);
+            }
+        }
+    }
+    uint16_t kmap_hoisted[RB_JIT_MAX_SLOTS];
+    memcpy(kmap_hoisted, kmap_init, nreg * sizeof(uint16_t));
+
+    for (uint32_t hi = 0; hi < ir->length; ) {
+        rb_jit_sf_op *h_ins = &ir->ops[hi];
+        if (ir->label[hi]) {
+            memcpy(kmap_init, kmap_hoisted, nreg * sizeof(uint16_t));
+        }
+        if (h_ins->op == SF_OP_CONST_IMM || h_ins->op == SF_OP_CONST_TBL) {
+            kmap_init[h_ins->dst] = sf_v11_key_safe(code, h_ins->b) ? h_ins->b : UINT16_MAX;
+            hi += h_ins->width; continue;
+        }
+        if (h_ins->op == OP_MOVE) { kmap_init[h_ins->dst] = kmap_init[h_ins->b]; hi += h_ins->width; continue; }
+        if (h_ins->op == OP_GET && !h_ins->b) { kmap_init[h_ins->dst] = kmap_init[h_ins->c]; hi += h_ins->width; continue; }
+        if (h_ins->op == OP_SET && !h_ins->b) { kmap_init[h_ins->c] = kmap_init[h_ins->a]; hi += h_ins->width; continue; }
+        if (h_ins->op != OP_HASH) {
+            if (h_ins->dst < nreg) kmap_init[h_ins->dst] = UINT16_MAX;
+            hi += h_ins->width; continue;
+        }
+
+        /* Candidate fresh OP_HASH at hi. */
+        uint16_t kmap[RB_JIT_MAX_SLOTS];
+        memcpy(kmap, kmap_init, nreg * sizeof(uint16_t));
+        kmap[h_ins->dst] = UINT16_MAX;
+        rb_jit_slots vset = {0}, gset = {0};
+        jit_slot_mark(&vset, h_ins->dst);
+        uint8_t last_use[RB_JIT_MAX_SLOTS];
+        sf_v11_scan_last_use(ir, code, hi + h_ins->width, last_use);
+
+        uint8_t rewrite[RB_JIT_SF_INSNS];
+        memset(rewrite, 0, ir->length); /* 1=SET0,2=SET1,3=GET0,4=GET1,5=NIL,6=TRUE,7=FALSE,8..10=LEN0..2,11=NOP */
+        uint16_t key_kidx[2] = {UINT16_MAX, UINT16_MAX};
+        unsigned nkeys = 0;
+        int ok = 1, saw_use = 0, has_gset = 0;
+        uint32_t last_vread_end = 0;
+        rb_jit_slots last_vread_vset = {0}, last_vread_gset = {0};
+        int last_vread_has_gset = 0;
+
+        for (uint32_t j = hi + h_ins->width; j < ir->length; ) {
+            const rb_jit_sf_op *ins = &ir->ops[j];
+            uint16_t op = ins->op;
+            if (ir->label[j]) break;
+            int uses_v = 0, dst = -1, is_guard = sf_op_can_guard(ins);
+            switch (op) {
+            case OP_MOVE:
+                kmap[ins->dst] = kmap[ins->b];
+                if (jit_slot_has(&vset, ins->b)) {
+                    jit_slot_mark(&vset, ins->dst);
+                    rewrite[j] = 11;
+                    j += ins->width; continue;
+                }
+                dst = ins->dst;
+                break;
+            case OP_GET:
+                if (ins->b) { ok = 0; break; }
+                kmap[ins->dst] = kmap[ins->c];
+                if (jit_slot_has(&vset, ins->c)) {
+                    jit_slot_mark(&vset, ins->dst);
+                    rewrite[j] = 11;
+                    j += ins->width; continue;
+                }
+                dst = ins->dst;
+                break;
+            case OP_SET:
+                if (ins->b) { ok = 0; break; }
+                kmap[ins->c] = kmap[ins->a];
+                if (jit_slot_has(&vset, ins->a)) {
+                    jit_slot_mark(&vset, ins->c);
+                    rewrite[j] = 11;
+                    j += ins->width; continue;
+                }
+                dst = ins->c;
+                break;
+            case SF_OP_CONST_IMM: case SF_OP_CONST_TBL:
+                kmap[ins->dst] = sf_v11_key_safe(code, ins->b) ? ins->b : UINT16_MAX;
+                dst = ins->dst;
+                break;
+            case OP_SELF: case SF_OP_VNOP:
+                if (op == OP_SELF) { dst = ins->dst; kmap[ins->dst] = UINT16_MAX; }
+                break;
+            case RB_Q_HASH_SET:
+                if (jit_slot_has(&vset, ins->b)) {
+                    uint16_t ki = kmap[ins->c];
+                    if (jit_slot_has(&vset, ins->c) || jit_slot_has(&vset, ins->c + 1u) ||
+                        ki == UINT16_MAX || nkeys >= 2u ||
+                        (nkeys == 1u && !sf_distinct_keys(code, key_kidx[0], ki))) {
+                        ok = 0; break;
+                    }
+                    key_kidx[nkeys] = ki;
+                    rewrite[j] = (uint8_t)(1u + nkeys);
+                    ++nkeys;
+                    kmap[ins->dst] = kmap[ins->c + 1u];
+                    jit_slot_clear(&vset, ins->dst);
+                    j += ins->width; continue;
+                }
+                ok = 0; /* Any other hash_set may call helper/GC. */
+                break;
+            case RB_Q_HASH_GET: case RB_Q_HASH_KEY:
+                if (jit_slot_has(&vset, ins->b)) {
+                    uint16_t ki = kmap[ins->c];
+                    if (jit_slot_has(&vset, ins->c) || ki == UINT16_MAX) { ok = 0; break; }
+                    int found = -1;
+                    for (unsigned k = 0; k < nkeys; ++k) {
+                        if (code->constants[key_kidx[k]] == code->constants[ki]) { found = (int)k; break; }
+                    }
+                    if (found >= 0) {
+                        rewrite[j] = (uint8_t)(op == RB_Q_HASH_GET ? (3u + (unsigned)found) : 6u);
+                    } else {
+                        int disj = 1;
+                        for (unsigned k = 0; k < nkeys; ++k)
+                            if (!sf_distinct_keys(code, key_kidx[k], ki)) { disj = 0; break; }
+                        if (!disj) { ok = 0; break; }
+                        rewrite[j] = (uint8_t)(op == RB_Q_HASH_GET ? 5u : 7u);
+                    }
+                    saw_use = 1;
+                    kmap[ins->dst] = UINT16_MAX;
+                    jit_slot_clear(&vset, ins->dst);
+                    last_vread_end = j + ins->width;
+                    last_vread_vset = vset;
+                    last_vread_gset = gset;
+                    last_vread_has_gset = has_gset;
+                    j += ins->width; continue;
+                }
+                ok = 0;
+                break;
+            case RB_Q_HASH_LEN:
+                if (jit_slot_has(&vset, ins->b)) {
+                    rewrite[j] = (uint8_t)(8u + nkeys);
+                    saw_use = 1;
+                    kmap[ins->dst] = UINT16_MAX;
+                    jit_slot_clear(&vset, ins->dst);
+                    last_vread_end = j + ins->width;
+                    last_vread_vset = vset;
+                    last_vread_gset = gset;
+                    last_vread_has_gset = has_gset;
+                    j += ins->width; continue;
+                }
+                dst = ins->dst; kmap[ins->dst] = UINT16_MAX;
+                break;
+            case SF_OP_CALL_RUBY: {
+                const rb_jit_v11_call *vc = sf_v11_find_call(ir, j);
+                if (!vc || ins->c >= nmeta) { ok = 0; break; }
+                const rb_site *sp = &((const rb_site *)code->metadata)[ins->c];
+                uses_v = jit_slot_has(&vset, ins->b);
+                for (unsigned ak = 0; ak < sp->argc; ++ak)
+                    if (jit_slot_has(&vset, sp->args + ak)) uses_v = 1;
+                is_guard = 1;
+                dst = ins->dst; kmap[ins->dst] = UINT16_MAX;
+                break;
+            }
+            case RB_Q_FIX_ADD: case RB_Q_FIX_SUB: case RB_Q_FIX_MUL:
+            case RB_Q_FIX_DIV: case RB_Q_FIX_MOD: case RB_Q_FIX_MOD_K:
+            case RB_Q_FIX_AND: case RB_Q_FIX_OR: case RB_Q_FIX_XOR:
+            case RB_Q_FIX_EQ: case RB_Q_FIX_LT: case RB_Q_FIX_LE:
+            case RB_Q_FIX_GT: case RB_Q_FIX_GE:
+            case RB_Q_OBJ_EQ: case RB_Q_OBJ_NEQ: case RB_Q_ARR_AT:
+                uses_v = jit_slot_has(&vset, ins->b) || jit_slot_has(&vset, ins->c);
+                dst = ins->dst; kmap[ins->dst] = UINT16_MAX;
+                break;
+            case RB_Q_FIX_MOD_POW2: case RB_Q_FIX_DIV_POW2:
+            case RB_Q_STR_BYTESIZE: case RB_Q_ARR_LEN: case RB_Q_ARR_EMPTY:
+                uses_v = jit_slot_has(&vset, ins->b);
+                dst = ins->dst; kmap[ins->dst] = UINT16_MAX;
+                break;
+            default:
+                ok = 0;
+                break;
+            }
+            if (!ok || uses_v) break;
+            if (is_guard) {
+                rb_jit_slots live_v = vset;
+                for (unsigned k = code->local_count; k < nreg; ++k)
+                    if (jit_slot_has(&live_v, k) && last_use[k] < j)
+                        jit_slot_clear(&live_v, k);
+                if (!has_gset) { gset = live_v; has_gset = 1; }
+                else if (memcmp(&gset, &live_v, sizeof(live_v))) break;
+            }
+            if (dst >= 0) jit_slot_clear(&vset, (unsigned)dst);
+            j += ins->width;
+        }
+
+        if (saw_use && last_vread_end > hi &&
+            (!(ir->flags & SF_META_VIRTUAL) || last_vread_end <= ir->varr_ip || hi >= ir->varr_end)) {
+            int all_dead = 1;
+            for (unsigned k = 0; k < nreg; ++k) {
+                if (!jit_slot_has(&last_vread_vset, k)) continue;
+                if (!sf_dead_outside(code, k, ir->start_ip + hi, ir->start_ip + last_vread_end)) {
+                    all_dead = 0; break;
+                }
+            }
+            uint8_t aliases[SF_VARR_ALIASES];
+            uint8_t nalias = 0;
+            if (all_dead && last_vread_has_gset) {
+                for (unsigned k = 0; k < nreg; ++k) {
+                    if (!jit_slot_has(&last_vread_gset, k)) continue;
+                    if (nalias >= SF_VARR_ALIASES) { all_dead = 0; break; }
+                    aliases[nalias++] = (uint8_t)k;
+                }
+            }
+            if (all_dead) {
+                h_ins->op = SF_OP_VHASH_NEW;
+                for (uint32_t j = hi + h_ins->width; j < last_vread_end; ) {
+                    rb_jit_sf_op *ins = &ir->ops[j];
+                    switch (rewrite[j]) {
+                    case 1: case 2:
+                        ins->op = SF_OP_VHASH_SET;
+                        ins->cond = (uint8_t)(rewrite[j] - 1u);
+                        break;
+                    case 3: case 4:
+                        ins->op = SF_OP_VHASH_GET;
+                        ins->b = (uint16_t)(rewrite[j] - 3u);
+                        break;
+                    case 5: ins->op = SF_OP_CONST_IMM; ins->b = UINT16_MAX; ins->literal = RB_NIL; break;
+                    case 6: ins->op = SF_OP_CONST_IMM; ins->b = UINT16_MAX; ins->literal = RB_TRUE; break;
+                    case 7: ins->op = SF_OP_CONST_IMM; ins->b = UINT16_MAX; ins->literal = RB_FALSE; break;
+                    case 8: case 9: case 10:
+                        ins->op = SF_OP_CONST_IMM; ins->b = UINT16_MAX;
+                        ins->literal = rb_fixnum((int64_t)(rewrite[j] - 8u));
+                        break;
+                    case 11: ins->op = SF_OP_VNOP; break;
+                    default: break;
+                    }
+                    j += ins->width;
+                }
+                ir->v11_vhash = (rb_jit_v11_vhash){
+                    1u, (uint8_t)hi, (uint8_t)last_vread_end, (uint8_t)nkeys, nalias,
+                    {0, 0, 0, 0}, { key_kidx[0], key_kidx[1] }
+                };
+                for (unsigned k = 0; k < nalias; ++k) ir->v11_vhash.alias[k] = aliases[k];
+                ir->flags |= SF_META_V11_VMAT;
+                ++cache->v11_vhash_elided;
+                sf_propagate_facts(s, ir, code);
+                return;
+            }
+        }
+        hi += h_ins->width;
+    }
+}
+
+/* V11 Stage B2: Interprocedural virtual Object.new scalar replacement.
+ * Elides RB_Q_CLASS_NEW + pure field-storing #initialize when every consumer of
+ * the instance is a V11-inlined pure method and all aliases die before escaping. */
+static void sf_v11_vobj(rb_state *s, rb_jit_sf_ir *ir, const rb_code *code, uint16_t owner_slot) {
+    rb_jit_cache *cache = (rb_jit_cache *)s->jit;
+    if (!ir->v11_ncalls || !ir->v11_calls || ir->has_tail ||
+        s->heap_limit != SIZE_MAX || rb_gc_observed ||
+        (s->flags & RB_STRESS) || (ir->flags & SF_META_OUTER) ||
+        code->ic_epoch != s->quick_epoch || !s->shape_chunk_count)
+        return;
+    unsigned nreg = code->register_count;
+    unsigned nmeta = code->metadata_bytes / (unsigned)sizeof(rb_site);
+
+    for (uint32_t oi = 0; oi < ir->length; ) {
+        rb_jit_sf_op *o_ins = &ir->ops[oi];
+        if (o_ins->op != RB_Q_CLASS_NEW || o_ins->c >= code->ic_count || o_ins->c >= nmeta) {
+            oi += o_ins->width; continue;
+        }
+        const rb_site_ic *ic = &code->ics[o_ins->c];
+        const rb_site *sp = &((const rb_site *)code->metadata)[o_ins->c];
+        const rb_code *target = ic->target;
+        if (!ic->klass || !target || (sp->flags & ~1u) || sp->argc > 6u ||
+            sp->args + sp->argc > nreg || !target->init_regs || target->handler_count ||
+            (target->flags & C_WORD_MASK) != C_COMPACT ||
+            (target->h.flags & (RB_CODE_SEALED | RB_CODE_SIMPLE_PARAMETERS | RB_CODE_INITIAL_IVAR)) !=
+            (RB_CODE_SEALED | RB_CODE_SIMPLE_PARAMETERS | RB_CODE_INITIAL_IVAR) ||
+            target->simple_arity != sp->argc || target->register_count > 24u) {
+            oi += o_ins->width; continue;
+        }
+
+        /* Prove pure field-storing #initialize (same subset as sf_class_new, no OP_SELF/OP_HASH). */
+        uint32_t start = target->seed_count ? (target->seed_pc >> 2) : 0u;
+        uint32_t end = target->word_count >> 2, dsteps = 0;
+        int init_ok = 1;
+        if (!(target->flags & C_DECOMPOSE)) {
+            while (start < end && (target->words[start] & 255u) == OP_DEFAULT) {
+                uint32_t next_ip = (target->words[start] >> 16) & 255u;
+                if (next_ip <= start || next_ip >= end) { init_ok = 0; break; }
+                start = next_ip; ++dsteps;
+            }
+        }
+        uint32_t n = end > start ? end - start : 0u;
+        if (!init_ok || !n || n > 32u || n + dsteps > 64u) { oi += o_ins->width; continue; }
+        uint8_t lr_kind[24], lr_arg[24];
+        rb_value lr_val[24];
+        for (unsigned j = 0; j < sp->argc; ++j) {
+            lr_kind[j] = 1u; lr_arg[j] = (uint8_t)j; lr_val[j] = 0;
+        }
+        for (unsigned j = sp->argc; j < target->register_count; ++j) {
+            lr_kind[j] = sf_v11_const_safe(target->init_regs[j]) ? 0u : 2u;
+            lr_arg[j] = 0; lr_val[j] = target->init_regs[j];
+        }
+        uint8_t f_kind[V11_VOBJ_MAX_FIELDS] = {0}, f_arg[V11_VOBJ_MAX_FIELDS] = {0};
+        rb_value f_const[V11_VOBJ_MAX_FIELDS] = {0};
+        uint64_t init_sig = 0;
+        uint8_t init_nf = 0;
+        unsigned set_mask = 0;
+        const rb_shape *shape = NULL;
+        for (uint32_t k = 0; k < n; ++k) {
+            uint32_t w = target->words[start + k], op = w & 255u, a, b, c;
+            if (op >= RB_I_PAIR) { init_ok = 0; break; }
+            if (op >= RB_I_AD) { op -= RB_I_AD; a = (w >> 8) & 255u; b = w >> 16; c = 0; }
+            else { a = (w >> 8) & 255u; b = (w >> 16) & 255u; c = w >> 24; }
+            switch (op) {
+            case OP_GET:
+                if (b || a >= target->register_count || c >= target->register_count) { init_ok = 0; break; }
+                lr_kind[a] = lr_kind[c]; lr_arg[a] = lr_arg[c]; lr_val[a] = lr_val[c];
+                break;
+            case OP_MOVE:
+                if (a >= target->register_count || b >= target->register_count) { init_ok = 0; break; }
+                lr_kind[a] = lr_kind[b]; lr_arg[a] = lr_arg[b]; lr_val[a] = lr_val[b];
+                break;
+            case OP_CONST:
+                if (a >= target->register_count || b >= target->constant_count ||
+                    !sf_v11_const_safe(target->constants[b])) { init_ok = 0; break; }
+                lr_kind[a] = 0u; lr_arg[a] = 0u; lr_val[a] = target->constants[b];
+                break;
+            case OP_IVAR_SET: {
+                if (a >= target->register_count || b >= target->constant_count || lr_kind[a] > 1u) {
+                    init_ok = 0; break;
+                }
+                const rb_ivar_set_cache *set =
+                    &s->ivar_set_cache[(target->site_base + b) & (RB_IVAR_CACHE_SIZE - 1)];
+                if (set->epoch != s->shape_epoch || set->old_shape != shape ||
+                    set->name != target->constants[b] || !set->new_shape ||
+                    set->slot >= V11_VOBJ_MAX_FIELDS ||
+                    target->instance_bytes < offsetof(rb_table, shaped_values) + (set->slot + 1u) * sizeof(rb_value)) {
+                    init_ok = 0; break;
+                }
+                f_kind[set->slot] = lr_kind[a];
+                f_arg[set->slot] = lr_arg[a];
+                f_const[set->slot] = lr_val[a];
+                set_mask |= (1u << set->slot);
+                sf_v11_record_field(&init_sig, &init_nf, b, set->slot);
+                shape = set->new_shape;
+                break;
+            }
+            case OP_FINISH:
+                if (k + 1u != n) init_ok = 0;
+                break;
+            default:
+                init_ok = 0;
+                break;
+            }
+            if (!init_ok) break;
+        }
+        unsigned nf = shape ? (unsigned)shape->slot + 1u : 0u;
+        if (!init_ok || !shape || !nf || nf > V11_VOBJ_MAX_FIELDS ||
+            set_mask != ((1u << nf) - 1u) || init_nf != nf) {
+            oi += o_ins->width; continue;
+        }
+
+        /* Scan forward to prove every use of the instance is a matching pure V11-inlined method. */
+        rb_jit_slots vset = {0}, gset = {0};
+        jit_slot_mark(&vset, o_ins->dst);
+        uint8_t last_use[RB_JIT_MAX_SLOTS];
+        sf_v11_scan_last_use(ir, code, oi + o_ins->width, last_use);
+        uint8_t rewrite[RB_JIT_SF_INSNS];
+        memset(rewrite, 0, ir->length); /* 1=NOP */
+        int8_t call_way[V11_MAX_INLINE_SITES];
+        for (unsigned k = 0; k < V11_MAX_INLINE_SITES; ++k) call_way[k] = -1;
+
+        int ok = 1, saw_use = 0, has_gset = 0;
+        uint32_t last_vread_end = 0;
+        rb_jit_slots last_vread_vset = {0}, last_vread_gset = {0};
+        int last_vread_has_gset = 0;
+
+        for (uint32_t j = oi + o_ins->width; j < ir->length; ) {
+            const rb_jit_sf_op *ins = &ir->ops[j];
+            uint16_t op = ins->op;
+            if (ir->label[j]) break;
+            int uses_v = 0, dst = -1, is_guard = sf_op_can_guard(ins);
+            switch (op) {
+            case OP_MOVE:
+                if (jit_slot_has(&vset, ins->b)) {
+                    jit_slot_mark(&vset, ins->dst);
+                    rewrite[j] = 1;
+                    j += ins->width; continue;
+                }
+                dst = ins->dst;
+                break;
+            case OP_GET:
+                if (ins->b) { ok = 0; break; }
+                if (jit_slot_has(&vset, ins->c)) {
+                    jit_slot_mark(&vset, ins->dst);
+                    rewrite[j] = 1;
+                    j += ins->width; continue;
+                }
+                dst = ins->dst;
+                break;
+            case OP_SET:
+                if (ins->b) { ok = 0; break; }
+                if (jit_slot_has(&vset, ins->a)) {
+                    jit_slot_mark(&vset, ins->c);
+                    rewrite[j] = 1;
+                    j += ins->width; continue;
+                }
+                dst = ins->c;
+                break;
+            case OP_SELF: case SF_OP_CONST_IMM: case SF_OP_CONST_TBL:
+            case SF_OP_VHASH_NEW: case SF_OP_VHASH_GET:
+                dst = ins->dst;
+                break;
+            case SF_OP_VNOP:
+                break;
+            case SF_OP_VHASH_SET:
+                uses_v = jit_slot_has(&vset, ins->c) || jit_slot_has(&vset, ins->c + 1u);
+                dst = ins->dst;
+                break;
+            case SF_OP_CALL_RUBY: {
+                int vc_idx = -1;
+                for (unsigned k = 0; k < ir->v11_ncalls; ++k)
+                    if (ir->v11_calls[k].ir_pc == j && ir->v11_calls[k].nways) { vc_idx = (int)k; break; }
+                if (vc_idx < 0 || ins->c >= nmeta) { ok = 0; break; }
+                const rb_site *csp = &((const rb_site *)code->metadata)[ins->c];
+                for (unsigned ak = 0; ak < csp->argc; ++ak)
+                    if (jit_slot_has(&vset, csp->args + ak)) uses_v = 1;
+                if (uses_v) break;
+                is_guard = 1;
+                if (jit_slot_has(&vset, ins->b)) {
+                    /* Match a pure, read-only, non-escaping way for (ic->klass, shape). */
+                    const rb_jit_v11_call *vc = &ir->v11_calls[vc_idx];
+                    int match_w = -1;
+                    for (unsigned w = 0; w < vc->nways; ++w) {
+                        const rb_jit_v11_way *way = &vc->ways[w];
+                        const rb_jit_v11_ic *wic = &cache->v11_ics[way->ic_idx];
+                        if (wic->klass == ic->klass &&
+                            (!way->has_shape || wic->shape == shape) &&
+                            !way->has_self && !way->has_ivar_set) {
+                            match_w = (int)w; break;
+                        }
+                    }
+                    if (match_w < 0) { ok = 0; break; }
+                    call_way[vc_idx] = (int8_t)match_w;
+                    /* Snapshot live aliases AT this consumer call (including receiver reg). */
+                    rb_jit_slots live_v = vset;
+                    for (unsigned k = code->local_count; k < nreg; ++k)
+                        if (jit_slot_has(&live_v, k) && last_use[k] < j)
+                            jit_slot_clear(&live_v, k);
+                    if (!has_gset) { gset = live_v; has_gset = 1; }
+                    else if (memcmp(&gset, &live_v, sizeof(live_v))) { ok = 0; break; }
+                    saw_use = 1;
+                    jit_slot_clear(&vset, ins->dst);
+                    last_vread_end = j + ins->width;
+                    last_vread_vset = vset;
+                    last_vread_gset = gset;
+                    last_vread_has_gset = has_gset;
+                    j += ins->width; continue;
+                }
+                dst = ins->dst;
+                break;
+            }
+            case RB_Q_FIX_ADD: case RB_Q_FIX_SUB: case RB_Q_FIX_MUL:
+            case RB_Q_FIX_DIV: case RB_Q_FIX_MOD: case RB_Q_FIX_MOD_K:
+            case RB_Q_FIX_AND: case RB_Q_FIX_OR: case RB_Q_FIX_XOR:
+            case RB_Q_FIX_EQ: case RB_Q_FIX_LT: case RB_Q_FIX_LE:
+            case RB_Q_FIX_GT: case RB_Q_FIX_GE:
+            case RB_Q_OBJ_EQ: case RB_Q_OBJ_NEQ: case RB_Q_ARR_AT:
+                uses_v = jit_slot_has(&vset, ins->b) || jit_slot_has(&vset, ins->c);
+                dst = ins->dst;
+                break;
+            case RB_Q_FIX_MOD_POW2: case RB_Q_FIX_DIV_POW2:
+            case RB_Q_STR_BYTESIZE: case RB_Q_ARR_LEN: case RB_Q_ARR_EMPTY: case RB_Q_HASH_LEN:
+                uses_v = jit_slot_has(&vset, ins->b);
+                dst = ins->dst;
+                break;
+            default:
+                ok = 0;
+                break;
+            }
+            if (!ok || uses_v) break;
+            if (is_guard) {
+                rb_jit_slots live_v = vset;
+                for (unsigned k = code->local_count; k < nreg; ++k)
+                    if (jit_slot_has(&live_v, k) && last_use[k] < j)
+                        jit_slot_clear(&live_v, k);
+                if (!has_gset) { gset = live_v; has_gset = 1; }
+                else if (memcmp(&gset, &live_v, sizeof(live_v))) break;
+            }
+            if (dst >= 0) jit_slot_clear(&vset, (unsigned)dst);
+            j += ins->width;
+        }
+
+        if (saw_use && last_vread_end > oi &&
+            (!(ir->flags & SF_META_VIRTUAL) || last_vread_end <= ir->varr_ip || oi >= ir->varr_end) &&
+            (!ir->is_loop || (unsigned)RB_JIT_MAX_TRIPS * (ir->length + n + dsteps + 64u) < 58000u)) {
+            int all_dead = 1;
+            for (unsigned k = 0; k < nreg; ++k) {
+                if (!jit_slot_has(&last_vread_vset, k)) continue;
+                if (!sf_dead_outside(code, k, ir->start_ip + oi, ir->start_ip + last_vread_end)) {
+                    all_dead = 0; break;
+                }
+            }
+            uint8_t aliases[SF_VARR_ALIASES];
+            uint8_t nalias = 0;
+            if (all_dead && last_vread_has_gset) {
+                for (unsigned k = 0; k < nreg; ++k) {
+                    if (!jit_slot_has(&last_vread_gset, k)) continue;
+                    if (nalias >= SF_VARR_ALIASES) { all_dead = 0; break; }
+                    aliases[nalias++] = (uint8_t)k;
+                }
+            }
+            uint16_t vobj_ic = 0;
+            if (all_dead && sf_v11_alloc_ic(s, cache, ic->klass, shape, target,
+                                            init_sig, (uint8_t)(init_nf | 0x80u), owner_slot, &vobj_ic)) {
+                o_ins->op = SF_OP_VOBJ_NEW;
+                for (uint32_t j = oi + o_ins->width; j < last_vread_end; ) {
+                    if (rewrite[j] == 1) ir->ops[j].op = SF_OP_VNOP;
+                    j += ir->ops[j].width;
+                }
+                for (unsigned k = 0; k < ir->v11_ncalls; ++k) {
+                    if (call_way[k] >= 0) {
+                        ir->v11_calls[k].vobj_way = call_way[k];
+                        /* Consumer way never checks ic->shape on fast path; mark virtual-only. */
+                        uint16_t wic_idx = ir->v11_calls[k].ways[call_way[k]].ic_idx;
+                        if (cache->v11_ics && wic_idx < V11_IC_CAP)
+                            cache->v11_ics[wic_idx].nfields |= 0x80u;
+                    }
+                }
+                ir->v11_vobj = (rb_jit_v11_vobj){
+                    1u, (uint8_t)oi, (uint8_t)last_vread_end, (uint8_t)sp->argc, (uint8_t)sp->args,
+                    (uint8_t)nf, (uint8_t)(n + dsteps), nalias,
+                    {0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}, vobj_ic
+                };
+                for (unsigned k = 0; k < nalias; ++k) ir->v11_vobj.alias[k] = aliases[k];
+                for (unsigned k = 0; k < nf; ++k) {
+                    ir->v11_vobj.field_kind[k] = f_kind[k];
+                    ir->v11_vobj.field_arg[k] = f_arg[k];
+                    ir->v11_vobj.field_const[k] = f_const[k];
+                }
+                ir->flags |= SF_META_V11_VMAT;
+                ++cache->v11_vobj_elided;
+                sf_propagate_facts(s, ir, code);
+                return;
+            }
+        }
+        oi += o_ins->width;
+    }
+}
+
+static uint8_t v11_clip(unsigned v) { return (uint8_t)(v > 127u ? 127u : v); }
+
+static void v11_extract_features(const rb_state *s, const rb_jit_cache *cache,
+                                 const rb_code *code, const rb_jit_site *site,
+                                 const rb_jit_loop *loop, const rb_jit_sf_ir *ir,
+                                 int mode, uint8_t x[32]) {
+    unsigned n_call = 0, n_e1 = 0, n_e2 = 0, n_epoly = 0, n_csmall = 0;
+    unsigned n_new = 0, n_hash = 0, n_arr = 0, n_hops = 0, n_hfresh = 0;
+    unsigned n_ivar = 0, n_fix = 0, n_br = 0, n_hlp = 0, n_ops = 0;
+    unsigned n_exit = 0, n_skw = 0, n_str = 0;
+    unsigned nmeta = code->metadata_bytes / (unsigned)sizeof(rb_site);
+
+    for (unsigned i = 0; i < ir->length; i += ir->ops[i].width) {
+        const rb_jit_sf_op *ins = &ir->ops[i];
+        uint16_t op = ins->op;
+        ++n_ops;
+        switch (op) {
+        case SF_OP_CALL_RUBY:
+            ++n_hlp;
+            if (ins->cond == SF_CALL_SUPER || ins->cond == SF_CALL_KW) { ++n_skw; break; }
+            if (ins->cond == SF_CALL_PLAIN && ins->c < nmeta) {
+                ++n_call;
+                uint32_t packed = (uint32_t)ins->c | (((uint32_t)ins->literal & 0xffffu) << 8);
+                const rb_class *seen[4];
+                unsigned nc = 0, small = 0;
+                if (cache->sf_edges_used) {
+                    for (unsigned ei = 0; ei < RB_JIT_SF_EDGES && nc < 4u; ++ei) {
+                        const rb_jit_sf_edge *e = &cache->sf_edges[ei];
+                        if (e->caller != code || e->packed != packed || e->caller_origin ||
+                            !e->klass || !e->target)
+                            continue;
+                        int dup = 0;
+                        for (unsigned j = 0; j < nc; ++j) if (seen[j] == e->klass) { dup = 1; break; }
+                        if (dup) continue;
+                        seen[nc++] = e->klass;
+                        if (e->target != code && (e->target->h.flags & RB_CODE_SEALED) &&
+                            !e->target->handler_count && (e->target->word_count >> 2) <= 24u)
+                            small = 1;
+                    }
+                }
+                if (!nc && code->ic_epoch == s->quick_epoch && ins->c < code->ic_count &&
+                    code->ics[ins->c].klass && code->ics[ins->c].target) {
+                    nc = 1u;
+                    const rb_code *ct = code->ics[ins->c].target;
+                    if (ct != code && (ct->h.flags & RB_CODE_SEALED) &&
+                        !ct->handler_count && (ct->word_count >> 2) <= 24u)
+                        small = 1;
+                }
+                if (nc >= 1u) ++n_e1;
+                if (nc >= 2u) ++n_e2;
+                if (nc >= 3u) ++n_epoly;
+                if (small) ++n_csmall;
+            }
+            break;
+        case SF_OP_TAIL_SELF: ++n_hlp; break;
+        case RB_Q_CLASS_NEW: ++n_new; ++n_hlp; break;
+        case OP_HASH: ++n_hash; ++n_hlp; break;
+        case OP_ARRAY: ++n_arr; ++n_hlp; break;
+        case RB_Q_HASH_SET:
+            ++n_hops;
+            if (ins->opt & (SF_OPT_HASH_FRESH0 | SF_OPT_HASH_FRESH1)) ++n_hfresh;
+            else ++n_hlp;
+            break;
+        case RB_Q_HASH_GET: case RB_Q_HASH_KEY: case RB_Q_HASH_LEN:
+            ++n_hops; if (op != RB_Q_HASH_LEN) ++n_hlp; break;
+        case OP_IVAR_GET: case OP_IVAR_SET:
+            ++n_ivar; if (ins->field_slot < 0) ++n_hlp; break;
+        case RB_Q_FIX_ADD: case RB_Q_FIX_SUB: case RB_Q_FIX_MUL:
+        case RB_Q_FIX_DIV: case RB_Q_FIX_MOD: case RB_Q_FIX_MOD_K:
+        case RB_Q_FIX_AND: case RB_Q_FIX_OR: case RB_Q_FIX_XOR:
+        case RB_Q_FIX_EQ: case RB_Q_FIX_LT: case RB_Q_FIX_LE:
+        case RB_Q_FIX_GT: case RB_Q_FIX_GE:
+        case RB_Q_FIX_LT_BF: case RB_Q_FIX_GT_BF:
+        case RB_Q_FIX_MOD_POW2: case RB_Q_FIX_DIV_POW2:
+            ++n_fix; break;
+        case OP_BRANCH_FALSE: case OP_BRANCH_TRUE: case OP_JUMP:
+            ++n_br; break;
+        case OP_KEY_DEFAULT:
+            ++n_skw; ++n_br; break;
+        case RB_Q_STR_ADD: case RB_Q_STR_EQ: case RB_Q_STR_BYTESIZE: case SF_OP_CONST_STR:
+            ++n_str; if (op != RB_Q_STR_BYTESIZE) ++n_hlp; break;
+        case SF_OP_EXIT:
+            ++n_exit; break;
+        case SF_OP_LEAF: case OP_CONSTANT: case RB_Q_ARR_SET: case RB_Q_ARR_PUSH: case RB_Q_ARR_POP:
+            ++n_hlp; break;
+        default: break;
+        }
+    }
+
+    x[0]  = mode == 1 ? 64u : mode == 2 ? 127u : 0u;
+    x[1]  = v11_clip(ir->length);
+    x[2]  = v11_clip(code->register_count);
+    x[3]  = v11_clip(code->local_count);
+    x[4]  = neural_scale(site->hits);
+    x[5]  = neural_scale(loop->size);
+    x[6]  = v11_clip((unsigned)loop->versions * 32u);
+    x[7]  = v11_clip((unsigned)loop->sf_penalty * 32u);
+    x[8]  = v11_clip(n_call * 8u);
+    x[9]  = v11_clip(n_e1 * 16u);
+    x[10] = v11_clip(n_e2 * 16u);
+    x[11] = v11_clip(n_epoly * 16u);
+    x[12] = v11_clip(n_new * 16u);
+    x[13] = v11_clip(n_hash * 16u);
+    x[14] = v11_clip(n_arr * 16u);
+    x[15] = v11_clip(n_hops * 8u);
+    x[16] = v11_clip(n_hfresh * 16u);
+    x[17] = v11_clip(n_ivar * 8u);
+    x[18] = v11_clip(n_fix * 4u);
+    x[19] = v11_clip(n_br * 8u);
+    x[20] = v11_clip(n_hlp * 8u);
+    x[21] = v11_clip(n_ops ? (n_hlp * 127u) / n_ops : 0u);
+    x[22] = v11_clip(n_exit * 16u + (ir->retry_send ? 16u : 0u));
+    x[23] = v11_clip(n_skw * 16u);
+    x[24] = v11_clip(n_str * 16u);
+    x[25] = v11_clip((unsigned)ir->flags * 2u);
+    x[26] = neural_scale(cache->committed >> 10);
+    x[27] = neural_scale(cache->body_compiled);
+    x[28] = neural_scale(cache->side_exits);
+    x[29] = neural_scale(cache->body_side_exits);
+    x[30] = neural_scale(s->collections);
+    x[31] = v11_clip(n_csmall * 16u);
+}
+
+static unsigned v11_rule_pick(const uint8_t x[32]) {
+    if (x[7] >= 32 && x[29] >= 16) return 3u;
+    int has_alloc = x[12] > 0 || x[13] > 0 || x[14] > 0;
+    int has_inl = x[9] > 0 && x[31] > 0;
+    if (x[27] >= 32 && !has_alloc && !has_inl) return 0u;
+    if (has_alloc) return 5u;
+    if (x[29] >= 32) return 3u;
+    if (has_inl) return x[10] == 0 ? 1u : 5u;
+    return 0u;
+}
+
+static int v11_select_plan(const rb_state *s, rb_jit_cache *cache, const rb_code *code,
+                           const rb_jit_site *site, const rb_jit_loop *loop,
+                           const rb_jit_sf_ir *ir, int mode, uint16_t *out_plan) {
+    unsigned visit = cache->v11_t2_visits++;
+    if (cache->v11_mode == V11_MOD_PLAN) {
+        if (!cache->v11_force_plan) {
+            ++cache->v11_act[0];
+            return 0;
+        }
+        *out_plan = cache->v11_force_plan;
+        return 1;
+    }
+    uint8_t x[32];
+    int32_t scores[8] = {0};
+    v11_extract_features(s, cache, code, site, loop, ir, mode, x);
+    unsigned action = 0u;
+    if (cache->v11_mode == V11_MOD_TRACE) {
+        const char *file = "<unknown>";
+        size_t flen = 9;
+        int64_t line = rb_code_location(code, ir->start_ip << 2, &file, &flen);
+#ifdef RB_NN_V11
+        action = rb_neural_v11_gbdt(x, scores);
+#endif
+        fprintf(stderr, "v11_t2_site %u %llu %d %u %lld %u",
+                visit, (unsigned long long)neural_key(code, site->pc), mode,
+                ir->start_ip << 2, (long long)line, action);
+        for (unsigned k = 0; k < 32u; ++k) fprintf(stderr, " %u", (unsigned)x[k]);
+        for (unsigned a = 0; a < 8u; ++a) fprintf(stderr, " %d", (int)scores[a]);
+        fputc('\n', stderr);
+        ++cache->v11_act[0];
+        return 0;
+    } else if (cache->v11_mode == V11_MOD_RULE) {
+        action = v11_rule_pick(x);
+    } else if (cache->v11_mode == V11_MOD_GBDT) {
+#ifdef RB_NN_V11
+        action = rb_neural_v11_gbdt(x, scores);
+        ++cache->nn_infers;
+#endif
+    } else if (cache->v11_mode == V11_MOD_MULTI) {
+        size_t len = strlen(cache->v11_site_plan);
+        if (len) {
+            char ch = cache->v11_site_plan[visit < len ? visit : len - 1u];
+            if (ch >= '0' && ch <= '7') action = (unsigned)(ch - '0');
+        }
+    }
+    if (cache->nn_debug) {
+        const char *file = "<unknown>";
+        size_t flen = 9;
+        int64_t line = rb_code_location(code, ir->start_ip << 2, &file, &flen);
+        fprintf(stderr, "v11_t2_site %u %llu %d %u %lld %u",
+                visit, (unsigned long long)neural_key(code, site->pc), mode,
+                ir->start_ip << 2, (long long)line, action);
+        for (unsigned k = 0; k < 32u; ++k) fprintf(stderr, " %u", (unsigned)x[k]);
+        for (unsigned a = 0; a < 8u; ++a) fprintf(stderr, " %d", (int)scores[a]);
+        fputc('\n', stderr);
+    }
+    ++cache->v11_act[action & 7u];
+    if (!action) return 0;
+    *out_plan = v11_cand_plans[action & 7u];
+    return 1;
 }
 
 static void v11_apply_plan(rb_state *s, rb_jit_sf_ir *ir, const rb_code *code,
@@ -7913,12 +9059,16 @@ static void v11_apply_plan(rb_state *s, rb_jit_sf_ir *ir, const rb_code *code,
     } else if ((plan & V11_ESCAPE) && ir->is_loop) {
         sf_propagate_facts(s, ir, code);
     }
+    if (plan & V11_INLINE_MASK)
+        sf_v11_inline_calls(s, ir, code, owner_slot, calls_buf);
+    if (plan & V11_VHASH)
+        sf_v11_vhash(s, ir, code);
+    if (plan & V11_VOBJ)
+        sf_v11_vobj(s, ir, code, owner_slot);
     if ((plan & V11_ESCAPE) && !(ir->flags & SF_META_VIRTUAL))
         sf_scalar_replace_arrays(s, ir, code);
     if (plan & V11_ALIAS)
         sf_alias_types(ir, code->register_count);
-    if (plan & V11_INLINE_MASK)
-        sf_v11_inline_calls(s, ir, code, owner_slot, calls_buf);
 }
 #endif
 
@@ -8595,7 +9745,7 @@ static RB_JIT_COMPILER void jit_compile_safepoint(rb_state *s, const rb_frame *r
             return;
         }
     }
-    if (v11_tier2 && loop->entry) {
+    if (v11_tier2 && loop->entry && !(!(loop->nn_left & 1u) && loop->sf_penalty >= 1u)) {
         int downgraded = (status != ANALYZE_READY ||
                           ir.length < loop->weight ||
                           (ir.retry_send && (!sf_info(loop)->retry_send ||
@@ -8619,9 +9769,35 @@ static RB_JIT_COMPILER void jit_compile_safepoint(rb_state *s, const rb_frame *r
         }
     }
     if ((v11_tier2 || v11_eager_t1) && status == ANALYZE_READY &&
-        cache->v11_mode == V11_MOD_PLAN) {
-        uint16_t slot_id = (uint16_t)(loop - cache->loops);
-        v11_apply_plan(s, &ir, code, slot_id, cache->v11_force_plan, v11_calls_buf);
+        cache->v11_mode != V11_MOD_NONE && cache->v11_mode != V11_MOD_SHADOW) {
+        uint16_t chosen_plan = 0;
+        if (!v11_select_plan(s, cache, code, site, loop, &ir, mode, &chosen_plan)) {
+            if (v11_tier2 && loop->entry) {
+                loop->nn_state = NN_CHECKED;
+                loop->misses = 0;
+                loop->retry = 0;
+                uint64_t now = cpu_ns();
+                if (begin && now >= begin) cache->compile_ns += now - begin;
+                return;
+            }
+        } else {
+            if (chosen_plan & V11_TIER2_RETIRE) loop->nn_left |= 2u;
+            if (v11_tier2 && loop->entry && (chosen_plan & V11_TIER2_RETIRE) &&
+                !(loop->nn_left & 1u) && loop->sf_penalty >= 1u) {
+                /* Retire permanently zero-progress side-exit region directly without recompiling. */
+                loop->retry = UINT32_MAX;
+                loop->nn_state = NN_V10_SKIP;
+                loop->misses = 0;
+                sf_edges_drop_slot(cache, (uint16_t)(1u + (loop - cache->loops)));
+                ++cache->sf_pauses;
+                ++cache->backoffs;
+                uint64_t now = cpu_ns();
+                if (begin && now >= begin) cache->compile_ns += now - begin;
+                return;
+            }
+            uint16_t slot_id = (uint16_t)(loop - cache->loops);
+            v11_apply_plan(s, &ir, code, slot_id, chosen_plan, v11_calls_buf);
+        }
     }
     if (v6 && cache->nn_visits!=visit) {
         if (status==ANALYZE_READY) neural_optimize(s,&ir,code,&d);
@@ -8660,7 +9836,7 @@ static RB_JIT_COMPILER void jit_compile_safepoint(rb_state *s, const rb_frame *r
         emitted = rb_jit_arch_emit_safepoint(&ir, page_code, &stats) &&
                   align16(stats.size) <= RB_JIT_PAGE;
 #if RB_JIT_NEURAL
-        if (!emitted && ir.v11_ncalls) {
+        if (!emitted && ir.v11_ncalls && !ir.v11_vobj.active && !ir.v11_vhash.active) {
             /* Fall back cleanly without inlined callees if combined page exceeds 4 KiB. */
             ir.v11_ncalls = 0;
             emitted = rb_jit_arch_emit_safepoint(&ir, page_code, &stats) &&
@@ -8840,17 +10016,34 @@ static void sf_feedback(rb_jit_cache *cache, rb_jit_site *site, rb_jit_loop *loo
     loop->retry = 0;
 #if RB_JIT_NEURAL
     if (cache->nn_admission == NN_V11 && reason != RB_JIT_OOM) {
-        if (reason == RB_JIT_DONE || trips > 0 || nested > 0) loop->nn_left = 1;
-        if (loop->nn_state == NN_V11_TIER1 &&
+        if (reason == RB_JIT_DONE || trips > 0 || nested > 0) loop->nn_left |= 1u;
+        int hot_ready = loop->nn_state == NN_V11_TIER1 &&
             (!sf_info(loop)->retry_send || loop->versions >= RB_JIT_VERSIONS ||
              (reason == RB_JIT_DONE && !loop->misses && site->hits >= cache->v11_tier2_hits + 64u)) &&
             (reason == RB_JIT_DONE || reason == RB_JIT_POLL || trips >= 16u) &&
             (trips >= 32u || site->hits >= cache->v11_tier2_hits) &&
-            loop->versions <= RB_JIT_VERSIONS) {
+            loop->versions <= RB_JIT_VERSIONS;
+        int bail_ready = loop->nn_state == NN_V11_TIER1 &&
+            cache->v11_mode >= V11_MOD_TRACE &&
+            reason == RB_JIT_SIDE && !trips && !nested &&
+            !(loop->nn_left & 1u) && loop->sf_penalty >= 1u;
+        if (hot_ready || bail_ready) {
             if (cache->v11_mode == V11_MOD_SHADOW) {
                 loop->nn_state = NN_CHECKED;
+#ifdef RB_NN_V11
+                uint8_t sx[32] = {0};
+                int32_t ssc[8];
+                sx[4] = neural_scale(site->hits);
+                sx[5] = neural_scale(loop->size);
+                sx[7] = v11_clip((unsigned)loop->sf_penalty * 32u);
+                sx[26] = neural_scale(cache->committed >> 10);
+                sx[27] = neural_scale(cache->body_compiled);
+                sx[28] = neural_scale(cache->side_exits);
+                sx[29] = neural_scale(cache->body_side_exits);
+                (void)rb_neural_v11_gbdt(sx, ssc);
+#endif
                 ++cache->nn_infers;
-            } else if (cache->v11_mode == V11_MOD_PLAN) {
+            } else if (cache->v11_mode != V11_MOD_NONE) {
                 loop->nn_state = NN_V11_TIER2;
                 loop->misses = REBUILD;
                 loop->retry = sf_retry(site, 1);
@@ -8902,9 +10095,11 @@ static void sf_feedback(rb_jit_cache *cache, rb_jit_site *site, rb_jit_loop *loo
         v10_feedback_step(cache, site, loop, reason, trips, steps, helpers, nested))
         return;
     if (cache->nn_admission == NN_V11) {
-        if ((cache->v11_force_plan & V11_TIER2_RETIRE) &&
+        int allow_retire = (cache->v11_mode == V11_MOD_PLAN && (cache->v11_force_plan & V11_TIER2_RETIRE)) ||
+                           (cache->v11_mode >= V11_MOD_RULE && (loop->nn_left & 2u));
+        if (allow_retire &&
             reason == RB_JIT_SIDE && !trips && !nested &&
-            !loop->nn_left && loop->sf_penalty >= 1u) {
+            !(loop->nn_left & 1u) && loop->sf_penalty >= 1u) {
             loop->retry = UINT32_MAX;
             loop->nn_state = NN_V10_SKIP;
             sf_edges_drop_slot(cache, (uint16_t)(1u + (loop - cache->loops)));
@@ -9067,6 +10262,10 @@ static RB_NO_UBSAN_FN uint64_t execute_safepoint(rb_state *s, const rb_frame *r,
     ctx->unwind_len = 0;
     ctx->unwind_reason = 0;
 #if RB_JIT_NEURAL && RB_JIT_X64
+    if (RB_UNLIKELY((meta->flags & SF_META_V11_VMAT) &&
+                    (f->value_count + 10u > f->value_capacity ||
+                     s->heap_limit != SIZE_MAX || rb_gc_observed || (s->flags & RB_STRESS))))
+        return 0;
     ctx->v11_ics = (f->frame_count + 2u <= f->frame_capacity &&
                     s->next_identity <= UINT64_MAX - 65536u) ? cache->v11_ics : NULL;
 #endif

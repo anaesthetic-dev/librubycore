@@ -317,10 +317,14 @@ int main(int argc,char **argv) {
         const rb_jit_cache *c=(const rb_jit_cache *)s->jit;
         printf("nn_members=%u ",c->nn_members);
         for (unsigned i=0;i<5;++i) printf("nn_group%u=%u ",i,c->nn_groups[i]);
-        for (unsigned i=0;i<6;++i) printf("v10_a%u=%u ",i,c->v10_admit[i]);
-        for (unsigned i=0;i<3;++i) printf("v10_f%u=%u ",i,c->v10_fb[i]);
-        printf("v10_fb_visits=%u v11_t2=%u v11_inl=%u v11_licm=%u ",
-               c->v10_fb_visits,c->v11_tier2_compiled,c->v11_inlined_sites,c->v11_licm_hoisted);
+        for (unsigned i=0;i<6;++i) printf("v10_a%u=%u ",i,c->nn_admission==10 ? c->v10_admit[i] : 0u);
+        for (unsigned i=0;i<3;++i) printf("v10_f%u=%u ",i,c->nn_admission==10 ? c->v10_fb[i] : 0u);
+        printf("v10_fb_visits=%u v11_t2=%u v11_inl=%u v11_licm=%u v11_vh=%u v11_vo=%u v11_tv=%u ",
+               c->nn_admission==10 ? c->v10_fb_visits : 0u,
+               c->v11_tier2_compiled,c->v11_inlined_sites,c->v11_licm_hoisted,
+               c->v11_vhash_elided,c->v11_vobj_elided,
+               c->nn_admission==11 ? c->v11_t2_visits : 0u);
+        for (unsigned i=0;i<8;++i) printf("v11_a%u=%u ",i,c->nn_admission==11 ? c->v11_act[i] : 0u);
         printf("nn_direct=%u nn_infers=%u ",c->nn_direct,c->nn_infers);
         printf("nn_changes=%u nn_eligible=%u nn_proposals=%u ",
                c->nn_changes,c->nn_eligible,c->nn_proposals);

@@ -208,16 +208,26 @@ typedef struct rb_jit_cache {
     /* One transient loop policy. No weak VM pointers or additional per-site storage. */
     uint64_t nn_owner;
     uint32_t nn_handler, nn_strategy, nn_groups[5], nn_members;
-    /* V10 universal safepoint policy: lazily allocated window stats and counters. */
+    /* V10 and V11 policies are mutually exclusive; share counters/plan buffer to stay <= 64 KiB. */
     struct rb_jit_v10_win *v10_win;
-    uint32_t v10_admit[6], v10_fb[3], v10_fb_visits;
     uint8_t v10_fb_mode, v10_model;
-    char v10_fb_plan[32];
+    union {
+        struct {
+            uint32_t v10_admit[6], v10_fb[3], v10_fb_visits;
+            char v10_fb_plan[32];
+        };
+        struct {
+            uint32_t v11_act[8], v11_t2_visits, v11_act_pad;
+            char v11_site_plan[32];
+        };
+    };
     /* V11 Level-2 tiered compositional compiler state (lazily allocated). */
     struct rb_jit_v11_ic *v11_ics;
-    uint16_t v11_ic_next, v11_force_plan, v11_tier2_hits;
-    uint8_t v11_mode, v11_eager, v11_shape_stale;
-    uint32_t v11_tier2_compiled, v11_inlined_sites, v11_licm_hoisted;
+    uint32_t v11_stale_mask;
+    uint16_t v11_ic_next, v11_ic_high, v11_force_plan, v11_tier2_hits;
+    uint16_t v11_tier2_compiled, v11_inlined_sites, v11_licm_hoisted;
+    uint16_t v11_vhash_elided, v11_vobj_elided;
+    uint8_t v11_mode, v11_eager;
 #endif
 } rb_jit_cache;
 
@@ -493,7 +503,7 @@ typedef struct {
 /* Safepoint region metadata (heap-owned in loop->meta) and runtime context
  * passed to native safepoint code in r13. No heap pointers appear in RX code. */
 enum { SF_META_LOOP = 1u, SF_META_IVAR = 2u, SF_META_OUTER = 4u, SF_META_VIRTUAL = 8u,
-       SF_META_TAIL = 16u };
+       SF_META_TAIL = 16u, SF_META_V11_VMAT = 32u };
 typedef struct {
     uint16_t self_shape; /* Monomorphic self shape hint, or 0 if polymorphic/unused. */
     uint16_t reader_shape; /* Zero if the region does not inline a reader. */
@@ -581,11 +591,15 @@ struct rb_jit_helpers {
     int (*call_ruby)(rb_jit_sf_ctx *ctx, rb_value recv, uint32_t packed, rb_value *dst);
     int (*leaf_call)(rb_jit_sf_ctx *ctx, rb_value recv, uint32_t packed, rb_value *dst);
     int (*symbol_send)(rb_jit_sf_ctx *ctx, rb_value recv, uint32_t packed, rb_value *dst);
+#if RB_JIT_NEURAL
+    int (*v11_mat)(rb_jit_sf_ctx *ctx, const uint64_t *vf, uint64_t vobj_meta, uint64_t vhash_meta);
+#endif
 };
 
 enum { SF_OP_EXIT = 256, SF_OP_CONST_IMM, SF_OP_CONST_TBL, SF_OP_CONST_STR,
        SF_OP_VARRAY, SF_OP_VLOAD, SF_OP_VNOP, SF_OP_CORE, SF_OP_CLASS_MATCH,
-       SF_OP_HASH_CACHED, SF_OP_CALL_RUBY, SF_OP_TAIL_SELF, SF_OP_LEAF };
+       SF_OP_HASH_CACHED, SF_OP_CALL_RUBY, SF_OP_TAIL_SELF, SF_OP_LEAF,
+       SF_OP_VHASH_NEW, SF_OP_VHASH_SET, SF_OP_VHASH_GET, SF_OP_VOBJ_NEW };
 typedef struct {
     uint16_t op;
     uint8_t width, dst, a, cond, target;
@@ -609,9 +623,13 @@ enum {
     V11_ALIAS        = 32u,  /* Fixnum alias type propagation */
     V11_NOHASH       = 64u,  /* compact hash emission */
     V11_LICM         = 128u, /* loop-invariant guard hoisting before loop header */
-    V11_TIER2_RETIRE = 256u  /* retire permanently zero-progress side-exit regions */
+    V11_TIER2_RETIRE = 256u, /* retire permanently zero-progress side-exit regions */
+    V11_VHASH        = 512u, /* dead-after-use small Hash scalar replacement */
+    V11_VOBJ         = 1024u,/* interprocedural virtual Object.new scalar replacement */
+    V11_TABLE_PROBE  = 2048u /* multi-entry rb_table scan + atomic IVAR_SET inlining */
 };
-enum { V11_IC_CAP = 512, V11_MAX_INLINE_SITES = 6, V11_MAX_INLINE_OPS = 56, V11_MAX_INLINE_REGS = 24 };
+enum { V11_IC_CAP = 512, V11_MAX_INLINE_SITES = 6, V11_MAX_INLINE_OPS = 56,
+       V11_MAX_INLINE_REGS = 24, V11_VOBJ_MAX_FIELDS = 4 };
 typedef struct rb_jit_v11_ic {
     const rb_class *klass;
     const rb_shape *shape;
@@ -621,7 +639,7 @@ typedef struct rb_jit_v11_ic {
     uint8_t nfields;
 } rb_jit_v11_ic;
 enum {
-    V11_MOP_MOVE = 1, V11_MOP_CONST, V11_MOP_SELF, V11_MOP_IVAR,
+    V11_MOP_MOVE = 1, V11_MOP_CONST, V11_MOP_SELF, V11_MOP_IVAR, V11_MOP_IVAR_SET,
     V11_MOP_FIX_ADD, V11_MOP_FIX_SUB, V11_MOP_FIX_MUL,
     V11_MOP_FIX_MOD_K, V11_MOP_FIX_DIV_POW2, V11_MOP_FIX_MOD_POW2,
     V11_MOP_FIX_LT, V11_MOP_FIX_LE, V11_MOP_FIX_GT, V11_MOP_FIX_GE,
@@ -640,12 +658,27 @@ typedef struct {
 typedef struct {
     uint16_t ic_idx;
     uint8_t has_shape, argc, nregs, nops, steps, id_delta;
+    uint8_t has_self, has_ivar_set, ret_fixnum;
     rb_jit_v11_mop ops[V11_MAX_INLINE_OPS];
 } rb_jit_v11_way;
 typedef struct {
     uint8_t ir_pc, nways;
+    int8_t vobj_way;
     rb_jit_v11_way ways[2];
 } rb_jit_v11_call;
+typedef struct {
+    uint8_t active, alloc_ip, end_ip, nkeys, nalias;
+    uint8_t alias[SF_VARR_ALIASES];
+    uint16_t key_kidx[2];
+} rb_jit_v11_vhash;
+typedef struct {
+    uint8_t active, alloc_ip, end_ip, argc, args_base, nfields, init_steps, nalias;
+    uint8_t alias[SF_VARR_ALIASES];
+    uint8_t field_kind[V11_VOBJ_MAX_FIELDS]; /* 0=const, 1=caller arg */
+    uint8_t field_arg[V11_VOBJ_MAX_FIELDS];
+    rb_value field_const[V11_VOBJ_MAX_FIELDS];
+    uint16_t ic_idx;
+} rb_jit_v11_vobj;
 #endif
 typedef struct {
     rb_jit_sf_op ops[RB_JIT_SF_INSNS];
@@ -665,6 +698,8 @@ typedef struct {
     uint8_t v11_ncalls, v11_licm_n;
     uint8_t v11_licm_slot[4], v11_licm_kind[4];
     rb_jit_v11_call *v11_calls;
+    rb_jit_v11_vhash v11_vhash;
+    rb_jit_v11_vobj v11_vobj;
 #endif
     uint8_t has_tail, tail_argc, tail_args, tail_seed_self, tail_locals, tail_fin_steps;
 #ifdef RB_JIT_DIAG

@@ -1232,6 +1232,150 @@ and depth-2 inlining, GC shape re-binding, method redefinition), 18/18 CTests
 on both `RB_JIT_NEURAL=OFF` and `ON` with `-Wall -Wextra -Werror`, 168,000
 differential corpus runs (all 10 suites / 42,000 programs × 4 V11 modes),
 48/48 ASan+LSan runs, and 48/48 real runs + 5 corpus suites under UBSan with
-native x86-64 JIT active (0 UB). Stages B (loop Hash & interprocedural Object
-scalar replacement) and C (compositional generator + Tier-2 integer GBDT cost
-model + scaling curve) build directly on this checkpoint.
+native x86-64 JIT active (0 UB).
+
+## V11 Stages B & C: virtual object/hash scalar replacement and Tier-2 GBDT scaling
+
+Stage B adds three deeper Tier-2 optimizations controlled by orthogonal
+`plan_bits`:
+
+1. **`V11_VHASH` (`0x200`)**: scalar replacement of dead-after-use small Hashes
+   (1–2 constant Symbol or frozen interned String keys) via `SF_OP_VHASH_NEW` /
+   `SET` / `GET`, keeping key values in virtual scratch slots and materializing
+   the real `rb_hash` lazily in a cold GC-safe deopt stub (`SF_L_VMAT_V11` /
+   `sf_v11_materialize`) on any guard failure, side exit, or poll.
+2. **`V11_VOBJ` (`0x400`)**: interprocedural virtual `Object.new` scalar
+   replacement (`SF_OP_VOBJ_NEW` + virtual-self `sf_emit_v11_way`) eliding pure
+   field-storing `#initialize` calls and heap allocation whenever every consumer
+   of the object is a V11-inlined read-only method and the object dies before
+   escaping. Deoptimization pins virtual fields on the Fiber value stack and
+   reconstructs the shaped `rb_object` lazily via `sf_v11_materialize`. Virtual
+   ICs set bit `0x80` on `nfields`, and GC shape invalidation tracks stale ICs
+   via a 32-bit class bloom filter (`v11_stale_mask`) bounded by `v11_ic_high`.
+3. **`V11_TABLE_PROBE` (`0x800`)**: multi-entry inline probe (`1..8` entries)
+   over promoted `rb_table` hashes in `V11_MOP_HASH_KEY`/`GET`, plus atomic
+   commit-at-finish `V11_MOP_IVAR_SET` for immediate values inside V11-inlined
+   methods.
+
+Stage C couples those passes to a 32-feature Tier-2 site extractor
+(`v11_extract_features`) and a portable compiled integer GBDT cost model
+(`V11_FEATS=32`, `V11_ACTIONS=8`, `V11_TREES=16`, depth 4, ~8–12 KiB table,
+~690–890 ns once per hot Tier-2 site, ~0% overhead on cold code) selecting over
+the 8-action portfolio:
+
+| Action | `plan_bits` | Passes enabled |
+|---|---:|---|
+| `a0` (`skip`) | `0x000` | Keep Tier 1 without emitting or flushing `sf_edges` |
+| `a1` (`inl`) | `0x003` | `V11_INLINE` + `V11_PIC2` |
+| `a2` (`opt`) | `0x0bf` | `a1` + `ESCAPE` + `XREGS` + `ALIAS` + `LICM` |
+| `a3` (`retire`) | `0x1bf` | `a2` + `TIER2_RETIRE` (retires zero-progress side-exit sites) |
+| `a4` (`virt`) | `0x6bf` | `a2` + `VHASH` + `VOBJ` |
+| `a5` (`virt_ret`) | `0x7bf` | `a4` + `TIER2_RETIRE` |
+| `a6` (`full`) | `0xfbf` | `a5` + `TABLE_PROBE` |
+| `a7` (`full_nh`) | `0xfff` | `a6` + `NOHASH` |
+
+### Running V11
+
+```sh
+# Generate deterministic CI fixture (appends RB_NN_V11 onto a v10.h header)
+python3 -B benchmarks/neural/v11.py build/fixture
+cmake -S . -B build/neural -DCMAKE_BUILD_TYPE=Release \
+  -DRB_ENABLE_JIT=ON -DRB_JIT_NEURAL=ON -DRB_BUILD_TOOLS=ON \
+  -DRB_NEURAL_WEIGHTS="$PWD/build/fixture/v11.h"
+cmake --build build/neural --target ruby-core ruby-steady jit-native-test -j4
+python3 -B benchmarks/neural/check_v11.py build/neural build/fixture
+
+# Run the 4-cut compositional scaling campaign (pinned single CPU)
+taskset -c 0 python3 -u -B benchmarks/neural/v11_campaign.py \
+  ../runs/neural11-v2 build-v11-lto ../runs/neural10/gen-002400/v10.h \
+  --cuts 200,500,1000,1600 --collect-rounds 4 --test-per-family 8 --test-rounds 8 --real-rounds 16
+```
+
+Available runtime policies: `v11-gbdt`, `v11-rule`, `v11-shadow`, `v11-trace`,
+`v11-0..7`, `v11-m<digits>`, `v11-p<hex>`, and `v11-log-{gbdt,rule,trace}`
+(optionally prefixed with `eager-` or `t<N>-`).
+
+### Stage B + C scaling campaign (`runs/neural11-v2`, Xeon Platinum 8488C)
+
+Measured on AWS Intel Xeon Platinum 8488C (pinned CPU 0, Release LTO builds,
+tight 2-policy AB/BA runs against default `RB_JIT=direct`). Synthetic training
+programs come from 18 compositional Ruby families (`benchmarks/neural/v11_cases.py`),
+evaluated on 48 locked holdout programs from 6 unseen test families (8-round
+AB/BA) and all 8 **100% unseen real Ruby applications** (16-round AB/BA, Warm
+steady-state and Cold single-shot).
+
+#### Monotonic 4-cut scaling curve (`200 → 500 → 1,000 → 1,600` training programs)
+
+| Cut | Train sites | Model bytes | Latency (ns) | Locked Test (48 unseen) | Unseen Real Warm (8) | Unseen Real Cold (8) |
+|---:|---:|---:|---:|---:|---:|---:|
+| `200` | 316 | 7,828 B | 711.3 | **+19.42% (33/48)** | +2.29%* | +3.28% |
+| `500` | 794 | 9,092 B | 890.7 | **+19.57% (29/48)** | **+4.87%** | +3.36% |
+| `1,000` | 1,577 | 10,916 B | 692.1 | **+19.64% (36/48)** | **+4.76%** | **+3.68%** |
+| `1,600` | 2,535 | 11,924 B | 782.9 | **+19.99% (35/48)** | **+4.67%** | **+3.82%** |
+
+\* At Cut 200 (only 316 sites), `v11-gbdt` still picked `a7` (`NOHASH`) on
+`event_fiber` Warm (−23.25%). Scaling to 500+ programs eliminated that error
+automatically (`event_fiber` Warm rose to +0.84% at Cut 500 and +0.25% at Cut
+1,600).
+
+#### Cut 1,600 policy comparison on locked holdout test panel (48 unseen programs)
+
+| Policy | Overall (48) | `ephem` | `poly_tbl` | `retire` | `hydrate` | `tree` |
+|---|---:|---:|---:|---:|---:|---:|
+| `v11-rule` (manual 32-feat) | +10.25% (26/48) | +51.6% | +0.0% | −1.8% | −0.5% | −5.2% |
+| `v11-p7bf` (fixed `a5`) | +10.36% (26/48) | +51.9% | +1.1% | −2.1% | −1.1% | −4.5% |
+| `v11-pfbf` (fixed `a6`) | +19.45% (27/48) | +51.5% | +46.4% | −0.2% | −1.0% | −3.0% |
+| **`v11-gbdt` (11,924 B)** | **+19.99% (35/48)** | **+51.6%** | **+46.3%** | **+2.1%** | **−0.4%** | **−2.2%** |
+
+#### Cut 1,600 on 8 unseen real Ruby workloads (16-round AB/BA, Warm & Cold)
+
+| Unseen real workload | Warm `v11-gbdt` | Warm `v11-rule` | Warm `v11-p7bf` | Warm `v11-shadow` | Cold `v11-gbdt` | Cold `v11-rule` | Cold `v11-p7bf` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `gc_churn` | **+28.92% (15/16)** | +28.74% (16/16) | +28.44% (16/16) | −0.26% | **+28.87% (16/16)** | +28.59% (16/16) | +28.83% (15/16) |
+| `model_hydrate_hard` | **+2.74% (14/16)** | +2.67% (13/16) | +2.98% (15/16) | −0.52% | **+1.79% (12/16)** | +0.79% (11/16) | +0.17% (10/16) |
+| `records` | **+2.00% (10/16)** | +2.70% (13/16) | +2.12% (11/16) | −1.19% | **+1.54% (11/16)** | +2.21% (14/16) | +1.84% (11/16) |
+| `event_fiber` | **+0.25% (8/16)** | +0.36% (10/16) | +0.23% (10/16) | +0.25% | −0.23% (5/16) | +0.07% (10/16) | −0.19% (6/16) |
+| `middleware_stack` | −0.03% (7/16) | −0.42% (6/16) | −0.33% (7/16) | +0.16% | −0.53% (5/16) | −0.57% (4/16) | −0.53% (3/16) |
+| `json_tree` | −0.17% (7/16) | −0.49% (2/16) | −0.55% (4/16) | −0.34% | −2.51% (4/16) | −2.94% (0/16) | −3.38% (0/16) |
+| `ast_eval` | −0.33% (6/16) | +0.35% (10/16) | +0.71% (10/16) | +0.10% | −0.70% (5/16) | −1.09% (0/16) | −1.64% (2/16) |
+| `model_hydrate` | −0.39% (2/16) | −0.23% (5/16) | −0.63% (4/16) | +0.04% | **−2.35% (2/16)** | −3.40% (1/16) | −3.62% (1/16) |
+| **Geomean (8 unseen real)** | **+4.67%** | **+4.75%** | **+4.65%** | **−0.22%** | **+3.82%** | **+3.54%** | **+3.30%** |
+
+Key takeaways vs V10:
+
+1. **18.7× larger steady-state real speedup and +5.95 pp Cold turnaround**:
+   on the same 8 unseen real workloads, V11 GBDT improves Warm geomean from
+   +0.25% (V10) to **+4.67%** and flips Cold geomean from −2.13% (V10) to
+   **+3.82%** (beating both `v11-rule` +3.54% and `v11-p7bf` +3.30%). On
+   `gc_churn`, `V11_VHASH + V11_VOBJ + V11_INLINE` saves **+28.92% Warm /
+   +28.87% Cold**, cutting GC collections by 34.2% (146 → 96), helper calls by
+   33.5%, and side exits by 64.5%. On `model_hydrate_hard` Cold, `v11-gbdt`
+   automatically skips 47 cold subclass bodies (`a0=47`) and compiles only the
+   5 hot ones, gaining **+1.79%** vs +0.17% for `v11-p7bf`.
+2. **Empirical proof of automatic adaptation around a real compiler bug**:
+   in an earlier campaign run (`runs/neural11`) conducted before fixing a
+   `v11_shape_stale` GC re-binding livelock (where virtualized `V11_VOBJ` ICs
+   caused a 512-slot scan on every `sf_call_ruby`), fixed plans suffered
+   **−160.7%** (`v11-p7bf`) and **−165.8%** (`v11-pfbf`) on unseen `test_tree`.
+   Without any C changes, training `v11-gbdt` from 200 → 1,600 automatically
+   learned to avoid the regressing action on `test_tree` (−4.4% → −1.9% →
+   −0.9% → **−0.1%**, holding **+14.25% (25/48)** overall vs −4.50% for
+   `v11-p7bf`). Once the C livelock was fixed with `v11_stale_mask` and
+   virtual-IC bit `0x80`, retraining the exact same pipeline re-enabled the
+   optimization and climbed to **+19.99% (35/48)**.
+
+### Verification (Stages A + B + C)
+
+- `check_v11.py` (shadow invariance, depth-1/2 inlining, GC shape re-binding,
+  method redefinition, `V11_VHASH` / `V11_VOBJ` cold `SF_L_VMAT_V11` deopt
+  materialization, multi-entry `rb_table` + atomic `IVAR_SET`, live `v11-rule`
+  parity, and `verify_v11` 1,026×8 bit-exact C==Python) + `check_v10.py`: PASS.
+- `ctest`: 18/18 PASS on `RB_JIT_NEURAL=OFF` and `ON` (GCC 13.3 on Ubuntu and
+  GCC 14.2 on Debian with `-Wall -Wextra -Werror`).
+- Production binary budget: Debian GCC 14.2 Release LTO stripped `ruby-core`
+  with `RB_JIT_NEURAL=OFF` remains **592,808 B** (<= 600,000 B, 0 bytes added).
+- Differential corpus with trained `gen-001600/v11.h`: 126,000 runs (all 10
+  suites / 42,000 programs × `v11-gbdt`, `v11-rule`, `v11-p7bf`) 100% PASS.
+- Sanitizers with trained `gen-001600/v11.h`: UBSan+JIT 16/16 real runs +
+  6,000 corpus runs (`nested`, `allocating`, `orm`) 0 UB; ASan+LSan 16/16 real
+  runs + `jit-native-test` 0 errors / 0 leaks.
