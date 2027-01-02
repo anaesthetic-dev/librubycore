@@ -999,7 +999,12 @@ int rb_jit_arch_emit_call(rb_jit_call_ir *ir, uint8_t *out_code, rb_jit_emit_sta
 enum {
     SF_L_RETURN = RB_JIT_SF_INSNS + 1,
     SF_L_HEXIT, SF_L_HGUARD, SF_L_HOOM, SF_L_VMAT,
+#if RB_JIT_NEURAL
+    SF_L_LICM_FAIL,
+    SF_L_FAIL = SF_L_LICM_FAIL + 1,
+#else
     SF_L_FAIL = SF_L_VMAT + 1,
+#endif
     SF_LABELS = SF_L_FAIL + RB_JIT_SF_INSNS + 1,
     SF_MAX_RELOCS = 8 * RB_JIT_SF_INSNS + 32
 };
@@ -1356,6 +1361,361 @@ _Static_assert(offsetof(rb_hash, small) + 2 * sizeof(rb_name_pair) <= 128, "disp
 _Static_assert(offsetof(rb_array, mutation) < 128, "disp8 array fields");
 _Static_assert(offsetof(rb_string, flags) < 128 && offsetof(rb_string, encoding) < 128, "disp8 string fields");
 
+#if RB_JIT_NEURAL
+static RB_NOINLINE void sf_v11_rsp_mem(sf_buffer *b, uint8_t opcode, unsigned reg,
+                                       unsigned base_off, unsigned slot) {
+    unsigned off = base_off + slot * 8u;
+    if (off < 128u) SF_PUT(b, 0x48, opcode, (uint8_t)(0x44 | (reg << 3)), 0x24, (uint8_t)off);
+    else { SF_PUT(b, 0x48, opcode, (uint8_t)(0x84 | (reg << 3)), 0x24); sf_u32(b, off); }
+}
+
+/* Emit one pure, side-effect-free V11 inlined callee way.
+ * Clobbers rax, rcx, rdx, rsi, rdi, r8, r9; preserves r12..r15 and rbx.
+ * Any guard failure jumps to the end of this way (falling through to way 1 or SF_OP_CALL_RUBY)
+ * with zero mutations to caller registers, steps, or identities. */
+static RB_NOINLINE unsigned sf_emit_v11_way(sf_buffer *b, const rb_jit_v11_way *way,
+                                            const rb_jit_sf_op *ins, unsigned rsp_off) {
+    unsigned fails[96], nf = 0;
+#define V11_FAIL(cc) do { if (nf < 96u) fails[nf++] = sf_jcc32_begin(b, (cc)); else b->failed = 1; } while (0)
+    /* Guard recv is heap object of guarded class ic->klass (loaded from GC-tracked v11_ics). */
+    sf_reg_mem(b, 0x8b, 6, ins->b); /* rsi = recv */
+    SF_PUT(b, 0x48, 0x85, 0xf6); V11_FAIL(JE);
+    SF_PUT(b, 0x40, 0xf6, 0xc6, 0x07); V11_FAIL(JNE);
+    SF_PUT(b, 0x80, 0x7e, (uint8_t)offsetof(rb_header, type), (uint8_t)RB_T_CLASS);
+    V11_FAIL(JE);
+    /* rdi = &ctx->v11_ics[way->ic_idx] */
+    SF_PUT(b, 0x49, 0x8b, 0xbd); sf_u32(b, (uint32_t)offsetof(rb_jit_sf_ctx, v11_ics));
+    SF_PUT(b, 0x48, 0x85, 0xff); V11_FAIL(JE);
+    uint32_t ic_off = (uint32_t)way->ic_idx * (uint32_t)sizeof(rb_jit_v11_ic);
+    if (ic_off) { SF_PUT(b, 0x48, 0x81, 0xc7); sf_u32(b, ic_off); }
+    /* Compare recv->klass against ic->klass (NULL when invalidated/GC-pruned -> never matches). */
+    SF_PUT(b, 0x48, 0x8b, 0x46, (uint8_t)offsetof(rb_header, klass)); /* rax = recv->klass */
+    SF_PUT(b, 0x48, 0x3b, 0x47, (uint8_t)offsetof(rb_jit_v11_ic, klass));
+    V11_FAIL(JNE);
+    b->guard_tests += 3;
+    if (way->has_shape) {
+        /* r8 = recv->ivars (guaranteed shaped table matching ic->shape). */
+        SF_PUT(b, 0x80, 0x7e, (uint8_t)offsetof(rb_header, type), (uint8_t)RB_T_OBJECT);
+        V11_FAIL(JNE);
+        SF_PUT(b, 0x4c, 0x8b, 0x46, (uint8_t)offsetof(rb_header, ivars)); /* r8 = recv->ivars */
+        SF_PUT(b, 0x4d, 0x85, 0xc0); V11_FAIL(JE);
+        SF_PUT(b, 0x41, 0xf6, 0x40, (uint8_t)offsetof(rb_header, flags), (uint8_t)RB_TABLE_SHAPED);
+        V11_FAIL(JE);
+        SF_PUT(b, 0x49, 0x8b, 0x40, (uint8_t)offsetof(rb_table, shape)); /* rax = ivars->shape */
+        SF_PUT(b, 0x48, 0x3b, 0x47, (uint8_t)offsetof(rb_jit_v11_ic, shape));
+        V11_FAIL(JNE);
+        b->guard_tests += 4;
+    }
+    /* Copy caller arguments regs[ins->a .. ins->a + argc - 1] into callee scratch [rsp + rsp_off]. */
+    for (unsigned k = 0; k < way->argc; ++k) {
+        sf_reg_mem(b, 0x8b, 0, ins->a + k);
+        sf_v11_rsp_mem(b, 0x89, 0, rsp_off, k);
+    }
+
+    unsigned done_jmp = 0;
+    for (unsigned k = 0; k < way->nops; ++k) {
+        const rb_jit_v11_mop *m = &way->ops[k];
+        switch (m->op) {
+        case V11_MOP_MOVE:
+            if (m->dst != m->a) {
+                sf_v11_rsp_mem(b, 0x8b, 0, rsp_off, m->a);
+                sf_v11_rsp_mem(b, 0x89, 0, rsp_off, m->dst);
+            }
+            break;
+        case V11_MOP_SELF:
+            sf_v11_rsp_mem(b, 0x89, 6, rsp_off, m->dst); /* store rsi (recv) */
+            break;
+        case V11_MOP_CONST:
+            if ((int64_t)m->literal >= INT32_MIN && (int64_t)m->literal <= INT32_MAX) {
+                SF_PUT(b, 0x48, 0xc7, 0xc0); sf_u32(b, (uint32_t)m->literal);
+            } else {
+                SF_PUT(b, 0x48, 0xb8); sf_u64(b, m->literal);
+            }
+            sf_v11_rsp_mem(b, 0x89, 0, rsp_off, m->dst);
+            break;
+        case V11_MOP_IVAR: {
+            unsigned off = (unsigned)offsetof(rb_table, shaped_values) + 8u * m->slot;
+            if (off < 128u) SF_PUT(b, 0x49, 0x8b, 0x40, (uint8_t)off); /* mov rax, [r8 + off] */
+            else { SF_PUT(b, 0x49, 0x8b, 0x80); sf_u32(b, off); }
+            sf_v11_rsp_mem(b, 0x89, 0, rsp_off, m->dst);
+            break;
+        }
+        case V11_MOP_FIX_ADD:
+        case V11_MOP_FIX_SUB:
+        case V11_MOP_FIX_MUL:
+            sf_v11_rsp_mem(b, 0x8b, 0, rsp_off, m->a); /* rax */
+            sf_v11_rsp_mem(b, 0x8b, 1, rsp_off, m->b); /* rcx */
+            SF_PUT(b, 0x89, 0xc2, 0x21, 0xca, 0xf6, 0xc2, 0x01); /* mov edx,eax; and edx,ecx; test dl,1 */
+            V11_FAIL(JE);
+            if (m->op == V11_MOP_FIX_MUL) {
+                SF_PUT(b, 0x48, 0xff, 0xc8, 0x48, 0xd1, 0xf9, 0x48, 0x0f, 0xaf, 0xc1);
+                V11_FAIL(JO);
+                SF_PUT(b, 0x48, 0xff, 0xc0);
+            } else {
+                SF_PUT(b, 0x48, 0xff, 0xc9, 0x48, m->op == V11_MOP_FIX_ADD ? 0x01 : 0x29, 0xc8);
+                V11_FAIL(JO);
+            }
+            sf_v11_rsp_mem(b, 0x89, 0, rsp_off, m->dst);
+            break;
+        case V11_MOP_FIX_MOD_K:
+            sf_v11_rsp_mem(b, 0x8b, 0, rsp_off, m->a);
+            sf_v11_rsp_mem(b, 0x8b, 1, rsp_off, m->b);
+            SF_PUT(b, 0x89, 0xc2, 0x21, 0xca, 0xf6, 0xc2, 0x01); V11_FAIL(JE);
+            SF_PUT(b, 0x48, 0xd1, 0xf8, 0x48, 0xd1, 0xf9); /* sar rax,1; sar rcx,1 */
+            SF_PUT(b, 0x48, 0x85, 0xc0); V11_FAIL(JS);     /* require non-negative dividend */
+            SF_PUT(b, 0x48, 0x85, 0xc9); V11_FAIL(JLE);    /* require positive divisor */
+            SF_PUT(b, 0x31, 0xd2, 0x48, 0xf7, 0xf1);       /* xor edx,edx; div rcx */
+            SF_PUT(b, 0x48, 0x8d, 0x44, 0x12, 0x01);       /* lea rax, [rdx+rdx+1] */
+            sf_v11_rsp_mem(b, 0x89, 0, rsp_off, m->dst);
+            break;
+        case V11_MOP_FIX_DIV_POW2:
+        case V11_MOP_FIX_MOD_POW2:
+            sf_v11_rsp_mem(b, 0x8b, 0, rsp_off, m->a);
+            SF_PUT(b, 0xa8, 0x01); V11_FAIL(JE);
+            SF_PUT(b, 0x48, 0x85, 0xc0); V11_FAIL(JS);
+            if (m->op == V11_MOP_FIX_MOD_POW2) {
+                SF_PUT(b, 0x48, 0x25); sf_u32(b, (uint32_t)m->slot);
+            } else {
+                SF_PUT(b, 0x48, 0xc1, 0xe8, (uint8_t)m->slot, 0x48, 0x83, 0xc8, 0x01);
+            }
+            sf_v11_rsp_mem(b, 0x89, 0, rsp_off, m->dst);
+            break;
+        case V11_MOP_FIX_LT: case V11_MOP_FIX_LE:
+        case V11_MOP_FIX_GT: case V11_MOP_FIX_GE:
+        case V11_MOP_FIX_EQ: case V11_MOP_FIX_NE: {
+            static const uint8_t cmov_cc[6] = { 0x4c, 0x4e, 0x4f, 0x4d, 0x44, 0x45 };
+            sf_v11_rsp_mem(b, 0x8b, 0, rsp_off, m->a);
+            sf_v11_rsp_mem(b, 0x8b, 1, rsp_off, m->b);
+            SF_PUT(b, 0x89, 0xc2, 0x21, 0xca, 0xf6, 0xc2, 0x01); V11_FAIL(JE);
+            SF_PUT(b, 0x48, 0x39, 0xc8); /* cmp rax, rcx */
+            SF_PUT(b, 0xb8); sf_u32(b, RB_FALSE);
+            SF_PUT(b, 0xba); sf_u32(b, RB_TRUE);
+            SF_PUT(b, 0x0f, cmov_cc[m->op - V11_MOP_FIX_LT], 0xc2);
+            sf_v11_rsp_mem(b, 0x89, 0, rsp_off, m->dst);
+            break;
+        }
+        case V11_MOP_OBJ_EQ:
+        case V11_MOP_OBJ_NEQ: {
+            sf_v11_rsp_mem(b, 0x8b, 0, rsp_off, m->a);
+            sf_v11_rsp_mem(b, 0x8b, 1, rsp_off, m->b);
+            /* Fast immediate equality (nil / bool / symbol / fixnum). */
+            SF_PUT(b, 0x48, 0x83, 0xf8, RB_NIL); unsigned f1 = sf_jcc8_begin(b, 0x74);
+            SF_PUT(b, 0xa8, 0x01); V11_FAIL(JE);
+            SF_PUT(b, 0xf6, 0xc1, 0x01); unsigned f2 = sf_jcc8_begin(b, 0x75);
+            SF_PUT(b, 0x48, 0x83, 0xf9, RB_NIL); V11_FAIL(JNE);
+            sf_jcc8_end(b, f1); sf_jcc8_end(b, f2);
+            SF_PUT(b, 0x48, 0x39, 0xc8);
+            SF_PUT(b, 0xb8); sf_u32(b, RB_FALSE);
+            SF_PUT(b, 0xba); sf_u32(b, RB_TRUE);
+            SF_PUT(b, 0x0f, m->op == V11_MOP_OBJ_EQ ? 0x44 : 0x45, 0xc2);
+            sf_v11_rsp_mem(b, 0x89, 0, rsp_off, m->dst);
+            break;
+        }
+        case V11_MOP_STR_BYTESIZE:
+            sf_v11_rsp_mem(b, 0x8b, 2, rsp_off, m->a); /* rdx */
+            SF_PUT(b, 0x48, 0x85, 0xd2); V11_FAIL(JE);
+            SF_PUT(b, 0xf6, 0xc2, 0x07); V11_FAIL(JNE);
+            SF_PUT(b, 0x48, 0x8b, 0x42, (uint8_t)offsetof(rb_header, klass));
+            sf_ctx_mem(b, 0x3b, 0, (unsigned)offsetof(rb_jit_sf_ctx, cls_string)); V11_FAIL(JNE);
+            SF_PUT(b, 0x8b, 0x42, (uint8_t)offsetof(rb_string, length));
+            SF_PUT(b, 0x48, 0x8d, 0x44, 0x00, 0x01);
+            sf_v11_rsp_mem(b, 0x89, 0, rsp_off, m->dst);
+            break;
+        case V11_MOP_ARR_LEN:
+        case V11_MOP_ARR_EMPTY:
+            sf_v11_rsp_mem(b, 0x8b, 2, rsp_off, m->a);
+            SF_PUT(b, 0x48, 0x85, 0xd2); V11_FAIL(JE);
+            SF_PUT(b, 0xf6, 0xc2, 0x07); V11_FAIL(JNE);
+            SF_PUT(b, 0x48, 0x8b, 0x42, (uint8_t)offsetof(rb_header, klass));
+            sf_ctx_mem(b, 0x3b, 0, (unsigned)offsetof(rb_jit_sf_ctx, cls_array)); V11_FAIL(JNE);
+            SF_PUT(b, 0x8b, 0x42, (uint8_t)offsetof(rb_array, length));
+            if (m->op == V11_MOP_ARR_LEN) {
+                SF_PUT(b, 0x48, 0x8d, 0x44, 0x00, 0x01);
+            } else {
+                SF_PUT(b, 0x85, 0xc0);
+                SF_PUT(b, 0xb8); sf_u32(b, RB_FALSE);
+                SF_PUT(b, 0xba); sf_u32(b, RB_TRUE);
+                SF_PUT(b, 0x0f, 0x44, 0xc2);
+            }
+            sf_v11_rsp_mem(b, 0x89, 0, rsp_off, m->dst);
+            break;
+        case V11_MOP_ARR_AT:
+            sf_v11_rsp_mem(b, 0x8b, 2, rsp_off, m->a); /* rdx = arr */
+            sf_v11_rsp_mem(b, 0x8b, 1, rsp_off, m->b); /* rcx = idx */
+            SF_PUT(b, 0x48, 0x85, 0xd2); V11_FAIL(JE);
+            SF_PUT(b, 0xf6, 0xc2, 0x07); V11_FAIL(JNE);
+            SF_PUT(b, 0x48, 0x8b, 0x42, (uint8_t)offsetof(rb_header, klass));
+            sf_ctx_mem(b, 0x3b, 0, (unsigned)offsetof(rb_jit_sf_ctx, cls_array)); V11_FAIL(JNE);
+            SF_PUT(b, 0xf6, 0xc1, 0x01); V11_FAIL(JE);
+            SF_PUT(b, 0x48, 0xd1, 0xf9); /* sar rcx, 1 */
+            SF_PUT(b, 0x8b, 0x42, (uint8_t)offsetof(rb_array, length));
+            SF_PUT(b, 0x48, 0x39, 0xc1); V11_FAIL(JB ^ 1); /* jae fail */
+            SF_PUT(b, 0x48, 0x8b, 0x52, (uint8_t)offsetof(rb_array, items),
+                   0x48, 0x8b, 0x04, 0xca);
+            sf_v11_rsp_mem(b, 0x89, 0, rsp_off, m->dst);
+            break;
+        case V11_MOP_HASH_LEN:
+            sf_v11_rsp_mem(b, 0x8b, 2, rsp_off, m->a);
+            SF_PUT(b, 0x48, 0x85, 0xd2); V11_FAIL(JE);
+            SF_PUT(b, 0xf6, 0xc2, 0x07); V11_FAIL(JNE);
+            SF_PUT(b, 0x48, 0x8b, 0x42, (uint8_t)offsetof(rb_header, klass));
+            sf_ctx_mem(b, 0x3b, 0, (unsigned)offsetof(rb_jit_sf_ctx, cls_hash)); V11_FAIL(JNE);
+            SF_PUT(b, 0x48, 0x8b, 0x4a, (uint8_t)offsetof(rb_hash, table), 0x48, 0x85, 0xc9);
+            {
+                unsigned sm = sf_jcc8_begin(b, 0x74);
+                SF_PUT(b, 0x8b, 0x41, (uint8_t)offsetof(rb_table, live));
+                unsigned tg = sf_jcc8_begin(b, 0xeb);
+                sf_jcc8_end(b, sm);
+                SF_PUT(b, 0x0f, 0xb7, 0x42, (uint8_t)offsetof(rb_hash, small_len));
+                sf_jcc8_end(b, tg);
+            }
+            SF_PUT(b, 0x48, 0x8d, 0x44, 0x00, 0x01);
+            sf_v11_rsp_mem(b, 0x89, 0, rsp_off, m->dst);
+            break;
+        case V11_MOP_HASH_KEY:
+        case V11_MOP_HASH_GET: {
+            /* Compact sound hit path for Fixnum, Symbol, or plain String keys across both
+             * small inline hashes (<=2 pairs) and 1-entry promoted tables (e.g. EnvFrame). */
+            sf_v11_rsp_mem(b, 0x8b, 2, rsp_off, m->a); /* rdx = hash */
+            sf_v11_rsp_mem(b, 0x8b, 1, rsp_off, m->b); /* rcx = key */
+            SF_PUT(b, 0x48, 0x85, 0xd2); V11_FAIL(JE);
+            SF_PUT(b, 0xf6, 0xc2, 0x07); V11_FAIL(JNE);
+            SF_PUT(b, 0x48, 0x8b, 0x42, (uint8_t)offsetof(rb_header, klass));
+            sf_ctx_mem(b, 0x3b, 0, (unsigned)offsetof(rb_jit_sf_ctx, cls_hash)); V11_FAIL(JNE);
+            SF_PUT(b, 0xf6, 0x42, (uint8_t)offsetof(rb_hash, flags), (uint8_t)RB_HASH_IDENTITY);
+            V11_FAIL(JNE);
+            /* Verify key is Fixnum, Symbol, or plain String. */
+            SF_PUT(b, 0xf6, 0xc1, 0x01); unsigned kok1 = sf_jcc8_begin(b, 0x75);
+            SF_PUT(b, 0x80, 0xf9, (uint8_t)RB_SYMBOL_TAG); unsigned kok2 = sf_jcc8_begin(b, 0x74);
+            SF_PUT(b, 0x48, 0x85, 0xc9); V11_FAIL(JE);
+            SF_PUT(b, 0xf6, 0xc1, 0x07); V11_FAIL(JNE);
+            SF_PUT(b, 0x48, 0x8b, 0x41, (uint8_t)offsetof(rb_header, klass));
+            sf_ctx_mem(b, 0x3b, 0, (unsigned)offsetof(rb_jit_sf_ctx, cls_string)); V11_FAIL(JNE);
+            sf_jcc8_end(b, kok1); sf_jcc8_end(b, kok2);
+            /* Branch on hash->table: NULL -> small[0..1], non-NULL -> 1-entry table fast path. */
+            SF_PUT(b, 0x48, 0x8b, 0x42, (uint8_t)offsetof(rb_hash, table)); /* rax = table */
+            SF_PUT(b, 0x48, 0x85, 0xc0);
+            unsigned tbl_path = sf_jcc8_begin(b, 0x75);
+            /* Small inline hash: pointer match on small[0] or small[1]. */
+            SF_PUT(b, 0x0f, 0xb7, 0x42, (uint8_t)offsetof(rb_hash, small_len));
+            SF_PUT(b, 0x85, 0xc0); V11_FAIL(JE);
+            SF_PUT(b, 0x48, 0x39, 0x4a, (uint8_t)offsetof(rb_hash, small[0].key));
+            unsigned try1 = sf_jcc8_begin(b, 0x75);
+            if (m->op == V11_MOP_HASH_KEY) { SF_PUT(b, 0xb8); sf_u32(b, RB_TRUE); }
+            else SF_PUT(b, 0x48, 0x8b, 0x42, (uint8_t)offsetof(rb_hash, small[0].value));
+            unsigned hdone0 = sf_jcc32_begin(b, JMP);
+            sf_jcc8_end(b, try1);
+            SF_PUT(b, 0x83, 0xf8, 0x02); V11_FAIL(JB);
+            SF_PUT(b, 0x48, 0x39, 0x4a, (uint8_t)offsetof(rb_hash, small[1].key));
+            V11_FAIL(JNE);
+            if (m->op == V11_MOP_HASH_KEY) { SF_PUT(b, 0xb8); sf_u32(b, RB_TRUE); }
+            else SF_PUT(b, 0x48, 0x8b, 0x42, (uint8_t)offsetof(rb_hash, small[1].value));
+            unsigned hdone1 = sf_jcc32_begin(b, JMP);
+            /* 1-entry promoted table (t->used == 1 && entries[0].state == 1): ptr eq or byte eq. */
+            sf_jcc8_end(b, tbl_path);
+            SF_PUT(b, 0x83, 0x78, (uint8_t)offsetof(rb_table, used), 0x01); V11_FAIL(JNE);
+            SF_PUT(b, 0x48, 0x8b, 0x50, (uint8_t)offsetof(rb_table, entries)); /* rdx = entries */
+            SF_PUT(b, 0x83, 0x7a, (uint8_t)offsetof(rb_entry, state), 0x01); V11_FAIL(JNE);
+            SF_PUT(b, 0x48, 0x39, 0x4a, (uint8_t)offsetof(rb_entry, key)); /* cmp [rdx+key], rcx */
+            unsigned hit_tptr = sf_jcc8_begin(b, 0x74);
+            /* Plain-String byte equality fallback via repe cmpsb. */
+            SF_PUT(b, 0xf6, 0xc1, 0x07); V11_FAIL(JNE);
+            SF_PUT(b, 0x48, 0x8b, 0x42, (uint8_t)offsetof(rb_entry, key)); /* rax = ek */
+            SF_PUT(b, 0x48, 0x85, 0xc0); V11_FAIL(JE);
+            SF_PUT(b, 0xa8, 0x07); V11_FAIL(JNE);
+            SF_PUT(b, 0x48, 0x8b, 0x78, (uint8_t)offsetof(rb_header, klass));
+            sf_ctx_mem(b, 0x3b, 7, (unsigned)offsetof(rb_jit_sf_ctx, cls_string)); V11_FAIL(JNE);
+            SF_PUT(b, 0x0f, 0xb7, 0x78, (uint8_t)offsetof(rb_string, encoding));
+            SF_PUT(b, 0x66, 0x3b, 0x79, (uint8_t)offsetof(rb_string, encoding)); V11_FAIL(JNE);
+            SF_PUT(b, 0x8b, 0x78, (uint8_t)offsetof(rb_string, length));
+            SF_PUT(b, 0x3b, 0x79, (uint8_t)offsetof(rb_string, length)); V11_FAIL(JNE);
+            SF_PUT(b, 0x85, 0xff); unsigned hit_tempty = sf_jcc8_begin(b, 0x74);
+            SF_PUT(b, 0x49, 0x89, 0xf1, 0x49, 0x89, 0xca); /* mov r9,rsi; mov r10,rcx */
+            SF_PUT(b, 0x48, 0x8b, 0x70, (uint8_t)offsetof(rb_string, bytes));
+            SF_PUT(b, 0x48, 0x8b, 0x41, (uint8_t)offsetof(rb_string, bytes));
+            SF_PUT(b, 0x89, 0xf9, 0x48, 0x89, 0xc7);       /* mov ecx,edi; mov rdi,rax */
+            SF_PUT(b, 0xfc, 0xf3, 0xa6);                   /* cld; repe cmpsb */
+            SF_PUT(b, 0x4c, 0x89, 0xce, 0x4c, 0x89, 0xd1); /* mov rsi,r9; mov rcx,r10 */
+            V11_FAIL(JNE);
+            sf_jcc8_end(b, hit_tptr); sf_jcc8_end(b, hit_tempty);
+            if (m->op == V11_MOP_HASH_KEY) { SF_PUT(b, 0xb8); sf_u32(b, RB_TRUE); }
+            else SF_PUT(b, 0x48, 0x8b, 0x42, (uint8_t)offsetof(rb_entry, value));
+            sf_jcc32_end(b, hdone0); sf_jcc32_end(b, hdone1);
+            sf_v11_rsp_mem(b, 0x89, 0, rsp_off, m->dst);
+            break;
+        }
+        case V11_MOP_GUARD_TRUTHY:
+        case V11_MOP_GUARD_FALSY:
+            sf_v11_rsp_mem(b, 0x8b, 0, rsp_off, m->a);
+            SF_PUT(b, 0x48, 0x83, 0xf8, RB_NIL);
+            if (m->op == V11_MOP_GUARD_TRUTHY) {
+                V11_FAIL(JE);
+                SF_PUT(b, 0x48, 0x83, 0xf8, RB_FALSE); V11_FAIL(JE);
+            } else {
+                unsigned is_f = sf_jcc8_begin(b, 0x74);
+                SF_PUT(b, 0x48, 0x83, 0xf8, RB_FALSE); V11_FAIL(JNE);
+                sf_jcc8_end(b, is_f);
+            }
+            break;
+        case V11_MOP_SUB_GUARD: {
+            /* Nested depth-2 callee receiver guard: rsi = [rsp + rsp_off + m->a*8],
+             * guard klass == v11_ics[m->slot].klass and optional shape -> r8 = ivars. */
+            sf_v11_rsp_mem(b, 0x8b, 6, rsp_off, m->a);
+            SF_PUT(b, 0x48, 0x85, 0xf6); V11_FAIL(JE);
+            SF_PUT(b, 0x40, 0xf6, 0xc6, 0x07); V11_FAIL(JNE);
+            SF_PUT(b, 0x80, 0x7e, (uint8_t)offsetof(rb_header, type), (uint8_t)RB_T_CLASS);
+            V11_FAIL(JE);
+            SF_PUT(b, 0x49, 0x8b, 0xbd); sf_u32(b, (uint32_t)offsetof(rb_jit_sf_ctx, v11_ics));
+            uint32_t sub_off = (uint32_t)m->slot * (uint32_t)sizeof(rb_jit_v11_ic);
+            if (sub_off) { SF_PUT(b, 0x48, 0x81, 0xc7); sf_u32(b, sub_off); }
+            SF_PUT(b, 0x48, 0x8b, 0x46, (uint8_t)offsetof(rb_header, klass));
+            SF_PUT(b, 0x48, 0x3b, 0x47, (uint8_t)offsetof(rb_jit_v11_ic, klass));
+            V11_FAIL(JNE);
+            b->guard_tests += 3;
+            if (m->b) {
+                SF_PUT(b, 0x80, 0x7e, (uint8_t)offsetof(rb_header, type), (uint8_t)RB_T_OBJECT);
+                V11_FAIL(JNE);
+                SF_PUT(b, 0x4c, 0x8b, 0x46, (uint8_t)offsetof(rb_header, ivars));
+                SF_PUT(b, 0x4d, 0x85, 0xc0); V11_FAIL(JE);
+                SF_PUT(b, 0x41, 0xf6, 0x40, (uint8_t)offsetof(rb_header, flags), (uint8_t)RB_TABLE_SHAPED);
+                V11_FAIL(JE);
+                SF_PUT(b, 0x49, 0x8b, 0x40, (uint8_t)offsetof(rb_table, shape));
+                SF_PUT(b, 0x48, 0x3b, 0x47, (uint8_t)offsetof(rb_jit_v11_ic, shape));
+                V11_FAIL(JNE);
+                b->guard_tests += 4;
+            }
+            break;
+        }
+        case V11_MOP_RESTORE_SELF:
+            sf_reg_mem(b, 0x8b, 6, ins->b); /* rsi = outer recv */
+            if (way->has_shape)
+                SF_PUT(b, 0x4c, 0x8b, 0x46, (uint8_t)offsetof(rb_header, ivars)); /* r8 = outer ivars */
+            break;
+        case V11_MOP_FINISH:
+            sf_v11_rsp_mem(b, 0x8b, 0, rsp_off, m->a);
+            sf_reg_mem(b, 0x89, 0, ins->dst);
+            /* Advance ctx->identities by way->id_delta and r14 (steps) by way->steps. */
+            if (way->id_delta == 1u) {
+                SF_PUT(b, 0x49, 0xff, 0x85); sf_u32(b, (uint32_t)offsetof(rb_jit_sf_ctx, identities));
+            } else {
+                SF_PUT(b, 0x49, 0x83, 0x85); sf_u32(b, (uint32_t)offsetof(rb_jit_sf_ctx, identities));
+                SF_PUT(b, way->id_delta);
+            }
+            sf_add_steps(b, way->steps);
+            SF_PUT(b, 0xe9); sf_u32(b, 0); /* jmp32 over remaining ways & SF_OP_CALL_RUBY */
+            done_jmp = b->size;
+            break;
+        default:
+            b->failed = 1;
+            return 0;
+        }
+    }
+#undef V11_FAIL
+    for (unsigned k = 0; k < nf; ++k) sf_jcc32_end(b, fails[k]);
+    return done_jmp;
+}
+#endif
+
 int rb_jit_arch_emit_safepoint(const rb_jit_sf_ir *ir, uint8_t *out_code, rb_jit_emit_stats *stats) {
     sf_buffer out;
     sf_buffer *b = &out;
@@ -1366,14 +1726,40 @@ int rb_jit_arch_emit_safepoint(const rb_jit_sf_ir *ir, uint8_t *out_code, rb_jit
     /* SysV AMD64 prologue: 5 callee-saved pushes give 16-byte stack alignment. */
     SF_PUT(b, 0xf3, 0x0f, 0x1e, 0xfa); /* endbr64 */
     SF_PUT(b, 0x53, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57); /* push rbx,r12..r15 */
-    if (ir->flags & SF_META_VIRTUAL)
-        SF_PUT(b, 0x48, 0x83, 0xec, (uint8_t)(SF_VARR_MAX * 8u)); /* sub rsp, 64 */
+    unsigned frame_bytes = (ir->flags & SF_META_VIRTUAL) ? (SF_VARR_MAX * 8u) : 0u;
+#if RB_JIT_NEURAL
+    unsigned v11_rsp_off = frame_bytes;
+    if (ir->v11_ncalls) frame_bytes += V11_MAX_INLINE_REGS * 8u;
+#endif
+    if (frame_bytes) {
+        if (frame_bytes < 128u) SF_PUT(b, 0x48, 0x83, 0xec, (uint8_t)frame_bytes);
+        else { SF_PUT(b, 0x48, 0x81, 0xec); sf_u32(b, frame_bytes); }
+    }
     SF_PUT(b, 0x49, 0x89, 0xfc);       /* mov r12, rdi (regs) */
     SF_PUT(b, 0x49, 0x89, 0xf5);       /* mov r13, rsi (ctx) */
     SF_PUT(b, 0x45, 0x31, 0xf6);       /* xor r14d, r14d (steps) */
     SF_PUT(b, 0x45, 0x31, 0xff);       /* xor r15d, r15d (trips) */
     if (ir->flags & SF_META_OUTER)
         sf_ctx_mem(b, 0x8b, 3, (unsigned)offsetof(rb_jit_sf_ctx, outer_regs)); /* mov rbx, ctx->outer_regs */
+#if RB_JIT_NEURAL
+    if (ir->v11_licm_n) {
+        for (unsigned k = 0; k < ir->v11_licm_n; ++k) {
+            unsigned sl = ir->v11_licm_slot[k], kd = ir->v11_licm_kind[k];
+            if (kd == 1u) {
+                sf_reg_mem(b, 0x8b, 0, sl);
+                SF_PUT(b, 0xa8, 0x01); /* test al, 1 */
+                sf_jump(b, JE, SF_L_LICM_FAIL);
+                ++b->guard_tests;
+            } else {
+                unsigned coff = kd == 2u ? (unsigned)offsetof(rb_jit_sf_ctx, cls_string) :
+                                kd == 3u ? (unsigned)offsetof(rb_jit_sf_ctx, cls_array) :
+                                           (unsigned)offsetof(rb_jit_sf_ctx, cls_hash);
+                sf_reg_mem(b, 0x8b, 2, sl);
+                sf_guard_class(b, coff, SF_L_LICM_FAIL);
+            }
+        }
+    }
+#endif
 
     for (unsigned i = 0; i < ir->length; ) {
         const rb_jit_sf_op *ins = &ir->ops[i];
@@ -2435,7 +2821,21 @@ int rb_jit_arch_emit_safepoint(const rb_jit_sf_ir *ir, uint8_t *out_code, rb_jit
             sf_jcc8_end(b, no_tail);
         }
         /* fall through */
-        case SF_OP_CALL_RUBY:
+        case SF_OP_CALL_RUBY: {
+#if RB_JIT_NEURAL
+            unsigned v11_done[2] = {0, 0}, v11_ndone = 0;
+            if (ir->v11_ncalls && ir->v11_calls && ins->cond == SF_CALL_PLAIN) {
+                for (unsigned k = 0; k < ir->v11_ncalls; ++k) {
+                    if (ir->v11_calls[k].ir_pc != i) continue;
+                    const rb_jit_v11_call *vc = &ir->v11_calls[k];
+                    for (unsigned w = 0; w < vc->nways; ++w) {
+                        unsigned dj = sf_emit_v11_way(b, &vc->ways[w], ins, v11_rsp_off);
+                        if (dj) v11_done[v11_ndone++] = dj;
+                    }
+                    break;
+                }
+            }
+#endif
             if (ins->cond == SF_CALL_SUPER)
                 sf_ctx_mem(b, 0x8b, 6, offsetof(rb_jit_sf_ctx, self)); /* rsi = self */
             else
@@ -2445,8 +2845,12 @@ int rb_jit_arch_emit_safepoint(const rb_jit_sf_ir *ir, uint8_t *out_code, rb_jit
             sf_reg_mem(b, 0x8d, 1, ins->dst); /* rcx = &regs[dst] */
             sf_call_helper(b, ins->cond == SF_CALL_SEND ? (unsigned)offsetof(rb_jit_helpers, symbol_send) :
                            (unsigned)offsetof(rb_jit_helpers, call_ruby), i, pending, 1);
+#if RB_JIT_NEURAL
+            for (unsigned w = 0; w < v11_ndone; ++w) sf_jcc32_end(b, v11_done[w]);
+#endif
             ++pending;
             break;
+        }
         case SF_OP_LEAF:
             sf_reg_mem(b, 0x8b, 6, ins->b); /* rsi = recv */
             sf_mov_imm32(b, 2, (uint32_t)ins->c | (((uint32_t)ins->literal & 0xffffu) << 8) |
@@ -2571,6 +2975,12 @@ int rb_jit_arch_emit_safepoint(const rb_jit_sf_ir *ir, uint8_t *out_code, rb_jit
         sf_jump(b, JMP, SF_L_RETURN);
     }
 
+#if RB_JIT_NEURAL
+    if (ir->v11_licm_n) {
+        sf_bind(b, SF_L_LICM_FAIL);
+        sf_leave(b, 0, RB_JIT_GUARD);
+    }
+#endif
     /* Pack (trips << 48) | ((steps & 0xffff) << 32) | (reason << 16) | exit_rel_ip. */
     sf_bind(b, SF_L_RETURN);
     SF_PUT(b, 0x44, 0x89, 0xfa,             /* mov edx, r15d */
@@ -2580,8 +2990,10 @@ int rb_jit_arch_emit_safepoint(const rb_jit_sf_ir *ir, uint8_t *out_code, rb_jit
               0x48, 0xc1, 0xe1, 0x20,       /* shl rcx, 32 */
               0x48, 0x09, 0xc8,             /* or rax, rcx */
               0x48, 0x09, 0xd0);            /* or rax, rdx */
-    if (ir->flags & SF_META_VIRTUAL)
-        SF_PUT(b, 0x48, 0x83, 0xc4, (uint8_t)(SF_VARR_MAX * 8u)); /* add rsp, 64 */
+    if (frame_bytes) {
+        if (frame_bytes < 128u) SF_PUT(b, 0x48, 0x83, 0xc4, (uint8_t)frame_bytes);
+        else { SF_PUT(b, 0x48, 0x81, 0xc4); sf_u32(b, frame_bytes); }
+    }
     SF_PUT(b, 0x41, 0x5f, 0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c, 0x5b, 0xc3);
     if (!sf_resolve(b)) return 0;
     *stats = (rb_jit_emit_stats){b->size, b->guard_tests, 0, 0};

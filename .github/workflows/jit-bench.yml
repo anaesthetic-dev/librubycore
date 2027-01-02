@@ -744,6 +744,7 @@ jobs:
           nice -n 10 python3 -B benchmarks/neural/check_fused.py build/neural build/fixture
           nice -n 10 python3 -B benchmarks/neural/check_group.py build/neural build/fixture
           nice -n 10 python3 -B benchmarks/neural/check_v10.py build/neural build/fixture
+          nice -n 10 python3 -B benchmarks/neural/check_v11.py build/neural
           RB_NEURAL=v5-all nice -n 10 build/neural/jit-native-test
           RB_NEURAL=v6-all nice -n 10 build/neural/jit-native-test
           for n in 7 20; do
@@ -760,7 +761,7 @@ jobs:
             python3 -B benchmarks/jit-corpus.py --suite "$suite" --out "build/neural/$suite.txt"
             RB_NEURAL=model nice -n 10 build/neural/jit-native-test --corpus < "build/neural/$suite.txt"
             RB_NEURAL=admit-model nice -n 10 build/neural/jit-native-test --corpus < "build/neural/$suite.txt"
-            for policy in adapt-model adapt-lean adapt-watch wide-small wide-big wide-rule wide-33333333 wide-44444444 wide-55555555 v5-all v5-model v6-all v6-model v6-static v7-shadow v7-model v8-full v8-model v8-shadow v9-model v9-reuse v9-1 v9-4 v7-11111111111111111111111111111111 v10-1 v10-2 v10-rule v10-gbdt v10-mlp v10-shadow; do
+            for policy in adapt-model adapt-lean adapt-watch wide-small wide-big wide-rule wide-33333333 wide-44444444 wide-55555555 v5-all v5-model v6-all v6-model v6-static v7-shadow v7-model v8-full v8-model v8-shadow v9-model v9-reuse v9-1 v9-4 v7-11111111111111111111111111111111 v10-1 v10-2 v10-rule v10-gbdt v10-mlp v10-shadow v11-shadow v11-p007 v11-p1bf; do
               RB_NEURAL="$policy" nice -n 10 build/neural/jit-native-test --corpus < "build/neural/$suite.txt"
             done
           done

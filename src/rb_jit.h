@@ -147,6 +147,9 @@ typedef struct rb_jit_sf_ctx {
     uint8_t depth, promoting, slow_flags;
     rb_jit_sf_tail tail[RB_JIT_SF_MAX_TAIL];
     rb_jit_sf_unwind unwind[RB_JIT_SF_MAX_DEPTH];
+#if RB_JIT_NEURAL && RB_JIT_X64
+    const struct rb_jit_v11_ic *v11_ics;
+#endif
 } rb_jit_sf_ctx;
 
 enum { RB_JIT_SF_EDGES = 512 };
@@ -210,6 +213,11 @@ typedef struct rb_jit_cache {
     uint32_t v10_admit[6], v10_fb[3], v10_fb_visits;
     uint8_t v10_fb_mode, v10_model;
     char v10_fb_plan[32];
+    /* V11 Level-2 tiered compositional compiler state (lazily allocated). */
+    struct rb_jit_v11_ic *v11_ics;
+    uint16_t v11_ic_next, v11_force_plan, v11_tier2_hits;
+    uint8_t v11_mode, v11_eager, v11_shape_stale;
+    uint32_t v11_tier2_compiled, v11_inlined_sites, v11_licm_hoisted;
 #endif
 } rb_jit_cache;
 
@@ -592,6 +600,52 @@ enum { SF_VARR_MAX = 8, SF_VARR_ALIASES = 4 };
 #if RB_JIT_NEURAL
 enum { SF_PLAN_INLINE=1, SF_PLAN_TYPES=2, SF_PLAN_ESCAPE=4, SF_PLAN_REGS=8,
        SF_PLAN_PROBE=16, SF_PLAN_NOHASH=32, SF_PLAN_XREGS=64 };
+/* V11 Level-2 compositional compiler plan bits (512+ orthogonal combinations). */
+enum {
+    V11_INLINE_MASK  = 3u,   /* 0=off, 1=tiny(<=10), 2=med(<=24), 3=large(<=40) */
+    V11_PIC2         = 4u,   /* 2-way bimorphic inline cache at SF_OP_CALL_RUBY */
+    V11_ESCAPE       = 8u,   /* loop hoisted-const + dead-after-loop Array escape */
+    V11_XREGS        = 16u,  /* cross-op Belady r8..r11 register cache */
+    V11_ALIAS        = 32u,  /* Fixnum alias type propagation */
+    V11_NOHASH       = 64u,  /* compact hash emission */
+    V11_LICM         = 128u, /* loop-invariant guard hoisting before loop header */
+    V11_TIER2_RETIRE = 256u  /* retire permanently zero-progress side-exit regions */
+};
+enum { V11_IC_CAP = 512, V11_MAX_INLINE_SITES = 6, V11_MAX_INLINE_OPS = 56, V11_MAX_INLINE_REGS = 24 };
+typedef struct rb_jit_v11_ic {
+    const rb_class *klass;
+    const rb_shape *shape;
+    const rb_code *target;
+    uint64_t shape_sig; /* Packed up to 4 exact (kidx:12, slot:4) pairs + count in nfields. */
+    uint16_t owner_slot;
+    uint8_t nfields;
+} rb_jit_v11_ic;
+enum {
+    V11_MOP_MOVE = 1, V11_MOP_CONST, V11_MOP_SELF, V11_MOP_IVAR,
+    V11_MOP_FIX_ADD, V11_MOP_FIX_SUB, V11_MOP_FIX_MUL,
+    V11_MOP_FIX_MOD_K, V11_MOP_FIX_DIV_POW2, V11_MOP_FIX_MOD_POW2,
+    V11_MOP_FIX_LT, V11_MOP_FIX_LE, V11_MOP_FIX_GT, V11_MOP_FIX_GE,
+    V11_MOP_FIX_EQ, V11_MOP_FIX_NE, V11_MOP_OBJ_EQ, V11_MOP_OBJ_NEQ,
+    V11_MOP_STR_BYTESIZE, V11_MOP_ARR_LEN, V11_MOP_ARR_EMPTY, V11_MOP_ARR_AT,
+    V11_MOP_HASH_LEN, V11_MOP_HASH_KEY, V11_MOP_HASH_GET,
+    V11_MOP_GUARD_TRUTHY, V11_MOP_GUARD_FALSY,
+    V11_MOP_SUB_GUARD, V11_MOP_RESTORE_SELF,
+    V11_MOP_FINISH
+};
+typedef struct {
+    uint8_t op, dst, a, b;
+    uint16_t slot;
+    rb_value literal;
+} rb_jit_v11_mop;
+typedef struct {
+    uint16_t ic_idx;
+    uint8_t has_shape, argc, nregs, nops, steps, id_delta;
+    rb_jit_v11_mop ops[V11_MAX_INLINE_OPS];
+} rb_jit_v11_way;
+typedef struct {
+    uint8_t ir_pc, nways;
+    rb_jit_v11_way ways[2];
+} rb_jit_v11_call;
 #endif
 typedef struct {
     rb_jit_sf_op ops[RB_JIT_SF_INSNS];
@@ -607,6 +661,10 @@ typedef struct {
 #if RB_JIT_NEURAL
     uint8_t plan, tag_elided, arrays_elided, argument_reader;
     uint8_t tag_pc[RB_JIT_SF_INSNS];
+    uint16_t v11_plan;
+    uint8_t v11_ncalls, v11_licm_n;
+    uint8_t v11_licm_slot[4], v11_licm_kind[4];
+    rb_jit_v11_call *v11_calls;
 #endif
     uint8_t has_tail, tail_argc, tail_args, tail_seed_self, tail_locals, tail_fin_steps;
 #ifdef RB_JIT_DIAG

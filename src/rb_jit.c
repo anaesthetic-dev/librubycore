@@ -45,11 +45,13 @@ _Static_assert(!(RB_JIT_CAPACITY & (RB_JIT_CAPACITY - 1)), "power of two");
  * safety checks, guard exits, publication and invalidation. */
 enum { NN_BASE, NN_KEEP, NN_PAUSE, NN_TRACE, NN_MODEL };
 enum { NN_DELAY=NN_KEEP, NN_DEFER=NN_PAUSE };
-enum { NN_WIDE=4, NN_V5=5, NN_V6=6, NN_V7=7, NN_V8=8, NN_V9=9, NN_V10=10 };
+enum { NN_WIDE=4, NN_V5=5, NN_V6=6, NN_V7=7, NN_V8=8, NN_V9=9, NN_V10=10, NN_V11=11 };
 /* Admission modes reserve these states. The feedback-only policy owns the
  * same packed bits in its mutually exclusive mode. */
 enum { NN_ARMED=3, NN_REVIEW=4, NN_LOOP_WATCH=6, NN_LOOP_RESUME=7,
-       NN_V10_STRICT=8, NN_V10_SKIP=9, NN_V10_VERIFIED=10 };
+       NN_V10_STRICT=8, NN_V10_SKIP=9, NN_V10_VERIFIED=10,
+       NN_V11_TIER1=11, NN_V11_TIER2=12 };
+enum { V11_MOD_NONE=0, V11_MOD_PLAN=1, V11_MOD_SHADOW=2, V11_MOD_TRACE=3 };
 enum { NN_RULE=5, NN_PLAN, NN_SMALL, NN_BIG, NN_BOUNDED, NN_NO_WATCH,
        NN_V5_MODEL, NN_V5_ALL, NN_V5_PLAN, NN_STATIC, NN_SHADOW, NN_REUSE, NN_V5_TAG=32 };
 enum { V10_STD=0, V10_OPT=1, V10_COMPACT=2, V10_DEFER=3, V10_SKIP=4, V10_STRICT=5 };
@@ -378,6 +380,39 @@ unsigned rb_neural_opt(const uint8_t x[64], int32_t out[16], unsigned scalar) {
 static void neural_init(rb_jit_cache *cache) {
     const char *mode=getenv("RB_NEURAL"), *key=getenv("RB_NEURAL_TARGET");
     if (!mode) return;
+    if (!strncmp(mode,"v11-",4)) {
+        mode+=4;
+        if (!strncmp(mode,"log-",4)) { cache->nn_debug=1; mode+=4; }
+        cache->v11_tier2_hits=128u;
+        if (!strncmp(mode,"eager-",6)) { cache->v11_eager=1; mode+=6; }
+        if (mode[0]=='t' && mode[1]>='0' && mode[1]<='9') {
+            unsigned v=0; ++mode;
+            while (*mode>='0' && *mode<='9') { v=v*10u+(unsigned)(*mode-'0'); ++mode; }
+            if (*mode=='-') { ++mode; cache->v11_tier2_hits=(uint16_t)(v>65535u ? 65535u : v); }
+        }
+        if (!strcmp(mode,"shadow")) cache->v11_mode=V11_MOD_SHADOW;
+        else if (!strcmp(mode,"trace")) cache->v11_mode=V11_MOD_TRACE;
+        else if (mode[0]=='p' && mode[1]) {
+            unsigned plan=0; int ok=1;
+            for (const char *p=mode+1; *p; ++p) {
+                unsigned d;
+                if (*p>='0' && *p<='9') d=(unsigned)(*p-'0');
+                else if (*p>='a' && *p<='f') d=(unsigned)(*p-'a'+10);
+                else if (*p>='A' && *p<='F') d=(unsigned)(*p-'A'+10);
+                else { ok=0; break; }
+                plan=(plan<<4)|d;
+            }
+            if (ok) {
+                cache->v11_force_plan=(uint16_t)(plan & 0x3ffu);
+                cache->v11_mode=V11_MOD_PLAN;
+            }
+        }
+        if (cache->v11_mode) {
+            cache->nn_admission=NN_V11;
+            cache->nn_mode=NN_V5_MODEL;
+        }
+        return;
+    }
     if (!strncmp(mode,"v10-",4)) {
         mode+=4;
         if (!strncmp(mode,"log-",4)) { cache->nn_debug=1; mode+=4; }
@@ -1341,6 +1376,10 @@ static void retire(rb_state *s, unsigned i) {
     if (loop->entry) jit_unmap(s, loop);
 #if RB_JIT_NEURAL
     if (cache->v10_win) cache->v10_win[i] = (rb_jit_v10_win){0};
+    if (cache->v11_ics) {
+        for (unsigned k = 0; k < V11_IC_CAP; ++k)
+            if (cache->v11_ics[k].owner_slot == i) cache->v11_ics[k].klass = NULL;
+    }
 #endif
 #endif
     *loop = (rb_jit_loop){0};
@@ -1354,6 +1393,11 @@ void rb_jit_invalidate(rb_state *s) {
 #if RB_JIT_NEURAL
         cache->nn_strategy=0;
         if (cache->v10_win) memset(cache->v10_win, 0, sizeof(rb_jit_v10_win) * RB_JIT_CAPACITY);
+        if (cache->v11_ics) {
+            memset(cache->v11_ics, 0, sizeof(rb_jit_v11_ic) * V11_IC_CAP);
+            cache->v11_ic_next = 0;
+            cache->v11_shape_stale = 0;
+        }
 #endif
 #ifdef RB_JIT_DIAG
         if (cache->diag) ++cache->diag->invalidations;
@@ -1397,6 +1441,12 @@ void rb_jit_release(rb_state *s) {
         if (cache->v10_win) {
             free(cache->v10_win);
             cache->v10_win = NULL;
+        }
+        if (cache->v11_ics) {
+            free(cache->v11_ics);
+            cache->v11_ics = NULL;
+            cache->v11_ic_next = 0;
+            cache->v11_shape_stale = 0;
         }
 #endif
 #ifdef RB_JIT_DIAG
@@ -1444,6 +1494,17 @@ void rb_jit_prune(rb_state *s, uint8_t epoch, int minor) {
                 }
             }
         }
+#if RB_JIT_NEURAL
+        if (cache->v11_ics) {
+            for (unsigned i = 0; i < V11_IC_CAP; ++i) {
+                rb_jit_v11_ic *ic = &cache->v11_ics[i];
+                if (ic->klass &&
+                    (sf_hdr_dead(&ic->klass->h, epoch, minor) ||
+                     (ic->target && sf_hdr_dead(&ic->target->h, epoch, minor))))
+                    ic->klass = NULL;
+            }
+        }
+#endif
     }
     if (pruned && s->jit_mode) {
         rb_jit_cache *cache = (rb_jit_cache *)s->jit;
@@ -1578,6 +1639,17 @@ void rb_jit_forget_shape(rb_state *s, const rb_shape *shape) {
     rb_jit_cache *cache = (rb_jit_cache *)s->jit;
     uint16_t id = shape->id;
     sf_edges_clear(cache);
+#if RB_JIT_NEURAL
+    if (cache->v11_ics) {
+        for (unsigned k = 0; k < V11_IC_CAP; ++k) {
+            if (cache->v11_ics[k].shape == shape) {
+                cache->v11_ics[k].shape = NULL;
+                if (cache->v11_ics[k].nfields) cache->v11_shape_stale = 1;
+                else cache->v11_ics[k].klass = NULL;
+            }
+        }
+    }
+#endif
     if (!cache->shapes) return;
     for (unsigned i = 0; i < RB_JIT_CAPACITY; ++i) {
         rb_jit_loop *loop = &cache->loops[i];
@@ -3454,7 +3526,13 @@ RB_NOINLINE RB_NO_UBSAN_FN uint64_t rb_jit_run(rb_state *s, const rb_frame *r, u
         !(is_sf ? can_run_sf(s, code) : can_run(s, code))) return 0;
 
     if (RB_UNLIKELY(candidate)) {
+#if RB_JIT_NEURAL
+        unsigned max_ver = (cache->nn_admission == NN_V11 && loop->nn_state == NN_V11_TIER2)
+            ? (RB_JIT_VERSIONS + 1u) : RB_JIT_VERSIONS;
+        if (!backedge || loop->versions >= max_ver) return 0;
+#else
         if (!backedge || loop->versions >= RB_JIT_VERSIONS) return 0;
+#endif
         if (is_sf) jit_compile_safepoint(s, r, site, loop, 1);
         else jit_compile_loop(s, r, site, loop);
 #if RB_JIT_NEURAL
@@ -4764,6 +4842,41 @@ static RB_NO_UBSAN_FN int sf_call_ruby(rb_jit_sf_ctx *ctx, rb_value recv, uint32
         return 0;
     }
     const rb_class *klass = is_cls ? (const rb_class *)rh : rh->klass;
+#if RB_JIT_NEURAL && RB_JIT_X64
+    if (RB_UNLIKELY(!is_cls && rh->type == RB_T_OBJECT && rh->ivars &&
+                    (rh->ivars->h.flags & RB_TABLE_SHAPED) &&
+                    ((rb_jit_cache *)s->jit)->v11_shape_stale)) {
+        rb_jit_cache *vcache = (rb_jit_cache *)s->jit;
+        const rb_shape *nshp = rh->ivars->shape;
+        int any_stale = 0;
+        if (vcache->v11_ics) {
+            for (unsigned k = 0; k < V11_IC_CAP; ++k) {
+                rb_jit_v11_ic *vic = &vcache->v11_ics[k];
+                if (!vic->klass || vic->shape || !vic->nfields) continue;
+                if (vic->klass == klass && vic->target) {
+                    int match = 1;
+                    uint64_t sig = vic->shape_sig;
+                    for (unsigned fi = 0; fi < vic->nfields; ++fi) {
+                        unsigned kidx = (unsigned)((sig >> (fi * 16u + 4u)) & 0xfffu);
+                        unsigned fslot = (unsigned)((sig >> (fi * 16u)) & 0xfu);
+                        if (kidx >= vic->target->constant_count ||
+                            object_field(nshp, vic->target->constants[kidx]) != (int)fslot) {
+                            match = 0;
+                            break;
+                        }
+                    }
+                    if (match) {
+                        mark_shape_used(s, nshp->id);
+                        vic->shape = nshp;
+                        continue;
+                    }
+                }
+                any_stale = 1;
+            }
+        }
+        vcache->v11_shape_stale = (uint8_t)any_stale;
+    }
+#endif
     const rb_ancestor *corg = (call_kind == SF_CALL_SUPER) ? ctx->cur_origin : NULL;
     uint32_t eset = sf_edge_set(ccode, klass, packed);
     rb_jit_sf_edge *edges = ctx->sf_edges;
@@ -5383,6 +5496,18 @@ static RB_JIT_COMPILER void sf_propagate_facts(rb_state *s, rb_jit_sf_ir *ir, co
             }
         }
     }
+#if RB_JIT_NEURAL
+    if (ir->is_loop && ir->v11_licm_n) {
+        for (unsigned k = 0; k < ir->v11_licm_n; ++k) {
+            unsigned sl = ir->v11_licm_slot[k], kd = ir->v11_licm_kind[k];
+            if (sl < nreg && !cur[sl].types) {
+                cur[sl].types = kd == 1u ? JIT_T_FIXNUM : kd == 2u ? JIT_T_STRING :
+                                kd == 3u ? JIT_T_ARRAY : JIT_T_HASH;
+                cur[sl].flags |= JIT_F_TRUTHY;
+            }
+        }
+    }
+#endif
     int live = 1;
     int nil_cmp_dst = -1, nil_cmp_slot = -1, nil_cmp_neq = 0;
     int hk_ip = -1, hk_dst = -1, hk_recv = -1, hk_key = -1, hk_ivar = -1, hk_proven = 0;
@@ -5407,6 +5532,18 @@ static RB_JIT_COMPILER void sf_propagate_facts(rb_state *s, rb_jit_sf_ir *ir, co
                 }
             } else {
                 memset(cur, 0, nreg * sizeof(rb_jit_fact));
+#if RB_JIT_NEURAL
+                if (ir->is_loop && ir->v11_licm_n) {
+                    for (unsigned k = 0; k < ir->v11_licm_n; ++k) {
+                        unsigned sl = ir->v11_licm_slot[k], kd = ir->v11_licm_kind[k];
+                        if (sl < nreg) {
+                            cur[sl].types = kd == 1u ? JIT_T_FIXNUM : kd == 2u ? JIT_T_STRING :
+                                            kd == 3u ? JIT_T_ARRAY : JIT_T_HASH;
+                            cur[sl].flags |= JIT_F_TRUTHY;
+                        }
+                    }
+                }
+#endif
                 live = 1;
             }
         }
@@ -7176,6 +7313,613 @@ evaluate_window:;
     }
     return 1;
 }
+
+/* ============================================================================
+ * V11 Level-2 tiered compositional compiler: LICM + general speculative IR
+ * callsite inlining (mono & bimorphic PIC_2) + orthogonal plan_bits.
+ * ============================================================================ */
+
+static void sf_v11_licm(const rb_state *s, rb_jit_sf_ir *ir, const rb_code *code) {
+    (void)s;
+    if (!ir->is_loop) return;
+    unsigned nreg = code->register_count;
+    if (nreg > 256u) nreg = 256u;
+    uint8_t written[256] = {0};
+    for (unsigned i = 0; i < ir->length; i += ir->ops[i].width) {
+        const rb_jit_sf_op *ins = &ir->ops[i];
+        unsigned op = ins->op;
+        if (op == OP_SET && !ins->b) {
+            if (ins->c < nreg) written[ins->c] = 1;
+        } else if (op != OP_FINISH && op != OP_RETURN && op != SF_OP_EXIT &&
+                   op != OP_JUMP && op != OP_BRANCH_FALSE && op != OP_BRANCH_TRUE &&
+                   op != OP_KEY_DEFAULT && op != OP_IVAR_SET &&
+                   op != RB_Q_FIX_LT_BF && op != RB_Q_FIX_GT_BF && op != SF_OP_VNOP) {
+            if (ins->dst < nreg) written[ins->dst] = 1;
+        }
+    }
+    uint8_t seen[256] = {0};
+    ir->v11_licm_n = 0;
+    for (unsigned i = 0; i < ir->length && ir->v11_licm_n < 4u; i += ir->ops[i].width) {
+        const rb_jit_sf_op *ins = &ir->ops[i];
+        unsigned op = ins->op;
+        unsigned cand_slot = 256u, cand_kind = 0u;
+        if ((op == RB_Q_FIX_LT_BF || op == RB_Q_FIX_GT_BF)) {
+            if (ins->b < nreg && !written[ins->b] && !seen[ins->b] && !(ins->opt & SF_OPT_C_FIX)) {
+                cand_slot = ins->b; cand_kind = 1u;
+            } else if (ins->a < nreg && !written[ins->a] && !seen[ins->a] && !(ins->opt & SF_OPT_B_FIX)) {
+                cand_slot = ins->a; cand_kind = 1u;
+            }
+        } else if ((op >= RB_Q_FIX_ADD && op <= RB_Q_FIX_GE) || op == RB_Q_FIX_MOD_K) {
+            if (ins->b < nreg && !written[ins->b] && !seen[ins->b] && !(ins->opt & SF_OPT_B_FIX)) {
+                cand_slot = ins->b; cand_kind = 1u;
+            } else if (ins->c < nreg && !written[ins->c] && !seen[ins->c] &&
+                       !(ins->opt & (SF_OPT_C_FIX | SF_OPT_C_IMM))) {
+                cand_slot = ins->c; cand_kind = 1u;
+            }
+        } else if (op == RB_Q_STR_BYTESIZE) {
+            if (ins->b < nreg && !written[ins->b] && !seen[ins->b] && !(ins->opt & SF_OPT_B_CLASS)) {
+                cand_slot = ins->b; cand_kind = 2u;
+            }
+        } else if (op == RB_Q_ARR_AT || op == RB_Q_ARR_LEN || op == RB_Q_ARR_EMPTY ||
+                   op == RB_Q_ARR_SET || op == RB_Q_ARR_PUSH || op == RB_Q_ARR_POP) {
+            if (ins->b < nreg && !written[ins->b] && !seen[ins->b] && !(ins->opt & SF_OPT_B_CLASS)) {
+                cand_slot = ins->b; cand_kind = 3u;
+            }
+        } else if (op == RB_Q_HASH_GET || op == RB_Q_HASH_KEY || op == RB_Q_HASH_LEN ||
+                   op == RB_Q_HASH_SET) {
+            if (ins->b < nreg && !written[ins->b] && !seen[ins->b] && !(ins->opt & SF_OPT_B_CLASS)) {
+                cand_slot = ins->b; cand_kind = 4u;
+            }
+        }
+        if (cand_kind && cand_slot < nreg) {
+            seen[cand_slot] = 1;
+            ir->v11_licm_slot[ir->v11_licm_n] = (uint8_t)cand_slot;
+            ir->v11_licm_kind[ir->v11_licm_n] = (uint8_t)cand_kind;
+            ++ir->v11_licm_n;
+        }
+    }
+}
+
+static const rb_shape *sf_v11_find_shape(const rb_state *s, const rb_code *target,
+                                         const rb_shape *hint) {
+    if (hint) return hint;
+    uint32_t start = target->seed_pc >> 2, end = target->word_count >> 2;
+    for (uint32_t p = start; p < end; ++p) {
+        uint32_t w = target->words[p], raw = w & 255u;
+        uint32_t op = (raw >= RB_I_AD && raw < RB_I_PAIR) ? raw - RB_I_AD : raw;
+        if (op != OP_IVAR_GET) continue;
+        uint32_t b = (raw >= RB_I_AD && raw < RB_I_PAIR) ? (w >> 16) : ((w >> 16) & 255u);
+        if (b >= target->constant_count) continue;
+        const rb_ivar_cache *field =
+            &s->ivar_cache[(target->site_base + b) & (RB_IVAR_CACHE_SIZE - 1)];
+        if (field->epoch == s->shape_epoch && field->shape &&
+            field->name == target->constants[b])
+            return field->shape;
+    }
+    return NULL;
+}
+
+static int sf_v11_const_safe(rb_value v) {
+    if (!rb_is_heap(v)) return !rb_is_sblock(v) && v != RB_UNDEF;
+    return rb_type(v, RB_T_STRING) && (rb_header_of(v)->flags & RB_OBJ_FROZEN);
+}
+
+static int sf_v11_alloc_ic(rb_state *s, rb_jit_cache *cache, const rb_class *klass,
+                           const rb_shape *shape, const rb_code *target,
+                           uint64_t shape_sig, uint8_t nfields, uint16_t owner_slot,
+                           uint16_t *out_idx);
+
+typedef struct {
+    const rb_class *klass;
+    const rb_shape *shape;
+    const rb_code *target;
+    uint64_t shape_sig;
+    uint16_t op_idx;
+    uint8_t nfields;
+} v11_pending_ic;
+
+static void sf_v11_record_field(uint64_t *sig, uint8_t *nf, uint32_t kidx, int field) {
+    if (*nf == 255u) return;
+    if (kidx >= 4096u || field < 0 || field >= 16) { *nf = 255u; *sig = 0; return; }
+    for (unsigned i = 0; i < *nf; ++i) {
+        if (((*sig >> (i * 16u + 4u)) & 0xfffu) == kidx) return;
+    }
+    if (*nf >= 4u) { *nf = 255u; *sig = 0; return; }
+    *sig |= ((uint64_t)((kidx << 4) | (unsigned)field)) << (*nf * 16u);
+    ++(*nf);
+}
+
+/* Analyze one pure/side-effect-free linear trace through `target` into `way`,
+ * supporting up to depth-2 nested pure calls (e.g. VarNode#eval -> EnvFrame#lookup).
+ * Returns 1 on success with exact bytecode step count in `*out_steps` and identity count in `*out_ids`. */
+static int sf_v11_analyze_frame(const rb_state *s, const rb_jit_cache *cache,
+                                const rb_code *target, const rb_shape *shape,
+                                unsigned argc, unsigned budget, unsigned reg_base,
+                                int depth, uint8_t dst_reg, rb_jit_v11_way *way,
+                                int *used_shape, uint64_t *shape_sig, uint8_t *nfields,
+                                unsigned *out_steps, unsigned *out_ids,
+                                v11_pending_ic *pics, unsigned *npics) {
+    if (!target || !(target->h.flags & RB_CODE_SEALED) ||
+        !(target->h.flags & RB_CODE_SIMPLE_PARAMETERS) ||
+        (target->flags & (C_WORD_MASK | C_ARGMAP)) != C_COMPACT ||
+        target->handler_count || !target->init_regs ||
+        target->simple_arity != argc || argc > 4u ||
+        reg_base + target->register_count > V11_MAX_INLINE_REGS)
+        return 0;
+    uint32_t start = target->seed_pc >> 2, end = target->word_count >> 2;
+    if (start >= end || end - start > 64u) return 0;
+    int quick_ok = target->quick_epoch == s->lookup_epoch;
+    unsigned nreg = target->register_count;
+    unsigned nmeta = target->metadata_bytes / (unsigned)sizeof(rb_site);
+    uint32_t init_mask = (uint32_t)((1u << argc) - 1u);
+
+#define V11_SEED(reg) do { \
+    unsigned _r = (reg); \
+    if (_r >= nreg) return 0; \
+    if (!(init_mask & (1u << _r))) { \
+        if (way->nops >= V11_MAX_INLINE_OPS) return 0; \
+        if (_r + 1u == target->seed_self) { \
+            way->ops[way->nops++] = (rb_jit_v11_mop){V11_MOP_SELF, (uint8_t)(reg_base + _r), 0, 0, 0, 0}; \
+        } else { \
+            rb_value _v = target->init_regs[_r]; \
+            if (!sf_v11_const_safe(_v)) return 0; \
+            way->ops[way->nops++] = (rb_jit_v11_mop){V11_MOP_CONST, (uint8_t)(reg_base + _r), 0, 0, 0, _v}; \
+        } \
+        init_mask |= (1u << _r); \
+    } \
+} while (0)
+#define V11_PUSH(opv, d, av, bv, sl, lit) do { \
+    if (way->nops >= V11_MAX_INLINE_OPS) return 0; \
+    way->ops[way->nops++] = (rb_jit_v11_mop){(uint8_t)(opv), (uint8_t)(d), (uint8_t)(av), (uint8_t)(bv), (uint16_t)(sl), (lit)}; \
+} while (0)
+
+    unsigned steps = 0, ids = 1u;
+    int hk_op_idx = -1, hk_dst = -1, hk_hreg = -1, hk_kreg = -1, hk_ivar_slot = -1, hk_proven = 0;
+    int last_ivar_reg = -1, last_ivar_slot = -1;
+    uint32_t p = start;
+    while (p < end) {
+        if (steps >= budget || way->nops + 2u >= V11_MAX_INLINE_OPS) return 0;
+        uint32_t w = target->words[p], raw = w & 255u, op = raw, a, b, c;
+        int is_ad = raw >= RB_I_AD && raw < RB_I_PAIR;
+        if (is_ad) { op = raw - RB_I_AD; a = (w >> 8) & 255u; b = w >> 16; c = 0; }
+        else { a = (w >> 8) & 255u; b = (w >> 16) & 255u; c = w >> 24; }
+        if (raw >= RB_I_PAIR && raw < RB_Q_FIX_ADD) return 0;
+        if (raw >= RB_Q_FIX_ADD && !quick_ok) return 0;
+        if (op != OP_IVAR_GET && op != RB_Q_HASH_KEY && op != RB_Q_HASH_GET)
+            last_ivar_reg = -1;
+
+        switch (op) {
+        case OP_MOVE:
+            V11_SEED(b);
+            if (a >= nreg) return 0;
+            V11_PUSH(V11_MOP_MOVE, reg_base + a, reg_base + b, 0, 0, 0);
+            init_mask |= (1u << a);
+            ++steps; ++p;
+            break;
+        case OP_GET:
+            if (b || c >= nreg || a >= nreg) return 0;
+            V11_SEED(c);
+            V11_PUSH(V11_MOP_MOVE, reg_base + a, reg_base + c, 0, 0, 0);
+            init_mask |= (1u << a);
+            ++steps; ++p;
+            break;
+        case OP_SET:
+            if (b || c >= nreg || a >= nreg) return 0;
+            V11_SEED(a);
+            V11_PUSH(V11_MOP_MOVE, reg_base + c, reg_base + a, 0, 0, 0);
+            init_mask |= (1u << c);
+            ++steps; ++p;
+            break;
+        case OP_SELF:
+            if (a >= nreg) return 0;
+            V11_PUSH(V11_MOP_SELF, reg_base + a, 0, 0, 0, 0);
+            init_mask |= (1u << a);
+            ++steps; ++p;
+            break;
+        case OP_CONST: {
+            if (a >= nreg || b >= target->constant_count) return 0;
+            rb_value v = target->constants[b];
+            if (!sf_v11_const_safe(v)) return 0;
+            V11_PUSH(V11_MOP_CONST, reg_base + a, 0, 0, 0, v);
+            init_mask |= (1u << a);
+            ++steps; ++p;
+            break;
+        }
+        case OP_IVAR_GET: {
+            if (c || a >= nreg || b >= target->constant_count || !shape ||
+                !rb_is_symbol(target->constants[b])) return 0;
+            int field = object_field(shape, target->constants[b]);
+            if (field < 0 || field >= RB_INLINE_FIELDS) return 0;
+            *used_shape = 1;
+            sf_v11_record_field(shape_sig, nfields, b, field);
+            V11_PUSH(V11_MOP_IVAR, reg_base + a, 0, 0, (uint16_t)field, 0);
+            last_ivar_reg = (int)(reg_base + a);
+            last_ivar_slot = field;
+            init_mask |= (1u << a);
+            ++steps; ++p;
+            break;
+        }
+        case RB_Q_FIX_ADD: case RB_Q_FIX_SUB: case RB_Q_FIX_MUL: {
+            if (a >= nreg) return 0;
+            V11_SEED(b); V11_SEED(c);
+            uint8_t mop = op == RB_Q_FIX_ADD ? V11_MOP_FIX_ADD :
+                          op == RB_Q_FIX_SUB ? V11_MOP_FIX_SUB : V11_MOP_FIX_MUL;
+            V11_PUSH(mop, reg_base + a, reg_base + b, reg_base + c, 0, 0);
+            init_mask |= (1u << a);
+            ++steps; ++p;
+            break;
+        }
+        case RB_Q_FIX_MOD_K: {
+            if (a >= nreg || c >= nmeta) return 0;
+            unsigned arg = ((const rb_site *)target->metadata)[c].args;
+            V11_SEED(b); V11_SEED(arg);
+            V11_PUSH(V11_MOP_FIX_MOD_K, reg_base + a, reg_base + b, reg_base + arg, 0, 0);
+            init_mask |= (1u << a);
+            ++steps; ++p;
+            break;
+        }
+        case RB_Q_FIX_DIV_POW2: case RB_Q_FIX_MOD_POW2:
+            if (a >= nreg || !c || (op == RB_Q_FIX_DIV_POW2 && c > 62u)) return 0;
+            V11_SEED(b);
+            V11_PUSH(op == RB_Q_FIX_DIV_POW2 ? V11_MOP_FIX_DIV_POW2 : V11_MOP_FIX_MOD_POW2,
+                     reg_base + a, reg_base + b, 0, (uint16_t)c, 0);
+            init_mask |= (1u << a);
+            ++steps; ++p;
+            break;
+        case RB_Q_FIX_LT: case RB_Q_FIX_LE: case RB_Q_FIX_GT: case RB_Q_FIX_GE:
+        case RB_Q_FIX_EQ: {
+            if (a >= nreg) return 0;
+            V11_SEED(b); V11_SEED(c);
+            uint8_t mop = op == RB_Q_FIX_LT ? V11_MOP_FIX_LT :
+                          op == RB_Q_FIX_LE ? V11_MOP_FIX_LE :
+                          op == RB_Q_FIX_GT ? V11_MOP_FIX_GT :
+                          op == RB_Q_FIX_GE ? V11_MOP_FIX_GE : V11_MOP_FIX_EQ;
+            V11_PUSH(mop, reg_base + a, reg_base + b, reg_base + c, 0, 0);
+            init_mask |= (1u << a);
+            ++steps; ++p;
+            break;
+        }
+        case RB_Q_FIX_LT_BF: case RB_Q_FIX_GT_BF: {
+            if (p + 1u >= end || a >= nreg || b >= nreg || c <= p + 1u || c > end) return 0;
+            if ((target->words[p + 1u] & 255u) != OP_BRANCH_FALSE) return 0;
+            unsigned tmp = reg_base + nreg;
+            if (tmp >= V11_MAX_INLINE_REGS) return 0;
+            V11_SEED(a); V11_SEED(b);
+            V11_PUSH(op == RB_Q_FIX_LT_BF ? V11_MOP_FIX_LT : V11_MOP_FIX_GT,
+                     tmp, reg_base + a, reg_base + b, 0, 0);
+            V11_PUSH(V11_MOP_GUARD_TRUTHY, 0, tmp, 0, 0, 0);
+            steps += 2u; p += 2u;
+            break;
+        }
+        case RB_Q_OBJ_EQ: case RB_Q_OBJ_NEQ:
+            if (a >= nreg || !(s->fast_flags & RB_FAST_NIL_CMP)) return 0;
+            V11_SEED(b); V11_SEED(c);
+            V11_PUSH(op == RB_Q_OBJ_EQ ? V11_MOP_OBJ_EQ : V11_MOP_OBJ_NEQ,
+                     reg_base + a, reg_base + b, reg_base + c, 0, 0);
+            init_mask |= (1u << a);
+            ++steps; ++p;
+            break;
+        case RB_Q_STR_BYTESIZE: case RB_Q_ARR_LEN: case RB_Q_ARR_EMPTY: case RB_Q_HASH_LEN: {
+            if (a >= nreg) return 0;
+            V11_SEED(b);
+            uint8_t mop = op == RB_Q_STR_BYTESIZE ? V11_MOP_STR_BYTESIZE :
+                          op == RB_Q_ARR_LEN ? V11_MOP_ARR_LEN :
+                          op == RB_Q_ARR_EMPTY ? V11_MOP_ARR_EMPTY : V11_MOP_HASH_LEN;
+            V11_PUSH(mop, reg_base + a, reg_base + b, 0, 0, 0);
+            init_mask |= (1u << a);
+            ++steps; ++p;
+            break;
+        }
+        case RB_Q_ARR_AT: case RB_Q_HASH_KEY: case RB_Q_HASH_GET: {
+            if (a >= nreg) return 0;
+            if (op != RB_Q_ARR_AT &&
+                (s->fast_flags & (RB_FAST_STR_KEY | RB_FAST_INT_KEY)) !=
+                (RB_FAST_STR_KEY | RB_FAST_INT_KEY))
+                return 0;
+            V11_SEED(b); V11_SEED(c);
+            if (op == RB_Q_HASH_GET && hk_proven && hk_op_idx >= 0 &&
+                (int)(reg_base + c) == hk_kreg &&
+                ((int)(reg_base + b) == hk_hreg ||
+                 (hk_ivar_slot >= 0 && (int)(reg_base + b) == last_ivar_reg &&
+                  last_ivar_slot == hk_ivar_slot))) {
+                /* Fuse `if h.key?(k); h[k]` into one guarded HASH_GET (fails on miss). */
+                way->nops = (uint8_t)hk_op_idx;
+                V11_PUSH(V11_MOP_HASH_GET, reg_base + a, (unsigned)hk_hreg, (unsigned)hk_kreg, 0, 0);
+                if (hk_dst >= 0 && hk_dst != (int)(reg_base + a))
+                    V11_PUSH(V11_MOP_CONST, (unsigned)hk_dst, 0, 0, 0, RB_TRUE);
+                hk_op_idx = -1; hk_proven = 0;
+                last_ivar_reg = -1;
+                init_mask |= (1u << a);
+                ++steps; ++p;
+                break;
+            }
+            uint8_t mop = op == RB_Q_ARR_AT ? V11_MOP_ARR_AT :
+                          op == RB_Q_HASH_KEY ? V11_MOP_HASH_KEY : V11_MOP_HASH_GET;
+            unsigned op_pos = way->nops;
+            V11_PUSH(mop, reg_base + a, reg_base + b, reg_base + c, 0, 0);
+            if (op == RB_Q_HASH_KEY) {
+                hk_op_idx = (int)op_pos;
+                hk_dst = (int)(reg_base + a);
+                hk_hreg = (int)(reg_base + b);
+                hk_kreg = (int)(reg_base + c);
+                hk_ivar_slot = ((int)(reg_base + b) == last_ivar_reg) ? last_ivar_slot : -1;
+                hk_proven = 0;
+            } else {
+                hk_op_idx = -1; hk_proven = 0;
+            }
+            last_ivar_reg = -1;
+            init_mask |= (1u << a);
+            ++steps; ++p;
+            break;
+        }
+        case RB_Q_SEND_RUBY: {
+            /* Depth-2 pure callee inlining (e.g. VarNode#eval -> EnvFrame#lookup, OldNode#weight -> Envelope#score). */
+            if (depth > 0 || !pics || *npics >= 2u || a >= nreg || b >= nreg || c >= nmeta)
+                return 0;
+            const rb_site *sp = &((const rb_site *)target->metadata)[c];
+            if ((sp->flags & ~1u) || sp->argc > 4u || sp->args + sp->argc > nreg) return 0;
+            V11_SEED(b);
+            for (unsigned ak = 0; ak < sp->argc; ++ak) V11_SEED(sp->args + ak);
+            uint32_t packed = (uint32_t)c | ((p & 0xffffu) << 8);
+            const rb_class *ck = NULL;
+            const rb_code *ct = NULL;
+            const rb_shape *cs = NULL;
+            if (cache->sf_edges_used) {
+                for (unsigned e_i = 0; e_i < RB_JIT_SF_EDGES; ++e_i) {
+                    const rb_jit_sf_edge *e = &cache->sf_edges[e_i];
+                    if (e->caller == target && e->packed == packed && !e->caller_origin &&
+                        e->klass && e->target) {
+                        ck = e->klass; ct = e->target; cs = e->shape;
+                        break;
+                    }
+                }
+            }
+            if (!ck && target->ic_epoch == s->quick_epoch && c < target->ic_count &&
+                target->ics[c].klass && target->ics[c].target) {
+                ck = target->ics[c].klass;
+                ct = target->ics[c].target;
+            }
+            if (!ck || !ct || ct == target) return 0;
+            const rb_shape *cshp = sf_v11_find_shape(s, ct, cs);
+            unsigned sub_base = reg_base + nreg;
+            unsigned guard_idx = way->nops;
+            V11_PUSH(V11_MOP_SUB_GUARD, 0, reg_base + b, 0, 0, 0);
+            for (unsigned ak = 0; ak < sp->argc; ++ak)
+                V11_PUSH(V11_MOP_MOVE, sub_base + ak, reg_base + sp->args + ak, 0, 0, 0);
+            int sub_used_shape = 0;
+            uint64_t sub_sig = 0;
+            uint8_t sub_nf = 0;
+            unsigned sub_steps = 0, sub_ids = 0;
+            unsigned sub_budget = budget > steps + 1u ? budget - steps - 1u : 0u;
+            if (!sub_budget ||
+                !sf_v11_analyze_frame(s, cache, ct, cshp, sp->argc, sub_budget, sub_base,
+                                      depth + 1, (uint8_t)(reg_base + a), way,
+                                      &sub_used_shape, &sub_sig, &sub_nf,
+                                      &sub_steps, &sub_ids, NULL, NULL))
+                return 0;
+            way->ops[guard_idx].b = (uint8_t)sub_used_shape;
+            pics[(*npics)++] = (v11_pending_ic){
+                ck, sub_used_shape ? cshp : NULL, ct,
+                sub_used_shape && sub_nf != 255u ? sub_sig : 0u,
+                (uint16_t)guard_idx,
+                sub_used_shape && sub_nf != 255u ? sub_nf : 0u
+            };
+            /* Restore outer self/ivars if more instructions follow before FINISH. */
+            if (p + 1u < end && (target->words[p + 1u] & 255u) != OP_FINISH &&
+                (target->words[p + 1u] & 255u) != OP_RETURN)
+                V11_PUSH(V11_MOP_RESTORE_SELF, 0, 0, 0, 0, 0);
+            init_mask |= (1u << a);
+            steps += 1u + sub_steps;
+            ids += sub_ids;
+            ++p;
+            break;
+        }
+        case OP_BRANCH_FALSE: case OP_BRANCH_TRUE:
+            if (b <= p || b > end) return 0;
+            V11_SEED(a);
+            V11_PUSH(op == OP_BRANCH_FALSE ? V11_MOP_GUARD_TRUTHY : V11_MOP_GUARD_FALSY,
+                     0, reg_base + a, 0, 0, 0);
+            if (op == OP_BRANCH_FALSE && hk_op_idx >= 0 && (int)(reg_base + a) == hk_dst)
+                hk_proven = 1;
+            else { hk_op_idx = -1; hk_proven = 0; }
+            ++steps; ++p;
+            break;
+        case OP_JUMP:
+            if (b <= p || b > end) return 0;
+            ++steps; p = b;
+            break;
+        case OP_FINISH: case OP_RETURN:
+            V11_SEED(a);
+            if (depth == 0) {
+                V11_PUSH(V11_MOP_FINISH, 0, reg_base + a, 0, 0, 0);
+            } else if (reg_base + a != dst_reg) {
+                V11_PUSH(V11_MOP_MOVE, dst_reg, reg_base + a, 0, 0, 0);
+            }
+            ++steps;
+            *out_steps = steps;
+            *out_ids = ids;
+            return 1;
+        default:
+            if (cache->nn_debug)
+                fprintf(stderr, "v11_rej_op raw=%u op=%u p=%u/%u q=%d d=%d\n",
+                        raw, op, p, end, quick_ok, depth);
+            return 0;
+        }
+    }
+#undef V11_SEED
+#undef V11_PUSH
+    return 0;
+}
+
+static int sf_v11_analyze_callee(rb_state *s, rb_jit_cache *cache, const rb_code *target,
+                                 const rb_shape *shape, unsigned argc, unsigned budget,
+                                 uint16_t owner_slot, rb_jit_v11_way *way,
+                                 uint64_t *out_sig, uint8_t *out_nf) {
+    memset(way, 0, sizeof(*way));
+    way->argc = (uint8_t)argc;
+    way->nregs = target ? (uint8_t)target->register_count : 0u;
+    int used_shape = 0;
+    uint64_t sig = 0;
+    uint8_t nf = 0;
+    unsigned steps = 0, ids = 0, npics = 0;
+    v11_pending_ic pics[2];
+    if (!sf_v11_analyze_frame(s, cache, target, shape, argc, budget, 0u, 0, 0u,
+                              way, &used_shape, &sig, &nf, &steps, &ids, pics, &npics))
+        return 0;
+    if (steps > 200u || ids > 8u) return 0;
+    for (unsigned k = 0; k < npics; ++k) {
+        uint16_t sub_ic = 0;
+        if (!sf_v11_alloc_ic(s, cache, pics[k].klass, pics[k].shape, pics[k].target,
+                             pics[k].shape_sig, pics[k].nfields, owner_slot, &sub_ic))
+            return 0;
+        way->ops[pics[k].op_idx].slot = sub_ic;
+    }
+    way->has_shape = (uint8_t)used_shape;
+    way->steps = (uint8_t)steps;
+    way->id_delta = (uint8_t)ids;
+    *out_sig = used_shape && nf != 255u ? sig : 0u;
+    *out_nf = used_shape && nf != 255u ? nf : 0u;
+    return 1;
+}
+
+static int sf_v11_alloc_ic(rb_state *s, rb_jit_cache *cache, const rb_class *klass,
+                           const rb_shape *shape, const rb_code *target,
+                           uint64_t shape_sig, uint8_t nfields, uint16_t owner_slot,
+                           uint16_t *out_idx) {
+    if (!cache->v11_ics) {
+        cache->v11_ics = (rb_jit_v11_ic *)calloc(V11_IC_CAP, sizeof(rb_jit_v11_ic));
+        if (!cache->v11_ics) return 0;
+        cache->v11_ic_next = 0;
+    }
+    /* Reuse a dead/empty slot if available before wrapping. */
+    for (unsigned probe = 0; probe < V11_IC_CAP; ++probe) {
+        uint16_t idx = (uint16_t)((cache->v11_ic_next + probe) & (V11_IC_CAP - 1u));
+        if (!cache->v11_ics[idx].klass) {
+            if (shape) mark_shape_used(s, shape->id);
+            cache->v11_ics[idx] = (rb_jit_v11_ic){ klass, shape, target, shape_sig, owner_slot, nfields };
+            cache->v11_ic_next = (uint16_t)((idx + 1u) & (V11_IC_CAP - 1u));
+            *out_idx = idx;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void sf_v11_inline_calls(rb_state *s, rb_jit_sf_ir *ir, const rb_code *code,
+                                uint16_t owner_slot, rb_jit_v11_call *calls_buf) {
+    rb_jit_cache *cache = (rb_jit_cache *)s->jit;
+    unsigned lvl = ir->v11_plan & V11_INLINE_MASK;
+    if (!lvl) return;
+    unsigned budget = lvl == 1u ? 10u : lvl == 2u ? 24u : 40u;
+    unsigned max_ways = (ir->v11_plan & V11_PIC2) ? 2u : 1u;
+    unsigned nmeta = code->metadata_bytes / (unsigned)sizeof(rb_site);
+    unsigned total_steps = 0;
+    ir->v11_ncalls = 0;
+    ir->v11_calls = calls_buf;
+
+    for (unsigned i = 0; i < ir->length && ir->v11_ncalls < V11_MAX_INLINE_SITES;
+         i += ir->ops[i].width) {
+        const rb_jit_sf_op *ins = &ir->ops[i];
+        if (ins->op != SF_OP_CALL_RUBY || ins->cond != SF_CALL_PLAIN || ins->c >= nmeta)
+            continue;
+        const rb_site *sp = &((const rb_site *)code->metadata)[ins->c];
+        if ((sp->flags & ~1u) || sp->argc > 4u) continue;
+        uint32_t packed = (uint32_t)ins->c | (((uint32_t)ins->literal & 0xffffu) << 8);
+
+        /* Collect ALL distinct (klass, target, shape) candidates from warm sf_edges / IC
+         * so non-inlinable recursive classes never starve inlinable leaf classes in PIC_2. */
+        const rb_class *c_cls[8];
+        const rb_code *c_tgt[8];
+        const rb_shape *c_shp[8];
+        unsigned nc = 0;
+        if (cache->sf_edges_used) {
+            for (unsigned e_i = 0; e_i < RB_JIT_SF_EDGES && nc < 8u; ++e_i) {
+                const rb_jit_sf_edge *e = &cache->sf_edges[e_i];
+                if (e->caller != code || e->packed != packed || e->caller_origin ||
+                    !e->klass || !e->target)
+                    continue;
+                int dup = 0;
+                for (unsigned j = 0; j < nc; ++j)
+                    if (c_cls[j] == e->klass) { dup = 1; break; }
+                if (dup) continue;
+                c_cls[nc] = e->klass;
+                c_tgt[nc] = e->target;
+                c_shp[nc] = e->shape;
+                ++nc;
+            }
+        }
+        if (nc < 8u && code->ic_epoch == s->quick_epoch && ins->c < code->ic_count) {
+            const rb_site_ic *ic = &code->ics[ins->c];
+            if (ic->klass && ic->target) {
+                int dup = 0;
+                for (unsigned j = 0; j < nc; ++j)
+                    if (c_cls[j] == ic->klass) { dup = 1; break; }
+                if (!dup) {
+                    c_cls[nc] = ic->klass;
+                    c_tgt[nc] = ic->target;
+                    c_shp[nc] = NULL;
+                    ++nc;
+                }
+            }
+        }
+        if (!nc) continue;
+
+        rb_jit_v11_call *vc = &calls_buf[ir->v11_ncalls];
+        vc->ir_pc = (uint8_t)i;
+        vc->nways = 0;
+        for (unsigned k = 0; k < nc && vc->nways < max_ways; ++k) {
+            if (c_tgt[k] == code) continue; /* Never inline self-recursion. */
+            const rb_shape *shp = sf_v11_find_shape(s, c_tgt[k], c_shp[k]);
+            rb_jit_v11_way way;
+            uint64_t wsig = 0;
+            uint8_t wnf = 0;
+            if (!sf_v11_analyze_callee(s, cache, c_tgt[k], shp, sp->argc, budget,
+                                       owner_slot, &way, &wsig, &wnf))
+                continue;
+            if (ir->is_loop &&
+                (unsigned)RB_JIT_MAX_TRIPS * (ir->length + total_steps + way.steps) >= 58000u)
+                continue;
+            uint16_t ic_idx = 0;
+            if (!sf_v11_alloc_ic(s, cache, c_cls[k], way.has_shape ? shp : NULL,
+                                 c_tgt[k], wsig, wnf, owner_slot, &ic_idx))
+                continue;
+            way.ic_idx = ic_idx;
+            vc->ways[vc->nways++] = way;
+            total_steps += way.steps;
+        }
+        if (vc->nways) {
+            ++ir->v11_ncalls;
+            ++cache->v11_inlined_sites;
+        }
+    }
+}
+
+static void v11_apply_plan(rb_state *s, rb_jit_sf_ir *ir, const rb_code *code,
+                           uint16_t owner_slot, uint16_t plan, rb_jit_v11_call *calls_buf) {
+    rb_jit_cache *cache = (rb_jit_cache *)s->jit;
+    ir->v11_plan = plan;
+    if (plan & V11_NOHASH) ir->plan |= SF_PLAN_NOHASH;
+    if (plan & V11_XREGS) ir->plan |= SF_PLAN_XREGS | SF_PLAN_REGS;
+    if (plan & V11_ALIAS) ir->plan |= SF_PLAN_TYPES;
+    if (plan & V11_ESCAPE) ir->plan |= SF_PLAN_ESCAPE;
+    if (plan & V11_INLINE_MASK) ir->plan |= SF_PLAN_INLINE;
+
+    if ((plan & V11_LICM) && ir->is_loop) {
+        sf_v11_licm(s, ir, code);
+        if (ir->v11_licm_n) {
+            cache->v11_licm_hoisted += ir->v11_licm_n;
+            sf_propagate_facts(s, ir, code);
+        }
+    } else if ((plan & V11_ESCAPE) && ir->is_loop) {
+        sf_propagate_facts(s, ir, code);
+    }
+    if ((plan & V11_ESCAPE) && !(ir->flags & SF_META_VIRTUAL))
+        sf_scalar_replace_arrays(s, ir, code);
+    if (plan & V11_ALIAS)
+        sf_alias_types(ir, code->register_count);
+    if (plan & V11_INLINE_MASK)
+        sf_v11_inline_calls(s, ir, code, owner_slot, calls_buf);
+}
 #endif
 
 enum { SF_SKIP_FACTS=1, SF_SKIP_SCALAR=2, SF_SKIP_READER=4 };
@@ -7796,9 +8540,19 @@ static RB_JIT_COMPILER void jit_compile_safepoint(rb_state *s, const rb_frame *r
         ++cache->nn_changes;
     }
     int v10 = cache->nn_admission == NN_V10;
+    int v11 = cache->nn_admission == NN_V11;
+    int v11_tier2 = v11 && loop->nn_state == NN_V11_TIER2;
+    int v11_eager_t1 = v11 && cache->v11_eager && !loop->entry && !loop->versions && !loop->nn_state;
+    if (v11_tier2) loop->nn_state = NN_CHECKED;
+    if (v11 && cache->v11_mode == V11_MOD_PLAN) {
+        if ((v11_tier2 || v11_eager_t1) && (cache->v11_force_plan & V11_INLINE_MASK))
+            skip |= SF_SKIP_READER;
+        else if (v11_tier2 && !is_loop && loop->entry && !sf_info(loop)->reader_shape)
+            skip |= SF_SKIP_READER;
+    }
     /* Defer at most once per fresh site. Never delay a rebuild or overwrite
      * the deadline after a guard failure, VM poll or rejected analysis. */
-    if (!v10 && cache->nn_admission && cache->nn_mode && mode!=2 && !loop->entry && !loop->versions &&
+    if (!v10 && !v11 && cache->nn_admission && cache->nn_mode && mode!=2 && !loop->entry && !loop->versions &&
         !loop->nn_state) {
         unsigned action=neural_admit(s,r,site,start_ip,end_ip,mode,&d);
         loop->nn_state=NN_CHECKED;
@@ -7833,12 +8587,41 @@ static RB_JIT_COMPILER void jit_compile_safepoint(rb_state *s, const rb_frame *r
 #endif
     int status = analyze_safepoint(s, &ir, r, start_ip, end_ip, mode, skip);
 #if RB_JIT_NEURAL
+    rb_jit_v11_call v11_calls_buf[V11_MAX_INLINE_SITES];
     if (v10_fresh && status == ANALYZE_READY) {
         if (!v10_admit_apply(s, r, site, loop, &ir, mode)) {
             uint64_t now = cpu_ns();
             if (begin && now >= begin) cache->compile_ns += now - begin;
             return;
         }
+    }
+    if (v11_tier2 && loop->entry) {
+        int downgraded = (status != ANALYZE_READY ||
+                          ir.length < loop->weight ||
+                          (ir.retry_send && (!sf_info(loop)->retry_send ||
+                                             ir.retry_send < sf_info(loop)->retry_send)));
+        if (!downgraded) {
+            for (unsigned di = 0; di < ir.length; di += ir.ops[di].width) {
+                if (ir.ops[di].op == SF_OP_EXIT &&
+                    (code->words[start_ip + di] & 255u) == RB_Q_SEND_RUBY) {
+                    downgraded = 1;
+                    break;
+                }
+            }
+        }
+        if (downgraded) {
+            /* Never downgrade a working Tier-1 region if GC cleared an IC before Tier 2. */
+            loop->misses = 0;
+            loop->retry = 0;
+            uint64_t now = cpu_ns();
+            if (begin && now >= begin) cache->compile_ns += now - begin;
+            return;
+        }
+    }
+    if ((v11_tier2 || v11_eager_t1) && status == ANALYZE_READY &&
+        cache->v11_mode == V11_MOD_PLAN) {
+        uint16_t slot_id = (uint16_t)(loop - cache->loops);
+        v11_apply_plan(s, &ir, code, slot_id, cache->v11_force_plan, v11_calls_buf);
     }
     if (v6 && cache->nn_visits!=visit) {
         if (status==ANALYZE_READY) neural_optimize(s,&ir,code,&d);
@@ -7850,6 +8633,9 @@ static RB_JIT_COMPILER void jit_compile_safepoint(rb_state *s, const rb_frame *r
     /* Require progress through the rest of the basic block. Quickening
      * one arithmetic op before another unsupported send is not enough. */
     if (status == ANALYZE_READY && loop->entry &&
+#if RB_JIT_NEURAL
+        !v11_tier2 &&
+#endif
         sf_info(loop)->retry_send && sf_info(loop)->retry_send <= ir.length) {
         unsigned i = sf_info(loop)->retry_send - 1u;
         while (i < ir.length) {
@@ -7869,9 +8655,32 @@ static RB_JIT_COMPILER void jit_compile_safepoint(rb_state *s, const rb_frame *r
             i += op->width;
         }
     }
-    if (status == ANALYZE_READY &&
-        rb_jit_arch_emit_safepoint(&ir, page_code, &stats) &&
-        align16(stats.size) <= RB_JIT_PAGE) {
+    int emitted = 0;
+    if (status == ANALYZE_READY) {
+        emitted = rb_jit_arch_emit_safepoint(&ir, page_code, &stats) &&
+                  align16(stats.size) <= RB_JIT_PAGE;
+#if RB_JIT_NEURAL
+        if (!emitted && ir.v11_ncalls) {
+            /* Fall back cleanly without inlined callees if combined page exceeds 4 KiB. */
+            ir.v11_ncalls = 0;
+            emitted = rb_jit_arch_emit_safepoint(&ir, page_code, &stats) &&
+                      align16(stats.size) <= RB_JIT_PAGE;
+        }
+#endif
+    }
+    if (emitted) {
+#if RB_JIT_NEURAL
+        if (v11_tier2 && loop->entry && stats.size == loop->size &&
+            !memcmp(page_code, loop->entry, stats.size)) {
+            /* Identical machine code: keep Tier-1 page & live sf_edges with zero flush cost. */
+            loop->nn_state = NN_CHECKED;
+            loop->misses = 0;
+            loop->retry = 0;
+            uint64_t now = cpu_ns();
+            if (begin && now >= begin) cache->compile_ns += now - begin;
+            return;
+        }
+#endif
         int was_paused = loop->entry && loop->sf_penalty;
         rb_jit_sf_meta meta = { ir.self_shape, ir.reader_shape, ir.reader_key, ir.flags,
                                 ir.reader_pc, ir.retry_send };
@@ -7896,6 +8705,15 @@ static RB_JIT_COMPILER void jit_compile_safepoint(rb_state *s, const rb_frame *r
                 loop->nn_state=NN_ARMED;
                 loop->nn_left=0;
             }
+            if (v11) {
+                if (v11_tier2 || v11_eager_t1) {
+                    ++cache->v11_tier2_compiled;
+                    loop->nn_state = NN_CHECKED;
+                } else if (!loop->nn_state) {
+                    loop->nn_state = NN_V11_TIER1;
+                    loop->nn_left = 0;
+                }
+            }
 #endif
             if (!is_loop) ++cache->body_compiled;
             if (was_paused) {
@@ -7913,7 +8731,11 @@ static RB_JIT_COMPILER void jit_compile_safepoint(rb_state *s, const rb_frame *r
                 mark_shape_used(s, meta.reader_shape);
             }
             if (loop->versions) ++cache->recompiled;
+#if RB_JIT_NEURAL
+            if (!(v11_tier2 && loop->versions >= RB_JIT_VERSIONS)) ++loop->versions;
+#else
             ++loop->versions;
+#endif
             loop->misses = 0;
             loop->retry = 0;
             cache->guard_tests += stats.guard_tests;
@@ -8016,6 +8838,27 @@ static void sf_feedback(rb_jit_cache *cache, rb_jit_site *site, rb_jit_loop *loo
            HELPER_COST = 3, LOOP_EXIT_COST = 8, SHORT_LOOP_PREFIX = 32 };
     _Static_assert(TARGET <= UINT8_MAX, "safepoint work fits its counter");
     loop->retry = 0;
+#if RB_JIT_NEURAL
+    if (cache->nn_admission == NN_V11 && reason != RB_JIT_OOM) {
+        if (reason == RB_JIT_DONE || trips > 0 || nested > 0) loop->nn_left = 1;
+        if (loop->nn_state == NN_V11_TIER1 &&
+            (!sf_info(loop)->retry_send || loop->versions >= RB_JIT_VERSIONS ||
+             (reason == RB_JIT_DONE && !loop->misses && site->hits >= cache->v11_tier2_hits + 64u)) &&
+            (reason == RB_JIT_DONE || reason == RB_JIT_POLL || trips >= 16u) &&
+            (trips >= 32u || site->hits >= cache->v11_tier2_hits) &&
+            loop->versions <= RB_JIT_VERSIONS) {
+            if (cache->v11_mode == V11_MOD_SHADOW) {
+                loop->nn_state = NN_CHECKED;
+                ++cache->nn_infers;
+            } else if (cache->v11_mode == V11_MOD_PLAN) {
+                loop->nn_state = NN_V11_TIER2;
+                loop->misses = REBUILD;
+                loop->retry = sf_retry(site, 1);
+                return;
+            }
+        }
+    }
+#endif
     if (reason == RB_JIT_POLL || reason == RB_JIT_OOM) return;
 #if RB_JIT_NEURAL
     /* Schedule one ordinary recompilation at a later VM backedge. Never
@@ -8058,6 +8901,18 @@ static void sf_feedback(rb_jit_cache *cache, rb_jit_site *site, rb_jit_loop *loo
     if (cache->nn_admission == NN_V10 &&
         v10_feedback_step(cache, site, loop, reason, trips, steps, helpers, nested))
         return;
+    if (cache->nn_admission == NN_V11) {
+        if ((cache->v11_force_plan & V11_TIER2_RETIRE) &&
+            reason == RB_JIT_SIDE && !trips && !nested &&
+            !loop->nn_left && loop->sf_penalty >= 1u) {
+            loop->retry = UINT32_MAX;
+            loop->nn_state = NN_V10_SKIP;
+            sf_edges_drop_slot(cache, (uint16_t)(1u + (loop - cache->loops)));
+            ++cache->sf_pauses;
+            ++cache->backoffs;
+            return;
+        }
+    }
 #endif
     if (reason == RB_JIT_GUARD && !trips) {
         if (loop->misses < MISS_LIMIT + MAX_SHIFT) ++loop->misses;
@@ -8211,6 +9066,10 @@ static RB_NO_UBSAN_FN uint64_t execute_safepoint(rb_state *s, const rb_frame *r,
     ctx->tail_max = (meta->flags & SF_META_TAIL) ? sf_tail_budget(s, f, ctx, code->register_count) : 0u;
     ctx->unwind_len = 0;
     ctx->unwind_reason = 0;
+#if RB_JIT_NEURAL && RB_JIT_X64
+    ctx->v11_ics = (f->frame_count + 2u <= f->frame_capacity &&
+                    s->next_identity <= UINT64_MAX - 65536u) ? cache->v11_ics : NULL;
+#endif
     if (meta->reader_shape) {
         unsigned w = code->words[start_ip + meta->reader_pc];
         if ((w & 255u) != RB_Q_SEND_RUBY || code->ic_epoch != s->quick_epoch ||
@@ -8487,7 +9346,13 @@ RB_NOINLINE uint64_t rb_jit_body(rb_state *s, const rb_frame *r) {
     rb_jit_loop *loop = &cache->loops[site - cache->profile.sites];
     if (!want_callee && (loop->retry == UINT32_MAX || site->hits < loop->retry)) return 0;
     if (RB_UNLIKELY(!loop->entry || loop->misses == REBUILD)) {
+#if RB_JIT_NEURAL
+        unsigned max_ver = (cache->nn_admission == NN_V11 && loop->nn_state == NN_V11_TIER2)
+            ? (RB_JIT_VERSIONS + 1u) : RB_JIT_VERSIONS;
+        if (loop->versions >= max_ver) return 0;
+#else
         if (loop->versions >= RB_JIT_VERSIONS) return 0;
+#endif
         /* A retry caused by a single unresolved send cannot advance past
          * it until its opcode changes. Recheck only at the usual deadline. */
         if (!want_callee && !loop->entry && loop->retry_send &&

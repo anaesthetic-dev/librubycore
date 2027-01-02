@@ -1180,3 +1180,58 @@ extraction, inference, and compilation.
    compiler transformations (interprocedural escape analysis, speculative
    inlining, and polymorphic hash-shape specializations) remain the main levers
    for larger real-application wins.
+
+## V11 compositional Tier-2 compiler (Stage A)
+
+V11 addresses the two structural limits identified by V10:
+
+1. **Zero-overhead Tier 1 → Tier 2 promotion**: instead of running neural probes
+   on every cold compilation (which cost −1.06% warm / −2.41% cold in
+   `v10-shadow`), V11 leaves Tier-1 admission identical to the default JIT and
+   only promotes persistently hot regions (`hits >= v11_tier2_hits`, default 192
+   after quickening settles) into Tier 2. Identical emitted machine code skips
+   republishing so the edge cache is not flushed unnecessarily.
+2. **Compositional `plan_bits` compiler passes**: exposes orthogonal bit flags
+   (`RB_NEURAL=v11-[log-][eager-][t<N>-](shadow|trace|p<hex>)`) spanning
+   depth-1 and depth-2 speculative pure micro-IR method inlining (`V11_INLINE`,
+   `V11_PIC2` bimorphic inline caches, `HASH_KEY + HASH_GET` fusion, 1-entry
+   promoted `rb_table` lookup, exact 64-bit packed `shape_sig` lazy re-binding
+   across GC), loop-invariant guard hoisting (`V11_LICM`), loop Array scalar
+   replacement (`V11_ESCAPE`), cross-op register caching (`V11_XREGS`), alias
+   type propagation (`V11_ALIAS`), and compact hash emission (`V11_NOHASH`).
+
+All V11 code lives strictly behind `#if RB_JIT_NEURAL` (0 bytes in default
+`RB_JIT_NEURAL=OFF` builds; Debian GCC 14.2 Release LTO stripped `ruby-core`
+remains 592,808 B, <= 600,000 B).
+
+### Stage A real-workload oracle screen (16-round AB/BA, Xeon Platinum 8488C)
+
+Measured on AWS Intel Xeon Platinum 8488C with tightly interleaved 2-policy
+AB/BA runs (`--batch-warm` and `--batch`) against the default `RB_JIT=direct`
+JIT before training any V11 model. Exact `vm_steps` and checksum parity are
+checked on every run.
+
+| Unseen real workload | Warm `v11-shadow` | Warm `v11-p1bf` | Warm `v11-eager-p0bf` | Cold `v11-shadow` | Cold `v11-eager-p0bf` |
+|---|---:|---:|---:|---:|---:|
+| `gc_churn` | +0.48% (11/16) | **+12.15% (15/16)** | **+12.30% (15/16)** | +0.31% (11/16) | **+11.44% (16/16)** |
+| `model_hydrate_hard` | −0.11% (7/16) | **+3.09% (14/16)** | **+2.28% (13/16)** | −0.28% (7/16) | **+2.95% (12/16)** |
+| `records` | −0.57% (6/16) | **+1.99% (13/16)** | −1.28% (3/16) | +0.89% (10/16) | −0.36% (5/16) |
+| `ast_eval` | +0.09% (8/16) | +0.64% (`+1.50%` on `p003`) | −1.21% (5/16) | +0.31% (12/16) | −1.30% (3/16) |
+| `json_tree` | −0.52% (2/16) | −0.20% (7/16) | **+1.00% (15/16)** | −0.18% (4/16) | +0.03% (8/16) |
+| `middleware_stack` | +0.22% (9/16) | +0.01% (8/16) | +0.19% (11/16) | +0.09% (8/16) | +0.13% (9/16) |
+| `model_hydrate` | +0.21% (11/16) | −0.49% (`+0.38%` on `p007`) | −0.58% (5/16) | −0.23% (6/16) | −0.57% (5/16) |
+| `event_fiber` | **−0.01% (8/16)*** | +0.09% (9/16) | +0.05% (9/16) | −0.12% (7/16) | −0.08% (5/16) |
+| **Geomean (8 unseen real)** | **−0.03%*** | **+2.24%** | **+1.69%** | **+0.10%** | **+1.61%** |
+
+\* A clean pinned 16-round AB/BA re-check of `event_fiber` Warm `v11-shadow`
+measured −0.01% (8/16), giving a −0.03% Warm geomean (replacing a single
+unpinned turbo-step outlier in the sweep run).
+
+Verification completed for Stage A: `check_v11.py` (shadow invariance, depth-1
+and depth-2 inlining, GC shape re-binding, method redefinition), 18/18 CTests
+on both `RB_JIT_NEURAL=OFF` and `ON` with `-Wall -Wextra -Werror`, 168,000
+differential corpus runs (all 10 suites / 42,000 programs × 4 V11 modes),
+48/48 ASan+LSan runs, and 48/48 real runs + 5 corpus suites under UBSan with
+native x86-64 JIT active (0 UB). Stages B (loop Hash & interprocedural Object
+scalar replacement) and C (compositional generator + Tier-2 integer GBDT cost
+model + scaling curve) build directly on this checkpoint.

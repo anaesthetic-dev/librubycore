@@ -319,7 +319,8 @@ int main(int argc,char **argv) {
         for (unsigned i=0;i<5;++i) printf("nn_group%u=%u ",i,c->nn_groups[i]);
         for (unsigned i=0;i<6;++i) printf("v10_a%u=%u ",i,c->v10_admit[i]);
         for (unsigned i=0;i<3;++i) printf("v10_f%u=%u ",i,c->v10_fb[i]);
-        printf("v10_fb_visits=%u ",c->v10_fb_visits);
+        printf("v10_fb_visits=%u v11_t2=%u v11_inl=%u v11_licm=%u ",
+               c->v10_fb_visits,c->v11_tier2_compiled,c->v11_inlined_sites,c->v11_licm_hoisted);
         printf("nn_direct=%u nn_infers=%u ",c->nn_direct,c->nn_infers);
         printf("nn_changes=%u nn_eligible=%u nn_proposals=%u ",
                c->nn_changes,c->nn_eligible,c->nn_proposals);
